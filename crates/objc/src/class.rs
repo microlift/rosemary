@@ -129,6 +129,10 @@ struct ClassData {
     /// For a class whose `class_ro_t` names none, what the lazy class namer
     /// answered when first asked.
     lazy_name: OnceLock<CString>,
+    /// The byte offset of the word an instance keeps its extra references in,
+    /// or zero for a class whose instances are counted in [`crate::arc`]'s
+    /// table. See [`Class::count_inline`].
+    inline_count: AtomicUsize,
 }
 
 /// The header words of a compiled `objc_class` before [`adopt_pair`] took
@@ -320,6 +324,7 @@ impl Class {
             contents: RwLock::new(Contents::default()),
             compiled: None,
             lazy_name: OnceLock::new(),
+            inline_count: AtomicUsize::new(0),
         };
         match at {
             // SAFETY: the caller's obligation.
@@ -460,6 +465,40 @@ impl Class {
 
     pub fn instance_size(&self) -> usize {
         self.data().instance_size.load(Ordering::Acquire)
+    }
+
+    /// Count this class's instances in their own last word, as Apple counts in
+    /// the `isa`, rather than in [`crate::arc`]'s locked table. Subclasses
+    /// allocated from now on count in the same word, which their ivars follow.
+    ///
+    /// Only for a class the host declared with that word reserved at the end
+    /// of its instance size, before it is registered, so before any instance
+    /// or subclass of it exists. Every
+    /// instance must start with the word zeroed, as `class_createInstance`
+    /// and `objc_constructInstance`'s zero-filled bytes do: never a static
+    /// object in an image.
+    pub fn count_inline(&self) {
+        let size = self.instance_size();
+        assert!(
+            !self.is_registered()
+                && size >= 2 * size_of::<usize>()
+                && size.is_multiple_of(size_of::<usize>()),
+            "{} cannot keep its count in its instances",
+            self.name_str()
+        );
+        self.data()
+            .inline_count
+            .store(size - size_of::<usize>(), Ordering::Release);
+    }
+
+    /// The offset [`Class::count_inline`] set for this class or the
+    /// superclass it inherited the word from, if it did.
+    #[inline]
+    pub fn inline_count_offset(&self) -> Option<usize> {
+        match self.data().inline_count.load(Ordering::Acquire) {
+            0 => None,
+            offset => Some(offset),
+        }
     }
 
     /// This class and every superclass, nearest first.
@@ -1002,6 +1041,12 @@ unsafe fn pair(
             at.map(|(class, _)| class),
         )
     };
+
+    // A subclass counts where its superclass does, so an object whose class
+    // becomes a subclass of its own - as KVO makes - keeps its count in place.
+    if let Some(offset) = superclass.and_then(|s| s.inline_count_offset()) {
+        class.data().inline_count.store(offset, Ordering::Release);
+    }
 
     // The metaclass's superclass is the superclass's metaclass, and a root
     // metaclass's superclass is the root class itself - which is what makes

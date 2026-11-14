@@ -19,12 +19,16 @@ struct Body<T> {
 
 /// Register a class whose instances hold a `T`, with a `-dealloc` that gives
 /// the contents back. `is_type` is [`crate::base::register`]'s.
+///
+/// Counted inline: arrays, dictionaries and the like are retained and
+/// released constantly. See [`crate::base::register_counted_inline`].
 pub fn register<T: 'static>(
     name: &'static std::ffi::CStr,
     superclass: Option<&'static Class>,
     is_type: bool,
 ) -> &'static Class {
-    let class = crate::base::register(name, superclass, size_of::<Body<T>>(), is_type);
+    let class =
+        crate::base::register_counted_inline(name, superclass, size_of::<Body<T>>(), is_type);
     unsafe extern "C" fn dealloc<T>(receiver: Id, _sel: objc::sel::Sel) {
         // SAFETY: `-dealloc` is reached with the last reference gone, and the
         // receiver is a `Body<T>` whose `contents` came from `Box::into_raw`.
@@ -72,5 +76,50 @@ pub unsafe fn contents<'a, T>(object: CFTypeRef, class: &'static Class) -> Optio
     unsafe {
         let body = object as *mut Body<T>;
         (!(*body).contents.is_null()).then(|| &mut *(*body).contents)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+    struct Counted;
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A boxed object counts in its own word: retains and releases balance
+    /// there, and its contents go exactly at the last release.
+    #[test]
+    fn a_boxed_object_counts_inline_and_frees_at_the_last_release() {
+        let class = register::<Counted>(c"RosemaryBoxedInlineTest", None, false);
+        assert!(
+            class.inline_count_offset().is_some(),
+            "a boxed class counts inline"
+        );
+        let object = make(class, Counted) as Id;
+        assert_eq!(objc::arc::retain_count(object), 1);
+        objc::arc::retain(object);
+        objc::arc::retain(object);
+        assert_eq!(objc::arc::retain_count(object), 3);
+        objc::arc::release(object);
+        objc::arc::release(object);
+        assert_eq!(
+            DROPPED.load(Ordering::SeqCst),
+            0,
+            "freed before the last release"
+        );
+        objc::arc::release(object);
+        assert_eq!(
+            DROPPED.load(Ordering::SeqCst),
+            1,
+            "contents not freed at the last release"
+        );
     }
 }

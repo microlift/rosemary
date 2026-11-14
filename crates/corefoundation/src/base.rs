@@ -131,6 +131,31 @@ pub fn register(
     instance_size: usize,
     is_type: bool,
 ) -> &'static Class {
+    register_as(name, superclass, instance_size, is_type, false)
+}
+
+/// [`register`], with a word reserved after the body for each instance's
+/// reference count: for classes whose objects are retained and released
+/// constantly, which the runtime's shared table locks for. See
+/// [`Class::count_inline`].
+pub fn register_counted_inline(
+    name: &std::ffi::CStr,
+    superclass: Option<&'static Class>,
+    body_size: usize,
+    is_type: bool,
+) -> &'static Class {
+    let word = size_of::<usize>();
+    let instance_size = body_size.next_multiple_of(word) + word;
+    register_as(name, superclass, instance_size, is_type, true)
+}
+
+fn register_as(
+    name: &std::ffi::CStr,
+    superclass: Option<&'static Class>,
+    instance_size: usize,
+    is_type: bool,
+    counted_inline: bool,
+) -> &'static Class {
     objc::bootstrap();
     if let Some(existing) = objc::class::lookup(name) {
         return existing;
@@ -149,6 +174,17 @@ pub fn register(
         // classes of one name is the outcome that must not happen.
         None => return objc::class::lookup(name).expect("taken by another thread"),
     };
+    if counted_inline {
+        class.count_inline();
+    } else if let Some(offset) = class.inline_count_offset() {
+        // The body is laid from the `isa`, so it must end before the word the
+        // superclass counts in, which this class inherited.
+        assert!(
+            instance_size <= offset,
+            "{} lays its body over its superclass's reference count",
+            class.name_str()
+        );
+    }
     objc::class::register_pair(class);
     if is_type {
         note_type(class);

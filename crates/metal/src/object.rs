@@ -9,9 +9,11 @@ pub(crate) struct Object<T> {
     body: T,
 }
 
-/// Declare a Metal class whose instances carry a `T`.
+/// Declare a Metal class whose instances carry a `T`, and keep each one's
+/// reference count in a word after it: a frame retains and releases Metal
+/// objects by the thousand, and the runtime's shared table locks for each.
 pub(crate) fn register<T>(name: &CStr) -> &'static Class {
-    corefoundation::base::register(name, None, size_of::<Object<T>>(), false)
+    corefoundation::base::register_counted_inline(name, None, size_of::<Object<T>>(), false)
 }
 
 /// Allocate one instance of a declared class and install its body.
@@ -24,14 +26,18 @@ pub(crate) fn make<T>(name: &CStr, body: T) -> Id {
 /// instance rather than built elsewhere and copied in.
 pub(crate) fn make_with<T>(name: &CStr, body: impl FnOnce() -> T) -> Id {
     let class = objc::class::lookup(name).expect("Metal is bootstrapped");
-    // SAFETY: `Object<T>` is the layout `register::<T>` declared for this class.
-    let object = unsafe { corefoundation::base::allocate::<Object<T>>(class) };
+    assert!(
+        class.instance_size() >= size_of::<Object<T>>(),
+        "{} was registered smaller than its body",
+        class.name_str()
+    );
+    // Not zeroed first: the body is written whole below.
+    let object = objc::object::create_instance_unzeroed(class) as *mut Object<T>;
     if object.is_null() {
         return std::ptr::null_mut();
     }
-    // `allocate` initializes only the Objective-C header, so the body is
-    // uninitialized memory: write through it without dropping first.
-    // SAFETY: a fresh instance whose body is this call's to establish.
+    // SAFETY: a fresh instance of the layout `register::<T>` declared, whose
+    // body is uninitialized memory this call establishes without dropping.
     unsafe { std::ptr::addr_of_mut!((*object).body).write(body()) };
     object as Id
 }
