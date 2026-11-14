@@ -16,6 +16,7 @@ pub fn pump(app: Id) {
     // finished with it. See `opengl::release_for_other_threads`.
     crate::opengl::release_for_other_threads();
     let window_system_due = window_system_due();
+    let mut delivered = false;
     if window_system_due {
         gamecontroller::pump();
         debug_resize();
@@ -23,6 +24,7 @@ pub fn pump(app: Id) {
         crate::script::run();
         trace_views();
         while let Some(event) = sdl3::video::poll() {
+            delivered = true;
             deliver(event);
         }
         sdl3::pointer::service();
@@ -35,7 +37,7 @@ pub fn pump(app: Id) {
     }
     crate::application::check_last_window_closed();
     if window_system_due {
-        crate::backing::pump();
+        crate::backing::pump_if_due(delivered);
     }
 }
 
