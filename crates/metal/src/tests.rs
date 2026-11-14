@@ -2628,6 +2628,21 @@ fn a_texture_released_before_its_upload_runs_outlives_it() {
 
 /// # Safety
 ///
+/// `receiver` must implement `selector` as a `BOOL`-returning method.
+unsafe fn send_bool(receiver: Id, selector: &str) -> bool {
+    let sel = objc::sel::get(selector);
+    // SAFETY: an object the runtime allocated.
+    let method = unsafe { objc::object::class_of(receiver) }
+        .and_then(|class| class.method(sel))
+        .expect("the selector is registered");
+    // SAFETY: the registered signature.
+    let call: unsafe extern "C" fn(Id, Sel) -> bool =
+        unsafe { std::mem::transmute(method.implementation()) };
+    unsafe { call(receiver, sel) }
+}
+
+/// # Safety
+///
 /// `receiver` must implement `selector` returning an `NSUInteger`.
 unsafe fn send_number_result(receiver: Id, selector: &str) -> u64 {
     let sel = objc::sel::get(selector);
@@ -5571,6 +5586,116 @@ fn gpu_device_without_dynamic_rendering() -> Option<Id> {
     let gpu = gpu_of(device).expect("a GPU");
     assert!(!gpu.dynamic_rendering && gpu.dynamic_raster.is_none());
     Some(device)
+}
+
+/// A device which reports memory of its own, as a discrete GPU does.
+fn gpu_device_without_unified_memory() -> Option<Id> {
+    gpu::TEST_WITHOUT_UNIFIED_MEMORY.store(true, Ordering::Release);
+    let device = gpu_device()?;
+    assert!(!gpu_of(device).expect("a GPU").unified_memory);
+    Some(device)
+}
+
+/// # Safety
+///
+/// `buffer` must be a buffer of this crate's.
+unsafe fn did_modify_range(buffer: Id, location: u64, length: u64) {
+    let sel = objc::sel::get("didModifyRange:");
+    // SAFETY: an object the runtime allocated.
+    let method = unsafe { objc::object::class_of(buffer) }
+        .and_then(|class| class.method(sel))
+        .expect("the selector is registered");
+    // SAFETY: the registered signature.
+    let call: unsafe extern "C" fn(Id, Sel, crate::encoder::NsRange) =
+        unsafe { std::mem::transmute(method.implementation()) };
+    unsafe { call(buffer, sel, crate::encoder::NsRange { location, length }) };
+}
+
+const MANAGED: u64 = MTL_STORAGE_MODE_MANAGED << MTL_RESOURCE_STORAGE_MODE_SHIFT;
+
+/// `-hasUnifiedMemory` is the device's own answer, and a managed buffer on a
+/// device which has it is one copy, as Metal keeps it.
+#[test]
+fn a_managed_buffer_has_one_copy_on_a_device_with_unified_memory() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        assert_eq!(send_bool(device, "hasUnifiedMemory"), gpu.unified_memory);
+        let managed = new_buffer(device, std::ptr::null(), 16, MANAGED);
+        assert_eq!(
+            send_number_result(managed, "storageMode"),
+            MTL_STORAGE_MODE_MANAGED
+        );
+        let copy = object::body::<resource::Buffer>(managed).device_copy();
+        assert_eq!(copy.is_some(), !gpu.unified_memory);
+        objc::arc::release(managed);
+    }
+}
+
+/// On a device with memory of its own, a managed buffer's device copy takes
+/// what `-didModifyRange:` names, and `-synchronizeResource:` brings back
+/// what the device wrote.
+#[test]
+fn a_managed_buffer_carries_modified_ranges_between_its_copies() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device_without_unified_memory() else {
+        return;
+    };
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        assert!(!send_bool(device, "hasUnifiedMemory"));
+        let words = [1u32, 2, 3, 4];
+        let managed =
+            new_buffer_with_bytes(device, std::ptr::null(), words.as_ptr().cast(), 16, MANAGED);
+        assert!(
+            object::body::<resource::Buffer>(managed)
+                .device_copy()
+                .is_some()
+        );
+        let shared = new_buffer(device, std::ptr::null(), 16, 0);
+        let queue = new_command_queue(device, std::ptr::null());
+        let read_back = |from: Id, to: Id| {
+            let command = send(queue, "commandBuffer");
+            let blit = send(command, "blitCommandEncoder");
+            copy_buffer(blit, from, to, 16);
+            send_void(blit, "endEncoding");
+            send_void(command, "commit");
+            send_void(command, "waitUntilCompleted");
+        };
+        let words_of = |buffer: Id| {
+            let contents = object::body::<resource::Buffer>(buffer).inner.contents as *mut u32;
+            std::slice::from_raw_parts_mut(contents, 4)
+        };
+
+        // The bytes it was made with reach the device copy.
+        read_back(managed, shared);
+        assert_eq!(words_of(shared), [1, 2, 3, 4]);
+
+        // A modified range is carried at the next commit.
+        words_of(managed)[1] = 20;
+        did_modify_range(managed, 4, 4);
+        read_back(managed, shared);
+        assert_eq!(words_of(shared), [1, 20, 3, 4]);
+
+        // What the device writes reaches the CPU's copy once synchronized.
+        words_of(shared).copy_from_slice(&[9, 9, 9, 9]);
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        copy_buffer(blit, shared, managed, 16);
+        send_with_object(blit, "synchronizeResource:", managed);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(words_of(managed), [9, 9, 9, 9]);
+
+        for buffer in [managed, shared] {
+            objc::arc::release(buffer);
+        }
+    }
 }
 
 fn check_remembered_sets_keep_their_textures(device: Id) {
