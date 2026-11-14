@@ -43,8 +43,12 @@ mod sends {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU64;
 
-    /// log2 of the entry count.
-    pub(super) const BITS: u32 = 12;
+    /// log2 of the entry count. A game sends to thousands of distinct
+    /// (class, selector) pairs a frame, and one entry per index means two hot
+    /// pairs on the same index evict each other on every send: at 4096 entries
+    /// the refills were a measurable share of a game's main thread. 32768
+    /// entries is one MiB of table.
+    pub(super) const BITS: u32 = 15;
     /// Fibonacci hashing keeps the product's top bits, so the multiplier has
     /// to span all 64: a 32-bit one maps keys less than ~2^21 apart, as
     /// interned selectors and neighbouring classes are, to the same entry.
@@ -1075,13 +1079,20 @@ mod tests {
         let sel = crate::sel::get("rosemaryCachedAnswer");
         let class = class_answering(c"RosemaryCachedSendReplaced", sel, answer_one);
         let instance = crate::object::create_instance(class, 0);
-        assert_eq!(send_answer(instance, sel), 1);
-        assert_eq!(send_answer(instance, sel), 1);
-        if cfg!(target_arch = "x86_64") {
-            assert_eq!(
-                sends::cached(isa(instance), sel as usize),
-                Some(answer_one as *const () as usize)
-            );
+        // Another test registering a class meanwhile empties the cache, so it
+        // is asked only of sends no registration came between.
+        loop {
+            let generation = crate::class::generation();
+            assert_eq!(send_answer(instance, sel), 1);
+            assert_eq!(send_answer(instance, sel), 1);
+            let cached = sends::cached(isa(instance), sel as usize);
+            if crate::class::generation() != generation {
+                continue;
+            }
+            if cfg!(target_arch = "x86_64") {
+                assert_eq!(cached, Some(answer_one as *const () as usize));
+            }
+            break;
         }
         class.replace_method(sel, answer_two as crate::class::Imp, c"Q16@0:8");
         assert_eq!(send_answer(instance, sel), 2);
