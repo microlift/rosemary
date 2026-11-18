@@ -8,6 +8,9 @@ pub mod collection;
 pub mod connection;
 pub mod object;
 
+#[cfg(test)]
+mod tests;
+
 use std::ffi::{CStr, c_char};
 
 use collection::*;
@@ -155,12 +158,10 @@ exports::exports! {
         "__xpc_type_double" => Type::Double.token(),
         "__xpc_type_date" => Type::Date.token(),
         "__xpc_type_data" => Type::Data.token(),
-        "__xpc_type_string" => Type::String.token(),
         "__xpc_type_uuid" => Type::Uuid.token(),
         "__xpc_type_fd" => Type::Fd.token(),
         "__xpc_type_shmem" => Type::Shmem.token(),
         "__xpc_type_array" => Type::Array.token(),
-        "__xpc_type_dictionary" => Type::Dictionary.token(),
         "__xpc_type_error" => Type::Error.token(),
         "__xpc_bool_true" => bool_object(true),
         "__xpc_bool_false" => bool_object(false),
@@ -169,5 +170,13 @@ exports::exports! {
         "__xpc_error_termination_imminent" => error_termination_imminent(),
         "__xpc_error_key_description" => ERROR_KEY_DESCRIPTION.address(),
         "__xpc_event_key_name" => EVENT_KEY_NAME.address(),
+    }
+    constants {
+        "_xpc_type_base" => objc::class::ptr(classes().base) as u64,
+        "_xpc_type_string" => Type::String.token(),
+        "_xpc_type_dictionary" => Type::Dictionary.token(),
+        "OBJC_CLASS_$_OS_xpc_object" => objc::class::ptr(classes().base) as u64,
+        "OBJC_CLASS_$_OS_xpc_string" => Type::String.token(),
+        "OBJC_CLASS_$_OS_xpc_dictionary" => Type::Dictionary.token(),
     }
 }

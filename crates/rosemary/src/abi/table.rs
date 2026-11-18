@@ -219,6 +219,30 @@ const BOOL: T = U8;
 /// Known signatures, in no particular order - [`index`] builds the lookup. Names must
 /// be unique; `signatures_are_unique` says so.
 pub static SIGNATURES: &[FunctionAbi] = &[
+    cbsig!([3], "mergesort", I32, P, U64, U64, P),
+    cbsig!([3], "mergesort_b", I32, P, U64, U64, P),
+    sig!("dns_configuration_copy", P),
+    sig!("dns_configuration_free", V, P),
+    sig!("dns_configuration_notify_key", P),
+    sig!("notify_register_check", U32, P, P),
+    sig!("notify_register_plain", U32, P, P),
+    sig!("notify_register_signal", U32, P, I32, P),
+    sig!("notify_register_file_descriptor", U32, P, P, I32, P),
+    sig!("notify_register_mach_port", U32, P, P, I32, P),
+    cbsig!([3], "notify_register_dispatch", U32, P, P, P, P),
+    sig!("notify_check", U32, I32, P),
+    sig!("notify_peek", U32, I32, P),
+    sig!("notify_get_state", U32, I32, P),
+    sig!("notify_set_state", U32, I32, U64),
+    sig!("notify_post", U32, P),
+    sig!("notify_simple_post", U32, P),
+    sig!("notify_cancel", U32, I32),
+    sig!("notify_suspend", U32, I32),
+    sig!("notify_resume", U32, I32),
+    sig!("notify_is_valid_token", BOOL, I32),
+    sig!("notify_monitor_file", U32, I32, P, I32),
+    sig!("notify_get_event", U32, I32, P, P, P),
+    sig!("notify_set_options", V, U32),
     // The Steam bridge's one entry point, which the generated
     // `steamclient.dylib` calls for every Steamworks call the guest makes. See
     // [`crate::steam`].
@@ -1864,6 +1888,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("_NSGetArgc", P),
     sig!("_NSGetArgv", P),
     sig!("_NSGetEnviron", P),
+    sig!("_NSGetProgname", P),
     sig!("_NSGetExecutablePath", I32, P, P),
     // Clang's stack-clash probe. It has no arguments and no result; it only
     // touches the guest stack before the function's body continues.
@@ -2153,7 +2178,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("lchflags", I32, P, U32),
     sig!("fchflags", I32, I32, U32),
     sig!("closelog", V),
-    sig!("confstr", U64, I32, P, U64),
+    rsig!("confstr", U64, I32, P, U64),
     sig!("crc32", U64, U64, P, U32),
     sig!("creat", I32, P, U32),
     sig!("ctime_r", P, P, P),
@@ -3131,6 +3156,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // BSD event notification, which is how `steamclient.dylib` waits on its
     // sockets and its pipe to the client.
     sig!("kevent", I32, I32, P, I32, P, I32, P),
+    sig!("kevent64", I32, I32, P, I32, P, I32, U32, P),
     sig!("kill", I32, I32, I32),
     sig!("kqueue", I32),
     sig!("labs", I64, I64),
@@ -3186,6 +3212,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("mach_msg_destroy", V, P),
     sig!("mach_msg_send", I32, P),
     sig!("mach_msg_receive", I32, P),
+    sig!("fileport_makeport", I32, I32, P),
+    sig!("fileport_makefd", I32, U32),
     sig!("mach_port_allocate", I32, U32, U32, P),
     sig!("mach_port_deallocate", I32, U32, U32),
     // `kern_return_t mach_port_extract_right(ipc_space_t, mach_port_name_t,
@@ -3194,6 +3222,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // written through pointers the guest owns.
     sig!("mach_port_extract_right", I32, U32, U32, U32, P, P),
     sig!("mach_port_insert_right", I32, U32, U32, U32, U32),
+    sig!("mach_port_construct", I32, U32, P, U64, P),
+    sig!("mach_port_destruct", I32, U32, U32, I32, U64),
+    sig!("mach_port_get_context", I32, U32, U32, P),
+    sig!("mach_port_set_context", I32, U32, U32, U64),
     sig!("mach_port_mod_refs", I32, U32, U32, U32, I32),
     sig!("mach_port_type", I32, U32, U32, P),
     //
@@ -4310,6 +4342,19 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         U32,
         P
     ),
+    sig!("mach_port_peek", I32, U32, U32, U32, P, P, P, P, P),
+    sig!(
+        "_kernelrpc_mach_port_peek",
+        I32,
+        U32,
+        U32,
+        U32,
+        P,
+        P,
+        P,
+        P,
+        P
+    ),
     sig!("mach_vm_read", I32, U32, U64, U64, P, P),
     sig!("mach_vm_region_recurse", I32, U32, P, P, P, P, P),
     sig!("mig_dealloc_reply_port", V, U32),
@@ -4328,6 +4373,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // pointers to arrays of those, so none of them needs translating - see the
     // note on the MIG routines above.
     sig!("mach_task_self", U32),
+    sig!("task_self_trap", U32),
     sig!("mach_continuous_time", U64),
     sig!("mach_error", V, P, I32),
     // `mach_msg` with a separate reply buffer: the same seven arguments, then
@@ -4349,6 +4395,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("mach_port_get_refs", I32, U32, U32, U32, P),
     sig!("mach_port_move_member", I32, U32, U32, U32),
     sig!("mach_port_set_attributes", I32, U32, U32, I32, P, U32),
+    sig!("mach_port_get_attributes", I32, U32, U32, I32, P, P),
     sig!("task_get_special_port", I32, U32, I32, P),
     sig!("task_set_special_port", I32, U32, I32, U32),
     sig!("semaphore_signal_thread", I32, U32, U32),
@@ -4525,6 +4572,11 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("frexpf", F32, F32, P),
     sig!("res_9_init", I32),
     sig!("res_9_close", V),
+    sig!("res_9_ninit", I32, P),
+    sig!("res_9_nclose", V, P),
+    sig!("res_9_ndestroy", V, P),
+    sig!("res_9_getservers", I32, P, P, I32),
+    sig!("res_9_setservers", V, P, P, I32),
     // libxpc, which `darwin::xpc` implements. The block-taking calls go
     // through `shims::block`.
     sig!("xpc_retain", P, P),
@@ -4671,6 +4723,12 @@ const LONG_DOUBLE: &str =
 /// Symbols that are described and deliberately not callable, in no particular
 /// order for the same reason as [`SIGNATURES`].
 pub static REFUSED: &[(&str, &str)] = &[
+    ("_xpc_type_base", "an XPC class address, not a function"),
+    (
+        "_xpc_type_dictionary",
+        "an XPC class address, not a function",
+    ),
+    ("_xpc_type_string", "an XPC class address, not a function"),
     // The CoreFoundation constructors whose *argument* is a table of callbacks
     // rather than a callback. Refused only against the host's CoreFoundation:
     // with this tree's own, `shims::corefoundation` copies the structure out and
@@ -4739,6 +4797,7 @@ pub static REFUSED: &[(&str, &str)] = &[
     ("NSWindowDidResignMainNotification", DATA),
     ("NSWindowWillCloseNotification", DATA),
     ("_DefaultRuneLocale", DATA),
+    ("_res", DATA),
     ("_NSConcreteGlobalBlock", DATA),
     ("_NSConcreteMallocBlock", DATA),
     ("_NSConcreteStackBlock", DATA),
@@ -4802,6 +4861,9 @@ pub static REFUSED: &[(&str, &str)] = &[
     ),
     ("environ", DATA),
     ("getcontext", CONTEXT),
+    ("h_errno", DATA),
+    ("in6addr_any", DATA),
+    ("in6addr_loopback", DATA),
     // Fifteen parameters, seven of them past the eighth: more overflowing
     // 4-byte stack args than the marshaller's narrow-tail patterns cover.
     (

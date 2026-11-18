@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 
 use static_init::dynamic;
 
+mod extended;
+use extended::{Event, KEVENT_FLAG_ERROR_EVENTS, KEVENT_FLAG_IMMEDIATE};
+pub use extended::{Kevent64, kevent64};
+
 use crate::mach::space::{self, Name};
 use crate::mach::wire::Receiver;
 
@@ -93,8 +97,12 @@ const EV_ONESHOT: u16 = 0x0010;
 const EV_CLEAR: u16 = 0x0020;
 const EV_RECEIPT: u16 = 0x0040;
 const EV_DISPATCH: u16 = 0x0080;
+const EV_UDATA_SPECIFIC: u16 = 0x0100;
+const EV_DISPATCH2: u16 = EV_DISPATCH | EV_UDATA_SPECIFIC;
+const EV_VANISHED: u16 = 0x0200;
 const EV_ERROR: u16 = 0x4000;
 const EV_EOF: u16 = 0x8000;
+const EV_SYSFLAGS: u16 = 0xf000;
 
 /// `NOTE_TRIGGER`, the one `fflags` bit `EVFILT_USER` acts on.
 const NOTE_TRIGGER: u32 = 0x0100_0000;
@@ -129,9 +137,15 @@ struct Registration {
     /// reported, or happened before the registration. `EVFILT_SOCK`: the
     /// conditions already reported, which Darwin reports once each.
     seen: u64,
+    ext: Option<[u64; 2]>,
+    deferred_delete: bool,
 }
 
 impl Registration {
+    fn key(&self) -> RegistrationKey {
+        registration_key(self.filter, self.ident, self.flags, self.udata)
+    }
+
     /// The event to hand back when this registration fires.
     ///
     /// `NOTE_TRIGGER` is cleared: it is the caller's *request*, and a caller
@@ -141,7 +155,7 @@ impl Registration {
         Kevent {
             ident: self.ident,
             filter: self.filter,
-            flags: 0,
+            flags: self.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH2),
             fflags: self.fflags & !NOTE_TRIGGER,
             data: 0,
             udata: self.udata,
@@ -151,7 +165,20 @@ impl Registration {
 
 /// Keyed filter first, so the few signal and port registrations a wait
 /// scans are a range rather than a pass over every descriptor's.
-type Registrations = BTreeMap<(i16, usize), Registration>;
+type RegistrationKey = (i16, usize, Option<usize>);
+type Registrations = BTreeMap<RegistrationKey, Registration>;
+
+fn registration_key(filter: i16, ident: usize, flags: u16, udata: usize) -> RegistrationKey {
+    (
+        filter,
+        ident,
+        (flags & EV_UDATA_SPECIFIC != 0).then_some(udata),
+    )
+}
+
+fn change_key(change: &Kevent) -> RegistrationKey {
+    registration_key(change.filter, change.ident, change.flags, change.udata)
+}
 
 /// The filters that watch a descriptor's readiness.
 const READINESS_FILTERS: [i16; 3] = [EVFILT_READ, EVFILT_WRITE, EVFILT_SOCK];
@@ -159,11 +186,12 @@ const READINESS_FILTERS: [i16; 3] = [EVFILT_READ, EVFILT_WRITE, EVFILT_SOCK];
 /// Every registration of one filter, in ident order.
 fn of_filter(registrations: &Registrations, filter: i16) -> impl Iterator<Item = &Registration> {
     registrations
-        .range((filter, usize::MIN)..=(filter, usize::MAX))
+        .range((filter, usize::MIN, None)..=(filter, usize::MAX, Some(usize::MAX)))
         .map(|(_, registration)| registration)
 }
 
 struct Queue<B: ReadinessBackend> {
+    extended: Option<bool>,
     registrations: Registrations,
     /// The Mach receive sockets the backend watches for `EV_CLEAR`
     /// `EVFILT_MACHPORT` registrations, by descriptor. Holding the receiver
@@ -173,11 +201,11 @@ struct Queue<B: ReadinessBackend> {
     /// Triggered `EVFILT_USER` idents, in the order they were triggered, and
     /// the set form of the same thing - a second trigger before the first is
     /// delivered is one event, not two.
-    triggered: VecDeque<usize>,
-    triggered_set: HashSet<usize>,
+    triggered: VecDeque<RegistrationKey>,
+    triggered_set: HashSet<RegistrationKey>,
     /// The host objects behind timer, vnode and process registrations, whose
     /// descriptors the backend watches through `watch_port`.
-    sources: HashMap<(i16, usize), sources::Source>,
+    sources: HashMap<RegistrationKey, sources::Source>,
     backend: Arc<B>,
 }
 
@@ -192,6 +220,7 @@ impl<B: ReadinessBackend> Drop for Queue<B> {
 impl<B: ReadinessBackend> Queue<B> {
     fn new(backend: B) -> Self {
         Self {
+            extended: None,
             registrations: Registrations::new(),
             port_watch: HashMap::new(),
             triggered: VecDeque::new(),
@@ -1282,7 +1311,11 @@ fn drain_fd(queue: c_int) {
 /// The number is **Darwin's**: it reaches the guest as an `EV_ERROR` event's
 /// `data`, which is a value rather than the `errno` slot, so nothing later
 /// translates it.
-fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(), c_int> {
+fn apply<B: ReadinessBackend>(
+    state: &mut Queue<B>,
+    change: &Kevent,
+    ext: Option<[u64; 2]>,
+) -> Result<(), c_int> {
     let sourced = sources::FILTERS.contains(&change.filter);
     if !sourced
         && !matches!(
@@ -1298,16 +1331,28 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
     {
         return Err(crate::errno::from_host(libc::EINVAL));
     }
-    let key = (change.filter, change.ident);
+    if change.flags & EV_VANISHED != 0
+        && change.flags & (EV_ADD | EV_DISPATCH2) != (EV_ADD | EV_DISPATCH2)
+    {
+        return Err(crate::errno::from_host(libc::EINVAL));
+    }
+    let key = change_key(change);
 
     if change.flags & EV_DELETE != 0 {
-        if !state.registrations.contains_key(&key) {
+        let Some(existing) = state.registrations.get_mut(&key) else {
             return Err(crate::errno::from_host(libc::ENOENT));
+        };
+        if existing.flags & EV_DISPATCH2 == EV_DISPATCH2
+            && !existing.enabled
+            && change.flags & EV_ENABLE == 0
+        {
+            existing.deferred_delete = true;
+            return Err(crate::errno::from_host(libc::EINPROGRESS));
         }
         set_registration(state, key, None)?;
         drop_source(state, key);
-        if change.filter == EVFILT_USER && state.triggered_set.remove(&change.ident) {
-            state.triggered.retain(|ident| *ident != change.ident);
+        if change.filter == EVFILT_USER && state.triggered_set.remove(&key) {
+            state.triggered.retain(|entry| *entry != key);
         }
         if change.filter == EVFILT_SIGNAL {
             let _ = state.backend.watch_signal(change.ident as i32, false);
@@ -1325,10 +1370,31 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
     }
 
     if sourced {
-        return apply_source(state, change);
+        apply_source(state, change)?;
+        if let Some(registration) = state.registrations.get_mut(&key) {
+            registration.ext = ext;
+        }
+        return Ok(());
     }
 
     let existing = state.registrations.get(&key).copied();
+    if let Some(mut previous) = existing.filter(|r| r.deferred_delete) {
+        if change.flags & EV_ENABLE != 0 {
+            previous.enabled = true;
+        }
+        if change.flags & EV_DISABLE != 0 {
+            previous.enabled = false;
+        }
+        set_registration(state, key, Some(previous))?;
+        state.backend.wake();
+        return Ok(());
+    }
+    if change.filter == EVFILT_MACHPORT {
+        extended::validate_mach_change(change)?;
+        if existing.is_some_and(|previous| (previous.fflags ^ change.fflags) & MACH_RCV_MSG != 0) {
+            return Err(crate::errno::from_host(libc::EINVAL));
+        }
+    }
     let next = if change.flags & EV_ADD != 0 {
         // A readiness filter names a descriptor, and one that is not open is
         // `EBADF` at registration rather than at the first `poll` - which is
@@ -1350,7 +1416,7 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
         } else if change.filter == EVFILT_MACHPORT {
             // Receiving into the event needs the `ext` words only `kevent64`
             // has; without them there is nowhere to put the message.
-            if change.fflags & MACH_RCV_MSG != 0 {
+            if change.fflags & MACH_RCV_MSG != 0 && ext.is_none() {
                 return Err(crate::errno::from_host(libc::EINVAL));
             }
             let name =
@@ -1383,6 +1449,8 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
             udata: change.udata,
             enabled: change.flags & EV_DISABLE == 0,
             seen,
+            ext,
+            deferred_delete: false,
         }
     } else {
         let Some(mut registration) = existing else {
@@ -1393,6 +1461,11 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
         }
         if change.flags & EV_DISABLE != 0 {
             registration.enabled = false;
+        }
+        if change.filter == EVFILT_MACHPORT {
+            registration.fflags = change.fflags;
+            registration.udata = change.udata;
+            registration.ext = ext;
         }
         registration
     };
@@ -1407,9 +1480,9 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
     if change.filter == EVFILT_USER
         && change.fflags & NOTE_TRIGGER != 0
         && next.enabled
-        && state.triggered_set.insert(change.ident)
+        && state.triggered_set.insert(key)
     {
-        state.triggered.push_back(change.ident);
+        state.triggered.push_back(key);
         state.backend.wake();
     }
     Ok(())
@@ -1417,7 +1490,7 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
 
 /// `apply` for a filter whose registration owns a host object.
 fn apply_source<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(), c_int> {
-    let key = (change.filter, change.ident);
+    let key = change_key(change);
     let Some(existing) = state.registrations.get(&key).copied() else {
         if change.flags & EV_ADD == 0 {
             return Err(crate::errno::from_host(libc::ENOENT));
@@ -1425,7 +1498,7 @@ fn apply_source<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> R
         let source = sources::Source::open(change).map_err(crate::errno::from_host)?;
         return watch_source(state, change, source);
     };
-    if change.flags & EV_ADD == 0 {
+    if change.flags & EV_ADD == 0 || existing.deferred_delete {
         let mut registration = existing;
         if change.flags & EV_ENABLE != 0 {
             registration.enabled = true;
@@ -1434,6 +1507,7 @@ fn apply_source<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> R
             registration.enabled = false;
         }
         put(&mut state.registrations, key, Some(registration));
+        state.backend.wake();
         return Ok(());
     }
     let replacement = match state.sources.get_mut(&key) {
@@ -1464,6 +1538,8 @@ fn registration(change: &Kevent, forced: u16) -> Registration {
         udata: change.udata,
         enabled: change.flags & EV_DISABLE == 0,
         seen: 0,
+        ext: None,
+        deferred_delete: false,
     }
 }
 
@@ -1474,7 +1550,7 @@ fn watch_source<B: ReadinessBackend>(
     change: &Kevent,
     source: sources::Source,
 ) -> Result<(), c_int> {
-    let key = (change.filter, change.ident);
+    let key = change_key(change);
     state
         .backend
         .watch_port(source.fd(), true)
@@ -1491,7 +1567,7 @@ fn watch_source<B: ReadinessBackend>(
 }
 
 /// Stop watching, and close, the host object behind `key`'s registration.
-fn drop_source<B: ReadinessBackend>(state: &mut Queue<B>, key: (i16, usize)) {
+fn drop_source<B: ReadinessBackend>(state: &mut Queue<B>, key: RegistrationKey) {
     if let Some(source) = state.sources.remove(&key) {
         let _ = state.backend.watch_port(source.fd(), false);
     }
@@ -1500,7 +1576,7 @@ fn drop_source<B: ReadinessBackend>(state: &mut Queue<B>, key: (i16, usize)) {
 /// Store `value` under `key`, or remove the entry for `None`; the previous one.
 fn put(
     registrations: &mut Registrations,
-    key: (i16, usize),
+    key: RegistrationKey,
     value: Option<Registration>,
 ) -> Option<Registration> {
     match value {
@@ -1514,10 +1590,10 @@ fn put(
 /// failed change has no effect.
 fn set_registration<B: ReadinessBackend>(
     state: &mut Queue<B>,
-    key: (i16, usize),
+    key: RegistrationKey,
     value: Option<Registration>,
 ) -> Result<Option<Registration>, c_int> {
-    let (filter, ident) = key;
+    let (filter, ident, _) = key;
     if !READINESS_FILTERS.contains(&filter) {
         return Ok(put(&mut state.registrations, key, value));
     }
@@ -1532,6 +1608,22 @@ fn set_registration<B: ReadinessBackend>(
     Ok(previous)
 }
 
+fn finish_oneshot<B: ReadinessBackend>(state: &mut Queue<B>, key: RegistrationKey) -> bool {
+    let Some(mut registration) = state.registrations.get(&key).copied() else {
+        return false;
+    };
+    if registration.flags & EV_DISPATCH2 == EV_DISPATCH2 {
+        registration.enabled = false;
+        registration.deferred_delete = true;
+        let _ = set_registration(state, key, Some(registration));
+        false
+    } else {
+        let _ = set_registration(state, key, None);
+        drop_source(state, key);
+        true
+    }
+}
+
 /// Whether a registration is answered from the backend's edges. Darwin reports
 /// each `EVFILT_SOCK` condition once, with or without `EV_CLEAR`.
 fn edge_triggered(registration: &Registration) -> bool {
@@ -1542,7 +1634,11 @@ fn edge_triggered(registration: &Registration) -> bool {
 fn watching(registrations: &Registrations, fd: c_int) -> impl Iterator<Item = &Registration> {
     READINESS_FILTERS
         .iter()
-        .filter_map(move |filter| registrations.get(&(*filter, fd as usize)))
+        .flat_map(move |filter| {
+            registrations
+                .range((*filter, fd as usize, None)..=(*filter, fd as usize, Some(usize::MAX)))
+                .map(|(_, registration)| registration)
+        })
         .filter(|registration| registration.enabled)
 }
 
@@ -1579,6 +1675,10 @@ fn sync_ports<B: ReadinessBackend>(
         .flat_map(|r| receivers(r.ident as Name))
         .map(|(_, port)| (port.fd(), port))
         .collect();
+    for port in wanted.values() {
+        port.prepare_poll()
+            .map_err(|error| crate::errno::from_host(error.raw_os_error().unwrap_or(libc::EIO)))?;
+    }
     // Removed while `watch` still holds the receiver, so the descriptor named
     // is still the socket that was watched.
     watch.retain(|fd, port| {
@@ -1660,6 +1760,19 @@ pub unsafe extern "C" fn kevent(
     nevents: c_int,
     timeout: *const libc::timespec,
 ) -> c_int {
+    // SAFETY: forwards the caller's arrays through the legacy event codec.
+    unsafe { kevent_inner(queue, changes, nchanges, events, nevents, 0, timeout) }
+}
+
+unsafe fn kevent_inner<E: Event>(
+    queue: c_int,
+    changes: *const E,
+    nchanges: c_int,
+    events: *mut E,
+    nevents: c_int,
+    flags: u32,
+    timeout: *const libc::timespec,
+) -> c_int {
     if nchanges < 0
         || nevents < 0
         || (nchanges != 0 && changes.is_null())
@@ -1668,6 +1781,18 @@ pub unsafe extern "C" fn kevent(
         crate::errno::set(libc::EINVAL);
         return -1;
     }
+    let deadline = match if flags & KEVENT_FLAG_IMMEDIATE != 0 {
+        Ok(0)
+    } else {
+        timeout_ms(timeout)
+    } {
+        Ok(-1) => None,
+        Ok(ms) => Some(Instant::now() + Duration::from_millis(ms as u64)),
+        Err(errno) => {
+            crate::errno::set(crate::errno::to_host(errno));
+            return -1;
+        }
+    };
     let Some(state) = queue_of(queue) else {
         crate::errno::set(libc::EBADF);
         return -1;
@@ -1675,18 +1800,30 @@ pub unsafe extern "C" fn kevent(
     let capacity = nevents as usize;
     // Grown as events arrive: `nevents` is only how much room the caller has,
     // and reserving all of it up front would abort on a large one.
-    let mut out: Vec<Kevent> = Vec::new();
+    let mut out: Vec<E> = Vec::new();
 
-    let changes = match nchanges {
-        0 => &[][..],
-        // SAFETY: the caller states there are `nchanges` of them.
-        n => unsafe { std::slice::from_raw_parts(changes, n as usize) },
-    };
+    let changes: Vec<E> = (0..nchanges as usize)
+        // SAFETY: the caller's readable records; legacy records can be 4-byte aligned.
+        .map(|index| unsafe { changes.add(index).read_unaligned() })
+        .collect();
     {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .extended
+            .is_some_and(|extended| extended != E::EXTENDED)
+        {
+            crate::errno::set(libc::EINVAL);
+            return -1;
+        }
+        state.extended = Some(E::EXTENDED);
         let mut unreported = None;
-        for change in changes {
-            let failure = apply(&mut state, change).err();
+        for incoming in &changes {
+            let change = incoming.event();
+            let change = Kevent {
+                flags: change.flags & !EV_SYSFLAGS,
+                ..change
+            };
+            let failure = apply(&mut state, &change, incoming.extensions()).err();
             // A failed change is an `EV_ERROR` event while there is room for
             // one, and the batch goes on; only a failure with nowhere to go
             // fails the call. `EV_RECEIPT` asks for that event on success too,
@@ -1695,11 +1832,14 @@ pub unsafe extern "C" fn kevent(
                 continue;
             }
             if out.len() < capacity {
-                out.push(Kevent {
-                    flags: change.flags | EV_ERROR,
-                    data: failure.unwrap_or(0) as isize,
-                    ..*change
-                });
+                out.push(E::from_event(
+                    Kevent {
+                        flags: change.flags | EV_ERROR,
+                        data: failure.unwrap_or(0) as isize,
+                        ..change
+                    },
+                    incoming.extensions(),
+                ));
             } else if failure.is_some() {
                 unreported = failure;
             }
@@ -1709,23 +1849,17 @@ pub unsafe extern "C" fn kevent(
             return -1;
         }
     }
-    if capacity == 0 {
-        return 0;
+    if capacity == 0 || flags & KEVENT_FLAG_ERROR_EVENTS != 0 {
+        // SAFETY: output capacity bounds receipts collected above.
+        unsafe { extended::write_events(events, &out) };
+        return out.len() as c_int;
     }
     if !out.is_empty() {
         // SAFETY: the caller states there is room for `nevents`.
-        unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), events, out.len()) };
+        unsafe { extended::write_events(events, &out) };
         return out.len() as c_int;
     }
 
-    let deadline = match timeout_ms(timeout) {
-        Ok(-1) => None,
-        Ok(ms) => Some(Instant::now() + Duration::from_millis(ms as u64)),
-        Err(errno) => {
-            crate::errno::set(crate::errno::to_host(errno));
-            return -1;
-        }
-    };
     // A wakeup can find nothing to report (a signal another registration
     // watches, or one already collected); Darwin returns empty only once the
     // timeout has run out.
@@ -1747,6 +1881,10 @@ pub unsafe extern "C" fn kevent(
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
             collect_sources(&mut state);
             !state.triggered.is_empty()
+                || state
+                    .registrations
+                    .values()
+                    .any(|r| r.enabled && r.deferred_delete)
                 || signals_pending(&state)
                 || sources_pending(&state)
                 || ports.iter().any(|port| port.ready())
@@ -1778,22 +1916,48 @@ pub unsafe extern "C" fn kevent(
             state.backend.drain_wake();
         }
 
-        // The user events first: a program triggers one to be told to stop, and a
-        // busy descriptor must not keep that behind it.
-        while out.len() < capacity {
-            let Some(ident) = state.triggered.pop_front() else {
-                break;
-            };
-            state.triggered_set.remove(&ident);
-            if let Some(registration) = state.registrations.get(&(EVFILT_USER, ident))
-                && registration.enabled
-            {
-                out.push(registration.fired());
+        let deleted: Vec<_> = state
+            .registrations
+            .values()
+            .filter(|r| r.enabled && r.deferred_delete)
+            .copied()
+            .collect();
+        for registration in deleted.into_iter().take(capacity) {
+            let key = registration.key();
+            out.push(E::from_event(
+                Kevent {
+                    ident: registration.ident,
+                    filter: registration.filter,
+                    flags: EV_DISPATCH2 | EV_ONESHOT | EV_DELETE,
+                    udata: registration.udata,
+                    ..Kevent::default()
+                },
+                registration.ext,
+            ));
+            let _ = set_registration(&mut state, key, None);
+            drop_source(&mut state, key);
+            if registration.filter == EVFILT_SIGNAL {
+                let _ = crate::signal::observe(registration.ident as i32, false);
+                release_signal_waker(&state);
             }
         }
 
-        let signals: Vec<(i16, usize)> = of_filter(&state.registrations, EVFILT_SIGNAL)
-            .map(|r| (r.filter, r.ident))
+        // The user events first: a program triggers one to be told to stop, and a
+        // busy descriptor must not keep that behind it.
+        while out.len() < capacity {
+            let Some(key) = state.triggered.pop_front() else {
+                break;
+            };
+            state.triggered_set.remove(&key);
+            if let Some(registration) = state.registrations.get(&key)
+                && registration.enabled
+            {
+                out.push(E::from_event(registration.fired(), registration.ext));
+            }
+        }
+
+        let signals: Vec<RegistrationKey> = of_filter(&state.registrations, EVFILT_SIGNAL)
+            .map(Registration::key)
             .collect();
         for key in signals {
             if out.len() == capacity {
@@ -1809,19 +1973,20 @@ pub unsafe extern "C" fn kevent(
             let mut event = registration.fired();
             event.data = (count - registration.seen) as isize;
             registration.seen = count;
-            out.push(event);
+            out.push(E::from_event(event, registration.ext));
             let (ident, flags) = (registration.ident, registration.flags);
             if flags & EV_ONESHOT != 0 {
-                state.registrations.remove(&key);
-                let _ = state.backend.watch_signal(ident as i32, false);
-                release_signal_waker(&state);
+                if finish_oneshot(&mut state, key) {
+                    let _ = state.backend.watch_signal(ident as i32, false);
+                    release_signal_waker(&state);
+                }
             } else if flags & EV_DISPATCH != 0 {
                 registration.enabled = false;
             }
         }
 
-        let machports: Vec<(i16, usize)> = of_filter(&state.registrations, EVFILT_MACHPORT)
-            .map(|r| (r.filter, r.ident))
+        let machports: Vec<RegistrationKey> = of_filter(&state.registrations, EVFILT_MACHPORT)
+            .map(Registration::key)
             .collect();
         for key in machports {
             if out.len() == capacity {
@@ -1842,14 +2007,15 @@ pub unsafe extern "C" fn kevent(
             else {
                 continue;
             };
-            let mut event = registration.fired();
-            event.data = member as isize;
+            let Some(event) = extended::mach_event(*registration, member) else {
+                continue;
+            };
             out.push(event);
             if registration.flags & EV_DISPATCH != 0 {
                 registration.enabled = false;
             }
             if registration.flags & EV_ONESHOT != 0 {
-                state.registrations.remove(&key);
+                finish_oneshot(&mut state, key);
             }
         }
 
@@ -1866,7 +2032,7 @@ pub unsafe extern "C" fn kevent(
                 .copied()
                 .collect();
             for registration in firing {
-                let key = (registration.filter, registration.ident);
+                let key = registration.key();
                 if out.len() == capacity {
                     break;
                 }
@@ -1877,11 +2043,12 @@ pub unsafe extern "C" fn kevent(
                 else {
                     continue;
                 };
-                let mut event = registration.fired();
-                event.data = member as isize;
+                let Some(event) = extended::mach_event(registration, member) else {
+                    continue;
+                };
                 out.push(event);
                 if registration.flags & EV_ONESHOT != 0 {
-                    state.registrations.remove(&key);
+                    finish_oneshot(&mut state, key);
                     ports_changed = true;
                 } else if registration.flags & EV_DISPATCH != 0 {
                     if let Some(registration) = state.registrations.get_mut(&key) {
@@ -1897,7 +2064,7 @@ pub unsafe extern "C" fn kevent(
         }
 
         collect_sources(&mut state);
-        let mut sourced: Vec<(i16, usize)> = state.sources.keys().copied().collect();
+        let mut sourced: Vec<RegistrationKey> = state.sources.keys().copied().collect();
         sourced.sort_unstable();
         for key in sourced {
             if out.len() == capacity {
@@ -1916,10 +2083,9 @@ pub unsafe extern "C" fn kevent(
             else {
                 continue;
             };
-            out.push(event);
+            out.push(E::from_event(event, registration.ext));
             if (registration.flags | event.flags) & EV_ONESHOT != 0 {
-                state.registrations.remove(&key);
-                drop_source(&mut state, key);
+                finish_oneshot(&mut state, key);
             } else if registration.flags & EV_DISPATCH != 0
                 && let Some(registration) = state.registrations.get_mut(&key)
             {
@@ -1944,7 +2110,7 @@ pub unsafe extern "C" fn kevent(
                 .copied()
                 .collect();
             for registration in firing {
-                let key = (registration.filter, registration.ident);
+                let key = registration.key();
                 if out.len() == capacity {
                     break;
                 }
@@ -1990,15 +2156,12 @@ pub unsafe extern "C" fn kevent(
                         }
                     }
                 }
-                out.push(event);
+                out.push(E::from_event(event, registration.ext));
                 // `EV_ONESHOT` deletes the registration once it has fired and
                 // `EV_DISPATCH` disables it until it is enabled again. Both are how
                 // a caller avoids being handed the same readiness on every turn.
                 if registration.flags & EV_ONESHOT != 0 {
-                    let before = interest_for::<SelectedBackend>(&state.registrations, entry.fd);
-                    state.registrations.remove(&key);
-                    let after = interest_for::<SelectedBackend>(&state.registrations, entry.fd);
-                    let _ = state.backend.update(entry.fd, before, after);
+                    finish_oneshot(&mut state, key);
                 } else if registration.flags & EV_DISPATCH != 0 {
                     let before = interest_for::<SelectedBackend>(&state.registrations, entry.fd);
                     if let Some(registration) = state.registrations.get_mut(&key) {
@@ -2009,13 +2172,13 @@ pub unsafe extern "C" fn kevent(
                 }
             }
         }
-        if !out.is_empty() || wait == 0 {
+        if !out.is_empty() || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
         }
     }
     // SAFETY: the caller states there is room for `nevents`, and `out` never
     // grew past that.
-    unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), events, out.len()) };
+    unsafe { extended::write_events(events, &out) };
     out.len() as c_int
 }
 
@@ -2070,14 +2233,19 @@ fn signals_pending<B: ReadinessBackend>(state: &Queue<B>) -> bool {
 }
 
 /// `kevent64` and the filters `poll` cannot answer; see the module note.
-pub const REFUSED: &[&str] = &["kevent64", "kevent_qos"];
+pub const REFUSED: &[&str] = &["kevent_qos"];
 
 exports::exports! {
     functions {
         "kqueue" => kqueue,
         "kevent" => kevent,
+        "kevent64" => kevent64,
     }
 }
+
+#[cfg(test)]
+#[path = "kqueue_specific_tests.rs"]
+mod specific_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2462,7 +2630,7 @@ mod tests {
         change.flags = EV_DELETE;
         assert_eq!(collect(queue, Some(&change)).0, 0);
         // SAFETY: the disposition is SIG_IGN again, or this kills the test.
-        unsafe { libc::kill(libc::getpid(), host) };
+        assert_eq!(unsafe { libc::raise(host) }, 0);
         assert_eq!(collect(queue, None).0, 0);
         // SAFETY: this test's own descriptor.
         unsafe { crate::net::descriptor::close(queue) };
@@ -3184,6 +3352,28 @@ mod tests {
         space::destroy(set);
         space::destroy(port);
         // SAFETY: this test's own descriptor.
+        unsafe { crate::net::descriptor::close(queue) };
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_mach_queue_still_reports_new_arrivals_after_ev_clear() {
+        let queue = kqueue();
+        let (set, port) = port_in_set();
+        let receive = space::receiver(port).unwrap();
+        receive.set_queue_limit(1024).unwrap();
+        assert_eq!(watch_machport(queue, set), 0);
+        for id in 0..1024 {
+            post(port, id);
+        }
+        assert_eq!(collect(queue, None).0, 1);
+        assert_eq!(collect(queue, None).0, 0);
+        receive.receive(0).unwrap().expect("first queued message");
+        post(port, 1024);
+        assert_eq!(collect(queue, None).0, 1);
+        assert_eq!(collect(queue, None).0, 0);
+        space::destroy(set);
+        space::destroy(port);
         unsafe { crate::net::descriptor::close(queue) };
     }
 

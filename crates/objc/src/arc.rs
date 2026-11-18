@@ -22,6 +22,7 @@ fn counts(object: Id) -> MutexGuard<'static, AddressMap<usize>> {
 /// count in two, and a release that finds nothing here frees the object - even
 /// the main queue, which must outlive the process.
 pub struct OsObjectRefcount {
+    pub owns_class: fn(&crate::class::Class) -> bool,
     pub retain: fn(Id),
     pub release: fn(Id),
     pub count: fn(Id) -> usize,
@@ -39,7 +40,7 @@ fn os_object_refcount(object: Id) -> Option<&'static OsObjectRefcount> {
     let refcount = OS_OBJECT_REFCOUNT.get()?;
     // SAFETY: a live object, whose first word is the `isa`.
     let class = unsafe { crate::object::class_of(object) }?;
-    std::ptr::eq(class, crate::class::os_object_class()).then_some(refcount)
+    (refcount.owns_class)(class).then_some(refcount)
 }
 
 /// Add a reference. Returns `object`, as `objc_retain` does.

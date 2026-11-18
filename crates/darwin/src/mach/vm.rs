@@ -14,20 +14,22 @@ use super::local::{
 use super::remote;
 use super::space::{self, MACH_PORT_NULL, Name, Target};
 
-/// `VM_REGION_BASIC_INFO_64`, the only flavour with a layout this tree can
-/// promise. The 32-bit `VM_REGION_BASIC_INFO` is a different structure and is
-/// refused rather than filled with this one.
+/// `VM_REGION_BASIC_INFO_64`.
 const VM_REGION_BASIC_INFO_64: i32 = 9;
+/// The 64-bit region calls promote this legacy flavour to basic info 64.
+const VM_REGION_BASIC_INFO: i32 = 10;
 /// `VM_REGION_EXTENDED_INFO`, what `ps` and `vmmap` read sharing and residency
 /// from.
-const VM_REGION_EXTENDED_INFO: i32 = 10;
+const VM_REGION_EXTENDED_INFO: i32 = 13;
+/// The eight-word extended layout, without `pages_reusable`.
+const VM_REGION_EXTENDED_INFO_LEGACY: i32 = 11;
 /// `VM_REGION_TOP_INFO`, what `top` sorts a task's memory into private and
 /// shared with.
 const VM_REGION_TOP_INFO: i32 = 12;
 
 /// `SM_PRIVATE` and `SM_SHARED`, the two sharing modes a mapping here can be.
 const SM_PRIVATE: u8 = 2;
-const SM_SHARED: u8 = 3;
+const SM_SHARED: u8 = 4;
 
 /// `VM_INHERIT_COPY`, which is `VM_INHERIT_DEFAULT` and what a private mapping
 /// on this host does across a fork.
@@ -42,8 +44,7 @@ const VM_INHERIT_NONE: u32 = 2;
 const VM_BEHAVIOR_DEFAULT: i32 = 0;
 
 /// `struct vm_region_basic_info_64`, whose layout is ABI: the guest declared
-/// one on its stack and reads the fields back by name. Packed to four bytes, as
-/// `<mach/vm_region.h>` packs all of its structures.
+/// one on its stack and reads the fields back by name.
 #[repr(C, packed(4))]
 #[derive(Clone, Copy, Default)]
 struct BasicInfo64 {
@@ -61,6 +62,8 @@ const _: () = {
     // `VM_REGION_BASIC_INFO_COUNT_64` is this size in 32-bit words, and a
     // caller passes it in as the capacity of its buffer.
     assert!(size_of::<BasicInfo64>() == 36);
+    assert!(std::mem::offset_of!(BasicInfo64, offset) == 20);
+    assert!(std::mem::offset_of!(BasicInfo64, behavior) == 28);
 };
 
 /// `struct vm_region_top_info`. Resident page counts are not tracked and read
@@ -156,10 +159,7 @@ pub(super) fn protection(region: &Region) -> i32 {
 fn unsupported(flavor: i32) {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
-        eprintln!(
-            "rosemary: vm_region_64: flavour {flavor} has a layout this tree does not \
-             publish; only VM_REGION_BASIC_INFO_64 is answered"
-        );
+        eprintln!("rosemary: vm_region_64: unsupported flavour {flavor}");
     });
 }
 
@@ -190,11 +190,24 @@ pub unsafe extern "C" fn vm_region_64(
         // SAFETY: the caller's obligations, as below.
         return unsafe { top_info(task, address, size, info, count, object_name) };
     }
-    if flavor == VM_REGION_EXTENDED_INFO {
+    if matches!(
+        flavor,
+        VM_REGION_EXTENDED_INFO | VM_REGION_EXTENDED_INFO_LEGACY
+    ) {
         // SAFETY: the caller's obligations, as below.
-        return unsafe { extended_info(task, address, size, info, count, object_name) };
+        return unsafe {
+            extended_info(
+                task,
+                address,
+                size,
+                info,
+                count,
+                object_name,
+                flavor == VM_REGION_EXTENDED_INFO_LEGACY,
+            )
+        };
     }
-    if flavor != VM_REGION_BASIC_INFO_64 {
+    if !matches!(flavor, VM_REGION_BASIC_INFO_64 | VM_REGION_BASIC_INFO) {
         unsupported(flavor);
         return KERN_INVALID_ARGUMENT;
     }
@@ -282,8 +295,7 @@ unsafe fn top_info(
     KERN_SUCCESS
 }
 
-/// [`vm_region_64`]'s `VM_REGION_EXTENDED_INFO`. A caller built against a newer
-/// SDK offers one more word for `pages_reusable`, which is zeroed.
+/// The extended flavours differ by the trailing `pages_reusable` word.
 ///
 /// # Safety
 ///
@@ -295,11 +307,13 @@ unsafe fn extended_info(
     info: *mut c_void,
     count: *mut u32,
     object_name: *mut Name,
+    legacy: bool,
 ) -> i32 {
     const WORDS: usize = size_of::<ExtendedInfo>() / size_of::<u32>();
+    let words = WORDS + usize::from(!legacy);
     // SAFETY: the caller states `count` is readable.
     let capacity = unsafe { *count } as usize;
-    if capacity < WORDS {
+    if capacity < words {
         return KERN_INVALID_ARGUMENT;
     }
     // SAFETY: the caller states `address` is readable.
@@ -316,7 +330,6 @@ unsafe fn extended_info(
         },
         ..ExtendedInfo::default()
     };
-    let words = capacity.min(WORDS + 1);
     // SAFETY: the caller's obligations, with the capacity checked above.
     unsafe {
         *address = region.start;
@@ -389,8 +402,7 @@ pub unsafe extern "C" fn vm_region_recurse_64(
     // ref_count, at word 10.
     out[10] = 1;
     // shadow_depth (u16), external_pager (u8), share_mode (u8) at word 11:
-    // `SM_PRIVATE` is 1 and `SM_SHARED` 3.
-    let share_mode: u32 = if region.shared { 3 } else { 1 };
+    let share_mode = u32::from(if region.shared { SM_SHARED } else { SM_PRIVATE });
     out[11] = share_mode << 24;
     // is_submap (12), behavior (13), object_id (14), user_wired_count (15).
     out[13] = VM_BEHAVIOR_DEFAULT as u32;
@@ -1176,6 +1188,127 @@ mod tests {
         // SAFETY: the call above filled it.
         let basic = unsafe { info.as_ptr().cast::<BasicInfo64>().read_unaligned() };
         assert_eq!(basic.protection & (VM_PROT_READ | VM_PROT_WRITE), 3);
+    }
+
+    #[test]
+    fn basic_region_uses_the_native_nine_word_buffer() {
+        let page = vec![0_u8; 4096];
+        const SENTINEL: u32 = 0xa5a5_a5a5;
+        for capacity in [8, 9, 10] {
+            let mut address = page.as_ptr() as u64;
+            let mut size = 0_u64;
+            let mut info = [SENTINEL; 11];
+            let mut count = capacity;
+            // SAFETY: live storage, including sentinel words beyond capacity.
+            let status = unsafe {
+                vm_region_64(
+                    TASK_SELF,
+                    &mut address,
+                    &mut size,
+                    9,
+                    info.as_mut_ptr().cast(),
+                    &mut count,
+                    std::ptr::null_mut(),
+                )
+            };
+            if capacity < 9 {
+                assert_eq!(status, KERN_INVALID_ARGUMENT);
+                assert_eq!(info, [SENTINEL; 11]);
+                continue;
+            }
+            assert_eq!(status, KERN_SUCCESS, "capacity {capacity}");
+            assert_eq!(count, 9);
+            assert_eq!(&info[9..], &[SENTINEL; 2]);
+            assert!(address <= page.as_ptr() as u64);
+            assert!(address + size > page.as_ptr() as u64);
+            assert_ne!(info[0] & VM_PROT_READ as u32, 0);
+            // Apple's packed layout puts offset at byte 20, behavior at 28.
+            assert_eq!(&info[5..8], &[0, 0, VM_BEHAVIOR_DEFAULT as u32]);
+        }
+    }
+
+    #[test]
+    fn region_flavours_require_and_return_their_native_word_counts() {
+        let page = vec![0_u8; 4096];
+        const SENTINEL: u32 = 0xa5a5_a5a5;
+        // xnu-11417.140.69: basic and its legacy alias, extended variants, top.
+        for (flavor, words) in [(9, 9), (10, 9), (11, 8), (12, 5), (13, 9)] {
+            for capacity in [words - 1, words, words + 1] {
+                let mut address = page.as_ptr() as u64;
+                let mut size = 0_u64;
+                let mut info = [SENTINEL; 11];
+                let mut count = capacity;
+                // SAFETY: live storage covering every advertised capacity.
+                let status = unsafe {
+                    vm_region_64(
+                        TASK_SELF,
+                        &mut address,
+                        &mut size,
+                        flavor,
+                        info.as_mut_ptr().cast(),
+                        &mut count,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if capacity < words {
+                    assert_eq!(status, KERN_INVALID_ARGUMENT);
+                    assert_eq!(count, capacity);
+                    assert_eq!(info, [SENTINEL; 11]);
+                } else {
+                    assert_eq!(status, KERN_SUCCESS, "flavor {flavor}");
+                    assert_eq!(count, words);
+                    assert!(info[words as usize..].iter().all(|&v| v == SENTINEL));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn region_sharing_codes_match_the_mach_abi() {
+        for shared in [false, true] {
+            let flags = if shared {
+                libc::MAP_SHARED
+            } else {
+                libc::MAP_PRIVATE
+            };
+            // SAFETY: a fresh mapping, released after all region queries.
+            let page = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    flags | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(page, libc::MAP_FAILED);
+            let expected = if shared { 4 } else { 2 };
+            for (flavor, word, shift) in [(11, 7, 24), (12, 4, 0), (13, 7, 24)] {
+                let mut address = page as u64;
+                let mut size = 0_u64;
+                let mut info = [0_u32; 16];
+                let mut count = 16;
+                // SAFETY: writable outputs describing the live mapping.
+                assert_eq!(
+                    unsafe {
+                        vm_region_64(
+                            TASK_SELF,
+                            &mut address,
+                            &mut size,
+                            flavor,
+                            info.as_mut_ptr().cast(),
+                            &mut count,
+                            std::ptr::null_mut(),
+                        )
+                    },
+                    KERN_SUCCESS
+                );
+                assert_eq!((info[word] >> shift) & 0xff, expected);
+            }
+            // SAFETY: the mapping above is still live and is no longer used.
+            assert_eq!(unsafe { libc::munmap(page, 4096) }, 0);
+        }
     }
 
     /// Past the last mapping the walk is told to stop, rather than being handed

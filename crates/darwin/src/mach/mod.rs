@@ -3,7 +3,9 @@ use std::ffi::c_void;
 pub mod bootstrap;
 pub mod clock;
 pub mod entry;
+pub mod fileport;
 pub mod info;
+pub mod iosurface;
 pub mod kern;
 pub mod local;
 pub mod msg;
@@ -41,8 +43,13 @@ fn nanoseconds(clock: libc::clockid_t) -> u64 {
         .wrapping_add(ts.tv_nsec as u64)
 }
 
-unsafe extern "C" fn absolute_time() -> u64 {
+/// Monotonic ticks on the same timeline as guest `mach_absolute_time`.
+pub fn host_time() -> u64 {
     nanoseconds(libc::CLOCK_MONOTONIC)
+}
+
+unsafe extern "C" fn absolute_time() -> u64 {
+    host_time()
 }
 
 /// `kern_return_t mach_wait_until(uint64_t deadline)`: sleep until
@@ -115,6 +122,7 @@ exports::exports! {
         "bootstrap_strerror" => kern::bootstrap_strerror,
 
         "mach_task_self" => task::mach_task_self,
+        "task_self_trap" => task::task_self_trap,
         "mach_host_self" => task::mach_host_self,
         "mach_thread_self" => task::mach_thread_self,
         "task_info" => info::task_info,
@@ -122,6 +130,7 @@ exports::exports! {
         "host_statistics" => info::host_statistics,
         "host_statistics64" => info::host_statistics64,
         "host_info" => info::host_info,
+        "host_processor_info" => info::host_processor_info,
         "host_get_clock_service" => clock::host_get_clock_service,
         "clock_get_time" => clock::clock_get_time,
         "clock_sleep" => clock::clock_sleep,
@@ -169,6 +178,10 @@ exports::exports! {
             | "thread_swap_exception_ports" => task::task_swap_exception_ports,
 
         "mach_port_allocate" => space::mach_port_allocate,
+        "mach_port_construct" => space::mach_port_construct,
+        "mach_port_destruct" => space::mach_port_destruct,
+        "mach_port_get_context" => space::mach_port_get_context,
+        "mach_port_set_context" => space::mach_port_set_context,
         "mach_port_deallocate" => space::mach_port_deallocate,
         "mach_port_destroy" => space::mach_port_destroy,
         "mach_port_mod_refs" => space::mach_port_mod_refs,
@@ -179,7 +192,9 @@ exports::exports! {
         "mach_port_insert_member" => space::mach_port_insert_member,
         "mach_port_move_member" => space::mach_port_move_member,
         "mach_port_set_attributes" => space::mach_port_set_attributes,
+        "mach_port_get_attributes" => space::mach_port_get_attributes,
         "mach_port_request_notification" => space::mach_port_request_notification,
+        "mach_port_peek" | "_kernelrpc_mach_port_peek" => msg::mach_port_peek,
 
         "vm_region_64" => vm::vm_region_64,
         "vm_region_recurse_64" | "mach_vm_region_recurse" => vm::vm_region_recurse_64,
@@ -200,6 +215,8 @@ exports::exports! {
         "mach_msg_receive" => msg::mach_msg_receive,
         "mach_msg_overwrite" => msg::mach_msg_overwrite,
         "mach_msg_destroy" => msg::mach_msg_destroy,
+        "fileport_makeport" => fileport::fileport_makeport,
+        "fileport_makefd" => fileport::fileport_makefd,
         "mig_get_reply_port" => msg::mig_get_reply_port,
         "mig_put_reply_port" => msg::mig_put_reply_port,
         "mig_dealloc_reply_port" => msg::mig_dealloc_reply_port,

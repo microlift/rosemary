@@ -284,7 +284,7 @@ unsafe fn getpath(fd: libc::c_int, out: *mut libc::c_char) -> libc::c_int {
         crate::errno::set(libc::EFAULT);
         return -1;
     }
-    let Some(host) = starnix::fd::path(fd) else {
+    let Some(host) = starnix::fd::resolved(fd) else {
         crate::errno::set(libc::EBADF);
         return -1;
     };
@@ -842,5 +842,26 @@ mod tests {
         assert!(!takes_third_argument(cmd::F_FULLFSYNC));
         assert!(takes_third_argument(cmd::F_SETFD));
         assert!(takes_third_argument(cmd::F_DUPFD));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn getpath_returns_the_vnode_target_not_the_proc_descriptor_link() {
+        use std::os::fd::AsRawFd;
+
+        let path = std::env::temp_dir().join(format!("rosemary-getpath-{}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mut output = [0_i8; crate::stat::DARWIN_PATH_MAX];
+        assert_eq!(unsafe { getpath(file.as_raw_fd(), output.as_mut_ptr()) }, 0);
+        let found = unsafe { std::ffi::CStr::from_ptr(output.as_ptr()) };
+        assert_eq!(
+            std::path::Path::new(found.to_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            path.canonicalize().unwrap()
+        );
+        assert!(!found.to_bytes().starts_with(b"/proc/self/fd/"));
+        std::fs::remove_file(path).unwrap();
     }
 }

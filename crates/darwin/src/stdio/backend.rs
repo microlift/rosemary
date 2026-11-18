@@ -79,7 +79,7 @@ fn open_cookie(
             return std::ptr::null_mut();
         }
     };
-    let fp = super::allocate();
+    let (fp, guard) = super::allocate();
     // SAFETY: a fresh stream nothing else has seen.
     unsafe {
         (*fp).flags = flags;
@@ -90,6 +90,8 @@ fn open_cookie(
         (*fp).seek = seek;
         (*fp).close = close;
     }
+    super::publish(fp);
+    drop(guard);
     fp
 }
 

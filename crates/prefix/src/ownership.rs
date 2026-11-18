@@ -258,9 +258,14 @@ pub fn of(found: Found<'_>, dev: u64, ino: u64) -> Option<Owner> {
             mode: None,
         });
     }
-    let owned = view.owned.as_ref()?;
     let guest = view.guest_path(&host_path_of(found)?)?;
-    owned.contains(&guest).then_some(Owner {
+    // Layout additions are current even when the cached base index is unchanged.
+    (crate::layout::root_owned(&guest)
+        || view
+            .owned
+            .as_ref()
+            .is_some_and(|owned| owned.contains(&guest)))
+    .then_some(Owner {
         uid: ROOT,
         gid: WHEEL,
         mode: None,

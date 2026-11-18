@@ -2,6 +2,39 @@ use core::ffi::{c_int, c_void};
 
 type Compare = unsafe extern "C" fn(*const c_void, *const c_void) -> c_int;
 
+mod merge;
+
+pub unsafe extern "C" fn mergesort(
+    base: *mut c_void,
+    count: usize,
+    width: usize,
+    compare: Option<Compare>,
+) -> c_int {
+    unsafe {
+        merge::sort(base, count, width, |a, b| {
+            let compare = compare.unwrap_or_else(|| objc::fail!("mergesort: NULL comparator"));
+            crate::call_as_darwin!(compare(a, b))
+        })
+    }
+}
+
+pub unsafe extern "C" fn mergesort_b(
+    base: *mut c_void,
+    count: usize,
+    width: usize,
+    block: *const c_void,
+) -> c_int {
+    unsafe {
+        merge::sort(base, count, width, |a, b| {
+            let invoke = objc::block::invoke(block.cast_mut())
+                .unwrap_or_else(|| objc::fail!("mergesort_b: invalid comparator block"));
+            let invoke: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> c_int =
+                std::mem::transmute(invoke);
+            crate::call_as_darwin!(invoke(block, a, b))
+        })
+    }
+}
+
 /// `void qsort(void *base, size_t nel, size_t width, int (*compar)(const void *, const void *))`
 ///
 /// # Safety
@@ -81,6 +114,8 @@ exports::exports! {
     functions {
         "qsort" => qsort,
         "qsort_b" => qsort_b,
+        "mergesort" => mergesort,
+        "mergesort_b" => mergesort_b,
         "bsearch" => bsearch,
     }
 }

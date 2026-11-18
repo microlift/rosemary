@@ -9,6 +9,7 @@ mod format;
 mod open;
 mod parseln;
 mod scan;
+mod streams;
 mod wide;
 
 pub use api::*;
@@ -145,13 +146,19 @@ impl Extra {
     const fn new() -> Extra {
         Extra {
             lock: Lock::new(),
-            state: UnsafeCell::new(State {
-                up: std::ptr::null_mut(),
-                orientation: 0,
-                mbstate: [0; 16],
-                wide_line: Vec::new(),
-                opened_append: false,
-            }),
+            state: UnsafeCell::new(State::new()),
+        }
+    }
+}
+
+impl State {
+    const fn new() -> State {
+        State {
+            up: std::ptr::null_mut(),
+            orientation: 0,
+            mbstate: [0; 16],
+            wide_line: Vec::new(),
+            opened_append: false,
         }
     }
 }
@@ -205,6 +212,11 @@ impl Lock {
             self.freed.notify_one();
         }
     }
+
+    fn retire(&self) {
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
+        self.freed.notify_all();
+    }
 }
 
 /// A nonzero number unique to the calling thread while it lives.
@@ -238,12 +250,16 @@ impl Locked {
         unsafe { (*(*fp).extra).lock.lock() };
         Locked(fp)
     }
+
+    pub(crate) fn retire(self) {
+        // SAFETY: this guard owns the logical stream lock until retirement.
+        unsafe { (*(*self.0).extra).lock.retire() };
+    }
 }
 
 impl Drop for Locked {
     fn drop(&mut self) {
-        // SAFETY: `new` locked a live stream, which `fclose` cannot free while
-        // this guard is held.
+        // SAFETY: slot storage and its extra state survive closing the stream.
         unsafe { (*(*self.0).extra).lock.unlock() };
     }
 }
@@ -312,78 +328,7 @@ pub static STDINP: StreamPointer = StreamPointer::new(0);
 pub static STDOUTP: StreamPointer = StreamPointer::new(1);
 pub static STDERRP: StreamPointer = StreamPointer::new(2);
 
-/// The streams `fopen` and friends allocated, for `fflush(NULL)` and exit.
-static OPEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-
-/// A fresh stream, registered.
-pub(crate) fn allocate() -> *mut File {
-    let extra = Box::into_raw(Box::new(Extra::new()));
-    let fp = Box::into_raw(Box::new(File {
-        p: std::ptr::null_mut(),
-        r: 0,
-        w: 0,
-        flags: 0,
-        file: -1,
-        bf: Sbuf::EMPTY,
-        lbfsize: 0,
-        cookie: std::ptr::null_mut(),
-        close: None,
-        read: None,
-        seek: None,
-        write: None,
-        ub: Sbuf::EMPTY,
-        extra,
-        ur: 0,
-        ubuf: [0; 3],
-        nbuf: [0; 1],
-        lb: Sbuf::EMPTY,
-        blksize: 0,
-        offset: 0,
-    }));
-    OPEN.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(fp as usize);
-    fp
-}
-
-/// Whether `fp` is one of the static streams, which are never freed.
-fn is_std(fp: *mut File) -> bool {
-    let base = SF.0.get().cast::<File>();
-    (base..base.wrapping_add(3)).contains(&fp)
-}
-
-/// Give back what [`allocate`] made. The static streams stay.
-///
-/// # Safety
-///
-/// `fp` is closed and nothing else holds it.
-pub(crate) unsafe fn release(fp: *mut File) {
-    if is_std(fp) {
-        return;
-    }
-    OPEN.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|&open| open != fp as usize);
-    // SAFETY: both came from `Box::into_raw` in `allocate`, and the stream is
-    // out of the registry so nothing reaches it again.
-    unsafe {
-        drop(Box::from_raw((*fp).extra));
-        drop(Box::from_raw(fp));
-    }
-}
-
-/// Every open stream, the static ones first.
-pub(crate) fn every_stream() -> Vec<*mut File> {
-    let base = SF.0.get().cast::<File>();
-    let mut all: Vec<*mut File> = (0..3).map(|i| base.wrapping_add(i)).collect();
-    all.extend(
-        OPEN.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|&fp| fp as *mut File),
-    );
-    all
-}
+pub(crate) use streams::{allocate, every_stream, publish, release};
 
 /// Flush every buffer at `exit`, as libc's `_cleanup` does.
 ///

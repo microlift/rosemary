@@ -556,16 +556,13 @@ pub(super) fn flush_all(blocking: bool) -> c_int {
     for fp in super::every_stream() {
         // SAFETY: a registered stream.
         unsafe {
-            if (*fp).flags & flag::WR == 0 {
-                continue;
-            }
             let extra = &*(*fp).extra;
             match blocking {
                 true => extra.lock.lock(),
                 false if extra.lock.try_lock() => {}
                 false => continue,
             }
-            if !engine::sflush(fp) {
+            if (*fp).flags & flag::WR != 0 && !engine::sflush(fp) {
                 rc = EOF;
             }
             extra.lock.unlock();

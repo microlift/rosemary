@@ -33,7 +33,7 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
         crate::errno::set(libc::EMFILE);
         return std::ptr::null_mut();
     }
-    let fp = super::allocate();
+    let (fp, guard) = super::allocate();
     // SAFETY: a fresh stream. `ftell` after an append-mode open answers the
     // end, which `O_APPEND` alone would not until the first write.
     unsafe {
@@ -43,6 +43,8 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
             engine::sseek(fp, 0, libc::SEEK_END);
         }
     }
+    super::publish(fp);
+    drop(guard);
     fp
 }
 
@@ -74,7 +76,7 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
     if mode.cloexec && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return std::ptr::null_mut();
     }
-    let fp = super::allocate();
+    let (fp, guard) = super::allocate();
     let mut flags = mode.flags;
     // A descriptor not opened for appending is appended to by seeking first.
     if mode.append && held & libc::O_APPEND == 0 {
@@ -82,6 +84,8 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
     }
     // SAFETY: a fresh stream.
     unsafe { attach_fd(fp, fd, flags) };
+    super::publish(fp);
+    drop(guard);
     fp
 }
 
@@ -184,7 +188,8 @@ pub unsafe extern "C" fn freopen(
         engine::reset_buffers(fp);
         if fd < 0 {
             (*fp).flags = 0;
-            drop(guard);
+            guard.retire();
+            super::release(fp);
             crate::errno::set(error);
             return std::ptr::null_mut();
         }
@@ -200,7 +205,8 @@ pub unsafe extern "C" fn freopen(
         if !fits(fd) {
             crate::net::descriptor::close(fd);
             (*fp).flags = 0;
-            drop(guard);
+            guard.retire();
+            super::release(fp);
             crate::errno::set(libc::EMFILE);
             return std::ptr::null_mut();
         }
@@ -223,14 +229,17 @@ pub unsafe extern "C" fn freopen(
 pub unsafe extern "C" fn fclose(fp: *mut File) -> c_int {
     // SAFETY: the caller's stream.
     unsafe {
-        if fp.is_null() || (*fp).flags == 0 {
+        if fp.is_null() {
+            crate::errno::set(libc::EFAULT);
+            return EOF;
+        }
+        let guard = Locked::new(fp);
+        if (*fp).flags == 0 {
             crate::errno::set(libc::EBADF);
             return EOF;
         }
-        let rc = {
-            let _guard = Locked::new(fp);
-            engine::teardown(fp)
-        };
+        let rc = engine::teardown(fp);
+        guard.retire();
         super::release(fp);
         rc
     }

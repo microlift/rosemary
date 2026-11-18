@@ -13,6 +13,88 @@ fn contents(path: &CStr) -> Vec<u8> {
     std::fs::read(path.to_str().unwrap()).unwrap()
 }
 
+#[test]
+fn closed_stream_storage_survives_late_unlock_and_is_reset_for_reuse() {
+    let mut first = [0u8; 32];
+    let mut second = [0u8; 32];
+    unsafe {
+        let fp = fmemopen(first.as_mut_ptr().cast(), first.len(), c"w+".as_ptr());
+        let extra = (*fp).extra;
+        assert_eq!(fwide(fp, 1), 1);
+        flockfile(fp);
+        assert_eq!(fclose(fp), 0);
+        funlockfile(fp);
+        assert_eq!((*fp).extra, extra);
+        assert_eq!((*fp).flags, 0);
+        let reused = fmemopen(second.as_mut_ptr().cast(), second.len(), c"w+".as_ptr());
+        assert_eq!(reused, fp);
+        assert_eq!((*reused).extra, extra);
+        assert_eq!(fwide(reused, 0), 0);
+        assert_eq!(feof(reused), 0);
+        assert_eq!(ferror(reused), 0);
+        assert_eq!(fputs(c"fresh".as_ptr(), reused), 5);
+        assert_eq!(fclose(reused), 0);
+        assert_eq!(&second[..5], b"fresh");
+        assert_eq!(fclose(reused), EOF);
+        assert_eq!(crate::errno::get(), libc::EBADF);
+        assert_eq!(fclose(std::ptr::null_mut()), EOF);
+        assert_eq!(crate::errno::get(), libc::EFAULT);
+    }
+}
+
+#[test]
+fn a_failed_reopen_returns_the_closed_slot_to_the_pool() {
+    let path = scratch("failed-reopen-slot");
+    let missing = scratch("missing-directory/file");
+    unsafe {
+        let fp = fopen(path.as_ptr(), c"w+".as_ptr());
+        assert!(!fp.is_null());
+        assert!(freopen(missing.as_ptr(), c"r".as_ptr(), fp).is_null());
+        let next = fopen(path.as_ptr(), c"w+".as_ptr());
+        assert_eq!(next, fp);
+        assert_eq!(fclose(next), 0);
+    }
+}
+
+#[test]
+fn stream_reuse_and_global_flush_can_run_concurrently() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = stop.clone();
+    let flusher = std::thread::spawn(move || {
+        while !done.load(Ordering::Acquire) {
+            assert_eq!(unsafe { fflush(std::ptr::null_mut()) }, 0);
+            std::thread::yield_now();
+        }
+    });
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(|| {
+                for _ in 0..200 {
+                    let mut storage = [0u8; 32];
+                    unsafe {
+                        let fp =
+                            fmemopen(storage.as_mut_ptr().cast(), storage.len(), c"w+".as_ptr());
+                        assert!(!fp.is_null());
+                        assert_eq!(fputs(c"buffered".as_ptr(), fp), 8);
+                        assert_eq!(fclose(fp), 0);
+                    }
+                    assert_eq!(&storage[..8], b"buffered");
+                }
+            })
+        })
+        .collect();
+    let results: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+    stop.store(true, Ordering::Release);
+    flusher.join().unwrap();
+    for result in results {
+        result.unwrap();
+    }
+}
+
 /// What a guest's inlined `putc_unlocked` does: Darwin's `__sputc`, verbatim.
 unsafe fn inline_putc(c: c_int, fp: *mut File) -> c_int {
     // SAFETY: the test's open stream.

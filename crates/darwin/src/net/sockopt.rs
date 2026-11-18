@@ -489,10 +489,14 @@ pub fn inherit(from: i32, to: i32) {
     #[cfg(target_os = "linux")]
     interface::inherit(from, to);
     let suppressed = suppresses_sigpipe(from);
-    if suppressed || any_suppress_sigpipe() {
+    set_sigpipe_suppression(to, suppressed);
+}
+
+pub(crate) fn set_sigpipe_suppression(fd: i32, suppressed: bool) {
+    if fd >= 0 && (suppressed || any_suppress_sigpipe()) {
         with_suppressed_mut(|held| match suppressed {
-            true => held.insert(to),
-            false => held.remove(&to),
+            true => held.insert(fd),
+            false => held.remove(&fd),
         });
     }
 }

@@ -314,17 +314,16 @@ pub(super) unsafe fn refill_prepare(fp: *mut File) -> Result<bool, ()> {
 /// thread holds rather than waiting on it.
 fn flush_line_buffered() {
     for fp in super::every_stream() {
-        // SAFETY: a registered stream, read before its lock is tried only for
-        // the flags, which a race can at worst make this skip or flush once
-        // more.
+        // SAFETY: stable slot storage; inspect flags only while holding its lock.
         unsafe {
-            let flags = (*fp).flags;
-            if flags & flag::IGN != 0 || flags & (flag::LBF | flag::WR) != (flag::LBF | flag::WR) {
-                continue;
-            }
             let extra = &*(*fp).extra;
             if extra.lock.try_lock() {
-                sflush(fp);
+                let flags = (*fp).flags;
+                if flags & flag::IGN == 0
+                    && flags & (flag::LBF | flag::WR) == (flag::LBF | flag::WR)
+                {
+                    sflush(fp);
+                }
                 extra.lock.unlock();
             }
         }

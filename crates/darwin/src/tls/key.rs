@@ -54,6 +54,11 @@ impl Key {
         imp::create(destructor).map(Key)
     }
 
+    /// Reserve a framework slot in synthetic TSD without replacing host framework state.
+    pub fn for_framework(index: u32, destructor: Destructor) -> Result<Key, i32> {
+        imp::for_framework(index, destructor).map(Key)
+    }
+
     /// The key a guest names by number.
     pub const fn from_index(index: u32) -> Key {
         Key(index)
@@ -89,6 +94,12 @@ impl Key {
 #[cfg(not(installs_tsd_register))]
 mod imp {
     use super::*;
+
+    pub fn for_framework(_index: u32, destructor: Destructor) -> Result<u32, i32> {
+        // Host CF may already own the native reserved slot.
+        // FIXME (ACCURACY): host dynamic-key teardown order differs from synthetic static keys.
+        create(Some(destructor))
+    }
 
     pub fn create(destructor: Option<Destructor>) -> Result<u32, i32> {
         let mut key: libc::pthread_key_t = 0;
@@ -155,6 +166,16 @@ mod imp {
     /// never held or freed: it exists by number.
     static STATIC_KEYS: [AtomicUsize; (FIRST_DYNAMIC - FIRST_STATIC) as usize] =
         [const { AtomicUsize::new(FREE) }; (FIRST_DYNAMIC - FIRST_STATIC) as usize];
+
+    pub fn for_framework(index: u32, destructor: Destructor) -> Result<u32, i32> {
+        let slot = static_word(index).ok_or(err::EINVAL)?;
+        let claim = destructor as usize;
+        match slot.compare_exchange(FREE, claim, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(index),
+            Err(existing) if existing == claim => Ok(index),
+            Err(_) => Err(err::EAGAIN),
+        }
+    }
 
     fn word(key: u32) -> Option<&'static AtomicUsize> {
         key.checked_sub(FIRST_DYNAMIC)

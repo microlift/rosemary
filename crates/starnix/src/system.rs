@@ -28,6 +28,18 @@ pub struct CpuTicks {
     pub idle: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Processor {
+    pub slot: u32,
+    pub online: bool,
+    pub ticks: Option<CpuTicks>,
+    pub tick_rate: u64,
+}
+
+pub fn processors() -> std::io::Result<Vec<Processor>> {
+    sys::processors()
+}
+
 /// Swap space, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Swap {

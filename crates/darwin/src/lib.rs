@@ -84,6 +84,8 @@ pub mod malloc;
 pub mod math;
 pub mod modes;
 pub mod net;
+#[cfg(not(target_os = "macos"))]
+pub mod notify;
 pub mod oslog;
 pub mod pam;
 pub mod passthrough;
@@ -183,6 +185,8 @@ pub fn c_name(symbol: &str) -> &str {
 pub fn base_name(symbol: &str) -> &str {
     let name = c_name(symbol);
     match name.split_once('$') {
+        // Objective-C embeds this separator in the symbol itself.
+        Some(("OBJC_CLASS_" | "OBJC_METACLASS_" | "OBJC_IVAR_", _)) => name,
         Some((base, variant)) if !base.is_empty() && !variant.is_empty() => base,
         _ => name,
     }
@@ -395,13 +399,13 @@ static SHARED_MODULES: &[exports::Module] = &[
     pam::MODULE,
     sip::MODULE,
     dispatch::MODULE,
+    xpc::MODULE,
     net::MODULE,
     kqueue::MODULE,
     modes::MODULE,
     printf_l::MODULE,
     sprintf::MODULE,
     strfmt::MODULE,
-    xpc::MODULE,
 ];
 
 /// Builtin modules whose guest exports are not yet ported to macOS.
@@ -428,6 +432,7 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
     backtrace::MODULE,
     syslog::MODULE,
     asl::MODULE,
+    notify::MODULE,
     #[cfg(target_arch = "x86_64")]
     fenv::MODULE,
     acl::MODULE,
@@ -491,7 +496,7 @@ fn implemented_variant(symbol: &str, find: fn(&str) -> Option<u64>) -> Option<u6
 }
 
 pub fn is_implemented(symbol: &str) -> bool {
-    implemented(base_name(symbol)).is_some()
+    implemented_variant(symbol, implemented).is_some()
 }
 
 pub const LIBRARY_NAMES: &[&str] = &[
@@ -515,8 +520,11 @@ pub const LIBRARY_NAMES: &[&str] = &[
     "/usr/lib/system/libsystem_blocks.dylib",
     "/usr/lib/system/libsystem_c.dylib",
     "/usr/lib/system/libsystem_collections.dylib",
+    "/usr/lib/system/libsystem_configuration.dylib",
+    "/usr/lib/system/libsystem_info.dylib",
     "/usr/lib/system/libsystem_kernel.dylib",
     "/usr/lib/system/libsystem_malloc.dylib",
+    "/usr/lib/system/libsystem_notify.dylib",
     "/usr/lib/system/libsystem_platform.dylib",
     "/usr/lib/system/libsystem_pthread.dylib",
     "/usr/lib/system/libxpc.dylib",
@@ -615,6 +623,7 @@ mod tests {
         for name in [
             "_clock_gettime",
             "_glob",
+            "_gethostbyname",
             "_strerror",
             "_pthread_mutex_lock",
             "_pthread_attr_init",

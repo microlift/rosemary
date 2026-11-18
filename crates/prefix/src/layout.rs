@@ -27,6 +27,7 @@ const DIRECTORIES: &[&str] = &[
     "/private",
     "/private/tmp",
     "/private/var",
+    "/private/var/folders",
     // Darwin's `P_tmpdir`, which `mkstemp` templates are commonly built from.
     "/private/var/tmp",
     // Root's home, which `su -` and `sudo -i` change into.
@@ -42,6 +43,29 @@ const USER_DIRECTORIES: &[&str] = &[
     "Library/Preferences",
     "Library/Saved Application State",
 ];
+
+/// System paths supplied by the prefix layout, separately from its user's home.
+pub(crate) fn root_owned(path: &str) -> bool {
+    if DIRECTORIES.contains(&path)
+        || SYMLINKS.iter().any(|(link, _)| *link == path)
+        || path == "/Users"
+    {
+        return true;
+    }
+    // These installed links name the same layout objects through /var and /tmp.
+    SYMLINKS.iter().any(|(link, target)| {
+        let Some(rest) = path.strip_prefix(link).filter(|rest| rest.starts_with('/')) else {
+            return false;
+        };
+        let parent = &link[..link.rfind('/').unwrap_or(0)];
+        let resolved = if target.starts_with('/') {
+            format!("{target}{rest}")
+        } else {
+            format!("{parent}/{target}{rest}")
+        };
+        DIRECTORIES.contains(&resolved.as_str()) || resolved == "/Users"
+    })
+}
 
 /// Add prefix-owned layout paths to a base manifest for prefix checks and
 /// repairs. The downloaded manifest itself remains unchanged and hashable.
@@ -341,10 +365,27 @@ mod tests {
         create(&at).unwrap();
         let var_tmp = at.join(DRIVE).join("private/var/tmp");
         std::fs::remove_dir(&var_tmp).unwrap();
+        let folders = at.join(DRIVE).join("private/var/folders");
+        std::fs::remove_dir(&folders).unwrap();
 
         fill_in(&at).unwrap();
         assert!(var_tmp.is_dir());
         assert!(at.join(DRIVE).join("var/tmp").is_dir());
+        assert!(folders.is_dir());
+        assert!(at.join(DRIVE).join("var/folders").is_dir());
+    }
+
+    #[test]
+    fn layout_ownership_preserves_the_users_home_and_directory_service_data() {
+        assert!(root_owned("/var"));
+        assert!(root_owned("/private/var/folders"));
+        assert!(root_owned("/var/folders"));
+        assert!(root_owned("/var/tmp"));
+        assert!(root_owned("/Users"));
+        assert!(!root_owned("/Users/guest"));
+        assert!(!root_owned("/Users/guest/Library/Caches"));
+        assert!(!root_owned("/private/var/folders/zz/user/C"));
+        assert!(!root_owned("/var/folders/zz/user/C"));
     }
 
     #[test]

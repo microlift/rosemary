@@ -5,6 +5,7 @@
 
 use std::ffi::{CStr, CString, c_char};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::object::{
     self, Handle, Value, bool_object, c_string, copy, equal, lock, new, release, retain, slice,
@@ -24,6 +25,7 @@ pub struct Origin {
 #[derive(Default)]
 pub struct Dictionary {
     entries: Mutex<Vec<(CString, Handle)>>,
+    generation: AtomicU64,
     origin: Option<Origin>,
 }
 
@@ -35,6 +37,7 @@ impl Dictionary {
     pub fn with_origin(origin: Origin) -> Self {
         Dictionary {
             entries: Mutex::new(Vec::new()),
+            generation: AtomicU64::new(0),
             origin: Some(origin),
         }
     }
@@ -51,12 +54,13 @@ impl Dictionary {
         let replaced = match (at, value) {
             (Some(at), 0) => Some(entries.remove(at).1),
             (Some(at), value) => Some(std::mem::replace(&mut entries[at].1, retain(value))),
-            (None, 0) => None,
+            (None, 0) => return,
             (None, value) => {
                 entries.push((key.to_owned(), retain(value)));
                 None
             }
         };
+        self.generation.fetch_add(1, Ordering::Relaxed);
         drop(entries);
         if let Some(old) = replaced {
             // SAFETY: the reference this dictionary held.
@@ -102,6 +106,7 @@ impl Dictionary {
             .collect();
         Dictionary {
             entries: Mutex::new(entries),
+            generation: AtomicU64::new(0),
             origin: None,
         }
     }
@@ -373,14 +378,25 @@ pub unsafe extern "C" fn xpc_dictionary_apply(dictionary_handle: Handle, applier
     let Some(d) = (unsafe { dictionary(dictionary_handle) }) else {
         return false;
     };
-    let snapshot = d.snapshot();
+    let (generation, snapshot) = {
+        let entries = lock(&d.entries);
+        let generation = d.generation.load(Ordering::Relaxed);
+        let snapshot: Vec<_> = entries
+            .iter()
+            .map(|(key, value)| (key.clone(), retain(*value)))
+            .collect();
+        (generation, snapshot)
+    };
     let mut completed = true;
     for (key, value) in &snapshot {
-        if completed {
-            // SAFETY: a block of the applier's type, already callable here.
-            completed = unsafe {
-                crate::dispatch::block::invoke_applier(applier, key.as_ptr() as u64, *value)
-            };
+        // SAFETY: a block of the applier's type, already callable here.
+        completed =
+            unsafe { crate::dispatch::block::invoke_applier(applier, key.as_ptr() as u64, *value) };
+        if d.generation.load(Ordering::Relaxed) != generation {
+            objc::fail!("xpc_dictionary_apply: Dictionary mutated during iteration");
+        }
+        if !completed {
+            break;
         }
     }
     for (_, value) in snapshot {
