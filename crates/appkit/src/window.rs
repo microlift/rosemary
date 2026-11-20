@@ -91,6 +91,12 @@ pub struct Window {
     titlebar_transparent: usize,
     /// `-setOpaque:`, stored inverted so that zero is AppKit's `YES`.
     transparent: usize,
+    /// Nonzero when the window answered no to `-isOpaque`, which a subclass
+    /// may override rather than call `-setOpaque:`.
+    translucent: usize,
+    /// What a subclass's own `-backgroundColor` answered, retained, or null
+    /// when it does not override the method.
+    answered_background: Id,
     /// `-setTitleVisibility:`, `NSWindowTitleHidden` being 1.
     title_visibility: isize,
     /// `-windowController`, not retained: the controller owns the window.
@@ -1247,7 +1253,7 @@ pub fn shows_guest_alpha(sdl: sdl3::Window) -> bool {
     let transparent = sdl3::video::presentation_window(sdl)
         .is_some_and(|snapshot| snapshot.flags & sdl3::video::flags::TRANSPARENT != 0);
     let window = window_for(sdl);
-    transparent && !window.is_null() && window_of(window).transparent != 0
+    transparent && !window.is_null() && window_of(window).translucent != 0
 }
 
 /// Pixel bounds of the guest's logical NSWindow inside its SDL host surface.
@@ -1860,7 +1866,7 @@ fn creation_flags(style_mask: usize, transparent: bool, api: Api) -> u64 {
 
 /// The SDL flags a window's current state asks for.
 fn flags_for(window: &Window, api: Api) -> u64 {
-    creation_flags(window.style_mask, window.transparent != 0, api)
+    creation_flags(window.style_mask, window.translucent != 0, api)
 }
 
 /// Whether a titled window's titlebar is this runtime's rather than the
@@ -2705,6 +2711,7 @@ unsafe extern "C" fn order_front_regardless(receiver: Id, _sel: Sel) {
 fn order_front(receiver: Id, make_key: bool) {
     // Its views are owed their first `-updateConstraints` before it draws.
     crate::layout::note_tree_changed();
+    ask_appearance(receiver);
     let window = window_of(receiver);
     if window.sdl.is_null() {
         return;
@@ -2936,6 +2943,10 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
     objc::arc::release(content);
     objc::arc::release(std::mem::replace(
         &mut window.background,
+        std::ptr::null_mut(),
+    ));
+    objc::arc::release(std::mem::replace(
+        &mut window.answered_background,
         std::ptr::null_mut(),
     ));
     objc::arc::release(std::mem::replace(
@@ -3330,13 +3341,18 @@ unsafe extern "C" fn set_background_color(receiver: Id, _sel: Sel, color: Id) {
     let window = window_of(receiver);
     objc::arc::release(window.background);
     window.background = objc::arc::retain(color);
+    ask_appearance(receiver);
     crate::backing::window_background_changed(receiver);
 }
 
 /// The window's `backgroundColor` as straight RGBA: `windowBackgroundColor`
 /// in the current appearance when the program never set one.
 fn background_rgba(window: Id) -> (f64, f64, f64, f64) {
-    let color = window_of(window).background;
+    let window = window_of(window);
+    let color = match window.answered_background.is_null() {
+        true => window.background,
+        false => window.answered_background,
+    };
     match color.is_null() {
         true => crate::color::named_components(WINDOW_BACKGROUND)
             .expect("windowBackgroundColor is a named colour"),
@@ -4266,6 +4282,33 @@ unsafe extern "C" fn is_opaque(receiver: Id, _sel: Sel) -> u8 {
     u8::from(window_of(receiver).transparent == 0)
 }
 
+/// Ask the window, so a subclass's override decides, what AppKit's compositor
+/// would: its background and whether it is opaque. The answers are kept
+/// because the window is composited off the main thread, where guest code
+/// cannot be called.
+///
+/// FIXME (ACCURACY): an override whose answer changes is only heard again
+/// when the window is ordered front or its background is set.
+fn ask_appearance(receiver: Id) {
+    let translucent = !crate::event::answers(receiver, "isOpaque");
+    let background = objc::sel::get("backgroundColor");
+    // SAFETY: null or a live object.
+    let overridden = unsafe { objc::object::class_of(receiver) }
+        .and_then(|class| class.method(background))
+        .is_some_and(|method| method.implementation() != background_color as *const c_void);
+    let answered = match overridden {
+        // SAFETY: `-backgroundColor` is `id (id, SEL)`.
+        true => objc::arc::retain(unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            f(receiver, background)
+        }),
+        false => std::ptr::null_mut(),
+    };
+    let window = window_of(receiver);
+    window.translucent = usize::from(translucent);
+    objc::arc::release(std::mem::replace(&mut window.answered_background, answered));
+}
+
 unsafe extern "C" fn set_titlebar_transparent(receiver: Id, _sel: Sel, flag: u8) {
     window_of(receiver).titlebar_transparent = usize::from(flag != 0);
 }
@@ -5116,6 +5159,50 @@ mod tests {
             assert_eq!(alpha_value(window, get), 0.0);
         }
         objc::arc::release(window);
+    }
+
+    /// Qt makes a window translucent by answering `-isOpaque` and
+    /// `-backgroundColor` itself, never calling their setters.
+    #[test]
+    fn a_window_is_composited_with_what_its_overrides_answer() {
+        crate::bootstrap();
+        unsafe extern "C" fn not_opaque(_receiver: Id, _sel: Sel) -> u8 {
+            0
+        }
+        unsafe extern "C" fn clear(_receiver: Id, _sel: Sel) -> Id {
+            crate::color::named_color("clearColor").expect("a named colour")
+        }
+        let name = c"RosemaryTestTranslucentWindow";
+        let class = objc::class::lookup(name).unwrap_or_else(|| {
+            let class = corefoundation::base::register(
+                name,
+                objc::class::lookup(c"NSWindow"),
+                INSTANCE_SIZE,
+                false,
+            );
+            class.add_method(
+                objc::sel::get("isOpaque"),
+                not_opaque as *const c_void,
+                c"c16@0:8",
+            );
+            class.add_method(
+                objc::sel::get("backgroundColor"),
+                clear as *const c_void,
+                c"@16@0:8",
+            );
+            class
+        });
+        let translucent = objc::object::create_instance(class, 0);
+        let plain =
+            objc::object::create_instance(objc::class::lookup(c"NSWindow").expect("NSWindow"), 0);
+        ask_appearance(translucent);
+        ask_appearance(plain);
+        assert_ne!(window_of(translucent).translucent, 0);
+        assert_eq!(background_pixel(translucent), [0, 0, 0, 0]);
+        assert_eq!(window_of(plain).translucent, 0);
+        assert!(window_of(plain).answered_background.is_null());
+        objc::arc::release(translucent);
+        objc::arc::release(plain);
     }
 
     /// The two flags that are stored and answered, each defaulting the way
