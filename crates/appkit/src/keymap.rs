@@ -536,6 +536,14 @@ pub fn scancode_of(vk: u16) -> Option<u32> {
         .map(|(scancode, _)| *scancode)
 }
 
+/// Whether a key reported to the guest as `key` is held, going by the scancodes
+/// `held` answers for.
+pub fn is_held(key: u16, held: impl Fn(u32) -> bool) -> bool {
+    VIRTUAL_KEYS
+        .iter()
+        .any(|&(scancode, _)| held(scancode) && virtual_key(scancode) == key)
+}
+
 pub fn virtual_key(scancode: u32) -> u16 {
     let scancode = guest_scancode(command_key(), edit_chord() != 0, scancode);
     VIRTUAL_KEYS
@@ -1000,6 +1008,15 @@ mod tests {
             flags::CONTROL | flags::OPTION | flags::DEVICE_LCTL | flags::DEVICE_LALT
         );
         assert_eq!(modifiers(keymod::NONE), 0);
+    }
+
+    #[test]
+    fn a_held_key_is_the_one_its_events_name() {
+        for scancode in [scancode::W, scancode::KP_7, scancode::LCTRL, scancode::LGUI] {
+            let held = |asked| asked == scancode;
+            assert!(is_held(virtual_key(scancode), held));
+            assert!(!is_held(vk::SPACE, held));
+        }
     }
 
     #[test]

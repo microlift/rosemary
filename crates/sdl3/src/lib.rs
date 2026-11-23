@@ -384,6 +384,7 @@ struct Api {
     SDL_SetWindowMouseRect: Option<unsafe extern "C" fn(Window, *const Rect) -> bool>,
     SDL_GetWindowMouseRect: Option<unsafe extern "C" fn(Window) -> *const Rect>,
     SDL_GetModState: Option<unsafe extern "C" fn() -> u16>,
+    SDL_GetKeyboardState: Option<unsafe extern "C" fn(*mut c_int) -> *const bool>,
     SDL_GetKeyFromScancode: Option<unsafe extern "C" fn(u32, u16, bool) -> u32>,
     SDL_SetHint: Option<unsafe extern "C" fn(*const c_char, *const c_char) -> bool>,
     SDL_GetHint: Option<unsafe extern "C" fn(*const c_char) -> *const c_char>,
@@ -635,6 +636,7 @@ fn api() -> Option<&'static Api> {
             SDL_SetWindowMouseRect,
             SDL_GetWindowMouseRect,
             SDL_GetModState,
+            SDL_GetKeyboardState,
             SDL_GetKeyFromScancode,
             SDL_SetHint,
             SDL_GetHint,
@@ -6258,6 +6260,27 @@ pub mod video {
         api()
             .and_then(|a| a.SDL_GetModState)
             .map_or(0, |f| unsafe { f() })
+    }
+
+    /// Whether the key at `scancode` is held, as far as this process's focused
+    /// window has been told: SDL lets go of every key when focus leaves.
+    ///
+    /// FIXME (ACCURACY): always false on the virtual desktop, whose host does
+    /// not say which keys are held.
+    pub fn key_is_held(scancode: u32) -> bool {
+        if crate::desktop::active() {
+            return false;
+        }
+        let Some(f) = api().and_then(|a| a.SDL_GetKeyboardState) else {
+            return false;
+        };
+        let mut count: c_int = 0;
+        // SAFETY: a writable int.
+        let state = unsafe { f(&mut count) };
+        // SAFETY: SDL's own array of `count` entries, there for good.
+        !state.is_null()
+            && (scancode as usize) < count.max(0) as usize
+            && unsafe { *state.add(scancode as usize) }
     }
 
     /// The keycode the current layout produces for `scancode` with `modifiers`
