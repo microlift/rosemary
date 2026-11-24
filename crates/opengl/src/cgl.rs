@@ -196,21 +196,31 @@ pub unsafe extern "C" fn CGLDescribeRenderer(
         // `kCGLSupersampleBit | kCGLMultisampleBit`.
         property::SAMPLE_MODES => 3,
         property::SAMPLE_ALPHA => 1,
-        property::VIDEO_MEMORY | property::TEXTURE_MEMORY => match memory_bytes() {
-            Some(bytes) => bytes,
+        property::VIDEO_MEMORY
+        | property::TEXTURE_MEMORY
+        | property::VIDEO_MEMORY_MEGABYTES
+        | property::TEXTURE_MEMORY_MEGABYTES => match memory_bytes() {
+            Some(bytes) => memory_property(prop, bytes),
             None => return K_CGL_BAD_PROPERTY,
         },
-        property::VIDEO_MEMORY_MEGABYTES | property::TEXTURE_MEMORY_MEGABYTES => {
-            match memory_bytes() {
-                Some(bytes) => bytes >> 20,
-                None => return K_CGL_BAD_PROPERTY,
-            }
-        }
         _ => return K_CGL_BAD_PROPERTY,
     };
     // SAFETY: the caller states `value` is writable.
     unsafe { *value = answer };
     K_CGL_NO_ERROR
+}
+
+/// How `prop` states `bytes` of memory. The byte counts stop at the largest
+/// `GLint`, which is why there are properties in megabytes as well.
+fn memory_property(prop: u32, bytes: u64) -> i32 {
+    const BYTES_PER_MEGABYTE: u64 = 1 << 20;
+    let value = match prop {
+        property::VIDEO_MEMORY_MEGABYTES | property::TEXTURE_MEMORY_MEGABYTES => {
+            bytes / BYTES_PER_MEGABYTE
+        }
+        _ => bytes,
+    };
+    i32::try_from(value).unwrap_or(i32::MAX)
 }
 
 /// The GPU's memory in bytes, as the driver reports it, or `None` where it
@@ -222,15 +232,11 @@ pub unsafe extern "C" fn CGLDescribeRenderer(
 /// neither is there. Only with a context current: `glGetIntegerv` without one
 /// is undefined, and asking is how a caller finds out there is no GPU yet
 /// rather than a GPU with no memory.
-///
-/// Capped at `GLint`, which is the type the property is read back as: a card
-/// with more than two gigabytes would otherwise be reported as a negative
-/// number.
-fn memory_bytes() -> Option<i32> {
+fn memory_bytes() -> Option<u64> {
     // The last driver answer, since the question is often asked before any
     // context exists - a launcher checking the hardware before the game makes
     // one - and a GPU's memory does not change between contexts.
-    static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(bytes) = memory_from_driver() {
         LAST.store(bytes, std::sync::atomic::Ordering::Relaxed);
         return Some(bytes);
@@ -243,23 +249,22 @@ fn memory_bytes() -> Option<i32> {
 
 /// With no context: the largest dedicated memory a DRM driver reports, which
 /// amdgpu and xe publish as `mem_info_vram_total`, in bytes.
-fn memory_from_sysfs() -> Option<i32> {
+fn memory_from_sysfs() -> Option<u64> {
     if !cfg!(target_os = "linux") {
         return None;
     }
     let cards = std::fs::read_dir("/sys/class/drm").ok()?;
-    let largest = cards
+    cards
         .filter_map(Result::ok)
         .filter_map(|card| {
             std::fs::read_to_string(card.path().join("device/mem_info_vram_total")).ok()
         })
         .filter_map(|text| text.trim().parse::<u64>().ok())
-        .max()?;
-    Some(i32::try_from(largest).unwrap_or(i32::MAX))
+        .max()
 }
 
 /// The current context's driver, through a vendor extension.
-fn memory_from_driver() -> Option<i32> {
+fn memory_from_driver() -> Option<u64> {
     /// `GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX`, in kilobytes.
     const NVX_DEDICATED_VIDMEM: u32 = 0x9047;
     /// `GL_TEXTURE_FREE_MEMORY_ATI`, whose first word is the free pool in
@@ -284,10 +289,10 @@ fn memory_from_driver() -> Option<i32> {
     } else {
         return None;
     };
-    if kilobytes <= 0 {
-        return None;
-    }
-    Some(i32::try_from(i64::from(kilobytes) * 1024).unwrap_or(i32::MAX))
+    u64::try_from(kilobytes)
+        .ok()
+        .filter(|kilobytes| *kilobytes > 0)
+        .map(|kilobytes| kilobytes * 1024)
 }
 
 /// `CGLError CGLDestroyRendererInfo(CGLRendererInfoObj rend)`
@@ -390,6 +395,19 @@ mod tests {
         let null = std::ptr::null_mut();
         let rc = CGLTexImageIOSurface2D(null, target, internal, 1024, 512, format, kind, null, 0);
         assert_eq!(rc, crate::surface::error::BAD_CONTEXT);
+    }
+
+    #[test]
+    fn a_large_gpu_is_stated_in_full_in_megabytes() {
+        let bytes = 12 << 30;
+        for (prop, value) in [
+            (property::VIDEO_MEMORY, i32::MAX),
+            (property::TEXTURE_MEMORY, i32::MAX),
+            (property::VIDEO_MEMORY_MEGABYTES, 12 << 10),
+            (property::TEXTURE_MEMORY_MEGABYTES, 12 << 10),
+        ] {
+            assert_eq!(memory_property(prop, bytes), value, "property {prop}");
+        }
     }
 
     /// One renderer, and it is accelerated and online - which is the pair a
