@@ -692,15 +692,24 @@ pub fn typed_key(scancode: u32, keycode: u32, sdl_modifiers: u16) -> u32 {
 /// The text `-characters` reports, from SDL's keycode.
 ///
 /// SDL's keycode for a printable key *is* its Unicode scalar, so those need no
-/// table. The rest are the private-use scalars AppKit puts in `-characters` for
-/// a function key, because a guest walking the string sees the same length and
-/// the same values it would on Apple's - and a key with neither is the empty
-/// string, which is what AppKit gives for a modifier.
+/// table, except on the numpad, whose keycodes only name the key; a Mac has no
+/// Num Lock, so those always type. The rest are the private-use scalars AppKit
+/// puts in `-characters` for a function key, because a guest walking the string
+/// sees the same length and the same values it would on Apple's - and a key
+/// with neither is the empty string, which is what AppKit gives for a modifier.
 pub fn characters(code: u32, keycode: u32) -> String {
     if let Some(c) = char::from_u32(keycode).filter(|c| !c.is_control()) {
         return c.to_string();
     }
-    let private = match code {
+    let scalar = match code {
+        scancode::KP_1..=scancode::KP_9 => '1' as u32 + (code - scancode::KP_1),
+        scancode::KP_0 => '0' as u32,
+        scancode::KP_PERIOD => '.' as u32,
+        scancode::KP_DIVIDE => '/' as u32,
+        scancode::KP_MULTIPLY => '*' as u32,
+        scancode::KP_MINUS => '-' as u32,
+        scancode::KP_PLUS => '+' as u32,
+        scancode::KP_EQUALS => '=' as u32,
         scancode::UP => 0xF700,
         scancode::DOWN => 0xF701,
         scancode::LEFT => 0xF702,
@@ -718,9 +727,7 @@ pub fn characters(code: u32, keycode: u32) -> String {
         scancode::TAB => 0x0009,
         _ => return String::new(),
     };
-    char::from_u32(private)
-        .map(String::from)
-        .unwrap_or_default()
+    char::from_u32(scalar).map(String::from).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1008,6 +1015,26 @@ mod tests {
             flags::CONTROL | flags::OPTION | flags::DEVICE_LCTL | flags::DEVICE_LALT
         );
         assert_eq!(modifiers(keymod::NONE), 0);
+    }
+
+    #[test]
+    fn numpad_keys_carry_the_characters_they_type() {
+        /// `SDLK_SCANCODE_MASK`, which marks a keycode that is no character.
+        const SCANCODE_KEY: u32 = 1 << 30;
+        for (scancode, typed) in [
+            (scancode::KP_1, "1"),
+            (scancode::KP_9, "9"),
+            (scancode::KP_0, "0"),
+            (scancode::KP_PERIOD, "."),
+            (scancode::KP_DIVIDE, "/"),
+            (scancode::KP_MULTIPLY, "*"),
+            (scancode::KP_MINUS, "-"),
+            (scancode::KP_PLUS, "+"),
+            (scancode::KP_EQUALS, "="),
+            (scancode::KP_ENTER, "\r"),
+        ] {
+            assert_eq!(characters(scancode, SCANCODE_KEY | scancode), typed);
+        }
     }
 
     #[test]
