@@ -425,6 +425,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFBundleCopyPrivateFrameworksURL", P, P),
     sig!("CFBundleCopyBundleLocalizations", P, P),
     sig!("CFBundleCopyPreferredLocalizationsFromArray", P, P),
+    sig!("CFBundleCopyLocalizationsForPreferences", P, P, P),
     sig!("CFBundleCopyResourcesDirectoryURL", P, P),
     // `CFURLRef CFBundleCopyResourceURL(CFBundleRef, CFStringRef name,
     // CFStringRef type, CFStringRef subDirName)` - three `CFStringRef`s, any of
@@ -535,6 +536,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFHTTPMessageSetHeaderFieldValue", V, P, P, P),
     sig!("CFHash", U64, P),
     sig!("CFLocaleCopyCurrent", P),
+    sig!("CFLocaleCopyAvailableLocaleIdentifiers", P),
     sig!("CFLocaleGetIdentifier", P, P),
     sig!("CFLocaleGetValue", P, P, P),
     sig!("CFNetworkCopySystemProxySettings", P),

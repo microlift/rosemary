@@ -56,6 +56,23 @@ fn tag() -> String {
     format!("{}-{}", language(), country())
 }
 
+/// The identifiers this runtime can answer for.
+///
+/// FIXME (ACCURACY): Apple lists every locale ICU has data for. There is no
+/// locale database here, so this is the current locale and the system one.
+fn available_identifiers() -> Vec<String> {
+    let mut names = vec![identifier()];
+    if names[0] != "en_US" {
+        names.push("en_US".to_string());
+    }
+    names
+}
+
+/// The language tags a bundle should be localized for, most preferred first.
+pub(crate) fn preferred_tags() -> Vec<String> {
+    vec![tag()]
+}
+
 /// `language_REGION`, the identifier `-localeIdentifier` answers with.
 fn identifier() -> String {
     format!("{}_{}", language(), country())
@@ -470,8 +487,28 @@ pub mod cf {
         super::preferred_languages_array() as Id
     }
 
+    /// `CFArrayRef CFLocaleCopyAvailableLocaleIdentifiers(void)`.
+    unsafe extern "C" fn CFLocaleCopyAvailableLocaleIdentifiers() -> Id {
+        let strings = super::available_identifiers()
+            .iter()
+            .map(|name| crate::string::from_str(name) as corefoundation::base::CFTypeRef)
+            .collect::<Vec<_>>();
+        let array = corefoundation::collections::new_array(
+            &strings,
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        );
+        for string in strings {
+            // The array retained each string and now owns it.
+            // SAFETY: each is the live object made above.
+            unsafe { corefoundation::api::CFRelease(string) };
+        }
+        array as Id
+    }
+
     exports::exports! {
         functions {
+            "CFLocaleCopyAvailableLocaleIdentifiers" => CFLocaleCopyAvailableLocaleIdentifiers,
             "CFLocaleCreate" => CFLocaleCreate,
             "CFLocaleCopyPreferredLanguages" => CFLocaleCopyPreferredLanguages,
             "CFLocaleGetSystem" => CFLocaleGetSystem,
