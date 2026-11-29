@@ -263,6 +263,34 @@ pub unsafe extern "C" fn CGDataProviderCreateWithData(
     provider as CFTypeRef
 }
 
+/// A provider over the bytes of a CFData, which it retains until it goes.
+pub unsafe extern "C" fn CGDataProviderCreateWithCFData(data: CFTypeRef) -> CFTypeRef {
+    if data.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: a CFData supplied by the guest.
+    let Ok(size) = usize::try_from(unsafe { corefoundation::api::CFDataGetLength(data) }) else {
+        return std::ptr::null();
+    };
+    // SAFETY: as above; the bytes live as long as the CFData, retained here.
+    unsafe {
+        let bytes = corefoundation::api::CFDataGetBytePtr(data);
+        let data = corefoundation::api::CFRetain(data);
+        CGDataProviderCreateWithData(
+            data as *mut c_void,
+            bytes.cast(),
+            size,
+            Some(release_cf_data),
+        )
+    }
+}
+
+/// The `release` of a provider over a CFData: the CFData is its `info`.
+unsafe extern "C" fn release_cf_data(info: *mut c_void, _data: *const c_void, _size: usize) {
+    // SAFETY: the CFData `CGDataProviderCreateWithCFData` retained.
+    unsafe { corefoundation::api::CFRelease(info as CFTypeRef) };
+}
+
 pub unsafe extern "C" fn CGDataProviderRelease(provider: CFTypeRef) {
     if !provider.is_null() {
         unsafe { corefoundation::api::CFRelease(provider) };
@@ -818,6 +846,24 @@ mod tests {
             assert!(!CGImageGetColorSpace(image).is_null());
             CGImageRelease(image);
             corefoundation::api::CFRelease(source);
+        }
+    }
+
+    #[test]
+    fn a_provider_over_cfdata_serves_its_bytes_and_holds_them_until_it_goes() {
+        crate::bootstrap();
+        let bytes = [1u8, 2, 3, 4];
+        // SAFETY: every object remains live until its matching release.
+        unsafe {
+            assert!(CGDataProviderCreateWithCFData(std::ptr::null()).is_null());
+            let data = corefoundation::api::CFDataCreate(std::ptr::null(), bytes.as_ptr(), 4);
+            let before = corefoundation::api::CFGetRetainCount(data);
+            let provider = CGDataProviderCreateWithCFData(data);
+            assert_eq!(corefoundation::api::CFGetRetainCount(data), before + 1);
+            assert_eq!(provider_bytes(provider), Some(&bytes[..]));
+            CGDataProviderRelease(provider);
+            assert_eq!(corefoundation::api::CFGetRetainCount(data), before);
+            corefoundation::api::CFRelease(data);
         }
     }
 

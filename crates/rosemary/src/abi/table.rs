@@ -936,6 +936,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `CGImageGetWidth`/`Height`/`BitsPerComponent` are `size_t`; a
     // `CGImageAlphaInfo` is a `uint32_t` enum; the index into a source is a
     // `size_t`.
+    sig!("CGDataProviderCreateWithCFData", P, P),
     sig!("CGDataProviderCreateWithData", P, P, P, U64, P),
     sig!("CGDataProviderRelease", V, P),
     // `CGImageCreate(size_t width, size_t height, size_t bitsPerComponent,
