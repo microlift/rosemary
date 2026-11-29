@@ -14769,11 +14769,9 @@ fn benchmark_live_immediate_acquisition_policy() {
 }
 
 #[test]
-fn a_fifo_window_that_keeps_timing_out_backs_off_to_a_bound() {
-    let waits: Vec<u64> = (1..=8)
-        .map(|timeouts| compositor_acquire_backoff(timeouts).as_millis() as u64)
-        .collect();
-    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 32, 32]);
+fn an_acquisition_waits_one_refresh_of_its_display() {
+    assert_eq!(acquire_wait(240.0).as_micros(), 4166);
+    assert_eq!(acquire_wait(60.0).as_micros(), 16666);
 }
 
 /// Minimize a live FIFO window while its WSI reports no presentable area.
