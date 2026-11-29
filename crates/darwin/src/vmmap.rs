@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod darwin {
     pub const PROT_NONE: i32 = 0x00;
@@ -124,6 +125,55 @@ pub fn map_flags(flags: i32) -> i32 {
     }
 }
 
+/// Told that `[address, address + len)` is about to stop being readable -
+/// unmapped, or mapped or protected without `PROT_READ` - so the runtime can stop
+/// reading it first, as it may on another thread.
+pub type RevokeHook = fn(address: u64, len: u64);
+
+/// Told that `[address, address + len)` was just mapped or protected readable,
+/// with host protection `prot`.
+pub type RestoreHook = fn(address: u64, len: u64, prot: i32);
+
+static REVOKE: AtomicUsize = AtomicUsize::new(0);
+static RESTORE: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the runtime's readability hooks. Both must be async-signal-safe:
+/// `vm_deallocate` from another task runs in a signal handler.
+pub fn set_readability_hooks(revoke: RevokeHook, restore: RestoreHook) {
+    REVOKE.store(revoke as usize, Ordering::Release);
+    RESTORE.store(restore as usize, Ordering::Release);
+}
+
+/// Run `change`, which leaves `[address, address + len)` with host protection
+/// `prot` when it succeeds, or unmapped when `prot` is `None`, telling the
+/// runtime's hooks before and after.
+pub fn changing<T>(
+    address: u64,
+    len: u64,
+    prot: Option<i32>,
+    change: impl FnOnce() -> T,
+    succeeded: impl FnOnce(&T) -> bool,
+) -> T {
+    let readable = prot.filter(|prot| prot & libc::PROT_READ != 0);
+    if readable.is_none()
+        && let hook @ 1.. = REVOKE.load(Ordering::Acquire)
+    {
+        // SAFETY: only ever stored from a `RevokeHook`.
+        let revoke = unsafe { std::mem::transmute::<usize, RevokeHook>(hook) };
+        revoke(address, len);
+    }
+    let out = change();
+    if let Some(prot) = readable
+        && succeeded(&out)
+        && let hook @ 1.. = RESTORE.load(Ordering::Acquire)
+    {
+        // SAFETY: only ever stored from a `RestoreHook`.
+        let restore = unsafe { std::mem::transmute::<usize, RestoreHook>(hook) };
+        restore(address, len, prot);
+    }
+    out
+}
+
 /// The host `PROT_*` bits for a guest's Darwin ones.
 ///
 /// Bits other than read/write/execute are dropped rather than refused, since
@@ -238,7 +288,7 @@ pub unsafe extern "C" fn mmap(
 ) -> *mut c_void {
     // SAFETY: the caller's own arguments, with the protection and flags
     // rewritten into this host's spelling of the same request.
-    unsafe {
+    let map = || unsafe {
         libc::mmap(
             addr,
             len,
@@ -247,11 +297,29 @@ pub unsafe extern "C" fn mmap(
             map_fd(flags, fd),
             off as libc::off_t,
         )
+    };
+    match flags & darwin::MAP_FIXED {
+        0 => map(),
+        _ => changing(addr as u64, len as u64, Some(prot_flags(prot)), map, |&p| {
+            p != libc::MAP_FAILED
+        }),
     }
 }
 
+/// `int munmap(void *addr, size_t len)`
+///
+/// # Safety
+///
+/// The guest's own request.
 pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> i32 {
-    unsafe { libc::munmap(addr, len) }
+    // SAFETY: the caller's own range.
+    changing(
+        addr as u64,
+        len as u64,
+        None,
+        || unsafe { libc::munmap(addr, len) },
+        |&rc| rc == 0,
+    )
 }
 
 /// `int mprotect(void *addr, size_t len, int prot)`
@@ -260,8 +328,10 @@ pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> i32 {
 ///
 /// The guest's own request.
 pub unsafe extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32 {
+    let prot = prot_flags(prot);
     // SAFETY: the caller's own range, with the protection rewritten.
-    unsafe { libc::mprotect(addr, len, prot_flags(prot)) }
+    let protect = || unsafe { libc::mprotect(addr, len, prot) };
+    changing(addr as u64, len as u64, Some(prot), protect, |&rc| rc == 0)
 }
 
 /// `int madvise(void *addr, size_t len, int advice)`

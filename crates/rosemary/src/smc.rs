@@ -18,6 +18,11 @@
 //! 3. The addresses retired go into a log every thread replays into its own
 //!    window and link table before its next lookup. See [`retracted_since`].
 //!
+//! The guest may also unmap an arena - Wine unmaps a PE image it unloads - while
+//! a compiler thread copies from it. Every copy goes through [`reading`], which
+//! an unmap or a protection change without `PROT_READ` waits for in [`revoke`]
+//! before it happens, and refuses from then on.
+//!
 //! Only arenas recorded by [`crate::shims::vmmap`] take part. Image code is not
 //! memory the guest writes, and a write the kernel makes on the guest's behalf
 //! (a `read(2)` into an arena) returns `EFAULT` rather than faulting - acceptable
@@ -37,6 +42,9 @@ const WRITABLE: u32 = 1;
 const GUARDED: u32 = 2;
 /// On the pending list, waiting for a drain.
 const QUEUED: u32 = 4;
+/// Not readable on the host: unmapped, or mapped or protected without
+/// `PROT_READ`. A copy of it is refused rather than faulted on.
+const REVOKED: u32 = 8;
 
 /// Host pages tracked. 16 bytes each, allocated zeroed on first use and touched
 /// only where pages hash, so the untouched majority costs no memory.
@@ -62,6 +70,11 @@ static PAGE_SHIFT: AtomicU32 = AtomicU32::new(0);
 /// handler, taken whole with a swap by a drain - which is what keeps it free of
 /// ABA: nothing ever pops a single node.
 static PENDING: AtomicU32 = AtomicU32::new(0);
+
+/// The lowest and highest page ever tracked, so an unmap far from any arena
+/// costs two loads.
+static LOWEST: AtomicU64 = AtomicU64::new(u64::MAX);
+static HIGHEST: AtomicU64 = AtomicU64::new(0);
 
 fn table() -> Option<&'static [Page]> {
     let p = TABLE.load(Ordering::Acquire);
@@ -133,7 +146,11 @@ fn claim(table: &'static [Page], page: u64) -> Option<&'static Page> {
             .key
             .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
         {
-            Ok(_) => return Some(slot),
+            Ok(_) => {
+                LOWEST.fetch_min(page, Ordering::SeqCst);
+                HIGHEST.fetch_max(page, Ordering::SeqCst);
+                return Some(slot);
+            }
             Err(k) if k == key => return Some(slot),
             Err(_) => at = (at + 1) & (CAPACITY - 1),
         }
@@ -156,30 +173,53 @@ pub fn track(base: u64, len: u64, prot: i32) {
         return;
     }
     let table = init();
-    let writable = if prot & libc::PROT_WRITE != 0 {
-        WRITABLE
-    } else {
-        0
-    };
+    let host = crate::shims::vmmap::host_prot(prot);
     for page in pages_of(base, base.saturating_add(len)) {
-        let Some(slot) = claim(table, page) else {
-            continue;
-        };
-        let mut state = slot.state.load(Ordering::Acquire);
-        loop {
-            let want = (state & QUEUED) | writable;
-            match slot
-                .state
-                .compare_exchange(state, want, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => break,
-                Err(seen) => state = seen,
-            }
-        }
-        if state & GUARDED != 0 {
-            queue(table, slot);
+        if let Some(slot) = claim(table, page) {
+            set_protection(table, slot, host);
         }
     }
+}
+
+/// `darwin::vmmap`'s hook for a mapping or protection change that left
+/// `[address, address + len)` readable as host `prot`: the tracked pages of it
+/// are recorded as the guest now has them. Async-signal-safe.
+pub fn restore(address: u64, len: u64, prot: i32) {
+    let Some(table) = table() else {
+        return;
+    };
+    for page in tracked_pages(address, len) {
+        if let Some((_, slot)) = find(table, page) {
+            set_protection(table, slot, prot);
+        }
+    }
+}
+
+/// `slot`'s page now has host protection `prot`, which replaced any guard.
+fn set_protection(table: &'static [Page], slot: &'static Page, prot: i32) {
+    let mut bits = 0;
+    if prot & libc::PROT_WRITE != 0 {
+        bits |= WRITABLE;
+    }
+    if prot & libc::PROT_READ == 0 {
+        bits |= REVOKED;
+    }
+    let state = slot
+        .state
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            Some((state & QUEUED) | bits)
+        });
+    if state.is_ok_and(|state| state & GUARDED != 0) {
+        queue(table, slot);
+    }
+}
+
+/// The pages of `[address, address + len)` that could be tracked.
+fn tracked_pages(address: u64, len: u64) -> std::ops::RangeInclusive<u64> {
+    let pages = pages_of(address, address.saturating_add(len));
+    let lowest = LOWEST.load(Ordering::SeqCst);
+    let highest = HIGHEST.load(Ordering::SeqCst);
+    (*pages.start()).max(lowest)..=(*pages.end()).min(highest)
 }
 
 /// Put `slot` on the pending list unless it is already there. Async-signal-safe.
@@ -241,10 +281,11 @@ pub fn dirty() -> bool {
     PENDING.load(Ordering::Relaxed) != 0
 }
 
-/// A write fault at `addr`: whether it was a guarded arena page, now writable
-/// again so the faulting store can retry.
+/// A fault at `addr`: whether it was a store to a guarded arena page, now
+/// writable again, or a copy [`revoke`] interrupted, now readable again - either
+/// way, the access can retry.
 ///
-/// Async-signal-safe: atomics and one `mprotect`.
+/// Async-signal-safe: atomics and one `mprotect` or `mmap`.
 pub fn on_fault(addr: u64) -> bool {
     let Some(table) = table() else {
         return false;
@@ -253,13 +294,17 @@ pub fn on_fault(addr: u64) -> bool {
     let Some((_, slot)) = find(table, addr >> shift) else {
         return false;
     };
+    let page = (addr >> shift) << shift;
+    if slot.state.load(Ordering::Acquire) & REVOKED != 0 {
+        let _errno = darwin::errno::Held::now();
+        return finish_interrupted_copy(addr, page, shift);
+    }
     if slot.state.load(Ordering::Acquire) & WRITABLE == 0 {
         // The guest itself made it read-only. Its fault, not ours.
         return false;
     }
     let _errno = darwin::errno::Held::now();
     slot.state.fetch_and(!GUARDED, Ordering::AcqRel);
-    let page = (addr >> shift) << shift;
     // SAFETY: a page of an arena the guest mapped and wants writable.
     let rc = unsafe {
         libc::mprotect(
@@ -417,23 +462,29 @@ impl Snapshot {
 }
 
 /// The runs of `ranges` whose live bytes differ from the copies, as `(start, len)`.
+/// A range no longer readable has changed as a whole.
 fn changed(ranges: &[(u64, Box<[u8]>)]) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
     for (start, bytes) in ranges {
-        let live = *start as usize as *const u8;
-        let mut run: Option<usize> = None;
-        for i in 0..=bytes.len() {
-            // SAFETY: arena memory, never unmapped (see `crate::shims::vmmap`).
-            // Volatile because another thread may be storing to it.
-            let differs = i < bytes.len() && unsafe { live.add(i).read_volatile() } != bytes[i];
-            match (differs, run) {
-                (true, None) => run = Some(i),
-                (false, Some(from)) => {
-                    out.push((start + from as u64, (i - from) as u64));
-                    run = None;
+        let len = bytes.len() as u64;
+        let compared = reading(*start, len, |live| {
+            let mut run: Option<usize> = None;
+            for i in 0..=bytes.len() {
+                // SAFETY: `reading` keeps `live..live + len` mapped and readable.
+                // Volatile because another thread may be storing to it.
+                let differs = i < bytes.len() && unsafe { live.add(i).read_volatile() } != bytes[i];
+                match (differs, run) {
+                    (true, None) => run = Some(i),
+                    (false, Some(from)) => {
+                        out.push((start + from as u64, (i - from) as u64));
+                        run = None;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+        });
+        if compared.is_none() {
+            out.push((*start, len));
         }
     }
     out
@@ -445,6 +496,146 @@ pub fn tracked(start: u64, len: u64) -> bool {
         return false;
     };
     pages_of(start, start.saturating_add(len)).all(|p| find(table, p).is_some())
+}
+
+/// A copy out of arena memory in progress: the thread making it, or zero, and
+/// what it reads. [`revoke`] waits for every copy but its own thread's.
+struct Reader {
+    thread: AtomicU64,
+    start: AtomicU64,
+    end: AtomicU64,
+}
+
+/// More than the threads that ever copy at once; a copy waits for a free one.
+static READERS: [Reader; 64] = [const {
+    Reader {
+        thread: AtomicU64::new(0),
+        start: AtomicU64::new(0),
+        end: AtomicU64::new(0),
+    }
+}; 64];
+
+fn this_thread() -> u64 {
+    // SAFETY: no preconditions, and async-signal-safe on every host here.
+    unsafe { libc::pthread_self() as usize as u64 }
+}
+
+/// Run `f` on `[start, start + len)` of arena memory, which stays mapped and
+/// readable until it returns - or `None`, without running it, when some of it
+/// is not readable, or not tracked and so not known to be.
+///
+/// A guest's unmap or protection change waits in [`revoke`] for `f` to finish,
+/// so keep it to a copy or a comparison.
+pub fn reading<R>(start: u64, len: u64, f: impl FnOnce(*const u8) -> R) -> Option<R> {
+    let end = start.checked_add(len)?;
+    let table = table()?;
+    let me = this_thread();
+    let reader = loop {
+        let free = READERS.iter().find(|r| {
+            r.thread
+                .compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+        });
+        match free {
+            Some(reader) => break reader,
+            None => std::hint::spin_loop(),
+        }
+    };
+    reader.start.store(start, Ordering::SeqCst);
+    reader.end.store(end, Ordering::SeqCst);
+    // After the claim: a `revoke` that has not seen it has already marked its
+    // pages, and that is seen here.
+    let readable = len == 0
+        || pages_of(start, end).all(|page| {
+            find(table, page)
+                .is_some_and(|(_, slot)| slot.state.load(Ordering::SeqCst) & REVOKED == 0)
+        });
+    let out = readable.then(|| f(start as usize as *const u8));
+    reader.thread.store(0, Ordering::SeqCst);
+    out
+}
+
+/// Copy `out.len()` bytes of arena memory from `start`: false, with `out`
+/// untouched, when [`reading`] refuses.
+pub fn read(start: u64, out: &mut [u8]) -> bool {
+    reading(start, out.len() as u64, |live| {
+        // SAFETY: `reading` keeps the source readable; `out` is ours. A store
+        // racing the copy tears it, which the snapshot check catches.
+        unsafe { std::ptr::copy_nonoverlapping(live, out.as_mut_ptr(), out.len()) }
+    })
+    .is_some()
+}
+
+/// `darwin::vmmap`'s hook for `[address, address + len)` about to stop being
+/// readable: unmapped, or mapped or protected without `PROT_READ`. Copies are
+/// refused from now on, the ones in flight are waited for, and each tracked
+/// page is queued so a drain retires what was lifted from it.
+///
+/// Its guard is forgotten too: whatever is mapped there next is not this
+/// runtime's to write-protect until the guest makes it an arena again.
+///
+/// Async-signal-safe.
+pub fn revoke(address: u64, len: u64) {
+    let Some(table) = table() else {
+        return;
+    };
+    let mut any = false;
+    for page in tracked_pages(address, len) {
+        let Some((_, slot)) = find(table, page) else {
+            continue;
+        };
+        slot.state
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                Some((state & QUEUED) | REVOKED)
+            })
+            .ok();
+        queue(table, slot);
+        any = true;
+    }
+    if !any {
+        return;
+    }
+    // This thread's own copy can only be one this call interrupted from a
+    // signal handler, and waiting for it would never end. [`on_fault`] catches
+    // it instead.
+    let me = this_thread();
+    for reader in &READERS {
+        loop {
+            match reader.thread.load(Ordering::SeqCst) {
+                0 => break,
+                thread if thread == me => break,
+                _ => std::hint::spin_loop(),
+            }
+        }
+    }
+}
+
+/// A fault at `addr` inside a copy this thread was making when a signal
+/// handler on it revoked the page: the copy is let finish on a zero page.
+///
+/// FIXME (ACCURACY): the page stays mapped, read-only, where the guest
+/// unmapped it, so a later mapping placed at no fixed address avoids it.
+fn finish_interrupted_copy(addr: u64, page: u64, shift: u32) -> bool {
+    let me = this_thread();
+    let copying = READERS.iter().any(|r| {
+        r.thread.load(Ordering::SeqCst) == me
+            && (r.start.load(Ordering::SeqCst)..r.end.load(Ordering::SeqCst)).contains(&addr)
+    });
+    if !copying {
+        return false;
+    }
+    // SAFETY: a page the guest has given up, under this thread's own copy.
+    let mapped = unsafe {
+        libc::mmap(
+            page as usize as *mut libc::c_void,
+            1 << shift,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+            -1,
+            0,
+        )
+    };
+    mapped != libc::MAP_FAILED
 }
 
 #[cfg(test)]
@@ -504,13 +695,91 @@ mod tests {
 
     #[test]
     fn a_snapshot_reports_only_the_bytes_that_changed() {
-        let mut bytes = vec![0u8; 64];
-        let base = bytes.as_ptr() as u64;
-        let ranges = vec![(base, bytes.clone().into_boxed_slice())];
+        let _ = init();
+        let size = page_size() as usize;
+        let p = map(size);
+        track(p as u64, size as u64, libc::PROT_READ | libc::PROT_WRITE);
+        // SAFETY: a page of read-write memory just mapped.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(p, 64) };
+        let base = p as u64;
+        let ranges = vec![(base, bytes.to_vec().into_boxed_slice())];
         assert!(changed(&ranges).is_empty());
         bytes[10] = 1;
         bytes[11] = 1;
         bytes[40] = 1;
         assert_eq!(changed(&ranges), vec![(base + 10, 2), (base + 40, 1)]);
+    }
+
+    #[test]
+    fn an_unmapped_range_has_changed_as_a_whole() {
+        let _ = init();
+        let size = page_size() as usize;
+        let p = map(size);
+        track(p as u64, size as u64, libc::PROT_READ | libc::PROT_EXEC);
+        let ranges = vec![(p as u64, vec![0u8; 16].into_boxed_slice())];
+        assert!(changed(&ranges).is_empty());
+        revoke(p as u64, size as u64);
+        unsafe { libc::munmap(p.cast(), size) };
+        assert_eq!(changed(&ranges), vec![(p as u64, 16)]);
+    }
+
+    #[test]
+    fn a_revoked_page_refuses_copies_until_it_is_readable_again() {
+        let _ = init();
+        let size = page_size() as usize;
+        let p = map(size);
+        track(p as u64, size as u64, libc::PROT_READ | libc::PROT_EXEC);
+        let mut out = [1u8; 8];
+        assert!(read(p as u64, &mut out));
+        assert_eq!(out, [0; 8]);
+        revoke(p as u64, size as u64);
+        assert!(!read(p as u64, &mut out));
+        restore(p as u64, size as u64, libc::PROT_READ);
+        assert!(read(p as u64, &mut out));
+        unsafe { libc::munmap(p.cast(), size) };
+    }
+
+    #[test]
+    fn untracked_memory_is_not_copied() {
+        let bytes = [0u8; 8];
+        let mut out = [1u8; 8];
+        assert!(!read(bytes.as_ptr() as u64, &mut out));
+        assert_eq!(out, [1; 8]);
+    }
+
+    #[test]
+    fn a_revoke_waits_for_a_copy_in_flight_on_another_thread() {
+        use std::sync::atomic::AtomicBool;
+        let _ = init();
+        let size = page_size() as usize;
+        let p = map(size) as u64;
+        track(p, size as u64, libc::PROT_READ | libc::PROT_EXEC);
+        static COPYING: AtomicBool = AtomicBool::new(false);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let reader = std::thread::spawn(move || {
+            reading(p, 8, |_| {
+                COPYING.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                DONE.store(true, Ordering::SeqCst);
+            })
+            .expect("readable");
+        });
+        while !COPYING.load(Ordering::SeqCst) {
+            std::hint::spin_loop();
+        }
+        revoke(p, size as u64);
+        assert!(DONE.load(Ordering::SeqCst));
+        reader.join().unwrap();
+        unsafe { libc::munmap(p as *mut libc::c_void, size) };
+    }
+
+    #[test]
+    fn a_revoke_from_inside_this_threads_own_copy_does_not_wait_for_it() {
+        let _ = init();
+        let size = page_size() as usize;
+        let p = map(size) as u64;
+        track(p, size as u64, libc::PROT_READ | libc::PROT_EXEC);
+        assert!(reading(p, 8, |_| revoke(p, size as u64)).is_some());
+        unsafe { libc::munmap(p as *mut libc::c_void, size) };
     }
 }

@@ -1321,13 +1321,14 @@ fn lift_generated(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
     let mut to = va.saturating_add(2 * slack).min(reach);
     let (region, bytes) = loop {
         let window = usize::try_from(to - from).ok()?;
-        // SAFETY: `base` came from a successful `mmap` this runtime made on the
-        // guest's behalf and never unmapped - see [`crate::shims::vmmap`], where
-        // the arena is recorded - so the whole range is mapped and readable. A torn
-        // read produces an instruction stream that fails to decode or a snapshot
-        // that fails the check at publish, not a dangling reference.
-        let bytes: Vec<u8> =
-            unsafe { std::slice::from_raw_parts(from as usize as *const u8, window) }.to_vec();
+        // Refused once the guest unmaps the arena, which it may do on another
+        // thread while this one copies. A torn read produces an instruction
+        // stream that fails to decode or a snapshot that fails the check at
+        // publish.
+        let mut bytes = vec![0u8; window];
+        if !crate::smc::read(from, &mut bytes) {
+            return None;
+        }
         let region = crate::region::region_for(&bytes, from, va, true)?;
         // A branch's reach of room past the end means the window cut neither an
         // instruction nor a target the walk would have followed.
