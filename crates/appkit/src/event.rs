@@ -661,7 +661,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             // pointer on every move rather than only when a rectangle changes.
             crate::cursor::apply();
             crate::cursor::update_tracking(object_for(id), held.is_some());
-            let fields = |window, location, area| Fields {
+            let fields = |window, location| Fields {
                 kind: crate::button::dragged_kind(held),
                 modifiers: current_modifiers(),
                 location,
@@ -671,25 +671,17 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 },
                 button: held.map_or(0, crate::button::number),
                 window,
-                tracking_area: area,
                 ..Fields::default()
             };
-            if held.is_none() {
-                // An area made with `NSTrackingMouseMoved` has its owner sent
-                // the move, and that is the whole of the delivery: the view
-                // under the pointer is not sent it a second time.
-                let window = object_for(id);
-                let areas = crate::cursor::mouse_moved_areas(window);
-                if !areas.is_empty() {
-                    let location = location(window, x, y);
-                    for area in &areas {
-                        dispatch(window, nsevent::make(fields(window, location, *area)));
-                    }
-                    areas.into_iter().for_each(objc::arc::release);
-                    return;
-                }
-            }
-            if held.is_none() && !wants_mouse_moved(object_for(id)) {
+            // One move is one event through the monitors and the application,
+            // however many tracking areas then hand it to their owners.
+            let areas = match held {
+                Some(_) => Vec::new(),
+                None => crate::cursor::mouse_moved_areas(object_for(id)),
+            };
+            let to_areas = !areas.is_empty();
+            areas.into_iter().for_each(objc::arc::release);
+            if held.is_none() && !to_areas && !wants_mouse_moved(object_for(id)) {
                 if tracing() {
                     eprintln!(
                         "rosemary: appkit: -mouseMoved: dropped: the window did not ask for it \
@@ -698,9 +690,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 }
                 return;
             }
-            send(id, Some((x, y)), |window, location| {
-                fields(window, location, std::ptr::null_mut())
-            });
+            send(id, Some((x, y)), fields);
         }
         Event::MouseButton {
             window: id,
@@ -1327,6 +1317,33 @@ fn pressed_view(window: Id, kind: u64, under_pointer: Id) -> Target {
     }
 }
 
+/// Send a tracking area's event to the area's owner, which need not be a view
+/// and is not reached by walking up from one.
+fn send_to_tracking_owner(area: Id, selector: &str, event: Id) {
+    let sel = objc::sel::get(selector);
+    let owner = crate::cursor::tracking_owner_of(area);
+    // SAFETY: null or a live object: an owner removes its areas before
+    // it goes, as AppKit requires.
+    let method = unsafe { objc::object::class_of(owner) }.and_then(|c| c.method(sel));
+    if tracing() {
+        eprintln!(
+            "rosemary: appkit: -{selector} to tracking area owner {owner:p}{}",
+            match method.is_some() {
+                true => "",
+                false => " - NOT implemented",
+            }
+        );
+    }
+    if let Some(method) = method {
+        // SAFETY: every tracking method is `void (id, SEL, NSEvent *)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
+                std::mem::transmute(method.implementation());
+            f(owner, sel, event);
+        }
+    }
+}
+
 pub fn route(window: Id, event: Id) {
     let kind = nsevent::kind_of(event);
     log_route(window, event, kind);
@@ -1334,32 +1351,24 @@ pub fn route(window: Id, event: Id) {
         return;
     };
     let sel = objc::sel::get(selector);
-    // A tracking area's events are its owner's, which need not be a view and
-    // is not reached by walking up from one.
     let area = nsevent::tracking_area_of(event);
     if !area.is_null() {
-        let owner = crate::cursor::tracking_owner_of(area);
-        // SAFETY: null or a live object: an owner removes its areas before
-        // it goes, as AppKit requires.
-        let method = unsafe { objc::object::class_of(owner) }.and_then(|c| c.method(sel));
-        if tracing() {
-            eprintln!(
-                "rosemary: appkit: -{selector} to tracking area owner {owner:p}{}",
-                match method.is_some() {
-                    true => "",
-                    false => " - NOT implemented",
-                }
-            );
-        }
-        if let Some(method) = method {
-            // SAFETY: every tracking method is `void (id, SEL, NSEvent *)`.
-            unsafe {
-                let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                    std::mem::transmute(method.implementation());
-                f(owner, sel, event);
-            }
-        }
+        send_to_tracking_owner(area, selector, event);
         return;
+    }
+    // An area made with `NSTrackingMouseMoved` has its owner sent the move,
+    // and that is the whole of the delivery: the view under the pointer is not
+    // sent it a second time.
+    if kind == kind::MOUSE_MOVED {
+        let areas = crate::cursor::mouse_moved_areas(window);
+        let delivered = !areas.is_empty();
+        for area in areas {
+            send_to_tracking_owner(area, selector, event);
+            objc::arc::release(area);
+        }
+        if delivered {
+            return;
+        }
     }
     let target = match positional(kind) {
         // SAFETY: null or the content view, which this crate made.
@@ -1967,6 +1976,84 @@ fn delegate_selector(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_mouse_move_reaches_every_tracking_area_owner_as_the_same_event() {
+        use foundation::geometry::{NSRect, NSSize};
+        use objc::sel::Sel;
+        crate::bootstrap();
+        static RECEIVED: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+        unsafe extern "C" fn record(receiver: Id, _sel: Sel, event: Id) {
+            RECEIVED
+                .lock()
+                .unwrap()
+                .push((receiver as usize, event as usize));
+        }
+        let class =
+            objc::class::allocate_pair(objc::class::lookup(c"NSView"), c"MoveRecorder", 0).unwrap();
+        class.add_method(
+            objc::sel::get("mouseMoved:"),
+            record as objc::class::Imp,
+            c"v24@0:8@16",
+        );
+        objc::class::register_pair(class);
+        let rect = NSRect {
+            origin: NSPoint::default(),
+            size: NSSize {
+                width: 100.0,
+                height: 100.0,
+            },
+        };
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        let [outer, inner] = [
+            objc::object::create_instance(class, 0),
+            objc::object::create_instance(class, 0),
+        ];
+        // SAFETY: objects this test allocated and the declared signatures.
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            let init_area: unsafe extern "C" fn(Id, Sel, NSRect, usize, Id, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            for view in [outer, inner] {
+                crate::view::init_with_frame(view, objc::sel::get("initWithFrame:"), rect);
+                let area = objc::object::create_instance(
+                    objc::class::lookup(c"NSTrackingArea").unwrap(),
+                    0,
+                );
+                init_area(
+                    area,
+                    objc::sel::get("initWithRect:options:owner:userInfo:"),
+                    NSRect::default(),
+                    crate::cursor::tracking::MOUSE_MOVED
+                        | crate::cursor::tracking::ACTIVE_ALWAYS
+                        | crate::cursor::tracking::IN_VISIBLE_RECT,
+                    view,
+                    std::ptr::null_mut(),
+                );
+                send(view, objc::sel::get("addTrackingArea:"), area);
+                objc::arc::release(area);
+            }
+            send(window, objc::sel::get("setContentView:"), outer);
+            send(outer, objc::sel::get("addSubview:"), inner);
+        }
+        let event = nsevent::make(Fields {
+            kind: kind::MOUSE_MOVED,
+            window,
+            ..Fields::default()
+        });
+
+        window::TEST_POINTER.set(Some(NSPoint { x: 10.0, y: 10.0 }));
+        route(window, event);
+        window::TEST_POINTER.set(None);
+
+        assert_eq!(
+            *RECEIVED.lock().unwrap(),
+            vec![
+                (inner as usize, event as usize),
+                (outer as usize, event as usize)
+            ]
+        );
+    }
 
     #[test]
     fn a_press_keeps_its_drags_and_release_wherever_the_pointer_goes() {
