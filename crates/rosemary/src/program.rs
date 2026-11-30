@@ -797,6 +797,8 @@ pub fn lifter_config_base() -> LifterConfig {
         // call, so its `RET` is a `ret` the return-address stack predicts. See
         // [`crate::jit::host_call_frames`].
         host_call_frames: crate::jit::host_call_frames(),
+        // Or give each entry a function of its own. See [`crate::jit::direct_entries`].
+        direct_entries: crate::jit::direct_entries(),
         optimizations: Optimizations::all(),
         // `exit_trampoline_address` is left at its default `None`, and that
         // is a decision rather than an omission.
