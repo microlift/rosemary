@@ -966,30 +966,28 @@ impl<M: Regions> Program<M> {
         let mut config = lifter_config_base();
         // A mapped region is a whole image's reservation, spanning segments of
         // both kinds, so it is cut at the writable segments' edges rather than
-        // handed over whole.
+        // handed over whole. Only the read-only pieces are copied: the lifter
+        // reads nothing from a writable one, treating a load from it as it does
+        // one from outside every segment, and a zero-fill reservation such as
+        // Wine's 8 GiB `WINE_RESERVE` is too large to copy at all.
         let writable = self.writable_ranges();
         let mut segments: Vec<MemorySegment> = Vec::new();
         for (base, bytes) in self.memory.regions() {
             let end = base.wrapping_add(bytes.len() as u64);
-            let mut piece = |from: u64, to: u64, is_writable: bool| {
+            let mut piece = |from: u64, to: u64| {
                 let (lo, hi) = ((from - base) as usize, (to - base) as usize);
-                segments.push(MemorySegment::new(
-                    from,
-                    bytes[lo..hi].to_vec(),
-                    is_writable,
-                ));
+                segments.push(MemorySegment::new(from, bytes[lo..hi].to_vec(), false));
             };
             let mut at = base;
             for range in writable.iter().filter(|r| r.start < end && r.end > base) {
                 let (start, stop) = (range.start.max(base), range.end.min(end));
                 if at < start {
-                    piece(at, start, false);
+                    piece(at, start);
                 }
-                piece(start, stop, true);
                 at = stop;
             }
             if at < end {
-                piece(at, end, false);
+                piece(at, end);
             }
         }
         // Set rather than pushed one by one, because the field is shared.
@@ -1323,13 +1321,14 @@ fn lift_generated(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
     let mut to = va.saturating_add(2 * slack).min(reach);
     let (region, bytes) = loop {
         let window = usize::try_from(to - from).ok()?;
-        // SAFETY: `base` came from a successful `mmap` this runtime made on the
-        // guest's behalf and never unmapped - see [`crate::shims::vmmap`], where
-        // the arena is recorded - so the whole range is mapped and readable. A torn
-        // read produces an instruction stream that fails to decode or a snapshot
-        // that fails the check at publish, not a dangling reference.
-        let bytes: Vec<u8> =
-            unsafe { std::slice::from_raw_parts(from as usize as *const u8, window) }.to_vec();
+        // Refused once the guest unmaps the arena, which it may do on another
+        // thread while this one copies. A torn read produces an instruction
+        // stream that fails to decode or a snapshot that fails the check at
+        // publish.
+        let mut bytes = vec![0u8; window];
+        if !crate::smc::read(from, &mut bytes) {
+            return None;
+        }
         let region = crate::region::region_for(&bytes, from, va, true)?;
         // A branch's reach of room past the end means the window cut neither an
         // instruction nor a target the walk would have followed.

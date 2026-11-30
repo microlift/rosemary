@@ -413,6 +413,24 @@ unsafe extern "C" fn init_with_characters(
     }
 }
 
+/// `-initWithCharactersNoCopy:length:freeWhenDone:`, which copies the units
+/// as [`init_with_bytes_no_copy`] copies its bytes.
+unsafe extern "C" fn init_with_characters_no_copy(
+    receiver: Id,
+    sel: Sel,
+    chars: *mut u16,
+    count: usize,
+    free_when_done: u8,
+) -> Id {
+    // SAFETY: the caller says `chars` covers `count` UTF-16 units.
+    let string = unsafe { init_with_characters(receiver, sel, chars, count) };
+    if free_when_done != 0 && !chars.is_null() && !string.is_null() {
+        // SAFETY: the caller gave this buffer, from `malloc`, to the string.
+        unsafe { objc::allocator::guest_free(chars.cast()) };
+    }
+    string
+}
+
 unsafe extern "C" fn string_with_cstring_encoding(
     _class: Id,
     _sel: Sel,
@@ -1482,6 +1500,55 @@ unsafe extern "C" fn localized_compare(receiver: Id, sel: Sel, other: Id) -> isi
     }
 }
 
+/// `-localizedStandardCompare:`, the Finder's order: case-insensitive, runs
+/// of digits by their value, and a tie broken as `-localizedCompare:` does.
+///
+/// FIXME (ACCURACY): no locale collation, so letters order by their folded
+/// scalar values, as in `-localizedCompare:`.
+unsafe extern "C" fn localized_standard_compare(receiver: Id, sel: Sel, other: Id) -> isize {
+    // SAFETY: the caller's two strings.
+    let (a, b) = unsafe { folded(receiver, other) };
+    match numeric_order(&a, &b) {
+        // SAFETY: as above.
+        std::cmp::Ordering::Equal => unsafe { localized_compare(receiver, sel, other) },
+        order => ordering(order),
+    }
+}
+
+/// `a` against `b` by character, except that a run of ASCII digits against
+/// another compares by the number it spells.
+fn numeric_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let run = |chars: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut digits = String::new();
+                    while let Some(c) = chars.next_if(char::is_ascii_digit) {
+                        digits.push(c);
+                    }
+                    digits.trim_start_matches('0').to_string()
+                };
+                let (x, y) = (run(&mut a), run(&mut b));
+                match x.len().cmp(&y.len()).then_with(|| x.cmp(&y)) {
+                    std::cmp::Ordering::Equal => {}
+                    order => return order,
+                }
+            }
+            (Some(x), Some(y)) => match x.cmp(&y) {
+                std::cmp::Ordering::Equal => {
+                    a.next();
+                    b.next();
+                }
+                order => return order,
+            },
+        }
+    }
+}
+
 unsafe extern "C" fn int_value(receiver: Id, _sel: Sel) -> i32 {
     // SAFETY: an `NSString`.
     parse_leading(&unsafe { bytes(receiver) }).map_or(0, |v| v as i32)
@@ -1937,6 +2004,7 @@ pub(crate) fn install() {
         "caseInsensitiveCompare:" => case_insensitive_compare, c"q24@0:8@16";
         "localizedCaseInsensitiveCompare:" => case_insensitive_compare, c"q24@0:8@16";
         "localizedCompare:" => localized_compare, c"q24@0:8@16";
+        "localizedStandardCompare:" => localized_standard_compare, c"q24@0:8@16";
         "isLike:" => is_like, c"B24@0:8@16";
         "isCaseSensitiveLike:" => is_like, c"B24@0:8@16";
         "isCaseInsensitiveLike:" => is_case_insensitive_like, c"B24@0:8@16";
@@ -2021,12 +2089,33 @@ pub(crate) fn install() {
         // other initializer here does, and what the immutable storage allows:
         // `corefoundation::string` lays a string out at creation.
         "initWithCharacters:length:" => init_with_characters, c"@32@0:8^S16Q24";
+        "initWithCharactersNoCopy:length:freeWhenDone:" => init_with_characters_no_copy,
+            c"@36@0:8^S16Q24c32";
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_compare_orders_numbers_by_value_and_ignores_case() {
+        crate::bootstrap();
+        let compare = |a: &str, b: &str| {
+            // SAFETY: two strings.
+            unsafe {
+                localized_standard_compare(
+                    from_str(a),
+                    objc::sel::get("localizedStandardCompare:"),
+                    from_str(b),
+                )
+            }
+        };
+        assert_eq!(compare("File 9", "File 10"), -1);
+        assert_eq!(compare("file 10", "File 9"), 1);
+        assert_eq!(compare("Alpha", "beta"), -1);
+        assert_eq!(compare("abc", "abc"), 0);
+    }
 
     /// `-isLike:` matches case exactly, as `-isCaseSensitiveLike:` does;
     /// `-isCaseInsensitiveLike:` folds case first.

@@ -21,7 +21,9 @@ pub struct NSEdgeInsets {
 /// `NSUserInterfaceLayoutOrientation`.
 const VERTICAL: isize = 1;
 /// `NSStackViewDistribution`.
+const FILL: isize = 0;
 const FILL_EQUALLY: isize = 1;
+const FILL_PROPORTIONALLY: isize = 2;
 /// `NSStackViewGravity`: leading and top are 1, centre 2, trailing and bottom 3.
 const GRAVITY_CENTER: isize = 2;
 const GRAVITY_TRAILING: isize = 3;
@@ -109,6 +111,7 @@ pub(crate) fn forget(object: Id) {
     crate::segmented::forget(object);
     crate::table::forget(object);
     crate::table::forget_header(object);
+    crate::collection::forget(object);
     let mut table = stacks().lock().unwrap_or_else(|e| e.into_inner());
     table.remove(&(object as usize));
     for stack in table.values_mut() {
@@ -185,6 +188,44 @@ pub(crate) fn required_size(v: Id) -> Option<NSSize> {
     Some(size)
 }
 
+fn send_size(receiver: Id, sel: &str) -> NSSize {
+    // SAFETY: `NSSize (id, SEL)`, two doubles returned in registers.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> NSSize = std::mem::transmute(objc::msg::entry());
+        f(receiver, objc::sel::get(sel))
+    }
+}
+
+/// The size a stack's arranged views need, and how strongly it holds to that
+/// size horizontally and vertically, or `None` for a view that is not a stack
+/// arranging any.
+///
+/// A filling stack ties its views end to end, so along its axis it hugs them
+/// as hard as the most tightly hugging of them does.
+pub(crate) fn arranged_size(v: Id, hugging: f32) -> Option<(NSSize, [f32; 2])> {
+    let stack = stacks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(v as usize))
+        .filter(|s| !s.views.is_empty())
+        .cloned()?;
+    let along = isize::from(stack.orientation == VERTICAL);
+    let fills = matches!(
+        stack.distribution,
+        FILL | FILL_EQUALLY | FILL_PROPORTIONALLY
+    );
+    let views_hugging = stack
+        .views
+        .iter()
+        .map(|(view, _)| crate::layout::hugging_priority(*view as Id, along))
+        .fold(hugging, f32::max);
+    let mut priorities = [hugging; 2];
+    if fills {
+        priorities[along as usize] = views_hugging;
+    }
+    Some((content_fitting_size(v, 0), priorities))
+}
+
 /// [`fitting_size`] before the view's own size constraints.
 fn content_fitting_size(v: Id, depth: usize) -> NSSize {
     if let Some(size) = crate::label::intrinsic_size(v) {
@@ -196,7 +237,24 @@ fn content_fitting_size(v: Id, depth: usize) -> NSSize {
         .get(&(v as usize))
         .cloned();
     let Some(stack) = nested.filter(|s| !s.views.is_empty() && depth < 16) else {
-        return view::frame_of(v).size;
+        if sized_by_subviews(v) {
+            return send_size(v, "fittingSize");
+        }
+        // A frame a stack set says nothing of what the view needs, so its
+        // content's own size comes first where it has one.
+        let frame = view::frame_of(v).size;
+        let content = match view::is_constrained(v) {
+            true => send_size(v, "intrinsicContentSize"),
+            false => frame,
+        };
+        let own = |content: f64, frame: f64| match content < 0.0 {
+            true => frame,
+            false => content,
+        };
+        return NSSize {
+            width: own(content.width, frame.width),
+            height: own(content.height, frame.height),
+        };
     };
     let vertical = stack.orientation == VERTICAL;
     let sizes: Vec<NSSize> = stack
@@ -276,6 +334,36 @@ fn arrange(receiver: Id, stack: &Stack) -> bool {
         for (i, (v, _)) in views.iter().enumerate() {
             spans.push((*v, lead + i as f64 * (each + spacing), each));
         }
+    } else if stack.distribution == FILL {
+        // The views fill the stack end to end; what their own lengths leave
+        // over, or lack, goes to the one that hugs its content least.
+        //
+        // FIXME (ACCURACY): AppKit's layout is ambiguous when two views tie
+        // for the lowest priority; the last of them takes the difference here.
+        let orientation = isize::from(vertical);
+        let lengths: Vec<f64> = views.iter().map(|(v, _)| extent(*v).0).collect();
+        let used = lengths.iter().sum::<f64>() + spacing * (views.len() - 1) as f64;
+        let slack = length - lead - trail - used;
+        let loosest = views
+            .iter()
+            .enumerate()
+            .min_by(|(a, (x, _)), (b, (y, _))| {
+                let (x, y) = (
+                    crate::layout::hugging_priority(*x, orientation),
+                    crate::layout::hugging_priority(*y, orientation),
+                );
+                x.total_cmp(&y).then(b.cmp(a))
+            })
+            .map(|(i, _)| i);
+        let mut at = lead;
+        for (i, ((v, _), natural)) in views.iter().zip(lengths).enumerate() {
+            let along = match Some(i) == loosest {
+                true => (natural + slack).max(0.0),
+                false => natural,
+            };
+            spans.push((*v, at, along));
+            at += along + spacing;
+        }
     } else {
         let group = |gravity: &dyn Fn(isize) -> bool| -> Vec<(Id, f64)> {
             views
@@ -308,11 +396,13 @@ fn arrange(receiver: Id, stack: &Stack) -> bool {
         true => stack.alignment == 7,
         false => stack.alignment == 8,
     };
+    // An arranged view never reaches past the stack's edges across its axis.
+    let room = (cross - cross_lead - cross_trail).max(0.0);
     let mut moved = false;
     for (v, at, along) in spans {
         let across = match fills {
-            true => (cross - cross_lead - cross_trail).max(0.0),
-            false => extent(v).1,
+            true => room,
+            false => across_extent(v, room, vertical),
         };
         // Distance from the cross axis's bottom or left edge. Edge alignments
         // across the stack's axis hug that edge; every other one centres.
@@ -323,6 +413,13 @@ fn arrange(receiver: Id, stack: &Stack) -> bool {
             3 if !vertical => cross - cross_trail - across,
             4 if !vertical => cross_lead,
             _ => cross_lead + (cross - cross_lead - cross_trail - across) / 2.0,
+        };
+        // Constraints between the stack and the view outrank its alignment.
+        let (across, offset) = match crate::layout::pinned_across(receiver, v, vertical) {
+            (Some(near), Some(far)) => ((cross - near - far).max(0.0), near),
+            (Some(near), None) => (across, near),
+            (None, Some(far)) => (across, cross - far - across),
+            (None, None) => (across, offset),
         };
         let frame = if vertical {
             let y = if flipped {
@@ -354,6 +451,43 @@ fn arrange(receiver: Id, stack: &Stack) -> bool {
         moved |= crate::layout::set_frame(v, frame);
     }
     moved
+}
+
+/// Whether `v` is as big as the constraints of the subviews it contains say,
+/// rather than its frame: a view constrained from outside that is not a
+/// label or a stack, which size themselves, and has subviews.
+///
+/// A constrained view's frame is the one a stack last gave it, so only what
+/// is inside it says how big it wants to be.
+///
+/// FIXME (ACCURACY): a leaf view with no `-intrinsicContentSize` keeps its
+/// frame as the size of its content, because the controls without one here
+/// (buttons among them) would otherwise have none.
+fn sized_by_subviews(v: Id) -> bool {
+    let is_stack = stacks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(v as usize))
+        .is_some_and(|s| !s.views.is_empty());
+    view::is_constrained(v)
+        && !is_stack
+        && crate::label::intrinsic_size(v).is_none()
+        && !view::subviews_of(v).is_empty()
+}
+
+/// How long an arranged view is across its stack: as near the stack's `room`
+/// as a container's constraints allow, which is where the stack's hugging
+/// pulls it, or what any other view's content needs.
+fn across_extent(v: Id, room: f64, vertical: bool) -> f64 {
+    let size = match sized_by_subviews(v) {
+        true => crate::layout::hugged_size(v, room, !vertical),
+        false => fitting_size(v, 0),
+    };
+    match vertical {
+        true => size.width,
+        false => size.height,
+    }
+    .min(room)
 }
 
 /// Place every stack's arranged subviews; whether any of them moved.
@@ -587,8 +721,12 @@ mod slot {
     pub const BUTTON_IMAGE_SCALING: usize = 25;
     /// `-hasDestructiveAction`, only read back: nothing here draws it red.
     pub const DESTRUCTIVE: usize = 26;
-    pub const BUTTON_OBJECTS: [usize; 8] = [
+    /// `-bezelColor`, retained.
+    pub const BEZEL_COLOR: usize = 27;
+    pub const BORDER_ONLY_WHILE_MOUSE_INSIDE: usize = 28;
+    pub const BUTTON_OBJECTS: [usize; 9] = [
         TINT_COLOR,
+        BEZEL_COLOR,
         IMAGE,
         TITLE,
         ALTERNATE_IMAGE,
@@ -611,7 +749,7 @@ mod slot {
     pub const SCROLLER_STYLE: usize = 3;
 }
 
-const ROW: usize = 27;
+const ROW: usize = slot::BORDER_ONLY_WHILE_MOUSE_INSIDE + 1;
 
 fn read(table: &Mutex<HashMap<usize, Vec<usize>>>, receiver: Id, at: usize) -> usize {
     table
@@ -1182,6 +1320,33 @@ unsafe extern "C" fn button_content_tint_color(receiver: Id, _sel: Sel) -> Id {
     read(buttons(), receiver, slot::TINT_COLOR) as Id
 }
 
+unsafe extern "C" fn button_set_bezel_color(receiver: Id, _sel: Sel, value: Id) {
+    write_object(buttons(), receiver, slot::BEZEL_COLOR, value);
+    crate::backing::needs_display(receiver);
+}
+
+unsafe extern "C" fn button_bezel_color(receiver: Id, _sel: Sel) -> Id {
+    read(buttons(), receiver, slot::BEZEL_COLOR) as Id
+}
+
+unsafe extern "C" fn button_set_shows_border_only_while_mouse_inside(
+    receiver: Id,
+    _sel: Sel,
+    value: u8,
+) {
+    write(
+        buttons(),
+        receiver,
+        slot::BORDER_ONLY_WHILE_MOUSE_INSIDE,
+        usize::from(value != 0),
+    );
+    crate::backing::needs_display(receiver);
+}
+
+unsafe extern "C" fn button_shows_border_only_while_mouse_inside(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(read(buttons(), receiver, slot::BORDER_ONLY_WHILE_MOUSE_INSIDE) != 0)
+}
+
 unsafe extern "C" fn button_alternate_image(receiver: Id, _sel: Sel) -> Id {
     read(buttons(), receiver, slot::ALTERNATE_IMAGE) as Id
 }
@@ -1295,6 +1460,24 @@ unsafe extern "C" fn button_draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
     }
 }
 
+/// `NSWritingDirectionNatural`, a fresh control's.
+const WRITING_DIRECTION_NATURAL: isize = -1;
+
+/// Kept relative to natural, so a control never given one answers natural.
+/// FIXME (ACCURACY): kept, not applied: text here is laid out left to right.
+unsafe extern "C" fn control_set_base_writing_direction(receiver: Id, _sel: Sel, direction: isize) {
+    crate::props::set_integer_of(
+        receiver,
+        "baseWritingDirection",
+        direction.wrapping_sub(WRITING_DIRECTION_NATURAL) as usize,
+    );
+}
+
+unsafe extern "C" fn control_base_writing_direction(receiver: Id, _sel: Sel) -> isize {
+    (crate::props::integer(receiver, "baseWritingDirection") as isize)
+        .wrapping_add(WRITING_DIRECTION_NATURAL)
+}
+
 unsafe extern "C" fn control_set_tag(receiver: Id, _sel: Sel, tag: isize) {
     write(buttons(), receiver, slot::TAG, tag as usize);
 }
@@ -1357,7 +1540,10 @@ fn button_surface(
     frame: NSRect,
     draw_title: bool,
 ) -> Option<(Vec<u8>, usize, usize)> {
-    let bordered = read(buttons(), receiver, slot::NOT_BORDERED) == 0;
+    // FIXME (ACCURACY): the pointer is not tracked for this, so a button that
+    // shows its border only while the pointer is inside never shows it.
+    let bordered = read(buttons(), receiver, slot::NOT_BORDERED) == 0
+        && read(buttons(), receiver, slot::BORDER_ONLY_WHILE_MOUSE_INSIDE) == 0;
     let title = if draw_title {
         button_text(receiver)
     } else {
@@ -1379,7 +1565,17 @@ fn button_surface(
     let enabled = read(buttons(), receiver, slot::DISABLED) == 0;
     let dark = crate::appearance::is_dark();
     if bordered {
+        let bezel_color = read(buttons(), receiver, slot::BEZEL_COLOR) as Id;
         let face = match (dark, pressed) {
+            _ if !bezel_color.is_null() => {
+                // SAFETY: an `NSColor` the button holds.
+                let (r, g, b, a) = unsafe { crate::color::components(bezel_color) };
+                // FIXME (ACCURACY): a pressed coloured bezel is darkened by a
+                // fixed amount rather than drawn with Apple's artwork.
+                let shade = if pressed { 0.8 } else { 1.0 };
+                let channel = |c: f64| (c * shade * 255.0).round().clamp(0.0, 255.0) as u8;
+                chrome::Color::rgba(channel(r), channel(g), channel(b), a as f32)
+            }
             (false, true) => chrome::Color::rgba(178, 178, 178, 1.0),
             (false, false) => chrome::Color::rgba(236, 236, 236, 1.0),
             (true, true) => chrome::Color::rgba(128, 128, 128, 1.0),
@@ -1980,6 +2176,19 @@ unsafe extern "C" fn image_view_set_image(receiver: Id, _sel: Sel, image: Id) {
 
 unsafe extern "C" fn image_view_image(receiver: Id, _sel: Sel) -> Id {
     read(image_views(), receiver, slot::VIEW_IMAGE) as Id
+}
+
+/// `-intrinsicContentSize`: the image's size, or none without an image.
+unsafe extern "C" fn image_view_intrinsic_size(receiver: Id, _sel: Sel) -> NSSize {
+    let image = read(image_views(), receiver, slot::VIEW_IMAGE) as Id;
+    match image.is_null() {
+        // `NSViewNoIntrinsicMetric`.
+        true => NSSize {
+            width: -1.0,
+            height: -1.0,
+        },
+        false => send_size(image, "size"),
+    }
 }
 
 unsafe extern "C" fn image_view_set_scaling(receiver: Id, _sel: Sel, value: usize) {
@@ -2699,6 +2908,18 @@ pub(crate) fn install() {
         // as set, unformatted.
         "formatter" => crate::props::get_object, c"@16@0:8";
         "setFormatter:" => crate::props::set_retained, c"v24@0:8@16";
+        // FIXME (ACCURACY): kept, not applied: a control here truncates its
+        // title at the end on one line, whatever these say. `NSTextField`
+        // has its own, which are.
+        "lineBreakMode" => crate::props::get_integer, c"Q16@0:8";
+        "setLineBreakMode:" => crate::props::set_integer, c"v24@0:8Q16";
+        "usesSingleLineMode" => crate::props::get_bool, c"c16@0:8";
+        "setUsesSingleLineMode:" => crate::props::set_bool, c"v20@0:8c16";
+        "baseWritingDirection" => control_base_writing_direction, c"q16@0:8";
+        "setBaseWritingDirection:" => control_set_base_writing_direction, c"v24@0:8q16";
+        // Kept only: no tool tip shows a truncated title.
+        "allowsExpansionToolTips" => crate::props::get_bool, c"c16@0:8";
+        "setAllowsExpansionToolTips:" => crate::props::set_bool, c"v20@0:8c16";
     });
 
     let class = objc::class::lookup(c"NSButton").expect("declared before its methods");
@@ -2734,6 +2955,12 @@ pub(crate) fn install() {
         "action" => button_action, c":16@0:8";
         "setContentTintColor:" => button_set_content_tint_color, c"v24@0:8@16";
         "contentTintColor" => button_content_tint_color, c"@16@0:8";
+        "bezelColor" => button_bezel_color, c"@16@0:8";
+        "showsBorderOnlyWhileMouseInside" => button_shows_border_only_while_mouse_inside,
+        c"c16@0:8";
+        "setShowsBorderOnlyWhileMouseInside:" => button_set_shows_border_only_while_mouse_inside,
+        c"v20@0:8c16";
+        "setBezelColor:" => button_set_bezel_color, c"v24@0:8@16";
         "setAlternateImage:" => button_set_alternate_image, c"v24@0:8@16";
         "alternateImage" => button_alternate_image, c"@16@0:8";
         "setBordered:" => button_set_bordered, c"v20@0:8c16";
@@ -2778,6 +3005,7 @@ pub(crate) fn install() {
     methods!(class, {
         "setImage:" => image_view_set_image, c"v24@0:8@16";
         "image" => image_view_image, c"@16@0:8";
+        "intrinsicContentSize" => image_view_intrinsic_size, c"{CGSize=dd}16@0:8";
         "setImageScaling:" => image_view_set_scaling, c"v24@0:8Q16";
         "imageScaling" => image_view_scaling, c"Q16@0:8";
         "setImageAlignment:" => image_view_set_alignment, c"v24@0:8Q16";
@@ -2831,6 +3059,36 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_view_is_as_big_as_its_image() {
+        crate::bootstrap();
+        let view_class = objc::class::lookup(c"NSImageView").expect("NSImageView");
+        let view = objc::object::create_instance(view_class, 0);
+        assert_eq!(send_size(view, "intrinsicContentSize").width, -1.0);
+        let image_class = objc::class::lookup(c"NSImage").expect("NSImage");
+        // SAFETY: `-initWithSize:` is `id (id, SEL, NSSize)`.
+        let image = unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, NSSize) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            f(
+                objc::object::create_instance(image_class, 0),
+                objc::sel::get("initWithSize:"),
+                NSSize {
+                    width: 32.0,
+                    height: 21.0,
+                },
+            )
+        };
+        send_object(view, "setImage:", image);
+        assert_eq!(
+            send_size(view, "intrinsicContentSize"),
+            NSSize {
+                width: 32.0,
+                height: 21.0
+            }
+        );
+    }
 
     #[test]
     fn box_border_width_is_one_point_until_set() {

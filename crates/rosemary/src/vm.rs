@@ -59,6 +59,10 @@ pub enum VmError {
     TooDeep { pc: u64 },
     /// The selected execution backend does not implement what this image needs.
     Unsupported { what: String },
+    /// The guest called `pthread_exit` on a thread this runtime started: not a
+    /// failure, but the way its guest frames are left, to the thread's entry,
+    /// which returns `value` as the thread's result.
+    ThreadExit { value: u64 },
 }
 
 /// How many times the runtime will say the same thing before going quiet.
@@ -187,6 +191,7 @@ impl fmt::Display for VmError {
                 write!(f, "guest re-entered {MAX_DEPTH} deep at {pc:#x}")
             }
             VmError::Unsupported { what } => write!(f, "not supported by this backend: {what}"),
+            VmError::ThreadExit { value } => write!(f, "the thread exited with {value:#x}"),
         }
     }
 }
@@ -1622,7 +1627,9 @@ impl Vm {
         };
         let mut slot = state.pending.borrow_mut();
         if slot.is_none() {
-            say(&err);
+            if !matches!(err, VmError::ThreadExit { .. }) {
+                say(&err);
+            }
             *slot = Some(err);
         }
     }
@@ -1684,11 +1691,13 @@ impl crate::exec::Execution for Vm {
 
     fn prepare(&self) -> Result<(), VmError> {
         // Another task's `vm_protect` and `vm_write` reach this one's memory
-        // from the service handler, past the shims: they keep the code cache's
-        // books through these instead.
+        // from the service handler, past the shims, and an unmap by any route
+        // takes away memory the code cache reads: they keep its books through
+        // these instead.
         crate::smc::warm();
         darwin::mach::local::set_protect_hook(crate::shims::vmmap::protect_hook);
         darwin::mach::local::set_write_hook(crate::smc::before_write);
+        darwin::vmmap::set_readability_hooks(crate::smc::revoke, crate::smc::restore);
         // The sampler and the overlay, neither of which a host without Mach and
         // Metal has. See the module list in `lib.rs`.
         #[cfg(target_os = "macos")]

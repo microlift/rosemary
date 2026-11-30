@@ -257,11 +257,12 @@ pub(crate) mod piped {
     }
 
     /// The length of the next step from `at`: to the end of its page, at most.
-    fn step(at: usize, left: usize) -> usize {
+    pub(crate) fn step(at: usize, left: usize) -> usize {
         let page = crate::system::page_size() as usize;
         left.min(page - at % page)
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn read(address: usize, out: &mut [u8]) -> usize {
         let Some(pipe) = Pipe::new() else {
             return 0;

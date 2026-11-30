@@ -27,7 +27,8 @@ pub mod filehandle;
 pub mod filemanager;
 pub mod formatter;
 pub mod geometry;
-mod indexset;
+pub mod indexpath;
+pub mod indexset;
 pub mod json;
 pub mod kvc;
 pub mod kvo;
@@ -61,6 +62,7 @@ pub mod urlsession;
 pub mod value;
 
 mod collections;
+pub use collections::{elements_of, pairs_of};
 
 use std::sync::Once;
 
@@ -72,6 +74,7 @@ pub fn bootstrap() {
         string::install();
         characterset::install();
         indexset::install();
+        indexpath::install();
         attributed_string::install();
         collections::install();
         enumeration::install();

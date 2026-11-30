@@ -425,6 +425,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFBundleCopyPrivateFrameworksURL", P, P),
     sig!("CFBundleCopyBundleLocalizations", P, P),
     sig!("CFBundleCopyPreferredLocalizationsFromArray", P, P),
+    sig!("CFBundleCopyLocalizationsForPreferences", P, P, P),
     sig!("CFBundleCopyResourcesDirectoryURL", P, P),
     // `CFURLRef CFBundleCopyResourceURL(CFBundleRef, CFStringRef name,
     // CFStringRef type, CFStringRef subDirName)` - three `CFStringRef`s, any of
@@ -462,6 +463,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFURLEnumeratorGetNextURL", I64, P, P, P),
     sig!("CFURLCreateFromFSRef", P, P, P),
     sig!("CFURLGetFSRef", BOOL, P, P),
+    sig!("CFURLCopyResourcePropertyForKey", BOOL, P, P, P, P),
+    sig!("CFURLCopyResourcePropertiesForKeys", P, P, P, P),
     sig!("CFURLSetResourcePropertyForKey", BOOL, P, P, P, P),
     sig!("CFURLResourceIsReachable", BOOL, P, P),
     sig!("CFURLCheckResourceIsReachable", BOOL, P, P),
@@ -533,6 +536,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFHTTPMessageSetHeaderFieldValue", V, P, P, P),
     sig!("CFHash", U64, P),
     sig!("CFLocaleCopyCurrent", P),
+    sig!("CFLocaleCopyAvailableLocaleIdentifiers", P),
     sig!("CFLocaleGetIdentifier", P, P),
     sig!("CFLocaleGetValue", P, P, P),
     sig!("CFNetworkCopySystemProxySettings", P),
@@ -785,6 +789,23 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `Boolean` - the two narrow types this family keeps getting wrong in the
     // direction that does not fault.
     sig!("CFURLCreateWithFileSystemPath", P, P, P, I64, BOOL),
+    sig!(
+        "CFURLCreateFromFileSystemRepresentation",
+        P,
+        P,
+        P,
+        I64,
+        BOOL
+    ),
+    sig!(
+        "CFURLCreateFromFileSystemRepresentationRelativeToBase",
+        P,
+        P,
+        P,
+        I64,
+        BOOL,
+        P
+    ),
     sig!("CFURLCreateCopyAppendingPathComponent", P, P, P, P, BOOL),
     sig!("CFURLCreateCopyDeletingLastPathComponent", P, P, P),
     sig!("CFURLCreateCopyDeletingPathExtension", P, P, P),
@@ -1489,6 +1510,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("FSPathMoveObjectToTrashSync", I32, P, P, U32),
     sig!("FSFileOperationCreate", P, P),
     sig!("FSFileOperationScheduleWithRunLoop", V, P, P, P),
+    sig!("MPCurrentTaskID", P),
+    sig!("MPTaskIsPreemptive", U8, P),
     sig!("CSCopyMachineName", P),
     sig!("GetCurrentProcess", I32, P),
     sig!("GetFrontProcess", I32, P),
@@ -1769,6 +1792,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // Clang's stack-clash probe. It has no arguments and no result; it only
     // touches the guest stack before the function's body continues.
     sig!("___chkstk_darwin", V),
+    sig!("_thread_set_tsd_base", V, P),
     //
     // The `_l` family and the wide-character calls libc++ reaches on the same
     // paths, scattered through this table by name.
@@ -1992,6 +2016,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("ceil", F64, F64),
     sig!("ceilf", F32, F32),
     sig!("chdir", I32, P),
+    sig!("fchdir", I32, I32),
     sig!("chmod", I32, P, U32),
     // `filesec_t` is opaque; `chmodx_np` and the `statx_np` family take one
     // after the path or descriptor and the `struct stat`.
@@ -2342,6 +2367,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("fgetxattr", I64, I32, P, P, U64, U32, I32),
     sig!("getentropy", I32, P, U64),
     sig!("getattrlist", I32, P, P, P, U64, U64),
+    sig!("getattrlistat", I32, I32, P, P, P, U64, U64),
     sig!("fgetattrlist", I32, I32, P, P, U64, U64),
     sig!("fsetattrlist", I32, I32, P, P, U64, U64),
     // `int getattrlistbulk(int, struct attrlist *, void *, size_t, uint64_t)`
@@ -3081,6 +3107,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // client. They need no translation at all.
     sig!("mach_msg", I32, P, I32, U32, U32, U32, U32, U32),
     sig!("mach_msg_destroy", V, P),
+    sig!("mach_msg_send", I32, P),
+    sig!("mach_msg_receive", I32, P),
     sig!("mach_port_allocate", I32, U32, U32, P),
     sig!("mach_port_deallocate", I32, U32, U32),
     // `kern_return_t mach_port_extract_right(ipc_space_t, mach_port_name_t,
@@ -3248,6 +3276,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("open_dprotected_np", I32, P, I32, I32, I32, U32),
     sig!("openat", I32, I32, P, I32, U32),
     sig!("opendir", P, P),
+    sig!("fdopendir", P, I32),
     sig!("openlog", V, P, I32, I32),
     sig!("pathconf", I64, P, I32),
     sig!("pclose", I32, P),
@@ -3382,6 +3411,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // Signals a *host* thread, which is what a guest thread is here, so the
     // disposition it reaches is the one `shims::signal` installed.
     sig!("pthread_kill", I32, U64, I32),
+    sig!("__pthread_kill", I32, U32, I32),
     // The thread's Mach port name. One task, one port namespace - see
     // `mach_task_self_` in `shims::runtime`.
     sig!("pthread_mach_thread_np", U32, U64),
@@ -4246,6 +4276,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("task_set_special_port", I32, U32, I32, U32),
     sig!("semaphore_signal_thread", I32, U32, U32),
     sig!("bootstrap_register", I32, U32, P, U32),
+    sig!("bootstrap_register2", I32, U32, P, U32, U64),
     sig!("bootstrap_look_up2", I32, U32, P, P, I32, U64),
     sig!("bootstrap_parent", I32, U32, P),
     //

@@ -586,7 +586,8 @@ fn salvage() {
     out.flush();
 }
 
-/// Whether a `SIGSEGV`/`SIGBUS` is a store to a guarded arena page, now writable.
+/// Whether a `SIGSEGV`/`SIGBUS` is one [`crate::smc::on_fault`] answered: a
+/// store to a guarded arena page, or a copy of one the guest just unmapped.
 /// Async-signal-safe.
 fn is_guarded_write(signal: i32, info: *mut libc::siginfo_t) -> bool {
     if signal != libc::SIGSEGV && signal != libc::SIGBUS {

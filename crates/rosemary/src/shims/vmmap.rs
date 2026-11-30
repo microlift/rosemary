@@ -188,7 +188,7 @@ fn mmap(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) ->
 
     // SAFETY: the guest's own request, with executable permission removed. The
     // address and length are the guest's to choose; the kernel judges both.
-    let p = unsafe {
+    let map = || unsafe {
         libc::mmap(
             addr as *mut libc::c_void,
             len,
@@ -199,6 +199,13 @@ fn mmap(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) ->
             darwin::vmmap::map_fd(flags, fd),
             off,
         )
+    };
+    // Only a fixed mapping can replace an arena the code cache reads.
+    let p = match flags & darwin::vmmap::darwin::MAP_FIXED {
+        0 => map(),
+        _ => darwin::vmmap::changing(addr as u64, len as u64, Some(want_prot), map, |&p| {
+            p != libc::MAP_FAILED
+        }),
     };
 
     // The guest said it means to execute these bytes; see [`ARENAS`].
@@ -232,7 +239,10 @@ fn protect(addr: usize, len: usize, prot: i32) -> i32 {
     let want_prot = host_prot(prot);
 
     // SAFETY: the guest's own request, with executable permission removed.
-    let rc = unsafe { libc::mprotect(addr as *mut libc::c_void, len, want_prot) };
+    let change = || unsafe { libc::mprotect(addr as *mut libc::c_void, len, want_prot) };
+    let rc = darwin::vmmap::changing(addr as u64, len as u64, Some(want_prot), change, |&rc| {
+        rc == 0
+    });
 
     if prot & libc::PROT_EXEC != 0 && rc == 0 {
         arenas::push(addr as u64, len as u64);

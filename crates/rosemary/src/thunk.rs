@@ -1145,6 +1145,11 @@ unsafe extern "C" fn typed_entry(
             // which are the aggregate's own, so its bytes go across unrearranged.
             unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out, n) };
         }
+        Ok(Err(e)) if let Some(value) = thread_exit_value(&e) => {
+            let raw = value.to_le_bytes();
+            // SAFETY: as for a returned value above.
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out, raw.len()) };
+        }
         Ok(Err(e)) => park_or_die(vm, in_callback(guest_va, e)),
         Err(_) => park_or_die(
             vm,
@@ -1153,6 +1158,20 @@ unsafe extern "C" fn typed_entry(
                 reason: "the guest callback panicked the runtime".into(),
             },
         ),
+    }
+}
+
+/// The value a thread this runtime started returns from its entry, when its
+/// start routine called `pthread_exit` and `err` has reached that outermost frame.
+fn thread_exit_value(err: &VmError) -> Option<u64> {
+    match *err {
+        VmError::ThreadExit { value }
+            if crate::thread::current().is_some_and(|s| s.depth.get() == 0)
+                && crate::thread::started_here() =>
+        {
+            Some(value)
+        }
+        _ => None,
     }
 }
 
@@ -1183,7 +1202,7 @@ fn park_or_die(vm: &Vm, err: VmError) {
 /// Name a failure by the callback it happened in - once.
 fn in_callback(guest_va: u64, e: VmError) -> VmError {
     match e {
-        already @ VmError::Callback { .. } => already,
+        already @ (VmError::Callback { .. } | VmError::ThreadExit { .. }) => already,
         e => VmError::Callback {
             guest: guest_va,
             reason: e.to_string(),
@@ -1247,6 +1266,8 @@ unsafe extern "C" fn thunk_entry(guest_va: u64, ints: *const u64, floats: *const
 
     match std::panic::catch_unwind(AssertUnwindSafe(|| vm.call_with(guest_va, ctx))) {
         Ok(Ok(rax)) => rax,
+        // A start routine crosses out through this generic thunk too.
+        Ok(Err(e)) if let Some(value) = thread_exit_value(&e) => value,
         Ok(Err(e)) => {
             park_or_die(vm, in_callback(guest_va, e));
             0

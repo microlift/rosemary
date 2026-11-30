@@ -1395,7 +1395,17 @@ fn note_geometry_change(receiver: Id, before: NSRect) {
         return;
     }
     if view.frame.size != before.size {
-        resize_subviews(receiver, before.size);
+        // Sent, as AppKit sends it: a split view lays its panes out here, and
+        // a guest's override is how it lays out its own.
+        // SAFETY: `void (id, SEL, NSSize)`, which every view answers.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc::msg::entry());
+            f(
+                receiver,
+                objc::sel::get("resizeSubviewsWithOldSize:"),
+                before.size,
+            );
+        }
     }
     // AppKit keeps a view's layer where the view is.
     let layer = view_of(receiver).layer;
@@ -1431,7 +1441,7 @@ fn note_geometry_change(receiver: Id, before: NSRect) {
 /// Each subview is *sent* `-resizeWithOldSuperviewSize:` rather than having its
 /// frame written here, because that is the method AppKit documents as the one a
 /// view overrides to lay itself out - so a guest's override has to be what runs.
-fn resize_subviews(receiver: Id, old: NSSize) {
+pub(crate) fn resize_subviews(receiver: Id, old: NSSize) {
     let view = view_of(receiver);
     if view.does_not_autoresize_subviews != 0 || view.subviews.is_null() {
         return;
@@ -1985,7 +1995,7 @@ pub unsafe fn describe(view: Id, depth: usize, out: &mut String) {
     let class = unsafe { objc::object::class_of(view) }.map_or("?", objc::class::Class::name_str);
     let _ = writeln!(
         out,
-        "rosemary: appkit: {:indent$}{class} {view:p} frame {}x{} at ({},{}) mask {:#x}{}",
+        "rosemary: appkit: {:indent$}{class} {view:p} frame {}x{} at ({},{}) mask {:#x}{}{}",
         "",
         v.frame.size.width,
         v.frame.size.height,
@@ -1995,6 +2005,10 @@ pub unsafe fn describe(view: Id, depth: usize, out: &mut String) {
         match v.does_not_autoresize_subviews {
             0 => "",
             _ => " autoresizesSubviews=NO",
+        },
+        match v.hidden {
+            0 => "",
+            _ => " hidden",
         },
         indent = depth * 2,
     );
@@ -2463,12 +2477,22 @@ unsafe fn hit(view: Id, point: NSPoint, depth: usize) -> Id {
         };
     }
     // SAFETY: validated above.
-    unsafe { hit_base(view, point, depth) }
+    unsafe { hit_from(view, point, depth) }
+}
+
+/// `-[NSView hitTest:]` itself, for a subclass's override to start from.
+///
+/// # Safety
+///
+/// `view` must be a view of this crate's, and `point` in its superview's
+/// coordinates.
+pub(crate) unsafe fn hit_base(view: Id, point: NSPoint) -> Id {
+    unsafe { hit_from(view, point, 0) }
 }
 
 /// The inherited `NSView` hit-test behavior, without redispatching an override
 /// on `view`. This distinction matters when that override calls `super`.
-unsafe fn hit_base(view: Id, point: NSPoint, depth: usize) -> Id {
+unsafe fn hit_from(view: Id, point: NSPoint, depth: usize) -> Id {
     if view_of(view).hidden != 0 {
         return std::ptr::null_mut();
     }
@@ -2501,7 +2525,7 @@ unsafe fn hit_base(view: Id, point: NSPoint, depth: usize) -> Id {
 unsafe extern "C" fn hit_test_method(receiver: Id, _sel: Sel, point: NSPoint) -> Id {
     // SAFETY: the receiver is a live view and the point is in its superview's
     // coordinates, as expected by this module's tree walk.
-    unsafe { hit_base(receiver, point, 0) }
+    unsafe { hit_from(receiver, point, 0) }
 }
 
 /// Send `-updateTrackingAreas` down a view tree.
@@ -2860,6 +2884,15 @@ unsafe extern "C" fn convert_size_to_backing(receiver: Id, _sel: Sel, size: NSSi
 /// the edge a point on it counts as inside is the top one either way up.
 unsafe extern "C" fn mouse_in_rect(receiver: Id, _sel: Sel, point: NSPoint, rect: NSRect) -> u8 {
     crate::geometry::mouse_in_rect(point, rect, is_flipped(receiver)) as u8
+}
+
+/// `-needsToDrawRect:`.
+///
+/// FIXME (ACCURACY): the rects being drawn are not tracked per view, so any
+/// rect that meets the view's bounds is said to need drawing.
+unsafe extern "C" fn needs_to_draw_rect(receiver: Id, _sel: Sel, rect: NSRect) -> u8 {
+    // SAFETY: plain geometry.
+    unsafe { crate::geometry::NSIntersectsRect(rect, bounds_of(receiver)) }
 }
 
 /// A point from `from`'s coordinates to `to`'s, through their window; `nil`
@@ -3317,6 +3350,10 @@ unsafe extern "C" fn set_translates_autoresizing_mask(receiver: Id, _sel: Sel, f
     crate::layout::solve();
 }
 
+unsafe extern "C" fn no_baseline_offset(_receiver: Id, _sel: Sel) -> f64 {
+    0.0
+}
+
 unsafe extern "C" fn translates_autoresizing_mask(receiver: Id, _sel: Sel) -> u8 {
     u8::from(view_of(receiver).constrained == 0)
 }
@@ -3587,11 +3624,16 @@ unsafe extern "C" fn set_needs_display_in_rect(receiver: Id, _sel: Sel, rect: NS
 unsafe extern "C" fn set_hidden(receiver: Id, _sel: Sel, hidden: u8) {
     let was = view_of(receiver).hidden != 0;
     view_of(receiver).hidden = usize::from(hidden != 0);
+    // What was hidden may never have been drawn, below the view as well.
     if was && hidden == 0 {
-        crate::backing::needs_display(receiver);
+        crate::backing::needs_display_in_tree(receiver, 0);
     }
     if was != (hidden != 0) {
         notify_metal_scene(receiver);
+        // A stack detaches its hidden views, so the others move.
+        if crate::controls::is_arranged(receiver) {
+            crate::layout::solve();
+        }
     }
 }
 
@@ -3699,6 +3741,7 @@ pub(crate) fn install() {
         "convertPoint:toView:" => convert_point_to_view, c"{CGPoint=dd}40@0:8{CGPoint=dd}16@32";
         "mouse:inRect:" => mouse_in_rect,
             c"c56@0:8{CGPoint=dd}16{CGRect={CGPoint=dd}{CGSize=dd}}32";
+        "needsToDrawRect:" => needs_to_draw_rect, c"c48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "convertRect:fromView:" => convert_rect_from_view,
             c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
         "convertRect:toView:" => convert_rect_to_view,
@@ -3725,6 +3768,12 @@ pub(crate) fn install() {
         "setTranslatesAutoresizingMaskIntoConstraints:" => set_translates_autoresizing_mask,
             c"v20@0:8c16";
         "translatesAutoresizingMaskIntoConstraints" => translates_autoresizing_mask, c"c16@0:8";
+        // A view with no text has no baseline of its own.
+        "firstBaselineOffsetFromTop" => no_baseline_offset, c"d16@0:8";
+        "lastBaselineOffsetFromBottom" => no_baseline_offset, c"d16@0:8";
+        // `NSUserInterfaceItemIdentification`.
+        "identifier" => crate::props::get_object, c"@16@0:8";
+        "setIdentifier:" => crate::props::set_copied, c"v24@0:8@16";
         "enclosingScrollView" => enclosing_scroll_view, c"@16@0:8";
         "isDescendantOf:" => is_descendant_of, c"c24@0:8@16";
         "viewWillMoveToWindow:" => hook_with_object, c"v24@0:8@16";
