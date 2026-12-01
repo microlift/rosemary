@@ -199,7 +199,7 @@ pub struct ThreadState {
     /// Which entry into guest code is live on this thread.
     entry: Cell<u64>,
     /// Whether the call being serviced set `rip` itself instead of returning.
-    redirected: Cell<bool>,
+    redirected: Cell<Redirect>,
     /// Whether the import being serviced was reached by a **jump** rather than a call.
     entered_by_jump: Cell<bool>,
     /// The exception being unwound on this thread, if any.
@@ -235,7 +235,7 @@ impl ThreadState {
             depth: Cell::new(0),
             pending: RefCell::new(None),
             entry: Cell::new(0),
-            redirected: Cell::new(false),
+            redirected: Cell::new(Redirect::None),
             entered_by_jump: Cell::new(false),
             unwinding: Cell::new(None),
             caught: RefCell::new(Vec::new()),
@@ -316,12 +316,23 @@ impl ThreadState {
     /// Record that the call being serviced transferred control rather than
     /// returning: its `rip` is a destination, not a resume point.
     pub(crate) fn redirect(&self) {
-        self.redirected.set(true);
+        self.redirected.set(Redirect::Jump);
     }
 
-    /// Whether the last serviced call redirected, clearing the flag.
+    /// [`redirect`](Self::redirect) for one that pushed the resume point, so that the
+    /// destination returns to it.
+    pub(crate) fn redirect_call(&self) {
+        self.redirected.set(Redirect::Call);
+    }
+
+    /// How the last serviced call redirected, if it did, clearing the record.
+    pub(crate) fn take_redirect(&self) -> Redirect {
+        self.redirected.replace(Redirect::None)
+    }
+
+    /// Whether the last serviced call redirected, clearing the record.
     pub(crate) fn took_redirect(&self) -> bool {
-        self.redirected.replace(false)
+        self.take_redirect() != Redirect::None
     }
 
     /// Record how the import now being serviced was reached.
@@ -375,6 +386,16 @@ impl ThreadState {
     pub(crate) fn published_context(&self) -> Option<&RegisterContext> {
         self.published.context()
     }
+}
+
+/// How servicing a call moved the guest instead of returning to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Redirect {
+    /// It returned normally.
+    None,
+    Jump,
+    /// It pushed the resume point first, as a guest `CALL` does.
+    Call,
 }
 
 /// One thread's window onto the code cache, and the two tables lifted code reads.
@@ -480,10 +501,13 @@ impl CodeWindow {
     fn new() -> Self {
         CodeWindow {
             slots: RefCell::new(vec![None; WINDOW].into_boxed_slice()),
-            links: UnsafeCell::new(ThreadLinks::new(
-                link_config(),
-                crate::jit::call_return_stack(),
-            )),
+            links: UnsafeCell::new({
+                let links = ThreadLinks::new(link_config(), crate::jit::call_return_stack());
+                match crate::jit::side_stack() {
+                    Some(config) => links.with_side_stack(config),
+                    None => links,
+                }
+            }),
             // Nothing retired before this thread existed can be in its tables.
             seen: Cell::new(crate::smc::logged()),
         }
@@ -512,6 +536,35 @@ impl CodeWindow {
     pub(crate) fn attach(&self, ctx: &mut RegisterContext) {
         // SAFETY: as `link_table`.
         unsafe { (*self.links.get()).attach(ctx) };
+    }
+
+    /// Start `ctx`'s side-stack pairs above `outer`'s.
+    pub(crate) fn resume_side_stack(
+        &self,
+        ctx: &mut RegisterContext,
+        outer: Option<&RegisterContext>,
+    ) {
+        // SAFETY: as `link_table`.
+        unsafe { (*self.links.get()).resume_side_stack(ctx, outer) };
+    }
+
+    /// Record a call the runtime performed for the guest, which no region pushed a pair for.
+    pub(crate) fn note_call(&self, ctx: &mut RegisterContext) {
+        // SAFETY: as `put`; a region that called the host has published its top.
+        unsafe { (*self.links.get()).note_call(ctx) };
+    }
+
+    /// Record a return the runtime performed for the guest.
+    pub(crate) fn note_return(&self, ctx: &mut RegisterContext) {
+        // SAFETY: as `note_call`.
+        unsafe { (*self.links.get()).note_return(ctx) };
+    }
+
+    /// The address of this thread's link row for `pc`, or zero.
+    pub(crate) fn link_row(&self, pc: u64) -> u64 {
+        // SAFETY: as `put`; the row outlives the link, as the table is never reallocated.
+        let row = unsafe { (*self.links.get()).table().get(pc) };
+        row.map_or(0, |row| std::ptr::from_ref(row) as u64)
     }
 
     /// Drop every slot and row naming an address a write to guest code retired

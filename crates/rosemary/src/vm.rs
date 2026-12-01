@@ -13,6 +13,7 @@ use crate::abi::{AbiError, GuestMemory};
 use crate::cache::CodeCache;
 use crate::program::Program;
 use crate::stack::GuestStack;
+use crate::thread::Redirect;
 use crate::thunk::ThunkTable;
 
 /// Anything that stops the guest.
@@ -485,6 +486,15 @@ const _: () = {
     requires_sync::<Vm>();
 };
 
+/// Keep this thread's side stack in step with a call the runtime made for the guest.
+fn note_redirect(redirect: Redirect, ctx: &mut RegisterContext) {
+    if redirect == Redirect::Call
+        && let Some(state) = crate::thread::current()
+    {
+        state.code().note_call(ctx);
+    }
+}
+
 impl Vm {
     /// Load `path`, identity-mapped, with a guest stack and `argv`.
     pub fn load(path: &str, args: &[std::ffi::OsString]) -> Result<Self, VmError> {
@@ -838,6 +848,9 @@ impl Vm {
         // through. Read from that entry's own context, which is still the published
         // one here - `publish_context` below is what displaces it.
         microlift::runtime::ThreadLinks::resume_call_return(&mut ctx, state.published_context());
+        state
+            .code()
+            .resume_side_stack(&mut ctx, state.published_context());
 
         let saved_rsp = state.rsp.get();
         state.rsp.set(rsp);
@@ -851,6 +864,7 @@ impl Vm {
         // Publish the VM for the duration: a thunk called from inside a host
         // function has no other way to find it. See `crate::thunk`.
         let result = crate::thunk::with_current(self, || self.run_loop(state, &mut ctx));
+        crate::stats::record_returns(&ctx);
         state.restore_context(outer_context);
         state.leave(outer_entry);
         state.depth.set(state.depth.get() - 1);
@@ -961,6 +975,7 @@ impl Vm {
                             .read(ctx.rsp, &mut ret)
                             .map_err(|source| VmError::Stack { source })?;
                         ctx.rsp = ctx.rsp.wrapping_add(8);
+                        state.code().note_return(ctx);
                         let ret = u64::from_le_bytes(ret);
                         if crate::retstub::is_exit(ret) {
                             return Ok(ctx.rax);
@@ -1093,13 +1108,13 @@ impl Vm {
 
             ExitReason::ImportedFunctionCall => {
                 self.service_import(ctx, false)?;
+                note_redirect(self.redirected(), ctx);
                 Ok(None)
             }
 
-            // The answer is discarded here and load-bearing in
-            // [`Vm::dispatch_indirect_bridged`].
             ExitReason::IndirectCall => {
-                self.dispatch_indirect(ctx, crate::thread::current())?;
+                let redirect = self.dispatch_indirect(ctx, crate::thread::current())?;
+                note_redirect(redirect, ctx);
                 Ok(None)
             }
 
@@ -1139,7 +1154,7 @@ impl Vm {
         &self,
         import_va: u64,
         ctx: &mut RegisterContext,
-    ) -> Result<bool, VmError> {
+    ) -> Result<Redirect, VmError> {
         let Some(site) = self.program.import_at(import_va) else {
             return Err(AbiError::NoSignature {
                 symbol: format!("<unregistered {import_va:#x}>"),
@@ -1156,17 +1171,17 @@ impl Vm {
         target: u64,
         ctx: &mut RegisterContext,
         state: Option<&crate::thread::ThreadState>,
-    ) -> Result<bool, VmError> {
+    ) -> Result<Redirect, VmError> {
         // `dispatch_indirect` reads the callee from the context, and microlift
         // has already parked it there. Set explicitly rather than relied upon.
         ctx.imported_function_va = target;
         self.dispatch_indirect(ctx, state)
     }
 
-    /// Whether the call just serviced moved `rip` instead of returning a value,
-    /// clearing the flag.
-    fn redirected(&self) -> bool {
-        crate::thread::current().is_some_and(|s| s.took_redirect())
+    /// How the call just serviced moved `rip` instead of returning a value, if it
+    /// did, clearing the record.
+    fn redirected(&self) -> Redirect {
+        crate::thread::current().map_or(Redirect::None, |s| s.take_redirect())
     }
 
     /// [`Vm::service_import`] for a site already looked up.
@@ -1253,12 +1268,14 @@ impl Vm {
                 .store(rsp, &ctx.rip.to_le_bytes())
                 .map_err(|source| VmError::Stack { source })?;
             ctx.rsp = rsp;
+            state.redirect_call();
+        } else {
+            state.redirect();
         }
         ctx.rip = target;
         // The stack pointer moved without an exit reporting it, and `rip` is
         // now a destination rather than a resume point.
         state.rsp.set(ctx.rsp);
-        state.redirect();
         Ok(())
     }
 
@@ -1309,7 +1326,7 @@ impl Vm {
         &self,
         ctx: &mut RegisterContext,
         state: Option<&crate::thread::ThreadState>,
-    ) -> Result<bool, VmError> {
+    ) -> Result<Redirect, VmError> {
         let callee = ctx.imported_function_va;
         let resume = ctx.rip;
 
@@ -1321,7 +1338,7 @@ impl Vm {
         {
             crate::stats::record_dispatch(true);
             self.enter_guest_callee(target, resume, ctx, state)?;
-            return Ok(true);
+            return Ok(Redirect::Call);
         }
         crate::stats::record_dispatch(false);
 
@@ -1343,7 +1360,7 @@ impl Vm {
             if state.is_some_and(|s| s.indirect().put(callee, target)) {
                 crate::stats::record_dispatch_eviction();
             }
-            return Ok(true);
+            return Ok(Redirect::Call);
         }
 
         // A host address the guest *loaded from an import slot* and then called
@@ -1357,7 +1374,7 @@ impl Vm {
             // through.
             if let Some(stub) = crate::trampoline::for_site(site) {
                 self.enter_guest_callee(stub, resume, ctx, state)?;
-                return Ok(true);
+                return Ok(Redirect::Call);
             }
             // `service_site_as`, not `call_site`.
             self.service_site_as(site, ctx, false)?;

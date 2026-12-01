@@ -1522,12 +1522,14 @@ fn transfer(
                 addr: rsp,
             })?;
         ctx.rsp = rsp;
+        state.redirect_call();
+    } else {
+        state.redirect();
     }
     ctx.rip = target;
     // The live stack pointer moved without an exit reporting it, and `rip` is
     // now a destination rather than a resume point.
     state.rsp.set(ctx.rsp);
-    state.redirect();
     Ok(())
 }
 

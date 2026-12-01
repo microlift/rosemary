@@ -55,6 +55,7 @@ counters! {
     ENTRIES, WINDOW_MISSES, TAIL_IMPORTS, LINKED,
     DISPATCHES, DISPATCH_HITS, DISPATCH_EVICTIONS,
     PUBLISHES, PUBLISHED_ROWS, RELINKS,
+    MATCHED_RETURNS, MISSED_RETURNS,
     FRAMES,
 }
 
@@ -71,6 +72,14 @@ pub fn record_frame() {
 /// Frames presented since the process started. Never rewinds.
 pub fn frames() -> u64 {
     FRAMES.load(Relaxed)
+}
+
+/// Add what a finished entry's regions counted; see `SideStackConfig::count_returns`.
+pub fn record_returns(ctx: &microlift::arch::x86_64::context::RegisterContext) {
+    if enabled() {
+        MATCHED_RETURNS.fetch_add(ctx.matched_returns, Relaxed);
+        MISSED_RETURNS.fetch_add(ctx.missed_returns, Relaxed);
+    }
 }
 
 pub fn record_relink() {
@@ -453,6 +462,15 @@ pub fn report() {
             100.0 * hits as f64 / dispatches as f64,
             DISPATCH_EVICTIONS.load(Relaxed),
             100.0 * DISPATCH_EVICTIONS.load(Relaxed) as f64 / (dispatches - hits).max(1) as f64,
+        );
+    }
+    let matched = MATCHED_RETURNS.load(Relaxed);
+    let returns = matched + MISSED_RETURNS.load(Relaxed);
+    if returns > 0 {
+        eprintln!(
+            "rosemary: stats  {returns} return(s) popped the side stack, {:.2}% matching, \
+             in the entries that finished",
+            100.0 * matched as f64 / returns as f64,
         );
     }
     let relinks = RELINKS.load(Relaxed);

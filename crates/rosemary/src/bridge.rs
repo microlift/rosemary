@@ -1,8 +1,12 @@
 use std::sync::Arc;
 
 use microlift::arch::x86_64::context::{RegisterContext, X86_64Callbacks};
-use microlift::core::bridge::{BridgeImport, ImportKind, ImportRegistry, RESUME_LINKED};
+use microlift::core::bridge::{
+    BridgeImport, ImportKind, ImportRegistry, RESUME_CALLED, RESUME_LINKED,
+};
 use microlift::core::exit::{ExitReason, TransferKind};
+
+use crate::thread::Redirect;
 
 /// The call was serviced; continue inline.
 pub const HANDLED: u32 = 0;
@@ -18,6 +22,24 @@ fn resume(pending: bool, ctx: &mut RegisterContext) -> u32 {
     match pending {
         true => EXIT,
         false => RESUME_LINKED,
+    }
+}
+
+/// Answer a call that was serviced, and redirected the guest as `redirect` says.
+fn answer(
+    redirect: Redirect,
+    state: Option<&crate::thread::ThreadState>,
+    ctx: &mut RegisterContext,
+) -> u32 {
+    match (redirect, state) {
+        (Redirect::None, _) => settle(state, ctx),
+        // Only the region knows where its own return is predicted to go, so it links.
+        (Redirect::Call, Some(thread)) if crate::jit::side_stack().is_some() && !pending(state) => {
+            resume(false, ctx);
+            ctx.link_hit = thread.code().link_row(ctx.rip);
+            RESUME_CALLED
+        }
+        (Redirect::Jump | Redirect::Call, _) => resume(pending(state), ctx),
     }
 }
 
@@ -106,8 +128,7 @@ extern "C" fn import_call(ctx: *mut RegisterContext, import_va: u64) -> u32 {
     publish_rsp(state, ctx);
     caught(vm, "<bridged import call>", || {
         match vm.service_bridged_import(import_va, ctx) {
-            Ok(false) => settle(state, ctx),
-            Ok(true) => resume(pending(state), ctx),
+            Ok(redirect) => answer(redirect, state, ctx),
             Err(err) => {
                 vm.set_pending(err);
                 resume(true, ctx)
@@ -131,8 +152,7 @@ extern "C" fn indirect_call(ctx: *mut RegisterContext, target: u64) -> u32 {
     publish_rsp(state, ctx);
     caught(vm, "<bridged indirect call>", || {
         match vm.dispatch_indirect_bridged(target, ctx, state) {
-            Ok(false) => settle(state, ctx),
-            Ok(true) => resume(pending(state), ctx),
+            Ok(redirect) => answer(redirect, state, ctx),
             Err(err) => {
                 vm.set_pending(err);
                 resume(true, ctx)
