@@ -304,6 +304,35 @@ pub fn avcc(sps: &Sps, sequence: &[Vec<u8>], picture: &[Vec<u8>], nal_length: u8
     out
 }
 
+/// The parameter sets of an `avcC` record, sequence sets first, and its NAL
+/// length - the reverse of [`avcc`]. `None` for a record that is cut short or
+/// not version 1.
+pub fn parse_avcc(record: &[u8]) -> Option<(Vec<Vec<u8>>, u8)> {
+    fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (head, tail) = rest.split_at_checked(n)?;
+        *rest = tail;
+        Some(head)
+    }
+    fn read_sets(rest: &mut &[u8], count: u8, sets: &mut Vec<Vec<u8>>) -> Option<()> {
+        for _ in 0..count {
+            let size = u16::from_be_bytes(take(rest, 2)?.try_into().ok()?);
+            sets.push(take(rest, size.into())?.to_vec());
+        }
+        Some(())
+    }
+    let mut rest = record;
+    let header = take(&mut rest, 6)?;
+    if header[0] != 1 {
+        return None;
+    }
+    let nal_length = (header[4] & 0x03) + 1;
+    let mut sets = Vec::new();
+    read_sets(&mut rest, header[5] & 0x1f, &mut sets)?;
+    let picture = take(&mut rest, 1)?[0];
+    read_sets(&mut rest, picture, &mut sets)?;
+    Some((sets, nal_length))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -402,5 +431,14 @@ pub(crate) mod tests {
         assert_eq!(&record[6..8], &(sps_len as u16).to_be_bytes());
         assert_eq!(record[8 + sps_len], 1);
         assert_eq!(&record[record.len() - 4..], &[0xfd, 0xf8, 0xf8, 0]);
+    }
+
+    #[test]
+    fn reads_back_the_sets_of_an_avcc_record() {
+        let sps = parse_sps(SPS_1080P_HIGH).unwrap();
+        let sets = [SPS_1080P_HIGH.to_vec(), PPS_1080P_HIGH.to_vec()];
+        let record = avcc(&sps, &sets[..1], &sets[1..], 2);
+        assert_eq!(parse_avcc(&record), Some((sets.to_vec(), 2)));
+        assert_eq!(parse_avcc(&record[..record.len() - 6]), None);
     }
 }
