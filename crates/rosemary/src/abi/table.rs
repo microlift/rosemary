@@ -989,6 +989,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `CGEventFlags` is a `uint64_t` of modifier bits; the source state id is
     // an enum.
     sig!("CGEventSourceFlagsState", U64, U32),
+    sig!("CGEventSourceCreate", P, I32),
+    sig!("CGEventSourceSetLocalEventsSuppressionInterval", V, P, F64),
     sig!("CGDisplayModelNumber", U32, U32),
     sig!("CGDisplayVendorNumber", U32, U32),
     sig!("CGDisplayRotation", F64, U32),

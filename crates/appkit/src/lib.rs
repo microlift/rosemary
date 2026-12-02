@@ -253,6 +253,8 @@ exports::exports! {
         "CGSetLocalEventsSuppressionInterval" => screen::CGSetLocalEventsSuppressionInterval,
         "CGAssociateMouseAndMouseCursorPosition" => screen::CGAssociateMouseAndMouseCursorPosition,
         "CGEventSourceKeyState" => screen::CGEventSourceKeyState,
+        "CGEventSourceCreate" => cgevent::source::CGEventSourceCreate,
+        "CGEventSourceSetLocalEventsSuppressionInterval" => cgevent::source::CGEventSourceSetLocalEventsSuppressionInterval,
         "CGEventCreate" => cgevent::CGEventCreate,
         "CGEventGetLocation" => cgevent::CGEventGetLocation,
         "CGEventCreateMouseEvent" => cgevent::CGEventCreateMouseEvent,
