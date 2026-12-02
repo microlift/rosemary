@@ -295,6 +295,28 @@ impl Gpu {
         self.swapchain_api.as_ref()
     }
 
+    /// Have a Metal-backed driver take the drawable behind an acquired WSI
+    /// image now. MoltenVK only takes it from the `CAMetalLayer` when the
+    /// image is first used, which would be inside `vkQueueSubmit`, holding
+    /// the queue every other submitter needs for as long as Core Animation
+    /// withholds a drawable (until the next display refresh).
+    ///
+    /// FIXME (ACCURACY): `VK_EXT_metal_objects` asks for images created to
+    /// be exported, which a swapchain's images are not; MoltenVK answers
+    /// for them anyway, and this relies on that.
+    pub fn take_drawable(&self, image: vk::Image) {
+        let Some(metal_objects) = self.metal_objects.as_ref() else {
+            return;
+        };
+        let mut texture = vk::ExportMetalTextureInfoEXT::default()
+            .image(image)
+            .plane(vk::ImageAspectFlags::PLANE_0);
+        let mut info = vk::ExportMetalObjectsInfoEXT::default().push_next(&mut texture);
+        // SAFETY: an image of this device's, acquired by the caller, and the
+        // export chain lives across the call.
+        unsafe { (metal_objects.fp().export_metal_objects_ext)(self.device.handle(), &mut info) };
+    }
+
     /// Whether `vkQueuePresentKHR` can signal a fence when its objects are no
     /// longer in use by the presentation engine.
     pub fn has_present_fences(&self) -> bool {
