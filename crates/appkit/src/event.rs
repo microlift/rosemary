@@ -615,6 +615,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             // The first real motion after a warp is the one that reports it.
             let warped = take_warp_delta();
             crate::screen::note_recentring_motion();
+            crate::screen::hold_recentred_cursor();
             // Ending puts the physical cursor where the guest's pointer is,
             // so that is where this motion is reported; while it lasts, SDL's
             // position is a relative-mode one and only the deltas are real.
@@ -740,6 +741,9 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 window,
                 ..Fields::default()
             });
+            if !down {
+                crate::screen::end_recentring_on_release((x, y));
+            }
         }
         // A wheel event carries no position, so it goes to the view the pointer
         // was last over - which is where the wheel turned.
