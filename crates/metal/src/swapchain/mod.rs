@@ -241,6 +241,8 @@ struct Swapchain {
     /// Where layers accumulate when the window has more than one. `None`
     /// while a single layer covers the window, which needs no accumulator.
     composite: Option<Arc<CompositeImage>>,
+    // One window-sized transfer scratch image per encoding and channel order.
+    display_blit_images: Vec<Arc<BackingImageLease>>,
     /// The latest full-window opaque drawable, retained until a later direct
     /// frame replaces it or a second layer needs it as a GPU snapshot.
     direct: Option<DirectLayer>,
@@ -4389,43 +4391,14 @@ impl Swapchain {
                 if let Some(work) = &scene_work {
                     self.record_scene(device, command_buffer, composite, source, work)?;
                 } else {
-                    match regions {
-                        Some(regions) => {
-                            for region in regions {
-                                let part = appkit::view::Frame {
-                                    x: region.x,
-                                    y: region.y,
-                                    width: region.width.max(0) as u32,
-                                    height: region.height.max(0) as u32,
-                                    ..*frame
-                                };
-                                if let Some(into) = clamp(&part, self.extent) {
-                                    blit(
-                                        device,
-                                        command_buffer,
-                                        source.image,
-                                        source_of(into, frame, (source.width, source.height)),
-                                        composite,
-                                        vk::ImageLayout::GENERAL,
-                                        into,
-                                    );
-                                }
-                            }
-                        }
-                        None => {
-                            if let Some(into) = clamp(frame, self.extent) {
-                                blit(
-                                    device,
-                                    command_buffer,
-                                    source.image,
-                                    source_of(into, frame, (source.width, source.height)),
-                                    composite,
-                                    vk::ImageLayout::GENERAL,
-                                    into,
-                                );
-                            }
-                        }
-                    }
+                    let format = self.composite.as_ref().expect("created above").format;
+                    self.record_layer_transfer(
+                        command_buffer,
+                        source,
+                        frame,
+                        regions,
+                        (composite, format),
+                    )?;
                 }
                 device
                     .end_command_buffer(command_buffer)
@@ -4865,6 +4838,7 @@ impl Swapchain {
             blitted: Vec::new(),
             presented: Vec::new(),
             composite: None,
+            display_blit_images: Vec::new(),
             direct: None,
             layers: Vec::new(),
             scene_layers: Vec::new(),
@@ -5189,6 +5163,9 @@ impl Swapchain {
         self.composite_shape = None;
         self.composite_dirty_since = (keep_fifo || keep_direct).then(Instant::now);
         self.format = chosen.format;
+        if self.extent != extent {
+            self.display_blit_images.clear();
+        }
         self.extent = extent;
         self.images = images;
         if !keep_fifo {
@@ -5609,43 +5586,14 @@ impl Swapchain {
                     // A layer wholly off the edge of its window contributes
                     // nothing; what the composite already holds is still
                     // what the window shows, so it is presented unchanged.
-                    match regions {
-                        Some(regions) => {
-                            for region in regions {
-                                let part = appkit::view::Frame {
-                                    x: region.x,
-                                    y: region.y,
-                                    width: region.width.max(0) as u32,
-                                    height: region.height.max(0) as u32,
-                                    ..*frame
-                                };
-                                if let Some(into) = clamp(&part, self.extent) {
-                                    blit(
-                                        device,
-                                        command_buffer,
-                                        source.image,
-                                        source_of(into, frame, (source.width, source.height)),
-                                        composite,
-                                        vk::ImageLayout::GENERAL,
-                                        into,
-                                    );
-                                }
-                            }
-                        }
-                        None => {
-                            if let Some(into) = clamp(frame, self.extent) {
-                                blit(
-                                    device,
-                                    command_buffer,
-                                    source.image,
-                                    source_of(into, frame, (source.width, source.height)),
-                                    composite,
-                                    vk::ImageLayout::GENERAL,
-                                    into,
-                                );
-                            }
-                        }
-                    }
+                    let format = self.composite.as_ref().expect("made above").format;
+                    self.record_layer_transfer(
+                        command_buffer,
+                        source,
+                        frame,
+                        regions,
+                        (composite, format),
+                    )?;
                     let accumulated = self.composite.as_ref().expect("made above");
                     let shown = match &self.corners {
                         Some(corners) => {
@@ -5677,15 +5625,14 @@ impl Swapchain {
                         }
                     };
                     if let Some(clipped) = logical {
-                        copy_or_blit(
-                            device,
+                        self.transfer_for_display(
                             command_buffer,
                             shown,
                             clipped,
                             (target, self.format),
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             clipped,
-                        );
+                        )?;
                     }
                 }
                 None => {
@@ -5695,15 +5642,14 @@ impl Swapchain {
                         appkit::window::presentation_clip(frame.window),
                         (source.width, source.height),
                     ) {
-                        copy_or_blit(
-                            device,
+                        self.transfer_for_display(
                             command_buffer,
                             (source.image, source.format),
                             from,
                             (target, self.format),
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             into,
-                        );
+                        )?;
                     }
                 }
             }

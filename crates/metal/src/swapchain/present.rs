@@ -4,11 +4,8 @@ use super::*;
 
 /// A surface format to present in.
 ///
-/// `B8G8R8A8_UNORM` first, because that is `MTLPixelFormatBGRA8Unorm` - what
-/// a `CAMetalLayer` defaults to and what a guest almost always renders - so
-/// the blit is a copy rather than a conversion. Anything else the surface
-/// offers still works: `vkCmdBlitImage` converts, which is the whole reason
-/// presentation is a blit and not a copy.
+/// Prefer matching the channel order of default CAMetalLayer drawables and
+/// carrying display-encoded pixels in the surface's sRGB nonlinear color space.
 pub(super) fn choose_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
     let wanted = |format: vk::Format| {
         formats.iter().copied().find(|candidate| {
@@ -314,6 +311,151 @@ pub(super) unsafe fn copy_or_blit(
                 to,
             )
         };
+    }
+}
+
+impl Swapchain {
+    /// A blit decodes sRGB inputs and encodes sRGB outputs. When only one
+    /// image is sRGB, scale or swizzle into a matching encoding first so
+    /// the subsequent copy preserves display-referred texels.
+    ///
+    /// # Safety
+    ///
+    /// The distinct images belong to this device and have transfer usage.
+    /// The source is in GENERAL, and the destination offsets describe a
+    /// nonempty, non-inverted rectangle within `self.extent`.
+    pub(super) unsafe fn transfer_for_display(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        source: (vk::Image, vk::Format),
+        from: [vk::Offset3D; 2],
+        target: (vk::Image, vk::Format),
+        target_layout: vk::ImageLayout,
+        to: [vk::Offset3D; 2],
+    ) -> Result<(), String> {
+        let device = &self.gpu.device;
+        let needs_scratch = display_8bit(source.1)
+            && display_8bit(target.1)
+            && gpu::is_srgb(source.1) != gpu::is_srgb(target.1)
+            && copy_extent(source.1, from, target.1, to).is_none();
+        let (source, from) = if needs_scratch {
+            let format = gpu::srgb_twin(target.1).expect("8-bit display format has an sRGB twin");
+            let scratch = self.display_blit_scratch(format)?;
+            let layout = vk::ImageLayout::GENERAL;
+            // SAFETY: this queue serializes use of the shared scratch image.
+            unsafe {
+                barrier(
+                    device,
+                    command_buffer,
+                    scratch,
+                    layout,
+                    layout,
+                    vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                );
+                blit(device, command_buffer, source.0, from, scratch, layout, to);
+                barrier(
+                    device,
+                    command_buffer,
+                    scratch,
+                    layout,
+                    layout,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                );
+            }
+            ((scratch, format), to)
+        } else {
+            (source, from)
+        };
+        // SAFETY: layouts, distinct images and the contained regions are
+        // guaranteed by the caller or the scratch allocation above.
+        unsafe {
+            copy_or_blit(
+                device,
+                command_buffer,
+                source,
+                from,
+                target,
+                target_layout,
+                to,
+            );
+        }
+        Ok(())
+    }
+
+    fn display_blit_scratch(&mut self, format: vk::Format) -> Result<vk::Image, String> {
+        if let Some(lease) = self
+            .display_blit_images
+            .iter()
+            .find(|image| image.format == format)
+        {
+            return Ok(lease.image.image);
+        }
+        let lease = BackingImageLease::create_for_window(
+            self.gpu,
+            self.window,
+            &ImageDescription {
+                image_type: vk::ImageType::TYPE_2D,
+                view_type: vk::ImageViewType::TYPE_2D,
+                format,
+                width: self.extent.width,
+                height: self.extent.height,
+                depth: 1,
+                levels: 1,
+                layers: 1,
+                samples: 1,
+                usage: gpu::USAGE_SHADER_READ,
+                cube: false,
+                components: vk::ComponentMapping::default(),
+            },
+        )?;
+        let image = lease.image.image;
+        self.display_blit_images.push(lease);
+        Ok(image)
+    }
+
+    /// # Safety
+    ///
+    /// Both images are distinct transfer images in GENERAL on this GPU.
+    pub(super) unsafe fn record_layer_transfer(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        source: PresentSource,
+        frame: &appkit::view::Frame,
+        regions: Option<&[Region]>,
+        target: (vk::Image, vk::Format),
+    ) -> Result<(), String> {
+        let mut transfer = |part: &appkit::view::Frame| -> Result<(), String> {
+            if let Some(into) = clamp(part, self.extent) {
+                // SAFETY: clamp stays within the stated frame and swapchain extent.
+                unsafe {
+                    self.transfer_for_display(
+                        command_buffer,
+                        (source.image, source.format),
+                        source_of(into, frame, (source.width, source.height)),
+                        target,
+                        vk::ImageLayout::GENERAL,
+                        into,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        if let Some(regions) = regions {
+            for region in regions {
+                transfer(&appkit::view::Frame {
+                    x: region.x,
+                    y: region.y,
+                    width: region.width.max(0) as u32,
+                    height: region.height.max(0) as u32,
+                    ..*frame
+                })?;
+            }
+        } else {
+            transfer(frame)?;
+        }
+        Ok(())
     }
 }
 
