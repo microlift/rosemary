@@ -40,7 +40,7 @@ pub const LINK_PUBLISH_ENV: &str = "ROSEMARY_LINK_PUBLISH";
 pub const HOST_FRAMES_ENV: &str = "ROSEMARY_HOST_FRAMES";
 /// Turns [`side_stack`] **on**. Off by default while it is being measured.
 pub const SIDE_STACK_ENV: &str = "ROSEMARY_SIDE_STACK";
-/// Turns [`direct_entries`] **on**. Off by default while it is being measured.
+/// `0` turns [`direct_entries`] off.
 pub const DIRECT_ENTRIES_ENV: &str = "ROSEMARY_DIRECT_ENTRIES";
 /// How many instructions an entry's function may share with the region's others.
 pub const DIRECT_ENTRIES_SHARED_ENV: &str = "ROSEMARY_DIRECT_ENTRIES_SHARED";
@@ -464,7 +464,7 @@ pub fn link_cells() -> bool {
 pub fn call_return_stack() -> Option<CallRetConfig> {
     #[dynamic]
     static CONFIG: Option<CallRetConfig> = {
-        if !link_cells() || !opted_in(CALL_RETURN_ENV) {
+        if !link_cells() || !switch(CALL_RETURN_ENV, false) {
             return None;
         }
         Some(CallRetConfig::new(callret_frames()))
@@ -472,20 +472,21 @@ pub fn call_return_stack() -> Option<CallRetConfig> {
     *CONFIG
 }
 
-/// Whether `name` is set to something truthy.
+/// Whether the knob `name` is on: what it is set to, or `unset` if it is not set.
 ///
 /// The inverse of [`boolean_env`], which reads a `NO_`-prefixed variable and is
-/// therefore false when set. A knob that is off by default needs the other sense, and
+/// therefore false when set. A knob named for what it turns on needs the other sense, and
 /// spelling it as `!boolean_env(..)` reads as a double negative at every call site.
-fn opted_in(name: &str) -> bool {
+fn switch(name: &str, unset: bool) -> bool {
     match std::env::var(name) {
-        Err(_) => false,
+        Err(_) => unset,
         Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
             _ => {
-                eprintln!("rosemary: {name}={value:?} is not a boolean; leaving it off");
-                false
+                let state = if unset { "on" } else { "off" };
+                eprintln!("rosemary: {name}={value:?} is not a boolean; leaving it {state}");
+                unset
             }
         },
     }
@@ -524,7 +525,7 @@ pub fn host_call_frames() -> Option<HostFrameConfig> {
     #[dynamic]
     static CONFIG: Option<HostFrameConfig> = {
         // Cells first: the callee's address comes from one.
-        if !link_cells() || !opted_in(HOST_FRAMES_ENV) {
+        if !link_cells() || !switch(HOST_FRAMES_ENV, false) {
             return None;
         }
         Some(HostFrameConfig::new(host_frame_depth()))
@@ -542,17 +543,17 @@ pub fn side_stack() -> Option<SideStackConfig> {
     #[dynamic]
     static CONFIG: Option<SideStackConfig> = (cfg!(target_arch = "aarch64")
         && link_cells()
-        && opted_in(SIDE_STACK_ENV))
+        && switch(SIDE_STACK_ENV, false))
     .then(|| SideStackConfig::new(SIDE_STACK_PAIRS).counting_returns(crate::stats::enabled()));
     *CONFIG
 }
 
 /// Compile a region as one function per entry, so a link to an address runs only the
-/// code that address reaches.
+/// code that address reaches. On unless [`DIRECT_ENTRIES_ENV`] turns it off.
 pub fn direct_entries() -> Option<SplitConfig> {
     #[dynamic]
     static CONFIG: Option<SplitConfig> = {
-        opted_in(DIRECT_ENTRIES_ENV).then(|| SplitConfig {
+        switch(DIRECT_ENTRIES_ENV, true).then(|| SplitConfig {
             max_shared: direct_entries_shared(),
         })
     };
