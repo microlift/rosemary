@@ -607,8 +607,12 @@ fn perform(request: &Request) -> Result<(Response, Vec<u8>), String> {
         // instead of trying the IPv4 addresses the host also published. The
         // same request, made over IPv4 only, then has somewhere to go.
         Err(Failure::Unreachable(_)) if !preferring_ipv4 => {
-            IPV6_UNROUTED.store(true, Ordering::Relaxed);
-            send(request, ipv4_agent()).map_err(Failure::message)
+            let retried = send(request, ipv4_agent());
+            // An IPv4 address that is unreachable too says nothing about IPv6.
+            if !matches!(retried, Err(Failure::Unreachable(_))) {
+                IPV6_UNROUTED.store(true, Ordering::Relaxed);
+            }
+            retried.map_err(Failure::message)
         }
         result => result.map_err(Failure::message),
     }
