@@ -3058,6 +3058,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         I32,
         I32
     ),
+    sig!("gluOrtho2D", V, F64, F64, F64, F64),
     // `glob`'s error callback is guest code called once per unreadable
     // directory.
     cbsig!([2], "glob", I32, P, I32, P, P),
