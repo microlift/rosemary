@@ -1,112 +1,101 @@
-use std::ffi::{CString, c_void};
+//! OpenAL.framework for a guest whose frameworks are this tree's: the [`openal`]
+//! crate's MojoAL.
+
+use std::ffi::{CStr, c_char, c_void};
 
 use machish::resolve::{LazyDylib, Resolved};
 
+pub use ::openal::INSTALL_PATHS;
+
 pub fn interposed() -> bool {
-    !cfg!(target_os = "macos")
+    crate::frameworks::using_builtin()
 }
 
-pub const INSTALL_PATHS: &[&str] = &[
-    "/System/Library/Frameworks/OpenAL.framework/Versions/A/OpenAL",
-    "/System/Library/Frameworks/OpenAL.framework/Versions/Current/OpenAL",
-    "/System/Library/Frameworks/OpenAL.framework/OpenAL",
-    "OpenAL",
-];
-
-const HOST_LIBRARIES: [&str; 2] = ["libopenal.so.1", "libopenal.so"];
-
 pub fn provider() -> LazyDylib {
-    let mut lib = LazyDylib::new(INSTALL_PATHS[0], open, resolve);
+    let mut lib = LazyDylib::new(INSTALL_PATHS[0], ::openal::load, resolve);
     for name in &INSTALL_PATHS[1..] {
         lib.alias(name);
     }
-    // Flat, so every import of every guest passes through here; opening the
-    // library for one that is not its own would bring up the host driver in a
-    // guest that never uses it.
+    // Flat, so every import of every guest passes through here; the claim keeps
+    // SDL from being loaded for a name that is not OpenAL's.
     lib.flat(interposed())
-        .claims(|symbol| symbol.strip_prefix('_').is_some_and(is_openal));
+        .claims(|symbol| interposed() && symbol.strip_prefix('_').is_some_and(::openal::owns));
     lib
 }
 
+/// The address an import or a `dlsym` of the C name `name` should answer.
 pub fn symbol(name: &str) -> Option<u64> {
-    if !interposed() || !is_openal(name) || !open() {
+    if !interposed() {
         return None;
     }
-    address(name)
+    let found = ::openal::symbol(name)?;
+    Some(match name {
+        "alGetProcAddress" => al_get_proc_address as *const () as u64,
+        "alcGetProcAddress" => alc_get_proc_address as *const () as u64,
+        _ => found,
+    })
 }
 
-fn is_openal(name: &str) -> bool {
-    let rest = match name.strip_prefix("alc") {
-        Some(rest) => rest,
-        None => match name.strip_prefix("al") {
-            Some(rest) => rest,
-            None => return false,
-        },
+fn resolve(name: &str) -> Option<Resolved> {
+    symbol(name.strip_prefix('_')?).map(Resolved::function)
+}
+
+type AlGetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type AlcGetProcAddress = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+
+unsafe extern "C" fn al_get_proc_address(name: *const c_char) -> *mut c_void {
+    let Some(real) = ::openal::symbol("alGetProcAddress") else {
+        return std::ptr::null_mut();
     };
-    rest.starts_with(|c: char| c.is_ascii_uppercase())
-}
-
-fn handle() -> *mut c_void {
-    static HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *HANDLE.get_or_init(|| {
-        for name in HOST_LIBRARIES {
-            let Ok(name) = CString::new(name) else {
-                continue;
-            };
-            let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-            if !handle.is_null() {
-                return handle as usize;
-            }
-        }
-        eprintln!(
-            "rosemary: no OpenAL on this host ({}); the guest's OpenAL imports will be \
-             refused and it will run without sound",
-            HOST_LIBRARIES.join(", "),
-        );
-        0
-    }) as *mut c_void
-}
-
-fn open() -> bool {
-    !handle().is_null()
-}
-
-fn resolve(symbol: &str) -> Option<Resolved> {
-    let name = symbol.strip_prefix('_')?;
-    is_openal(name)
-        .then(|| address(name))
-        .flatten()
-        .map(Resolved::function)
-}
-
-fn address(name: &str) -> Option<u64> {
-    let handle = handle();
-    if handle.is_null() {
-        return None;
+    // SAFETY: MojoAL's own function, with its own prototype and the caller's
+    // argument.
+    unsafe {
+        let real = std::mem::transmute::<usize, AlGetProcAddress>(real as usize);
+        published(real(name), name)
     }
-    let c = CString::new(name).ok()?;
-    // SAFETY: a live handle from `dlopen` and a C string.
-    let found = unsafe { libc::dlsym(handle, c.as_ptr()) };
-    match found.is_null() {
-        true => None,
-        false => Some(found as usize as u64),
+}
+
+unsafe extern "C" fn alc_get_proc_address(device: *mut c_void, name: *const c_char) -> *mut c_void {
+    let Some(real) = ::openal::symbol("alcGetProcAddress") else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: as in `al_get_proc_address`.
+    unsafe {
+        let real = std::mem::transmute::<usize, AlcGetProcAddress>(real as usize);
+        published(real(device, name), name)
     }
+}
+
+/// MojoAL's answer `found` as the guest may call it: the address an import of
+/// `name` binds, recorded so the emulator knows its signature.
+///
+/// # Safety
+///
+/// `name` is a C string wherever `found` is not null.
+unsafe fn published(found: *mut c_void, name: *const c_char) -> *mut c_void {
+    if found.is_null() {
+        return found;
+    }
+    // SAFETY: the caller's obligation.
+    let Ok(name) = unsafe { CStr::from_ptr(name) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Some(address) = symbol(name) else {
+        return std::ptr::null_mut();
+    };
+    crate::dyld::describe_host_function(address, name);
+    address as usize as *mut c_void
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::abi::{Lookup, table::lookup};
 
-    /// The prefix test admits the specification's names and not the C
-    /// library's, which is the whole reason it is not `starts_with("al")`.
     #[test]
-    fn tells_openal_from_the_c_library() {
-        assert!(is_openal("alGenSources"));
-        assert!(is_openal("alcOpenDevice"));
-        assert!(is_openal("alIsExtensionPresent"));
-        assert!(!is_openal("alarm"));
-        assert!(!is_openal("aligned_alloc"));
-        assert!(!is_openal("alloca"));
-        assert!(!is_openal("al"));
+    fn every_entry_point_has_a_signature() {
+        for name in ::openal::NAMES {
+            let symbol = format!("_{name}");
+            assert!(matches!(lookup(0, &symbol), Lookup::Known(_)), "{name}");
+        }
     }
 }

@@ -1,0 +1,21 @@
+[package]
+name = "openal"
+description = "OpenAL.framework reimplementation: MojoAL over SDL3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+cc = "1.0"
+pkg-config = "0.3"
+
+[dependencies]
+darwin.workspace = true
+exports.workspace = true
+sdl3.workspace = true
+
+[dev-dependencies]
+sdl3 = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

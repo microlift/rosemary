@@ -628,8 +628,7 @@ pub(crate) struct HostProviders {
     /// OpenGL, on the GL library SDL made the context against rather than on
     /// whichever one the host loader has. See [`crate::gl`].
     opengl: machish::resolve::LazyDylib,
-    /// OpenAL, on this host's own implementation of the specification. See
-    /// [`crate::openal`].
+    /// OpenAL, as MojoAL over SDL3. See [`crate::openal`].
     openal: machish::resolve::LazyDylib,
     eager: machish::resolve::SyntheticDylib,
     native: NativeDylibProvider,

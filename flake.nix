@@ -37,10 +37,10 @@
           # derivation: fhs, then bundle (libraries and glibc vendored in),
           # then each distribution format on top of the bundle.
           #
-          # nixpkgs links SDL3 and OpenAL against X11, ALSA, PulseAudio,
-          # PipeWire and the rest, so neither loads on a host missing any one
-          # of them. Upstream opens those at run time instead, and so does the
-          # portable build.
+          # nixpkgs links SDL3 against X11, ALSA, PulseAudio, PipeWire and the
+          # rest, so it does not load on a host missing any one of them.
+          # Upstream opens those at run time instead, and so does the portable
+          # build.
           portableRosemary = pkgs.callPackage ./nix/package.nix {
             inherit craneLib steamclient;
             buildType = "release";
@@ -49,9 +49,6 @@
               # Its suite wants to open an audio device and a display, which
               # the sandbox has none of once backends are loaded at run time.
               doCheck = false;
-            });
-            openal = pkgs.openal.overrideAttrs (old: {
-              cmakeFlags = (old.cmakeFlags or [ ]) ++ [ "-DALSOFT_DLOPEN:BOOL=TRUE" ];
             });
           };
           portable = rec {
@@ -119,8 +116,6 @@
             ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.libglvnd
               pkgs.vulkan-loader
-              # OpenAL: dlopened by the OpenAL.framework bridge.
-              pkgs.openal
               # webkit: loaded with dlopen, so it has to be on the library path.
               pkgs.webkitgtk_6_0
               # webkit: the compositor WebKitGTK's windows are shown in.

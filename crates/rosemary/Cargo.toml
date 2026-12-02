@@ -34,6 +34,7 @@ coreanalytics.workspace = true
 coremidi.workspace = true
 forcefeedback.workspace = true
 network.workspace = true
+openal.workspace = true
 opencl.workspace = true
 opengl.workspace = true
 metal.workspace = true

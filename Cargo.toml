@@ -42,6 +42,7 @@ coreanalytics = { path = "crates/coreanalytics" }
 coremidi = { path = "crates/coremidi" }
 forcefeedback = { path = "crates/forcefeedback" }
 network = { path = "crates/network" }
+openal = { path = "crates/openal" }
 opencl = { path = "crates/opencl" }
 opengl = { path = "crates/opengl" }
 metal_translate = { path = "crates/metal_translate" }

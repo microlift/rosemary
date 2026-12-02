@@ -25,6 +25,14 @@ pub mod init {
     pub const GAMEPAD: u32 = 0x0000_2000;
 }
 
+/// SDL's own function `name`, for C code built against SDL's headers that
+/// cannot go through this crate's wrappers.
+pub fn symbol(name: &CStr) -> Option<*mut c_void> {
+    // SAFETY: a handle from `dlopen` and a NUL-terminated name.
+    let found = unsafe { libc::dlsym(library()?, name.as_ptr()) };
+    (!found.is_null()).then_some(found)
+}
+
 /// Open a URL with the desktop's registered handler.
 pub fn open_url(url: &str) -> bool {
     let Ok(url) = CString::new(url) else {
