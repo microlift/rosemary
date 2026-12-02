@@ -1869,6 +1869,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("_NSGetArgc", P),
     sig!("_NSGetArgv", P),
     sig!("_NSGetEnviron", P),
+    sig!("_NSGetProgname", P),
     sig!("_NSGetExecutablePath", I32, P, P),
     // Clang's stack-clash probe. It has no arguments and no result; it only
     // touches the guest stack before the function's body continues.
