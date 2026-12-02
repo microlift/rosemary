@@ -1680,11 +1680,11 @@ pub(crate) fn end_recentring_if_idle(from: (f32, f32)) -> bool {
     end_recentring(from, RECENTRE_IDLE)
 }
 
-/// End recentring as the last button comes up. On X11 the cursor is put back
-/// on every motion ([`hold_recentred_cursor`]), which has to stop with the
-/// drag rather than once the guest's warps have gone idle.
+/// End recentring as the last button comes up: the cursor is held until
+/// then, and has to be free with the drag rather than once the guest's
+/// warps have gone idle.
 pub(crate) fn end_recentring_on_release(from: (f32, f32)) {
-    if sdl3::video::is_x11() && !button_held() {
+    if !button_held() {
         end_recentring(from, std::time::Duration::ZERO);
     }
 }
