@@ -1123,19 +1123,81 @@ pub unsafe extern "C" fn CGDisplayScreenSize(display: u32) -> foundation::geomet
     }
 }
 
+/// Logical framebuffer units must survive changes in primary-display ordering.
+#[derive(Default)]
+struct DisplayUnits(Vec<u32>);
+
+impl DisplayUnits {
+    fn update(&mut self, displays: &[u32]) {
+        for display in &mut self.0 {
+            if !displays.contains(display) {
+                *display = 0;
+            }
+        }
+        for &display in displays {
+            if display == 0 || self.0.contains(&display) {
+                continue;
+            }
+            if let Some(empty) = self.0.iter_mut().find(|slot| **slot == 0) {
+                *empty = display;
+            } else {
+                self.0.push(display);
+            }
+        }
+    }
+
+    fn unit(&self, display: u32) -> u32 {
+        if display == 0 {
+            return u32::MAX;
+        }
+        self.0
+            .iter()
+            .position(|id| *id == display)
+            .map_or(u32::MAX, |index| index as u32)
+    }
+
+    fn display(&self, mask: u32) -> u32 {
+        self.0
+            .iter()
+            .take(u32::BITS as usize)
+            .enumerate()
+            .find(|(unit, display)| **display != 0 && mask & (1u32 << unit) != 0)
+            .map_or(0, |(_, display)| *display)
+    }
+}
+
+fn with_display_units<R>(read: impl FnOnce(&DisplayUnits) -> R) -> R {
+    static UNITS: std::sync::Mutex<DisplayUnits> = std::sync::Mutex::new(DisplayUnits(Vec::new()));
+    let displays = sdl3::video::displays();
+    let mut units = UNITS.lock().unwrap_or_else(|error| error.into_inner());
+    units.update(&displays);
+    read(&units)
+}
+
+/// `uint32_t CGDisplayUnitNumber(CGDirectDisplayID)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGDisplayUnitNumber(display: u32) -> u32 {
+    // FIXME (ACCURACY): SDL identities stand in for IOKit framebuffer nodes.
+    with_display_units(|units| units.unit(display))
+}
+
 /// `CGOpenGLDisplayMask CGDisplayIDToOpenGLDisplayMask(CGDirectDisplayID)`.
-///
-/// One bit per display, which is what a pixel-format attribute list carries.
-/// The mask is only ever handed back to a CGL call this tree answers, so the
-/// numbering is this tree's own; a display past the thirty-second gets no bit,
-/// as it does on a Mac.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGDisplayIDToOpenGLDisplayMask(display: u32) -> u32 {
-    sdl3::video::displays()
-        .iter()
-        .position(|d| *d == display)
-        .filter(|index| *index < 32)
-        .map_or(0, |index| 1u32 << index)
+    with_display_units(|units| 1u32.checked_shl(units.unit(display)).unwrap_or(0))
+}
+
+/// `CGDirectDisplayID CGOpenGLDisplayMaskToDisplayID(CGOpenGLDisplayMask)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGOpenGLDisplayMaskToDisplayID(mask: u32) -> u32 {
+    with_display_units(|units| units.display(mask))
+}
+
+/// `uint32_t CGDisplayGammaTableCapacity(CGDirectDisplayID)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGDisplayGammaTableCapacity(_display: u32) -> u32 {
+    // SDL exposes no hardware gamma tables; do not advertise the software cache as one.
+    0
 }
 
 /// `io_service_t CGDisplayIOServicePort(CGDirectDisplayID)`.
@@ -1198,6 +1260,38 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_units_and_masks_survive_reordering_and_reject_disconnected_ids() {
+        let mut units = DisplayUnits::default();
+        units.update(&[31, 7]);
+        let first = units.unit(31);
+        let second = units.unit(7);
+        assert_ne!(first, second);
+        assert_eq!(units.display(1 << first), 31);
+        assert_eq!(units.display(1 << second), 7);
+        units.update(&[7, 31]);
+        assert_eq!(units.unit(31), first);
+        assert_eq!(units.unit(7), second);
+        units.update(&[7]);
+        assert_eq!(units.unit(31), u32::MAX);
+        assert_eq!(units.display(1 << first), 0);
+        assert_eq!(units.display((1 << first) | (1 << second)), 7);
+        units.update(&[99, 7]);
+        assert_eq!(units.unit(7), second);
+        assert_eq!(units.display(1 << units.unit(99)), 99);
+        assert_eq!(units.unit(0), u32::MAX);
+        assert_eq!(units.display(0), 0);
+    }
+
+    #[test]
+    fn display_masks_are_limited_to_thirty_two_units() {
+        let mut units = DisplayUnits::default();
+        units.update(&(1..=33).collect::<Vec<_>>());
+        assert_eq!(units.unit(33), 32);
+        assert_eq!(1u32.checked_shl(units.unit(33)).unwrap_or(0), 0);
+        assert_eq!(units.display(1 << 31), 32);
+    }
 
     #[test]
     fn fixed_refresh_intervals_are_available_without_a_display_mode() {

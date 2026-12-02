@@ -933,6 +933,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // than absolute: a game hiding the cursor for a level must show it again.
     sig!("CGDisplayHideCursor", I32, U32),
     sig!("CGDisplayIDToOpenGLDisplayMask", U32, U32),
+    sig!("CGDisplayUnitNumber", U32, U32),
+    sig!("CGOpenGLDisplayMaskToDisplayID", U32, U32),
+    sig!("CGDisplayGammaTableCapacity", U32, U32),
     sig!("CGDisplayIOServicePort", U32, U32),
     sig!("CGDisplayIsMain", I32, U32),
     sig!("CGDisplayIsBuiltin", I32, U32),
