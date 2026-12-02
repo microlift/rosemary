@@ -3169,6 +3169,57 @@ fn present_copy_preserves_texels_and_converting_blit_swizzles_channels() {
 
 #[test]
 #[cfg(not(target_os = "macos"))]
+fn unscaled_srgb_presentation_keeps_encoded_texels() {
+    if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none() {
+        return;
+    }
+    let gpu = crate::vulkan::adapters()
+        .unwrap()
+        .first()
+        .unwrap()
+        .gpu()
+        .unwrap();
+    let target = test_render_target(gpu, 2, 2).unwrap();
+    let source = gpu
+        .create_image(&ImageDescription {
+            image_type: vk::ImageType::TYPE_2D,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: vk::Format::B8G8R8A8_SRGB,
+            width: 2,
+            height: 2,
+            depth: 1,
+            levels: 1,
+            layers: 1,
+            samples: 1,
+            usage: gpu::USAGE_RENDER_TARGET,
+            cube: false,
+            components: vk::ComponentMapping::default(),
+        })
+        .unwrap();
+    let area = [vk::Offset3D::default(), vk::Offset3D { x: 2, y: 2, z: 1 }];
+    gpu.one_shot(|device, cb| unsafe {
+        cmd_test_clear_color(device, cb, source.image, [0.1, 0.2, 0.4, 0.5]);
+        prepare_source(device, cb, source.image);
+        copy_or_blit(
+            device,
+            cb,
+            (source.image, source.format),
+            area,
+            (target.image, target.format),
+            vk::ImageLayout::GENERAL,
+            area,
+        );
+    })
+    .unwrap();
+    let encoded = read_scene_pixel(gpu, source.image, 2, 2, 1, 1);
+    assert!(encoded[0] > 160 && encoded[2] > 80);
+    assert_eq!(read_scene_pixel(gpu, target.image, 2, 2, 1, 1), encoded);
+    gpu.destroy_image(source);
+    gpu.destroy_image(target);
+}
+
+#[test]
+#[cfg(not(target_os = "macos"))]
 fn opacity_group_composites_metal_drawable_before_applying_root_alpha() {
     if isolate_vulkan_graphical_test(
         "opacity_group_composites_metal_drawable_before_applying_root_alpha",

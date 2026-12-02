@@ -227,8 +227,18 @@ pub(super) fn whole_color() -> vk::ImageSubresourceLayers {
     }
 }
 
-/// Image copies preserve texels without filtering. Scaled, flipped and
-/// format-converting transfers still need the blitter.
+fn display_8bit(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::B8G8R8A8_UNORM
+            | vk::Format::B8G8R8A8_SRGB
+            | vk::Format::R8G8B8A8_UNORM
+            | vk::Format::R8G8B8A8_SRGB
+    )
+}
+
+/// Image copies preserve display-encoded texels across sRGB and UNORM twins.
+/// Scaling, flipping and channel swizzles still need a blit.
 pub(super) fn copy_extent(
     source_format: vk::Format,
     from: [vk::Offset3D; 2],
@@ -243,7 +253,9 @@ pub(super) fn copy_extent(
         ))
     };
     let (width, height, depth) = dimensions(from)?;
-    if source_format != target_format
+    let same_texel_layout = source_format == target_format
+        || (display_8bit(source_format) && gpu::srgb_twin(source_format) == Some(target_format));
+    if !same_texel_layout
         || dimensions(to) != Some((width, height, depth))
         || width <= 0
         || height <= 0
