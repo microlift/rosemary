@@ -11,11 +11,11 @@ pub static ANY: [u8; 16] = [0; 16];
 pub static LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_INFO {
         "if_indextoname" => index_to_name,
         "if_nametoindex" => name_to_index,
     }
-    constants {
+    constants in crate::library::SYSTEM_INFO {
         "in6addr_any" => ANY.as_ptr() as usize as u64,
         "in6addr_loopback" => LOOPBACK.as_ptr() as usize as u64,
     }

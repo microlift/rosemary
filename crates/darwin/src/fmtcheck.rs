@@ -262,7 +262,7 @@ pub unsafe extern "C" fn fmtcheck(f1: *const c_char, f2: *const c_char) -> *cons
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "fmtcheck" | "__fmtcheck" => fmtcheck,
     }
 }

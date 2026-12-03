@@ -317,7 +317,7 @@ pub unsafe extern "C" fn _thread_set_tsd_base(base: *mut core::ffi::c_void) {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "_thread_set_tsd_base" => _thread_set_tsd_base,
     }
 }

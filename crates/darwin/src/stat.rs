@@ -1436,7 +1436,7 @@ pub extern "C" fn devname(_device: i32, _mode: i32) -> *const c_char {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "stat" => stat_unsuffixed,
         // The `64` spellings are the 10.5-era names of the `$INODE64` layout,
         // still exported by libSystem. Unanswered here, they would reach the
@@ -1449,19 +1449,21 @@ exports::exports! {
         "fstatat" | "fstatat$INODE64" => fstatat,
         "statfs" | "statfs$INODE64" | "statfs64" => statfs,
         "fstatfs" | "fstatfs$INODE64" | "fstatfs64" => fstatfs,
-        "statvfs" => statvfs,
-        "fstatvfs" => fstatvfs,
-        "getmntinfo" | "getmntinfo$INODE64" => getmntinfo,
         "getfsstat" | "getfsstat$INODE64" => getfsstat,
-        "devname" => devname,
         "access" => access,
         "faccessat" => faccessat,
-        "realpath" => realpath,
         "readlink" => readlink,
         "readlinkat" => readlinkat,
         "open" => open,
         "open_dprotected_np" => open_dprotected_np,
         "openat" => openat,
+    }
+    functions in crate::library::SYSTEM_C {
+        "statvfs" => statvfs,
+        "fstatvfs" => fstatvfs,
+        "getmntinfo" | "getmntinfo$INODE64" => getmntinfo,
+        "devname" => devname,
+        "realpath" => realpath,
     }
 }
 

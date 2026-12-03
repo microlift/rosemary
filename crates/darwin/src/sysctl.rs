@@ -1246,7 +1246,7 @@ unsafe extern "C" fn sysctlnametomib(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "sysctl" => sysctl,
         "sysctlbyname" => sysctlbyname,
         "sysctlnametomib" => sysctlnametomib,

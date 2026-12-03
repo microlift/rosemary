@@ -785,22 +785,32 @@ pub extern "C" fn nx_get_arch_info_from_cpu_type(cputype: i32, cpusubtype: i32) 
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "uname" => uname,
+        "compat_mode" => compat_mode,
+        "sysconf" => sysconf,
+        "confstr" => confstr,
+    }
+    functions in crate::library::MACHO {
         "NXGetLocalArchInfo" => nx_get_local_arch_info,
         "NXGetArchInfoFromCpuType" => nx_get_arch_info_from_cpu_type,
-        "compat_mode" => compat_mode,
+    }
+    functions {
         "Gestalt" => gestalt,
-        "_availability_version_check" => availability_version_check,
         "__isPlatformVersionAtLeast" => is_platform_version_at_least,
+        "__isPlatformOrVariantPlatformVersionAtLeast" => is_platform_or_variant_platform_version_at_least,
+    }
+    functions in crate::library::XPC {
+        "_availability_version_check" => availability_version_check,
+    }
+    functions in crate::library::DYLD {
         "dyld_program_sdk_at_least" => program_sdk_at_least,
         "dyld_get_image_versions" => dyld_get_image_versions,
-        "__isPlatformOrVariantPlatformVersionAtLeast" => is_platform_or_variant_platform_version_at_least,
-        "sysconf" => sysconf,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
         "getrusage" => getrusage,
         "pathconf" => pathconf,
         "fpathconf" => fpathconf,
-        "confstr" => confstr,
     }
 }
 

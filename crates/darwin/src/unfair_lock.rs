@@ -216,7 +216,7 @@ pub unsafe extern "C" fn os_unfair_lock_assert_not_owner(lock_ptr: *mut c_void) 
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_PLATFORM {
         "os_unfair_lock_lock" => os_unfair_lock_lock,
         "os_unfair_lock_lock_with_options" => os_unfair_lock_lock_with_options,
         "os_unfair_lock_trylock" => os_unfair_lock_trylock,

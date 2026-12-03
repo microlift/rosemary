@@ -318,7 +318,7 @@ unsafe extern "C" fn freeifaddrs(head: *mut IfAddrs) {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_INFO {
         "getifaddrs" => getifaddrs,
         "freeifaddrs" => freeifaddrs,
     }

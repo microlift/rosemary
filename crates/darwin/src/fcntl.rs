@@ -325,7 +325,8 @@ pub mod entry {
     }
 
     exports::exports! {
-        functions { "fcntl" => fcntl, }
+        functions in crate::library::SYSTEM_KERNEL { "fcntl" => fcntl,
+        }
     }
 }
 
@@ -532,7 +533,7 @@ pub mod entry {
     }
 
     exports::exports! {
-        functions {
+        functions in crate::library::SYSTEM_KERNEL {
             "fcntl" => darwin_fcntl,
         }
     }

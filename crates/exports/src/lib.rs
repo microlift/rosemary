@@ -57,6 +57,10 @@ pub struct Module {
     /// Every data symbol published as null on purpose, Mach-O spelling.
     pub null_data: fn() -> Names,
     pub provide: fn(&mut dyn Exports),
+    /// The install name of the library that really exports a bare C name this
+    /// module answers, where the module says: a module groups names by what
+    /// they do, and one can span several of Apple's libraries.
+    pub library: fn(&str) -> Option<&'static str>,
 }
 
 impl Module {
@@ -79,6 +83,16 @@ impl Module {
     /// Every name any of `modules` answers.
     pub fn all_names(modules: &[Module]) -> Names {
         modules.iter().flat_map(|m| (m.names)()).collect()
+    }
+
+    /// A [`Module::library`] for a module that is its library's whole surface.
+    pub fn unattributed(_name: &str) -> Option<&'static str> {
+        None
+    }
+
+    /// The library the first module that says names as `name`'s.
+    pub fn library_of(modules: &[Module], name: &str) -> Option<&'static str> {
+        modules.iter().find_map(|m| (m.library)(name))
     }
 
     /// Every intentionally null data symbol any of `modules` publishes.
@@ -130,31 +144,36 @@ pub fn address(f: *const ()) -> u64 {
 /// being mistaken for an address that failed to resolve, and `null_data()`
 /// lists them.
 ///
+/// A `functions` or `constants` section may name, after `in`, the install name
+/// of the library that really exports its entries, and may repeat so a module
+/// spanning several libraries says which is which: `library()` answers it, and
+/// a library's own handle finds only its names.
+///
 /// A `constants` entry is data at a fixed address - a `static`'s, not a cell
 /// built on demand - written in the bare spelling. Being fixed is what lets
 /// `symbol()` answer it as well, so a `dlsym` of `in6addr_any` gets the address
 /// the loader bound. Ordinary `data` is left out of `symbol()`: not every such
 /// expression can be evaluated twice and give the same answer.
 ///
-/// Generated: `MEMBERS`, `names()`, `symbol()`, `null_data()`, `provide()` and
-/// `MODULE`. Data
+/// Generated: `MEMBERS`, `names()`, `symbol()`, `null_data()`, `provide()`,
+/// `library()` and `MODULE`. Data
 /// entries are deliberately absent from `names()` and `symbol()`, which are the
 /// function lookup a `dlsym` uses; publishing them is `provide()`'s job.
 #[macro_export]
 macro_rules! exports {
     (
-        $(functions {
+        $(functions $(in $flib:path)? {
             $($(#[$fmeta:meta])* $fname:literal $(| $falias:literal)* => $ftarget:expr),* $(,)?
-        })?
+        })*
         $(data {
             $($(#[$dmeta:meta])* $dname:literal => $dvalue:expr),* $(,)?
         })?
         $(null_data {
             $($(#[$nmeta:meta])* $nname:literal),* $(,)?
         })?
-        $(constants {
+        $(constants $(in $clib:path)? {
             $($(#[$cmeta:meta])* $cname:literal => $cvalue:expr),* $(,)?
-        })?
+        })*
         $(groups {
             $($(#[$gmeta:meta])* $gmodule:ident $(:: $gtail:ident)*),* $(,)?
         })?
@@ -175,12 +194,12 @@ macro_rules! exports {
                     out.push($fname);
                     $(out.push($falias);)*
                 }
-            )*)?
+            )*)*
             $($(
                 $(#[$cmeta])*
                 #[allow(unused_doc_comments)]
                 out.push($cname);
-            )*)?
+            )*)*
             out.extend($crate::Module::all_names(MEMBERS));
             out
         }
@@ -194,11 +213,11 @@ macro_rules! exports {
                     $fname $(| $falias)* => {
                         return Some($crate::address($ftarget as *const ()));
                     }
-                )*)?
+                )*)*
                 $($(
                     $(#[$cmeta])*
                     $cname => return Some($cvalue),
-                )*)?
+                )*)*
                 _ => {}
             }
             $crate::Module::resolve(MEMBERS, name)
@@ -228,7 +247,7 @@ macro_rules! exports {
                     out.function(concat!("_", $fname), address);
                     $(out.function(concat!("_", $falias), address);)*
                 }
-            )*)?
+            )*)*
             $($(
                 $(#[$dmeta])*
                 #[allow(unused_doc_comments)]
@@ -243,8 +262,35 @@ macro_rules! exports {
                 $(#[$cmeta])*
                 #[allow(unused_doc_comments)]
                 out.data(concat!("_", $cname), $cvalue);
-            )*)?
+            )*)*
             $crate::Module::provide_all(MEMBERS, out);
+        }
+
+        /// The install name of the library that exports the bare C name
+        /// `name`, if this module or a member says.
+        #[allow(unused_variables, unused_doc_comments)]
+        pub fn library(name: &str) -> Option<&'static str> {
+            $(
+                let library: Option<&'static str> = $crate::__library!($($flib)?);
+                match name {
+                    $(
+                        $(#[$fmeta])*
+                        $fname $(| $falias)* => return library,
+                    )*
+                    _ => {}
+                }
+            )*
+            $(
+                let library: Option<&'static str> = $crate::__library!($($clib)?);
+                match name {
+                    $(
+                        $(#[$cmeta])*
+                        $cname => return library,
+                    )*
+                    _ => {}
+                }
+            )*
+            $crate::Module::library_of(MEMBERS, name)
         }
 
         /// This module as a row, for the table above it.
@@ -254,7 +300,19 @@ macro_rules! exports {
             symbol,
             null_data,
             provide,
+            library,
         };
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __library {
+    () => {
+        None
+    };
+    ($library:path) => {
+        Some($library)
     };
 }
 

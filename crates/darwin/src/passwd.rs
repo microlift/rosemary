@@ -825,7 +825,7 @@ pub extern "C" fn setpassent(_stayopen: c_int) -> c_int {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_INFO {
         "getgrouplist_2" => getgrouplist_2,
         "getgrouplist" => getgrouplist,
         "getgrgid" => getgrgid,

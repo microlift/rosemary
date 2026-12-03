@@ -490,8 +490,161 @@ fn implemented_variant(symbol: &str, find: fn(&str) -> Option<u64>) -> Option<u6
     }
 }
 
+/// Every bare C name this crate's selected modules implement.
+pub fn implemented_names() -> Vec<&'static str> {
+    modules().flat_map(|module| (module.names)()).collect()
+}
+
+/// The library of libSystem that really exports `symbol`, Mach-O spelling, as
+/// the module implementing it records.
+pub fn library_of(symbol: &str) -> Option<&'static str> {
+    let find = |name: &str| modules().find_map(|module| (module.library)(name));
+    let exact = c_name(symbol);
+    find(exact).or_else(|| find(base_name(symbol)))
+}
+
 pub fn is_implemented(symbol: &str) -> bool {
     implemented(base_name(symbol)).is_some()
+}
+
+/// The libraries libSystem re-exports, and a few they link, by install name:
+/// where a module records each function it answers as really living.
+pub mod library {
+    pub const COMMONCRYPTO: &str = "/usr/lib/system/libcommonCrypto.dylib";
+    pub const COMPILER_RT: &str = "/usr/lib/system/libcompiler_rt.dylib";
+    pub const CORECRYPTO: &str = "/usr/lib/system/libcorecrypto.dylib";
+    pub const DISPATCH: &str = "/usr/lib/system/libdispatch.dylib";
+    pub const DYLD: &str = "/usr/lib/system/libdyld.dylib";
+    pub const KEYMGR: &str = "/usr/lib/system/libkeymgr.dylib";
+    pub const MACHO: &str = "/usr/lib/system/libmacho.dylib";
+    pub const SYSTEM_ASL: &str = "/usr/lib/system/libsystem_asl.dylib";
+    pub const SYSTEM_BLOCKS: &str = "/usr/lib/system/libsystem_blocks.dylib";
+    pub const SYSTEM_C: &str = "/usr/lib/system/libsystem_c.dylib";
+    pub const SYSTEM_COLLECTIONS: &str = "/usr/lib/system/libsystem_collections.dylib";
+    pub const SYSTEM_CORESERVICES: &str = "/usr/lib/system/libsystem_coreservices.dylib";
+    pub const SYSTEM_DARWIN: &str = "/usr/lib/system/libsystem_darwin.dylib";
+    pub const SYSTEM_FEATUREFLAGS: &str = "/usr/lib/system/libsystem_featureflags.dylib";
+    pub const SYSTEM_INFO: &str = "/usr/lib/system/libsystem_info.dylib";
+    pub const SYSTEM_KERNEL: &str = "/usr/lib/system/libsystem_kernel.dylib";
+    pub const SYSTEM_M: &str = "/usr/lib/system/libsystem_m.dylib";
+    pub const SYSTEM_MALLOC: &str = "/usr/lib/system/libsystem_malloc.dylib";
+    pub const SYSTEM_NOTIFY: &str = "/usr/lib/system/libsystem_notify.dylib";
+    pub const SYSTEM_PLATFORM: &str = "/usr/lib/system/libsystem_platform.dylib";
+    pub const SYSTEM_PTHREAD: &str = "/usr/lib/system/libsystem_pthread.dylib";
+    pub const SYSTEM_SANDBOX: &str = "/usr/lib/system/libsystem_sandbox.dylib";
+    pub const SYSTEM_TRACE: &str = "/usr/lib/system/libsystem_trace.dylib";
+    pub const UNWIND: &str = "/usr/lib/system/libunwind.dylib";
+    pub const XPC: &str = "/usr/lib/system/libxpc.dylib";
+    pub const OBJC: &str = "/usr/lib/libobjc.A.dylib";
+    pub const CXXABI: &str = "/usr/lib/libc++abi.dylib";
+    pub const CORE_FOUNDATION: &str =
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
+    pub const XPC_SUPPORT: &str =
+        "/System/Library/PrivateFrameworks/XPCSupport.framework/Versions/A/XPCSupport";
+
+    /// What a sublibrary links, as its load commands name them: a `dlsym` on
+    /// its handle without `RTLD_FIRST` searches these after it.
+    pub fn links(install_name: &str) -> &'static [&'static str] {
+        match install_name {
+            COMPILER_RT => &[
+                UNWIND,
+                SYSTEM_M,
+                SYSTEM_C,
+                SYSTEM_PTHREAD,
+                SYSTEM_KERNEL,
+                SYSTEM_PLATFORM,
+                DYLD,
+            ],
+            DYLD => &[
+                SYSTEM_PLATFORM,
+                SYSTEM_MALLOC,
+                SYSTEM_C,
+                SYSTEM_PTHREAD,
+                XPC,
+                SYSTEM_BLOCKS,
+                SYSTEM_KERNEL,
+                DISPATCH,
+                COMPILER_RT,
+                CXXABI,
+                UNWIND,
+            ],
+            MACHO => &[COMPILER_RT, SYSTEM_MALLOC, DYLD, SYSTEM_C, SYSTEM_KERNEL],
+            SYSTEM_BLOCKS => &[
+                OBJC,
+                SYSTEM_PLATFORM,
+                SYSTEM_MALLOC,
+                SYSTEM_C,
+                DYLD,
+                UNWIND,
+                COMPILER_RT,
+            ],
+            SYSTEM_C => &[
+                COMPILER_RT,
+                DYLD,
+                SYSTEM_KERNEL,
+                SYSTEM_M,
+                SYSTEM_MALLOC,
+                SYSTEM_PLATFORM,
+                SYSTEM_PTHREAD,
+                DISPATCH,
+                MACHO,
+                SYSTEM_ASL,
+                SYSTEM_BLOCKS,
+                SYSTEM_INFO,
+                SYSTEM_NOTIFY,
+                XPC,
+                CORECRYPTO,
+                SYSTEM_TRACE,
+            ],
+            SYSTEM_COLLECTIONS => &[
+                DYLD,
+                COMPILER_RT,
+                SYSTEM_KERNEL,
+                SYSTEM_MALLOC,
+                SYSTEM_C,
+                SYSTEM_BLOCKS,
+            ],
+            SYSTEM_KERNEL => &[],
+            SYSTEM_MALLOC => &[
+                COMPILER_RT,
+                DYLD,
+                SYSTEM_KERNEL,
+                SYSTEM_PLATFORM,
+                SYSTEM_PTHREAD,
+                SYSTEM_FEATUREFLAGS,
+                SYSTEM_C,
+                SYSTEM_BLOCKS,
+                CORECRYPTO,
+            ],
+            SYSTEM_PLATFORM => &[DYLD, SYSTEM_KERNEL],
+            SYSTEM_PTHREAD => &[SYSTEM_KERNEL, SYSTEM_PLATFORM, DYLD, MACHO],
+            XPC => &[
+                DYLD,
+                COMPILER_RT,
+                SYSTEM_KERNEL,
+                SYSTEM_PLATFORM,
+                SYSTEM_PTHREAD,
+                UNWIND,
+                SYSTEM_MALLOC,
+                SYSTEM_C,
+                SYSTEM_BLOCKS,
+                DISPATCH,
+                SYSTEM_SANDBOX,
+                MACHO,
+                SYSTEM_ASL,
+                SYSTEM_COLLECTIONS,
+                SYSTEM_DARWIN,
+                SYSTEM_FEATUREFLAGS,
+                SYSTEM_TRACE,
+                SYSTEM_INFO,
+                SYSTEM_NOTIFY,
+                OBJC,
+                CORE_FOUNDATION,
+                XPC_SUPPORT,
+            ],
+            _ => &[],
+        }
+    }
 }
 
 pub const LIBRARY_NAMES: &[&str] = &[

@@ -100,7 +100,7 @@ extern "C" fn is_fork_of_multithreaded_parent() -> bool {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::DISPATCH {
         // Its own underscore, in addition to Mach-O's.
         "_dispatch_is_fork_of_multithreaded_parent" => is_fork_of_multithreaded_parent,
         "dispatch_queue_create" => queue::queue_create,

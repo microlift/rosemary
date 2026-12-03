@@ -667,7 +667,7 @@ pub unsafe extern "C" fn unvis(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "vis" => vis,
         "strvis" => strvis,
         "unvis" => unvis,

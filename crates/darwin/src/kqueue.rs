@@ -2073,7 +2073,7 @@ fn signals_pending<B: ReadinessBackend>(state: &Queue<B>) -> bool {
 pub const REFUSED: &[&str] = &["kevent64", "kevent_qos"];
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "kqueue" => kqueue,
         "kevent" => kevent,
     }

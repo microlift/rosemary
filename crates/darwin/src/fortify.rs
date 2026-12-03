@@ -165,7 +165,7 @@ crate::va_list! {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "__memcpy_chk" => memcpy_chk,
         "__memmove_chk" => memmove_chk,
         "__memset_chk" => memset_chk,

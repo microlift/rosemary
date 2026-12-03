@@ -93,7 +93,7 @@ pub unsafe extern "C" fn getbsize(headerlenp: *mut c_int, blocksizep: *mut c_lon
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "getbsize" => getbsize,
     }
 }

@@ -74,7 +74,7 @@ crate::va_list! {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "sscanf" => crate::stdio::sscanf,
         "vsscanf" => crate::stdio::darwin_vsscanf,
         "swscanf" => swscanf,

@@ -565,8 +565,10 @@ pub fn select(selector: i32, argument: Option<i32>) -> Option<Vec<u8>> {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "fork" => fork,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
         "getpid" => getpid,
         "getppid" => getppid,
         "reboot" => reboot,

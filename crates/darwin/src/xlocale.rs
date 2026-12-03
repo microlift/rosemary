@@ -958,7 +958,7 @@ pub unsafe extern "C" fn collate_lookup(
 // `tolower_l` to `__tolower_l`, and a guest compiled against that header imports
 // the underscored one.
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "setlocale" => setlocale,
         "newlocale" => newlocale,
         "duplocale" => duplocale,
@@ -974,7 +974,6 @@ exports::exports! {
         "wcsnrtombs_l" => wcsnrtombs_l,
         "wcwidth_l" => wcwidth_l,
         "localeconv_l" => localeconv_l,
-        "__mb_cur_max_l" | "___mb_cur_max_l" => mb_cur_max_l,
         "___mb_cur_max" => mb_cur_max,
         "__collate_lookup" => collate_lookup,
         "__collate_lookup_l" => collate_lookup_l,
@@ -994,12 +993,15 @@ exports::exports! {
         "__tolower" | "___tolower" => tolower_,
         "__toupper" | "___toupper" => toupper_,
     }
+    functions {
+        "__mb_cur_max_l" | "___mb_cur_max_l" => mb_cur_max_l,
+    }
     data {
         // The Mach-O underscore, put back: the guest imports
         // `__DefaultRuneLocale`.
         "__DefaultRuneLocale" => default_rune_locale(),
     }
-    constants {
+    constants in crate::library::SYSTEM_C {
         "__mb_cur_max" => MB_CUR_MAX.as_ptr() as usize as u64,
     }
 }

@@ -181,7 +181,7 @@ pub extern "C" fn mbr_gid_to_uuid(_gid: u32, _uuid: *mut u8) -> c_int {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "acl_get_link_np" => acl_get_link_np,
         "acl_get_file" => acl_get_file,
         "acl_get_fd_np" => acl_get_fd_np,
@@ -206,6 +206,8 @@ exports::exports! {
         "acl_add_perm" => acl_add_perm,
         "acl_clear_perms" => acl_clear_perms,
         "acl_set_fd" => acl_set_fd,
+    }
+    functions in crate::library::SYSTEM_INFO {
         "mbr_identifier_translate" => mbr_identifier_translate,
         "mbr_uid_to_uuid" => mbr_uid_to_uuid,
         "mbr_gid_to_uuid" => mbr_gid_to_uuid,

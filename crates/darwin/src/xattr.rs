@@ -923,7 +923,7 @@ unsafe fn host_file(path: *const c_char) -> Option<CString> {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "getxattr" => getxattr,
         "setxattr" => setxattr,
         "removexattr" => removexattr,

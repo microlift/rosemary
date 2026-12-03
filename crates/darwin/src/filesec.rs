@@ -410,7 +410,7 @@ pub unsafe extern "C" fn fchmodx_np(fd: c_int, fsec: *const Filesec) -> c_int {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "filesec_init" => filesec_init,
         "filesec_dup" => filesec_dup,
         "filesec_free" => filesec_free,

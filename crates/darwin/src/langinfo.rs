@@ -100,7 +100,7 @@ pub unsafe extern "C" fn nl_langinfo_l(item: c_int, loc: libc::locale_t) -> *mut
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "nl_langinfo" => nl_langinfo,
         "nl_langinfo_l" => nl_langinfo_l,
     }

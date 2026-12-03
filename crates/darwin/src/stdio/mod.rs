@@ -491,7 +491,7 @@ pub const REFUSED: &[&str] = &[
 ];
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "fopen" | "fopen$DARWIN_EXTSN" => fopen,
         "fdopen" | "fdopen$DARWIN_EXTSN" => fdopen,
         "freopen" => freopen,
@@ -595,7 +595,7 @@ exports::exports! {
     }
     // The Mach-O underscore is added here; the C identifiers carry one of their
     // own, so the guest imports `___stdoutp`.
-    constants {
+    constants in crate::library::SYSTEM_C {
         "__sF" => SF.0.get() as u64,
         "__stdinp" => STDINP.0.get() as u64,
         "__stdoutp" => STDOUTP.0.get() as u64,

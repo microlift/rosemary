@@ -36,7 +36,7 @@ static ERROR_KEY_DESCRIPTION: Key = Key::of(connection::KEY_DESCRIPTION);
 static EVENT_KEY_NAME: Key = Key::of(c"XPCEventName");
 
 exports::exports! {
-    functions {
+    functions in crate::library::XPC {
         "xpc_retain" => xpc_retain,
         "xpc_release" => xpc_release,
         "xpc_get_type" => xpc_get_type,

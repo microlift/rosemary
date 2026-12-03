@@ -60,9 +60,11 @@ pub extern "C" fn rootless_check_trusted_fd(fd: c_int) -> c_int {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "csr_check" => csr_check,
         "csr_get_active_config" => csr_get_active_config,
+    }
+    functions in crate::library::SYSTEM_SANDBOX {
         "rootless_restricted_environment" => rootless_restricted_environment,
         "rootless_check_trusted_fd" => rootless_check_trusted_fd,
     }

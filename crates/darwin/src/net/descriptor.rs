@@ -36,7 +36,7 @@ pub(crate) unsafe extern "C" fn dup2(from: i32, to: i32) -> i32 {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "close" => close,
         "dup" => dup,
         "dup2" => dup2,

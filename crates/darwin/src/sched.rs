@@ -23,7 +23,7 @@ unsafe extern "C" fn min(policy: i32) -> i32 {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_PTHREAD {
         "sched_get_priority_max" => max,
         "sched_get_priority_min" => min,
     }

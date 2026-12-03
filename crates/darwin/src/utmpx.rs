@@ -35,7 +35,7 @@ pub unsafe extern "C" fn wtmpxname(fname: *const c_char) -> c_int {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "wtmpxname" => wtmpxname,
     }
 }

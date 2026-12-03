@@ -668,7 +668,7 @@ pub unsafe extern "C" fn getdirentries64(
 pub const REFUSED: &[&str] = &["getdirentries"];
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "opendir" => opendir,
         "fdopendir" => fdopendir,
         "readdir" => readdir_unsuffixed,
@@ -677,6 +677,8 @@ exports::exports! {
         "closedir" => closedir,
         "scandir" => scandir,
         "alphasort" => alphasort,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         "__getdirentries64" => getdirentries64,
     }

@@ -482,7 +482,7 @@ unsafe extern "C" fn os_activity_scope_enter(_activity: *mut c_void, state: *mut
 unsafe extern "C" fn os_activity_scope_leave(_state: *mut u64) {}
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_TRACE {
         "os_log_create" => os_log_create,
         "os_log_type_enabled" => os_log_type_enabled,
         // `_os_log_impl` and `_os_activity_create` begin with an underscore of
@@ -494,11 +494,13 @@ exports::exports! {
         "_os_log_debug_impl" => _os_log_impl,
         "_os_log_error_impl" => _os_log_impl,
         "_os_log_fault_impl" => _os_log_impl,
-        "os_retain" => os_retain,
-        "os_release" => os_release,
         "_os_activity_create" => _os_activity_create,
         "os_activity_scope_enter" => os_activity_scope_enter,
         "os_activity_scope_leave" => os_activity_scope_leave,
+    }
+    functions in crate::library::DISPATCH {
+        "os_retain" => os_retain,
+        "os_release" => os_release,
     }
 }
 

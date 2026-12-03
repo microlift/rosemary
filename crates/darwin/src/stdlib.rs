@@ -55,7 +55,7 @@ pub extern "C" fn llabs(i: c_longlong) -> c_longlong {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "atoi" => atoi,
         "atol" => atol,
         "atoll" => atoll,

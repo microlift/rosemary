@@ -494,7 +494,7 @@ unsafe extern "C" fn openpty(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "cfmakeraw" => cfmakeraw,
         "openpty" => openpty,
         "tcgetattr" => tcgetattr,

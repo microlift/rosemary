@@ -229,8 +229,10 @@ unsafe extern "C" fn gethostuuid(out: *mut u8, _wait: *const libc::timespec) -> 
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "gethostuuid" | "___gethostuuid" => gethostuuid,
+    }
+    functions in crate::library::SYSTEM_C {
         "uuid_clear" => clear,
         "uuid_compare" => compare,
         "uuid_copy" => copy,

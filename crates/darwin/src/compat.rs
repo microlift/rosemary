@@ -7,8 +7,11 @@ unsafe extern "C" fn bzero(dst: *mut c_void, len: usize) {
 }
 
 exports::exports! {
-    functions {
-        "bzero" | "__bzero" => bzero,
+    functions in crate::library::SYSTEM_C {
+        "bzero" => bzero,
+    }
+    functions in crate::library::SYSTEM_PLATFORM {
+        "__bzero" => bzero,
     }
 }
 

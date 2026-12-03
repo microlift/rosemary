@@ -103,16 +103,14 @@ unsafe extern "C" fn current_media_time() -> f64 {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "mach_absolute_time" => absolute_time,
         "mach_continuous_time" => continuous_time,
         "mach_timebase_info" => timebase_info,
         "mach_wait_until" => wait_until,
-        "CACurrentMediaTime" => current_media_time,
 
         "mach_error" => kern::mach_error,
         "mach_error_string" => kern::mach_error_string,
-        "bootstrap_strerror" => kern::bootstrap_strerror,
 
         "mach_task_self" => task::mach_task_self,
         "mach_host_self" => task::mach_host_self,
@@ -204,13 +202,6 @@ exports::exports! {
         "mig_put_reply_port" => msg::mig_put_reply_port,
         "mig_dealloc_reply_port" => msg::mig_dealloc_reply_port,
 
-        "bootstrap_check_in" => bootstrap::bootstrap_check_in,
-        "bootstrap_look_up" => bootstrap::bootstrap_look_up,
-        "bootstrap_look_up2" => bootstrap::bootstrap_look_up2,
-        "bootstrap_register" => bootstrap::bootstrap_register,
-        "bootstrap_register2" => bootstrap::bootstrap_register2,
-        "bootstrap_parent" => bootstrap::bootstrap_parent,
-
         "semaphore_create" => sync::semaphore_create,
         "semaphore_destroy" => sync::semaphore_destroy,
         "semaphore_signal" => sync::semaphore_signal,
@@ -218,6 +209,19 @@ exports::exports! {
         "semaphore_signal_thread" => sync::semaphore_signal_thread,
         "semaphore_wait" => sync::semaphore_wait,
         "semaphore_timedwait" => sync::semaphore_timedwait,
+    }
+    functions {
+        "CACurrentMediaTime" => current_media_time,
+    }
+    functions in crate::library::XPC {
+        "bootstrap_strerror" => kern::bootstrap_strerror,
+
+        "bootstrap_check_in" => bootstrap::bootstrap_check_in,
+        "bootstrap_look_up" => bootstrap::bootstrap_look_up,
+        "bootstrap_look_up2" => bootstrap::bootstrap_look_up2,
+        "bootstrap_register" => bootstrap::bootstrap_register,
+        "bootstrap_register2" => bootstrap::bootstrap_register2,
+        "bootstrap_parent" => bootstrap::bootstrap_parent,
     }
     // Unlike a function, an unbound data import is not refused at the call - it
     // binds to zero and the guest's next instruction dereferences it, which is a

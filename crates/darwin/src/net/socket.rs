@@ -1136,7 +1136,7 @@ unsafe extern "C" fn inet_ntop(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "write" => write,
         "writev" => writev,
         "sendfile" => sendfile,
@@ -1149,13 +1149,15 @@ exports::exports! {
         "accept" => accept,
         "getsockname" => getsockname,
         "getpeername" => getpeername,
-        "getpeereid" => getpeereid,
-        "send" => send,
-        "recv" => recv,
         "sendto" => sendto,
         "recvfrom" => recvfrom,
         "sendmsg" => sendmsg,
         "recvmsg" => recvmsg,
+    }
+    functions in crate::library::SYSTEM_C {
+        "getpeereid" => getpeereid,
+        "send" => send,
+        "recv" => recv,
         "inet_pton" => inet_pton,
         "inet_ntop" => inet_ntop,
     }

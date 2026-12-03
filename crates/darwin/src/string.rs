@@ -136,7 +136,7 @@ pub unsafe extern "C" fn strnstr(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "strnstr" => strnstr,
         "timingsafe_bcmp" => timingsafe_bcmp,
         "memset_pattern4" => memset_pattern4,

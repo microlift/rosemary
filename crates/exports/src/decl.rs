@@ -366,6 +366,7 @@ macro_rules! c_functions {
             symbol,
             null_data: $crate::Names::new,
             provide,
+            library: $crate::Module::unattributed,
         };
     };
 }

@@ -1230,7 +1230,7 @@ pub unsafe extern "C" fn fsetattrlist(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "getattrlist" => getattrlist,
         "getattrlistat" => getattrlistat,
         "fgetattrlist" => fgetattrlist,

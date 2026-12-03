@@ -19,7 +19,7 @@ unsafe extern "C" fn arc4random_buf(out: *mut u8, len: usize) {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "arc4random" => arc4random,
         "arc4random_buf" => arc4random_buf,
     }

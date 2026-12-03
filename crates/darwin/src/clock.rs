@@ -556,7 +556,7 @@ unsafe extern "C" fn gmtime(clock: *const libc::time_t) -> *mut Tm {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "gmtime" => gmtime,
         "gmtime_r" => gmtime_r,
         "clock_gettime" => gettime,
@@ -567,12 +567,14 @@ exports::exports! {
         "time" => time,
         "gettimeofday" => gettimeofday,
         "utime" => utime,
+        "lutimes" => lutimes,
+        "settimeofday" => settimeofday,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
         "utimes" => utimes,
         "futimes" => futimes,
-        "lutimes" => lutimes,
         "utimensat" => utimensat,
         "futimens" => futimens,
-        "settimeofday" => settimeofday,
     }
 }
 

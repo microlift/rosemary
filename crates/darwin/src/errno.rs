@@ -336,6 +336,8 @@ impl Drop for Held {
 exports::exports! {
     functions {
         "_error" => error,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
         "__error" => error,
     }
 }

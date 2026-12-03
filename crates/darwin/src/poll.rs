@@ -144,7 +144,7 @@ unsafe extern "C" fn poll(fds: *mut c_void, nfds: u32, timeout: i32) -> i32 {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "poll" => poll,
     }
 }

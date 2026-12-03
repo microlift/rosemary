@@ -77,7 +77,7 @@ pub unsafe extern "C" fn setprogname(progname: *const c_char) {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "_NSGetProgname" => ns_get_progname,
         "getprogname" => getprogname,
         "setprogname" => setprogname,

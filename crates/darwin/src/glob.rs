@@ -1078,7 +1078,7 @@ unsafe extern "C" fn globfree(out: *mut Glob) {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "glob" => glob,
         "globfree" => globfree,
     }

@@ -433,7 +433,7 @@ pub unsafe extern "C" fn fflagstostr(flags: c_ulong) -> *mut c_char {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "strmode" => strmode,
         "setmode" => setmode,
         "getmode" => getmode,

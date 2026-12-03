@@ -1024,7 +1024,7 @@ fn is_pending_error(level: i32, name: i32, len: *const u32) -> bool {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "setsockopt" => setsockopt,
         "getsockopt" => getsockopt,
     }

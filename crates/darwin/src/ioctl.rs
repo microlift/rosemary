@@ -65,7 +65,7 @@ crate::stack_args! {
 
 #[cfg(not(target_os = "macos"))]
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "ioctl" => darwin_ioctl,
     }
 }

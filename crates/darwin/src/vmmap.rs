@@ -391,7 +391,7 @@ pub unsafe extern "C" fn msync(addr: *mut c_void, len: usize, flags: i32) -> i32
 // a flag word that diverges, so each is a genuine passthrough and is claimed as
 // one in `crate::passthrough`.
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "mmap" => mmap,
         "munmap" => munmap,
         "mprotect" => mprotect,
