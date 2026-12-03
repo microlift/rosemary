@@ -3597,6 +3597,15 @@ pub mod video {
             return false;
         }
         let want = (!parent.is_null()).then_some(parent as usize);
+        // SDL leaves a parent that is one of the window's own dialogs undefined,
+        // and recurses without end over the cycle.
+        let mut ancestor = want;
+        while let Some(key) = ancestor {
+            if key == window as usize {
+                return false;
+            }
+            ancestor = live.get(&key).and_then(|state| state.transient_for);
+        }
         let state = live
             .get_mut(&(window as usize))
             .expect("checked live window");
@@ -3611,9 +3620,9 @@ pub mod video {
         true
     }
 
-    /// Let go of the dialogs of `window` and of its family before SDL
-    /// destroys them, which it would otherwise do to the dialogs too.
-    fn release_transients(window: Window) {
+    /// Let go of the dialogs of `window` and of its family before SDL hides
+    /// or destroys them, which it would otherwise do to the dialogs too.
+    pub fn release_transients(window: Window) {
         let Some(set_parent) = api().and_then(|a| a.SDL_SetWindowParent) else {
             return;
         };
