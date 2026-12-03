@@ -5,6 +5,8 @@ use objc::class::Class;
 
 use corefoundation::base::CFTypeRef;
 
+pub(super) mod source;
+
 /// `CGEventType`, the ones this module acts on.
 mod kind {
     pub const NULL: u32 = 0;

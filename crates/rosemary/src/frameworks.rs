@@ -187,9 +187,12 @@ static FRAMEWORKS: &[Framework] = &[
     Framework {
         leaf: "AppKit",
         version: 'C',
-        // AppKit's crate also implements Quartz, so a `dlopen` of
-        // CoreGraphics by path has to find these too.
-        umbrellas: &["Cocoa", "CoreGraphics"],
+        // The Carbon keyboard symbols are implemented by AppKit.
+        umbrellas: &[
+            "Cocoa",
+            "CoreGraphics",
+            "Carbon.framework/Versions/A/Frameworks/HIToolbox",
+        ],
         provide: Some(appkit::provide),
         data: Some(appkit::data_symbols),
         symbol: Some(appkit::symbol),
@@ -516,15 +519,16 @@ fn framework_dir(leaf: &str) -> &'static str {
 
 fn paths_of(framework: &Framework) -> Vec<String> {
     let mut out = Vec::new();
-    for leaf in std::iter::once(framework.leaf).chain(framework.umbrellas.iter().copied()) {
-        let version = if leaf == framework.leaf {
+    for name in std::iter::once(framework.leaf).chain(framework.umbrellas.iter().copied()) {
+        let leaf = name.rsplit('/').next().expect("a framework name");
+        let version = if name == framework.leaf {
             framework.version
         } else {
             'A'
         };
         let dir = framework_dir(leaf);
-        out.push(format!("{dir}/{leaf}.framework/Versions/{version}/{leaf}"));
-        out.push(format!("{dir}/{leaf}.framework/{leaf}"));
+        out.push(format!("{dir}/{name}.framework/Versions/{version}/{leaf}"));
+        out.push(format!("{dir}/{name}.framework/{leaf}"));
         out.push(leaf.to_string());
     }
     out
@@ -1179,15 +1183,78 @@ mod tests {
     fn every_framework_answers_a_dlopen_by_its_leaf() {
         for framework in FRAMEWORKS {
             let paths = paths_of(framework);
-            for leaf in std::iter::once(framework.leaf).chain(framework.umbrellas.iter().copied()) {
+            for name in std::iter::once(framework.leaf).chain(framework.umbrellas.iter().copied()) {
+                let leaf = name.rsplit('/').next().unwrap();
                 assert!(paths.iter().any(|p| p == leaf), "{leaf}");
                 assert!(
                     paths
                         .iter()
-                        .any(|p| p == &format!("{}/{leaf}.framework/{leaf}", framework_dir(leaf))),
+                        .any(|p| p == &format!("{}/{name}.framework/{leaf}", framework_dir(leaf))),
                     "{leaf}: the install name"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn hitoolbox_bundle_resolves_keyboard_functions_and_data() {
+        if !using_builtin() {
+            return;
+        }
+        install();
+        foundation::bootstrap();
+        let identifier = foundation::string::from_str("com.apple.HIToolbox");
+        // SAFETY: CoreFoundation's registered signatures and live CFString arguments.
+        unsafe {
+            let lookup: unsafe extern "C" fn(objc::object::Id) -> objc::object::Id =
+                std::mem::transmute(
+                    foundation::symbol("CFBundleGetBundleWithIdentifier").unwrap() as usize,
+                );
+            let function: unsafe extern "C" fn(
+                objc::object::Id,
+                objc::object::Id,
+            ) -> *mut std::ffi::c_void = std::mem::transmute(
+                foundation::symbol("CFBundleGetFunctionPointerForName").unwrap() as usize,
+            );
+            let data: unsafe extern "C" fn(
+                objc::object::Id,
+                objc::object::Id,
+            ) -> *mut std::ffi::c_void = std::mem::transmute(
+                foundation::symbol("CFBundleGetDataPointerForName").unwrap() as usize,
+            );
+            let bundle = lookup(identifier);
+            assert!(!bundle.is_null());
+            assert_eq!(bundle, lookup(identifier));
+            let handle = darwin::images::open(Some("HIToolbox")).expect("the registered framework");
+            for name in [
+                "TISCopyCurrentKeyboardLayoutInputSource",
+                "TISGetInputSourceProperty",
+                "LMGetKbdType",
+            ] {
+                assert_eq!(
+                    function(bundle, foundation::string::from_str(name)) as usize as u64,
+                    darwin::images::symbol(handle, name).unwrap()
+                );
+            }
+            let key = data(
+                bundle,
+                foundation::string::from_str("kTISPropertyUnicodeKeyLayoutData"),
+            );
+            assert!(!key.is_null());
+            assert!(!key.cast::<objc::object::Id>().read().is_null());
+            assert!(
+                function(
+                    bundle,
+                    foundation::string::from_str("RosemaryMissingFunction")
+                )
+                .is_null()
+            );
+            assert!(
+                lookup(foundation::string::from_str(
+                    "com.example.RosemaryMissingBundle"
+                ))
+                .is_null()
+            );
         }
     }
 

@@ -1115,12 +1115,14 @@ fn virtual_directory(path: &str) -> bool {
     else {
         return false;
     };
-    let Some(leaf) = bundle.strip_suffix(".framework") else {
+    let Some(leaf) = bundle
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.strip_suffix(".framework"))
+    else {
         return false;
     };
-    !leaf.is_empty()
-        && !leaf.contains('/')
-        && synthetic::find(&format!("{FRAMEWORKS}/{bundle}/{leaf}")).is_some()
+    !leaf.is_empty() && synthetic::find(&format!("{path}/{leaf}")).is_some()
 }
 
 /// Load one image using the architecture and executable-memory policy of the

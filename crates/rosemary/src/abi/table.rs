@@ -933,6 +933,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // than absolute: a game hiding the cursor for a level must show it again.
     sig!("CGDisplayHideCursor", I32, U32),
     sig!("CGDisplayIDToOpenGLDisplayMask", U32, U32),
+    sig!("CGDisplayUnitNumber", U32, U32),
+    sig!("CGOpenGLDisplayMaskToDisplayID", U32, U32),
+    sig!("CGDisplayGammaTableCapacity", U32, U32),
     sig!("CGDisplayIOServicePort", U32, U32),
     sig!("CGDisplayIsMain", I32, U32),
     sig!("CGDisplayIsBuiltin", I32, U32),
@@ -989,6 +992,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `CGEventFlags` is a `uint64_t` of modifier bits; the source state id is
     // an enum.
     sig!("CGEventSourceFlagsState", U64, U32),
+    sig!("CGEventSourceCreate", P, I32),
+    sig!("CGEventSourceSetLocalEventsSuppressionInterval", V, P, F64),
     sig!("CGDisplayModelNumber", U32, U32),
     sig!("CGDisplayVendorNumber", U32, U32),
     sig!("CGDisplayRotation", F64, U32),
@@ -1864,6 +1869,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("_NSGetArgc", P),
     sig!("_NSGetArgv", P),
     sig!("_NSGetEnviron", P),
+    sig!("_NSGetProgname", P),
     sig!("_NSGetExecutablePath", I32, P, P),
     // Clang's stack-clash probe. It has no arguments and no result; it only
     // touches the guest stack before the function's body continues.

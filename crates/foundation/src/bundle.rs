@@ -130,6 +130,10 @@ const APPLE_IDENTIFIERS: &[(&str, &str)] = &[
     ("CoreVideo", "com.apple.CoreVideo"),
     ("Foundation", "com.apple.Foundation"),
     ("GameController", "com.apple.GameController"),
+    (
+        "Carbon.framework/Versions/A/Frameworks/HIToolbox",
+        "com.apple.HIToolbox",
+    ),
     ("IOKit", "com.apple.framework.IOKit"),
     ("Metal", "com.apple.Metal"),
     ("OpenGL", "com.apple.opengl"),
@@ -141,7 +145,7 @@ const APPLE_IDENTIFIERS: &[(&str, &str)] = &[
 fn apple_identifier(leaf: &str) -> Option<&'static str> {
     APPLE_IDENTIFIERS
         .iter()
-        .find(|(name, _)| *name == leaf)
+        .find(|(name, _)| name.rsplit('/').next() == Some(leaf))
         .map(|(_, identifier)| *identifier)
 }
 
