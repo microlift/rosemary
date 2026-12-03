@@ -61,10 +61,23 @@ fn rtld_next_reaches_a_host_dependency() {
 const DYLD_FAMILY_C: &str = r#"
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
+/* dyld_priv.h */
+struct dyld_unwind_sections {
+    const struct mach_header *mh;
+    const void *dwarf_section;
+    uintptr_t dwarf_section_length;
+    const void *compact_unwind_section;
+    uintptr_t compact_unwind_section_length;
+};
+extern bool _dyld_find_unwind_sections(void *, struct dyld_unwind_sections *);
+
 typedef uint32_t (*count_fn)(void);
+typedef int (*path_fn)(char *, uint32_t *);
+typedef bool (*unwind_fn)(void *, struct dyld_unwind_sections *);
 typedef const char *(*name_fn)(uint32_t);
 typedef void *(*dlsym_fn)(void *, const char *);
 typedef char *(*dlerror_fn)(void);
@@ -82,11 +95,28 @@ static void check(const char *label, void *handle) {
     dlsym(RTLD_DEFAULT, "rosemary_no_such_symbol");
     const char *reported = error ? error() : NULL;
     printf("%s dlerror %d\n", label, reported && strstr(reported, "rosemary_no_such_symbol"));
+
+    path_fn path = (path_fn)dlsym(handle, "_NSGetExecutablePath");
+    char want[1024], got[1024];
+    uint32_t want_size = sizeof want, got_size = sizeof got;
+    int same_path = path && _NSGetExecutablePath(want, &want_size) == 0
+        && path(got, &got_size) == 0 && strcmp(want, got) == 0;
+    printf("%s path %d\n", label, same_path);
+
+    unwind_fn unwind = (unwind_fn)dlsym(handle, "_dyld_find_unwind_sections");
+    struct dyld_unwind_sections direct = {0}, found_sections = {0};
+    int same_unwind = unwind && _dyld_find_unwind_sections((void *)check, &direct)
+        && unwind((void *)check, &found_sections)
+        && memcmp(&direct, &found_sections, sizeof direct) == 0;
+    printf("%s unwind %d\n", label, same_unwind);
 }
 
 int main(void) {
     check("default", RTLD_DEFAULT);
     check("libSystem", dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY));
+    void *libdyld = dlopen("/usr/lib/system/libdyld.dylib", RTLD_LAZY);
+    printf("libdyld open %d\n", libdyld != NULL);
+    if (libdyld) check("libdyld", libdyld);
     return 0;
 }
 "#;
@@ -98,12 +128,18 @@ fn dlsym_finds_the_dyld_family_the_imports_bind() {
     };
     let (status, out, err) = common::run_guest_env(&[], &guest, &[]);
     assert_eq!(status, Some(0), "stderr: {err}");
-    let expected: String = ["default", "libSystem"]
-        .iter()
-        .flat_map(|label| {
-            ["count", "name", "dlsym", "dlerror"].map(|check| format!("{label} {check} 1\n"))
-        })
-        .collect();
+    let checks = |label: &str| {
+        ["count", "name", "dlsym", "dlerror", "path", "unwind"]
+            .map(|check| format!("{label} {check} 1\n"))
+            .concat()
+    };
+    let expected = [
+        checks("default"),
+        checks("libSystem"),
+        "libdyld open 1\n".to_string(),
+        checks("libdyld"),
+    ]
+    .concat();
     assert_eq!(out, expected, "stderr: {err}");
 }
 

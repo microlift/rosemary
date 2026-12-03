@@ -75,13 +75,17 @@ extern "C" fn ns_get_environ() -> *mut *mut *mut c_char {
     darwin::env::guest_environ_slot()
 }
 
-/// Environment symbols must agree for imports and libSystem `dlsym` calls.
+/// What [`provider`] binds the C identifier `name` to, so that `dlsym` agrees
+/// with an import.
 pub fn host_substitute(name: &str) -> Option<u64> {
-    match name {
-        "environ" => guest_environ(),
-        "_NSGetEnviron" => Some(ns_get_environ as *const () as usize as u64),
-        _ => None,
-    }
+    let mangled = format!("_{name}");
+    let mut found = None;
+    machish::resolve::SymbolProvider::enumerate(&provider(), &mut |symbol, resolved| {
+        if symbol == mangled {
+            found = Some(resolved.addr);
+        }
+    });
+    found
 }
 
 /// `int _NSGetExecutablePath(char *buf, uint32_t *bufsize)`.

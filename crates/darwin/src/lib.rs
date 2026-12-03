@@ -511,6 +511,7 @@ pub const LIBRARY_NAMES: &[&str] = &[
     "/usr/lib/libpam.2.dylib",
     "/usr/lib/libpam.dylib",
     "/usr/lib/system/libcompiler_rt.dylib",
+    "/usr/lib/system/libdyld.dylib",
     "/usr/lib/system/libmacho.dylib",
     "/usr/lib/system/libsystem_blocks.dylib",
     "/usr/lib/system/libsystem_c.dylib",
