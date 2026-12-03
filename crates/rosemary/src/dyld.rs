@@ -1826,6 +1826,11 @@ fn global_lookup(name: &str, mangled: &str) -> Option<u64> {
     if let Some(addr) = crate::frameworks::data(name) {
         return Some(addr);
     }
+    // Ahead of the host fallback below, which would hand out the host's own
+    // `dlsym` and image list.
+    if let Some(addr) = provided(name) {
+        return Some(remember_native_symbol(addr, name, None));
+    }
     // Ahead of the native Objective-C runtime's answer, which is a search of
     // every host library.
     if let Some(addr) = crate::gl::host_override(name) {
@@ -3807,6 +3812,24 @@ pub fn provider() -> SyntheticDylib {
         lib.define_fn(name, f);
     }
     lib
+}
+
+/// What [`provider`] binds the C identifier `name` to, so that `dlsym` agrees
+/// with an import. None when the running link leaves the dyld family to the
+/// host's loader, as a native run against the host's frameworks does.
+pub fn provided(name: &str) -> Option<u64> {
+    let native = matches!(
+        crate::exec::active().map(|exec| exec.engine()),
+        Some(crate::exec::Engine::Native)
+    );
+    if native && !crate::frameworks::using_builtin() {
+        return None;
+    }
+    let mangled = format!("_{name}");
+    entries()
+        .into_iter()
+        .find(|(symbol, _)| *symbol == mangled)
+        .map(|(_, f)| f as u64)
 }
 
 #[cfg(test)]

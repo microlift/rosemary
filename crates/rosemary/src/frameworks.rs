@@ -574,7 +574,11 @@ fn register_system_libraries() {
 /// What libSystem's own image exports: `darwin`, and libclosure, which is
 /// `libsystem_blocks` and which nothing on a host off Darwin defines.
 fn libsystem_symbol(name: &str) -> Option<u64> {
-    crate::dyld::libsystem_symbol(name).or_else(|| objc::block::symbol(name))
+    // libdyld is re-exported by libSystem, and its names must not fall through
+    // to the host's.
+    crate::dyld::provided(name)
+        .or_else(|| crate::dyld::libsystem_symbol(name))
+        .or_else(|| objc::block::symbol(name))
 }
 
 fn register_opengl_framework() {

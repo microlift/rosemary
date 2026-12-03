@@ -56,6 +56,57 @@ fn rtld_next_reaches_a_host_dependency() {
     assert_rtld_next_finds_everything(&[("ROSEMARY_PREFIX", "off"), ("ROSEMARY_LIBC", "native")]);
 }
 
+/// The dyld family as `dlsym` finds it, by the default search and through
+/// libSystem: each answer has to behave as the import does.
+const DYLD_FAMILY_C: &str = r#"
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint32_t (*count_fn)(void);
+typedef const char *(*name_fn)(uint32_t);
+typedef void *(*dlsym_fn)(void *, const char *);
+typedef char *(*dlerror_fn)(void);
+
+static void check(const char *label, void *handle) {
+    count_fn count = (count_fn)dlsym(handle, "_dyld_image_count");
+    name_fn name = (name_fn)dlsym(handle, "_dyld_get_image_name");
+    dlsym_fn find = (dlsym_fn)dlsym(handle, "dlsym");
+    dlerror_fn error = (dlerror_fn)dlsym(handle, "dlerror");
+    printf("%s count %d\n", label, count && count() == _dyld_image_count());
+    printf("%s name %d\n", label, name && strcmp(name(0), _dyld_get_image_name(0)) == 0);
+    count_fn found = find ? (count_fn)find(RTLD_DEFAULT, "_dyld_image_count") : NULL;
+    printf("%s dlsym %d\n", label, found && found() == _dyld_image_count());
+    dlerror();
+    dlsym(RTLD_DEFAULT, "rosemary_no_such_symbol");
+    const char *reported = error ? error() : NULL;
+    printf("%s dlerror %d\n", label, reported && strstr(reported, "rosemary_no_such_symbol"));
+}
+
+int main(void) {
+    check("default", RTLD_DEFAULT);
+    check("libSystem", dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY));
+    return 0;
+}
+"#;
+
+#[test]
+fn dlsym_finds_the_dyld_family_the_imports_bind() {
+    let Some(guest) = common::build_x86_64("dlsym_dyld_family", DYLD_FAMILY_C, &[]) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = common::run_guest_env(&[], &guest, &[]);
+    assert_eq!(status, Some(0), "stderr: {err}");
+    let expected: String = ["default", "libSystem"]
+        .iter()
+        .flat_map(|label| {
+            ["count", "name", "dlsym", "dlerror"].map(|check| format!("{label} {check} 1\n"))
+        })
+        .collect();
+    assert_eq!(out, expected, "stderr: {err}");
+}
+
 /// The executable opens itself by its own path, as Roblox does, and looks one of
 /// its own globals up through the handle.
 const DLOPEN_SELF_C: &str = r#"
