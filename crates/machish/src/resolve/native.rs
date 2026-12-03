@@ -32,21 +32,25 @@ const DENY_EXACT: &[&str] = &[
 /// Symbol families never passed through.
 const DENY_PREFIXES: &[&str] = &[
     // dyld introspection and registration.
-    "_dyld_",
-    "__dyld_",
-    // The Objective-C runtime needs class realization, selector uniquing, and
-    // category attachment that this crate does not do. Passing these through
-    // registers *guest* class structures with the *host* runtime, which is the
-    // single fastest way to a crash inside `objc_msgSend`.
+    "_dyld_", "__dyld_",
+    // Thread-local bootstrap. Descriptors are enumerated and stop there;
+    // handing the guest the host's TLV machinery would allocate host pthread
+    // keys for guest variables.
+    "__tlv_",
+];
+
+/// The Objective-C runtime's families, also never passed through.
+///
+/// The runtime needs class realization, selector uniquing, and category
+/// attachment that this crate does not do. Passing these through registers
+/// *guest* class structures with the *host* runtime, which is the single
+/// fastest way to a crash inside `objc_msgSend`.
+pub const OBJC_RUNTIME_PREFIXES: &[&str] = &[
     "_objc_",
     "_class_",
     "_sel_",
     "_protocol_",
     ".objc_class_name",
-    // Thread-local bootstrap. Descriptors are enumerated and stop there;
-    // handing the guest the host's TLV machinery would allocate host pthread
-    // keys for guest variables.
-    "__tlv_",
 ];
 
 /// `name` with any `$` variant suffix removed, or `None` if it carries none.
@@ -125,7 +129,11 @@ impl NativeDylibProvider {
             install_names: Vec::new(),
             flat: true,
             deny_exact: DENY_EXACT.iter().map(|s| s.to_string()).collect(),
-            deny_prefixes: DENY_PREFIXES.iter().map(|s| s.to_string()).collect(),
+            deny_prefixes: DENY_PREFIXES
+                .iter()
+                .chain(OBJC_RUNTIME_PREFIXES)
+                .map(|s| s.to_string())
+                .collect(),
             deny_library_prefixes: Vec::new(),
             autoload: true,
             attempted: RefCell::new(BTreeSet::new()),

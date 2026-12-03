@@ -157,7 +157,7 @@ impl Native {
         let mut memory = MmapSpace::new().file_backed(true);
         let mut host = NativeDylibProvider::system();
         host.allow_everything();
-        darwin::divergent::deny_in(&mut host);
+        darwin::deny_host_fallback(&mut host);
         // The host's variadics read their arguments from registers that a Darwin
         // arm64 caller leaves undefined; what this runtime answers itself is
         // published in Darwin's convention instead. See `darwin::vararg`.

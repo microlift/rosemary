@@ -259,6 +259,17 @@ fn guest_host_symbol(symbol: &str) -> Option<u64> {
     host_symbol(name)
 }
 
+/// Refuse, in a host resolver, every name this crate never lets fall through
+/// to the host: an import and a `dlsym` must refuse the same ones.
+pub fn deny_host_fallback(provider: &mut machish::resolve::NativeDylibProvider) {
+    divergent::deny_in(provider);
+    if libc_backend::using_builtin() {
+        for name in stdio::REFUSED {
+            provider.deny(&format!("_{name}"));
+        }
+    }
+}
+
 /// A stdio name the builtin libc does not implement. The host's would be
 /// handed one of [`stdio`]'s streams, which it cannot read.
 fn stdio_refuses(name: &str) -> bool {

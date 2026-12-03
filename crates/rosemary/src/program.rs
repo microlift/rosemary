@@ -658,9 +658,10 @@ pub(crate) fn announce_strict() {
 impl HostProviders {
     pub(crate) fn new() -> Self {
         let mut native = NativeDylibProvider::system();
-        // Symbols whose Darwin and host ABIs differ must not become an address by
-        // accident. Empty on macOS; see `darwin::divergent`.
-        darwin::divergent::deny_in(&mut native);
+        // Symbols whose Darwin and host ABIs differ, or that would be handed
+        // one of `darwin`'s own structures, must not become an address by
+        // accident. See `darwin::deny_host_fallback`.
+        darwin::deny_host_fallback(&mut native);
         crate::objc::host::deny_foreign_classes(&mut native);
         crate::frameworks::deny_host_frameworks(&mut native);
         crate::gl::deny_host_gl(&mut native);

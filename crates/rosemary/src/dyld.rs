@@ -1878,35 +1878,52 @@ fn global_lookup(name: &str, mangled: &str) -> Option<u64> {
         }
     }
 
-    // Then the libraries this runtime is.
-    if let Some(addr) = crate::frameworks::symbol(name) {
-        return Some(remember_native_symbol(addr, name, None));
-    }
-    // And their variables, which are addresses to read rather than to call.
-    if let Some(addr) = crate::frameworks::data(name) {
+    // Then whatever an import of `name` binds to, by the same chain: every name
+    // the two lookups once answered apart was a bug.
+    if let Some(addr) = imported_symbol(name, mangled) {
         return Some(addr);
     }
-    // Ahead of the host fallback below, which would hand out the host's own
-    // `dlsym` and image list.
-    if let Some(addr) = provided(name) {
-        return Some(remember_native_symbol(addr, name, None));
-    }
-    // Ahead of the native Objective-C runtime's answer, which is a search of
-    // every host library.
-    if let Some(addr) = crate::gl::host_override(name) {
-        return Some(remember_native_symbol(addr, name, None));
-    }
-    if let Some(addr) = crate::objc::host::symbol(name) {
-        return Some(remember_native_symbol(addr, name, None));
-    }
 
-    // The global fallback, which is a *host* search - and one that has to go
-    // through `darwin`, not straight to `dlsym`. A guest asking `RTLD_DEFAULT`
-    // for `readdir` on Linux would otherwise get glibc's, whose `struct dirent`
-    // is not the one the guest was compiled against; `darwin::symbol` refuses a
-    // divergent name by the same list the loader binds against.
-    let addr = system_symbol(name)?;
+    // What only a `dlsym` reaches: OpenGL's driver half and OpenAL, which are
+    // published lazily rather than enumerated, and the host OpenGL functions
+    // this runtime answers instead.
+    if let Some(addr) = crate::frameworks::symbol(name).or_else(|| crate::gl::host_override(name)) {
+        return Some(remember_native_symbol(addr, name, None));
+    }
+    // And the Objective-C runtime's own families, which no import is bound to
+    // the host for but which the runtime in use answers.
+    let objc = machish::resolve::OBJC_RUNTIME_PREFIXES
+        .iter()
+        .any(|prefix| mangled.starts_with(prefix));
+    let addr = objc.then(|| crate::objc::host::symbol(name)).flatten()?;
     Some(remember_native_symbol(addr, name, None))
+}
+
+/// `mangled` as a flat import binds it, through [`HostProviders::chain`].
+fn imported_symbol(name: &str, mangled: &str) -> Option<u64> {
+    use machish::fixups::{LibraryRef, SymbolRef};
+    use machish::resolve::SymbolKind;
+    thread_local! {
+        // Per thread because the host provider caches behind a `RefCell`, and
+        // built once because building one publishes every framework.
+        static HOSTS: HostProviders = HostProviders::new();
+    }
+    let reference = SymbolRef {
+        name: mangled,
+        library: LibraryRef::Flat,
+        weak_import: false,
+    };
+    let resolve =
+        |hosts: &HostProviders| machish::resolve::resolve_in(&hosts.chain(&[]), &reference);
+    let resolved = HOSTS
+        .try_with(|hosts| resolve(hosts))
+        .unwrap_or_else(|_| resolve(&HostProviders::new()))?;
+    match resolved.kind {
+        SymbolKind::Absent => None,
+        _ if resolved.addr == 0 => None,
+        SymbolKind::Function => Some(remember_native_symbol(resolved.addr, name, None)),
+        SymbolKind::Data | SymbolKind::ThreadLocal => Some(resolved.addr),
+    }
 }
 
 /// `mangled` as `dlsym` on a handle for `root` finds it: the image unless
@@ -3999,6 +4016,53 @@ mod tests {
         let by_leaf = synthetic::find("librosemaryprobe.dylib").unwrap();
         assert_eq!(by_leaf.handle, by_path.handle);
         assert!(synthetic::find("librosemaryabsent.dylib").is_none());
+    }
+
+    /// What the loader binds from its own chain is what `dlsym(RTLD_DEFAULT)`
+    /// finds: every name the two answered apart has been a bug.
+    #[test]
+    fn a_global_search_finds_what_an_import_binds() {
+        use machish::fixups::{LibraryRef, SymbolRef};
+        use machish::resolve::SymbolProvider;
+        let hosts = HostProviders::new();
+        let chain = hosts.chain(&[]);
+        let mut names = std::collections::BTreeSet::new();
+        for provider in &chain {
+            provider.enumerate(&mut |name, _| {
+                names.insert(name.to_string());
+            });
+        }
+        let mut wrong = Vec::new();
+        for mangled in &names {
+            let Some(name) = mangled.strip_prefix('_') else {
+                continue;
+            };
+            let reference = SymbolRef {
+                name: mangled,
+                library: LibraryRef::Flat,
+                weak_import: false,
+            };
+            let Some(bound) = machish::resolve::resolve_in(&chain, &reference) else {
+                continue;
+            };
+            if bound.addr == 0 {
+                continue;
+            }
+            let found = global_lookup(name, mangled);
+            let called = remember_native_symbol(bound.addr, name, None);
+            if found != Some(bound.addr) && found != Some(called) {
+                wrong.push(format!(
+                    "{mangled}: bound {:#x}, dlsym {found:x?}",
+                    bound.addr
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} names:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 
     #[test]
