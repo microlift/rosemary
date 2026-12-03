@@ -23,6 +23,11 @@ pub struct Passwd {
     expire: i64,
 }
 
+pub(crate) fn primary_group(uid: u32) -> Option<u32> {
+    let entry = unsafe { getpwuid(uid) };
+    (!entry.is_null()).then(|| unsafe { (*entry).gid })
+}
+
 /// One answer, with the strings it points at.
 ///
 /// Per thread and overwritten by the next call, which is the lifetime both

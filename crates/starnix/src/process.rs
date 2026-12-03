@@ -259,6 +259,10 @@ pub fn audit() -> Audit {
     sys::audit()
 }
 
+pub fn audit_of(pid: i32) -> Audit {
+    sys::audit_of(pid)
+}
+
 /// Renames this process as the host's process listings show it.
 ///
 /// The host keeps as much of `name` as it has room for: 15 bytes on Linux,

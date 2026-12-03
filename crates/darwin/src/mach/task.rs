@@ -20,6 +20,11 @@ pub extern "C" fn mach_task_self() -> Name {
     TASK_SELF
 }
 
+/// The direct Mach trap spelling used by libsystem_kernel clients.
+pub extern "C" fn task_self_trap() -> Name {
+    mach_task_self()
+}
+
 /// `host_t mach_host_self(void)`
 pub extern "C" fn mach_host_self() -> Name {
     HOST_SELF
@@ -271,6 +276,7 @@ mod tests {
     fn the_task_port_is_a_name_the_space_knows() {
         assert_ne!(TASK_SELF_PORT, MACH_PORT_NULL);
         assert_eq!(mach_task_self(), TASK_SELF_PORT);
+        assert_eq!(task_self_trap(), TASK_SELF_PORT);
         let mut port = MACH_PORT_NULL;
         // SAFETY: a live local for the out-parameter.
         let rc =

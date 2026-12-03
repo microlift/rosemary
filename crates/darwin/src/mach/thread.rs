@@ -3,8 +3,8 @@
 //!
 //! No host besides Darwin has a call that stops another thread and hands over
 //! its registers, so a suspension is a private signal: the target's handler
-//! saves the context it interrupted, says so, and waits to be let go - writing
-//! back whatever `thread_set_state` changed in the meantime. The callers this
+//! publishes the kernel's signal frame and waits to be let go. The controller
+//! can inspect or change the context while the target is parked. The callers this
 //! exists for are garbage collectors stopping the world (Boehm's Darwin port,
 //! which Mono uses), which then read every thread's stack pointer. Nothing on
 //! the target's side takes a lock, since it may have been stopped holding any.
@@ -20,10 +20,11 @@
 //! blocks this module's signals rather than a mutex. A parked thread leaves the
 //! service signal open, so a suspended task still answers for its memory.
 
+#[cfg(not(target_os = "macos"))]
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 
 use super::kern::*;
 use super::space::{self, Name};
@@ -52,24 +53,21 @@ struct Slot {
     /// Signalled by a task suspension that has yet to see it parked.
     awaited: AtomicBool,
     phase: AtomicU32,
-    /// Whether `context` was changed while parked and has to be restored.
-    dirty: AtomicBool,
     /// A `thread_abort` that arrived while suspended, sent on the last resume.
     abort: AtomicBool,
     parked: Semaphore,
     released: Semaphore,
-    /// Written by the target before `PARKED`, read and changed by its
-    /// controller under `control` until `RELEASED`.
-    context: UnsafeCell<Option<starnix::signal::Context>>,
+    /// Live kernel frame, accessible under `control` while the target is parked.
+    context: AtomicPtr<c_void>,
 }
-
-// SAFETY: `context` is handed between the target and its controller by `phase`,
-// as described on the field.
-unsafe impl Sync for Slot {}
 
 #[cfg(not(target_os = "macos"))]
 /// An unnamed POSIX semaphore: the one wait whose post is async-signal-safe.
 struct Semaphore(UnsafeCell<libc::sem_t>);
+
+// SAFETY: all concurrent access to the semaphore goes through POSIX sem_*.
+#[cfg(not(target_os = "macos"))]
+unsafe impl Sync for Semaphore {}
 
 #[cfg(not(target_os = "macos"))]
 impl Semaphore {
@@ -194,11 +192,10 @@ fn slots() -> &'static [Slot] {
                 task_held: AtomicBool::new(false),
                 awaited: AtomicBool::new(false),
                 phase: AtomicU32::new(RUNNING),
-                dirty: AtomicBool::new(false),
                 abort: AtomicBool::new(false),
                 parked: Semaphore::new(),
                 released: Semaphore::new(),
-                context: UnsafeCell::new(None),
+                context: AtomicPtr::new(std::ptr::null_mut()),
             })
             .collect();
         Box::leak(table.into_boxed_slice())
@@ -540,26 +537,19 @@ extern "C" fn park(_signo: i32, _info: *mut libc::siginfo_t, raw: *mut c_void) {
     starnix::errno::set(errno);
 }
 
-/// Publish `raw` as `slot`'s thread's context, wait to be released, and write
-/// back whatever `thread_set_state` changed meanwhile.
+/// Keep the live signal frame available until the controller releases the thread.
 ///
 /// # Safety
 ///
 /// Called on `slot`'s own thread. `raw` is null, or the context of a signal
 /// handler on this thread that has not returned.
 unsafe fn wait_parked(slot: &Slot, raw: *mut c_void) {
-    // SAFETY: `context` is this thread's to write until `PARKED` is published.
-    unsafe { *slot.context.get() = starnix::signal::context(raw) };
+    // Do not copy the machine state on the target's possibly small altstack.
+    slot.context.store(raw, Ordering::Relaxed);
     slot.phase.store(PARKED, Ordering::Release);
     slot.parked.post();
     slot.released.wait(None);
-    if slot.dirty.swap(false, Ordering::AcqRel) {
-        // SAFETY: the controller is done with `context` once it released this
-        // thread, and `raw` is the caller's.
-        if let Some(context) = unsafe { &*slot.context.get() } {
-            unsafe { starnix::signal::set_context(raw, context) };
-        }
-    }
+    slot.context.store(std::ptr::null_mut(), Ordering::Relaxed);
     slot.phase.store(RUNNING, Ordering::Release);
 }
 
@@ -774,7 +764,7 @@ pub unsafe extern "C" fn thread_policy_get(
 }
 
 /// Run `f` on the saved context of `thread`, which must be suspended.
-fn with_context(thread: Name, f: impl FnOnce(&mut starnix::signal::Context, &Slot) -> i32) -> i32 {
+fn with_context(thread: Name, f: impl FnOnce(starnix::signal::Context, *mut c_void) -> i32) -> i32 {
     let Some(tid) = local_thread(thread) else {
         return KERN_INVALID_ARGUMENT;
     };
@@ -787,9 +777,11 @@ fn with_context(thread: Name, f: impl FnOnce(&mut starnix::signal::Context, &Slo
     if !held(slot) || slot.phase.load(Ordering::Acquire) != PARKED {
         return KERN_FAILURE;
     }
-    // SAFETY: parked, and `control` is held.
-    match unsafe { &mut *slot.context.get() } {
-        Some(context) => f(context, slot),
+    let raw = slot.context.load(Ordering::Relaxed);
+    // SAFETY: with the target parked and `control` held, the kernel frame
+    // cannot be retired or modified by anyone else during this call.
+    match unsafe { starnix::signal::context(raw) } {
+        Some(context) => f(context, raw),
         None => KERN_FAILURE,
     }
 }
@@ -1007,11 +999,12 @@ pub unsafe extern "C" fn thread_set_state(
     }
     // SAFETY: the caller's obligation.
     let words = unsafe { std::slice::from_raw_parts(words, count as usize) };
-    with_context(thread, |context, slot| {
+    with_context(thread, |mut context, raw| {
         if !state::set(&mut context.machine, flavor, words) {
             return KERN_INVALID_ARGUMENT;
         }
-        slot.dirty.store(true, Ordering::Release);
+        // SAFETY: `with_context` keeps the target parked and owns the frame.
+        unsafe { starnix::signal::set_context(raw, &context) };
         KERN_SUCCESS
     })
 }

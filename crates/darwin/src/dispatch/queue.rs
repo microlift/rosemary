@@ -211,6 +211,10 @@ fn wake_main() {
 /// able to hold the run loop here forever, and starving the run loop starves drawing
 /// and input along with it. A run loop turned from inside a main-queue block does
 /// not drain it again, since the queue is serial.
+pub fn servicing_main() -> bool {
+    inside(main_queue())
+}
+
 pub fn drain_main() -> bool {
     let handle = main_queue();
     // SAFETY: the main queue is this module's own and lives for the process.

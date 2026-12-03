@@ -326,6 +326,14 @@ pub fn audit() -> Audit {
     Audit::default()
 }
 
+pub fn audit_of(pid: i32) -> Audit {
+    if pid == crate::process::me() {
+        audit()
+    } else {
+        Audit::default()
+    }
+}
+
 // `p_comm` is copied from the executable at `exec` and nothing changes it
 // after; `setproctitle` rewrites the arguments, not the name.
 pub fn set_name(_name: &CStr) -> io::Result<()> {
@@ -357,6 +365,10 @@ pub fn cpu_ticks() -> CpuTicks {
         system: tick(2),
         idle: tick(4),
     }
+}
+
+pub fn processors() -> io::Result<Vec<crate::system::Processor>> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 pub fn physical_cores() -> Option<u32> {

@@ -947,7 +947,7 @@ fn say_unanswered(what: &std::fmt::Arguments<'_>) {
 ///
 /// Called only through an import slot this module defines, with the six arguments the
 /// declaration gives it.
-unsafe extern "C" fn sysctl(
+pub(crate) unsafe extern "C" fn sysctl(
     name: *const libc::c_int,
     namelen: libc::c_uint,
     oldp: *mut libc::c_void,

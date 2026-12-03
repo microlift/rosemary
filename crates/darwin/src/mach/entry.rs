@@ -14,6 +14,9 @@ use super::kern::*;
 use super::local::{self, VM_PROT_ALL, VM_PROT_IS_MASK, VM_PROT_WRITE};
 use super::space::{self, MACH_PORT_NULL, Name, Right, Target};
 
+mod transfer;
+pub(crate) use transfer::{Snapshot, adopt, map_snapshot, snapshot};
+
 /// The `MAP_MEM_*` half of a `mach_make_memory_entry_64` permission word. The
 /// low byte is `VM_PROT_*` and the top byte a cache mode.
 const MAP_MEM_FLAGS_MASK: i32 = 0x00ff_ff00;
@@ -108,6 +111,7 @@ impl Drop for View {
 
 /// What `mach_make_memory_entry_64` hands out a send right to.
 pub struct Entry {
+    pub(crate) identity: u64,
     pub object: Arc<Object>,
     /// Where the window starts in the object, and its length: whole pages.
     pub offset: u64,
@@ -351,6 +355,7 @@ fn named_create(request: &Request) -> Result<Entry, i32> {
         return Err(KERN_INVALID_ARGUMENT);
     }
     Ok(Entry {
+        identity: super::wire::fresh_address(),
         object: Object::new(len)?,
         offset: 0,
         size: len,
@@ -372,6 +377,7 @@ fn copy_of(request: &Request) -> Result<Entry, i32> {
     local::read(start, into)?;
     drop(view);
     Ok(Entry {
+        identity: super::wire::fresh_address(),
         object,
         offset: 0,
         size: len,
@@ -410,6 +416,7 @@ fn share(request: &Request) -> Result<Entry, i32> {
         return Err(KERN_PROTECTION_FAILURE);
     }
     Ok(Entry {
+        identity: super::wire::fresh_address(),
         object,
         offset,
         size: len,
@@ -432,6 +439,7 @@ fn within(request: &Request, parent: &Entry) -> Result<Entry, i32> {
         return Err(KERN_PROTECTION_FAILURE);
     }
     Ok(Entry {
+        identity: super::wire::fresh_address(),
         object: parent.object.clone(),
         offset: parent.offset + start,
         size: len,

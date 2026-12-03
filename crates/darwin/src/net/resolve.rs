@@ -409,7 +409,7 @@ unsafe fn in_darwins_shape(answer: *mut libc::hostent) -> *mut c_void {
     if answer.is_null() {
         // FIXME (ACCURACY): the host's own reason is per-thread and spelled
         // differently on each host, so every failure reads as not found.
-        H_ERRNO.store(HOST_NOT_FOUND, core::sync::atomic::Ordering::Relaxed);
+        set_h_errno(HOST_NOT_FOUND);
         return core::ptr::null_mut();
     }
     let mut copy = unsafe { answer.read() };
@@ -441,6 +441,10 @@ const HOST_NOT_FOUND: i32 = 1;
 /// `int h_errno`, which Darwin's libSystem exports as a plain variable rather
 /// than a per-thread accessor, so a guest reads it by address.
 static H_ERRNO: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+pub(crate) fn set_h_errno(error: i32) {
+    H_ERRNO.store(error, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// `struct hostent *gethostbyname(const char *)`
 ///

@@ -268,10 +268,18 @@ mod tests {
         let mut client = MACH_PORT_NULL;
         let rc = unsafe { bootstrap_look_up(BOOTSTRAP, service.as_ptr(), &mut client) };
         assert_eq!(rc, BOOTSTRAP_SUCCESS);
-        assert!(
-            space::receiver(client).is_none(),
-            "and the client only a send right"
+        assert_eq!(
+            client, server,
+            "same-task lookup coalesces with the receive name"
         );
+        let mut refs = 0;
+        assert_eq!(
+            unsafe {
+                space::mach_port_get_refs(space::TASK_SELF, client, space::RIGHT_SEND, &mut refs)
+            },
+            KERN_SUCCESS
+        );
+        assert_eq!(refs, 1);
         assert_eq!(space::address_of(client), space::address_of(server));
 
         // A second check-in while the first holder is alive is refused.
@@ -279,8 +287,8 @@ mod tests {
         let rc = unsafe { bootstrap_check_in(BOOTSTRAP, service.as_ptr(), &mut again) };
         assert_eq!(rc, BOOTSTRAP_NAME_IN_USE);
 
-        space::destroy(server);
         space::mach_port_deallocate(space::TASK_SELF, client);
+        space::destroy(server);
         // SAFETY: withdrawing the registration this test made.
         unsafe { bootstrap_register(BOOTSTRAP, service.as_ptr(), MACH_PORT_NULL) };
     }

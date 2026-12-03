@@ -9,10 +9,15 @@ const TASK_ABSOLUTETIME_INFO: i32 = 1;
 const TASK_EVENTS_INFO: i32 = 2;
 const TASK_THREAD_TIMES_INFO: i32 = 3;
 const TASK_BASIC_INFO_64: i32 = 5;
+const TASK_AUDIT_TOKEN: i32 = 15;
 const MACH_TASK_BASIC_INFO: i32 = 20;
 const TASK_POWER_INFO: i32 = 21;
 const TASK_VM_INFO: i32 = 22;
 const TASK_VM_INFO_PURGEABLE: i32 = 23;
+
+const PROCESSOR_BASIC_INFO: i32 = 1;
+const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
+const DARWIN_HZ: u64 = 100;
 
 /// `time_value_t`, which is a `timeval` of two `integer_t`.
 #[repr(C, packed(4))]
@@ -277,6 +282,20 @@ pub unsafe extern "C" fn task_info(
     if out.is_null() || count.is_null() {
         return KERN_INVALID_ARGUMENT;
     }
+    if flavor == TASK_AUDIT_TOKEN {
+        let token = match space::target(task) {
+            Ok(space::Target::Local) => crate::audit::current_token(),
+            Ok(space::Target::Remote { pid, image }) => crate::process::describe(pid)
+                .filter(|process| process.image == image)
+                .and_then(|process| crate::audit::token_for_process(&process)),
+            Err(_) => return KERN_INVALID_ARGUMENT,
+        };
+        let Some(token) = token else {
+            return KERN_FAILURE;
+        };
+        // SAFETY: the caller's output is checked against the native eight-word count.
+        return unsafe { publish(token, out, count) };
+    }
     // A name that is not a task, or a task that has gone: answering about the
     // wrong task with a straight face is the failure this crate refuses
     // everywhere else.
@@ -529,6 +548,97 @@ fn cpu_ticks() -> HostCpuLoadInfo {
     }
 }
 
+fn processor_info_words(cpu: &starnix::system::Processor, flavor: i32) -> Option<Vec<u32>> {
+    match flavor {
+        PROCESSOR_BASIC_INFO => {
+            let arch = crate::sysctl::guest_arch();
+            Some(vec![
+                arch.cpu_type() as u32,
+                arch.cpu_subtype() as u32,
+                u32::from(cpu.online),
+                cpu.slot,
+                u32::from(cpu.slot == 0),
+            ])
+        }
+        PROCESSOR_CPU_LOAD_INFO => {
+            // The Linux provider retains a CPU's last row after it goes
+            // offline, and first-seen offline processors have native-zero
+            // recount totals.
+            let ticks = cpu.ticks.unwrap_or_default();
+            if cpu.tick_rate == 0 {
+                return None;
+            }
+            let scale =
+                |ticks: u128| (ticks * u128::from(DARWIN_HZ) / u128::from(cpu.tick_rate)) as u32;
+            Some(vec![
+                scale(u128::from(ticks.user) + u128::from(ticks.nice)),
+                scale(u128::from(ticks.system)),
+                scale(u128::from(ticks.idle)),
+                0,
+            ])
+        }
+        _ => None,
+    }
+}
+
+/// # Safety
+/// All three output pointers are writable; the returned VM allocation is caller-owned.
+pub unsafe extern "C" fn host_processor_info(
+    host: Name,
+    flavor: i32,
+    processor_count: *mut u32,
+    information: *mut *mut u32,
+    information_count: *mut u32,
+) -> i32 {
+    if host != HOST_SELF
+        || processor_count.is_null()
+        || information.is_null()
+        || information_count.is_null()
+    {
+        return KERN_INVALID_ARGUMENT;
+    }
+    if !matches!(flavor, PROCESSOR_BASIC_INFO | PROCESSOR_CPU_LOAD_INFO) {
+        return KERN_FAILURE;
+    }
+    let _host = crate::syscall::ScopedHostSyscallContext::new();
+    let processors = match starnix::system::processors() {
+        Ok(processors) => processors,
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            return super::kern::KERN_NOT_SUPPORTED;
+        }
+        Err(_) => return KERN_FAILURE,
+    };
+    let count = processors.len() as u32;
+    let mut words = Vec::new();
+    for processor in &processors {
+        let Some(info) = processor_info_words(processor, flavor) else {
+            return super::kern::KERN_NOT_SUPPORTED;
+        };
+        words.extend(info);
+    }
+    let mut address = 0u64;
+    // SAFETY: address is writable; the VM owner allocates a zero-filled mapping.
+    let rc = unsafe {
+        super::vm::vm_allocate(
+            space::TASK_SELF,
+            &mut address,
+            (words.len() * size_of::<u32>()) as u64,
+            super::local::VM_FLAGS_ANYWHERE,
+        )
+    };
+    if rc != KERN_SUCCESS {
+        return rc;
+    }
+    // SAFETY: the VM allocation covers the word array; outputs belong to the caller.
+    unsafe {
+        std::ptr::copy_nonoverlapping(words.as_ptr(), address as *mut u32, words.len());
+        processor_count.write_unaligned(count);
+        information.write_unaligned(address as *mut u32);
+        information_count.write_unaligned(words.len() as u32);
+    }
+    KERN_SUCCESS
+}
+
 /// `kern_return_t host_statistics(host_t, host_flavor_t, host_info_t,
 /// mach_msg_type_number_t *)`
 ///
@@ -770,6 +880,102 @@ pub unsafe extern "C" fn host_info(
 mod tests {
     use super::*;
     use crate::mach::space::TASK_SELF;
+
+    #[test]
+    fn processor_load_uses_darwin_ticks_and_folds_nice_into_user() {
+        let cpu = starnix::system::Processor {
+            slot: 3,
+            online: false,
+            tick_rate: 250,
+            ticks: Some(starnix::system::CpuTicks {
+                user: 100,
+                nice: 25,
+                system: 9,
+                idle: 10_000,
+            }),
+        };
+        assert_eq!(
+            processor_info_words(&cpu, PROCESSOR_CPU_LOAD_INFO),
+            Some(vec![50, 3, 4000, 0])
+        );
+        let basic = processor_info_words(&cpu, PROCESSOR_BASIC_INFO).unwrap();
+        assert_eq!(basic.len(), 5);
+        assert_eq!(&basic[2..], &[0, 3, 0]);
+        let cpu = starnix::system::Processor { ticks: None, ..cpu };
+        assert!(processor_info_words(&cpu, PROCESSOR_BASIC_INFO).is_some());
+        assert_eq!(
+            processor_info_words(&cpu, PROCESSOR_CPU_LOAD_INFO),
+            Some(vec![0, 0, 0, 0])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_processor_info_returns_caller_owned_vm_arrays_with_native_counts() {
+        for (flavor, stride) in [(PROCESSOR_CPU_LOAD_INFO, 4), (PROCESSOR_BASIC_INFO, 5)] {
+            let mut cpus = 0;
+            let mut information = std::ptr::null_mut();
+            let mut count = 0;
+            // SAFETY: all three outputs are writable native pointers.
+            unsafe {
+                assert_eq!(
+                    host_processor_info(HOST_SELF, flavor, &mut cpus, &mut information, &mut count),
+                    KERN_SUCCESS
+                );
+                assert!(cpus > 0);
+                assert_eq!(count, cpus * stride);
+                assert!(!information.is_null());
+                let words = std::slice::from_raw_parts(information, count as usize);
+                if flavor == PROCESSOR_CPU_LOAD_INFO {
+                    assert!(words.chunks_exact(4).all(|cpu| cpu[3] == 0));
+                    assert!(words.iter().any(|word| *word != 0));
+                } else {
+                    assert!(
+                        words
+                            .chunks_exact(5)
+                            .all(|cpu| cpu[0] == crate::sysctl::guest_arch().cpu_type() as u32)
+                    );
+                    assert_eq!(words.chunks_exact(5).filter(|cpu| cpu[4] == 1).count(), 1);
+                }
+                let bytes = count as u64 * size_of::<u32>() as u64;
+                let tail = (page_size() - bytes % page_size()) % page_size();
+                assert!(
+                    std::slice::from_raw_parts(
+                        information.cast::<u8>().add(bytes as usize),
+                        tail as usize
+                    )
+                    .iter()
+                    .all(|byte| *byte == 0)
+                );
+                assert_eq!(
+                    super::super::vm::vm_deallocate(space::TASK_SELF, information as u64, bytes),
+                    KERN_SUCCESS
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn processor_query_rejects_bad_host_or_flavor_without_changing_outputs() {
+        for (host, flavor, expected) in [
+            (0, PROCESSOR_CPU_LOAD_INFO, KERN_INVALID_ARGUMENT),
+            (HOST_SELF, 999, KERN_FAILURE),
+        ] {
+            let mut cpus = 0xabcdef;
+            let mut information = std::ptr::dangling_mut::<u32>();
+            let mut count = 0x123456;
+            // SAFETY: the output pointers are writable but must not be touched.
+            unsafe {
+                assert_eq!(
+                    host_processor_info(host, flavor, &mut cpus, &mut information, &mut count),
+                    expected
+                );
+            }
+            assert_eq!(cpus, 0xabcdef);
+            assert_eq!(information, std::ptr::dangling_mut());
+            assert_eq!(count, 0x123456);
+        }
+    }
 
     /// Read `n` bytes at `offset` out of a buffer `task_info` filled.
     fn word(buffer: &[u8], offset: usize) -> u64 {

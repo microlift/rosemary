@@ -71,7 +71,12 @@ const BITS_LOCAL_SHIFT: u32 = 8;
 const SEND_MSG: i32 = 0x1;
 const RCV_MSG: i32 = 0x2;
 const RCV_LARGE: i32 = 0x4;
-const RCV_TRAILER_AUDIT: i32 = 3 << 24;
+// This transport only authenticates per-message credentials on Linux.
+const RCV_TRAILER_AUDIT: i32 = if cfg!(target_os = "linux") {
+    3 << 24
+} else {
+    0
+};
 /// Where `audit_token_t` starts in `mach_msg_audit_trailer_t`.
 const AUDIT_AT: usize = 20;
 const AUDIT_TRAILER: usize = 52;
@@ -1034,8 +1039,10 @@ fn parse(buffer: &[u8]) -> Option<(Name, Incoming)> {
     }
     let payload = buffer.get(at..size)?.to_vec();
     let mut audit = [0u32; 8];
-    for (i, slot) in audit.iter_mut().enumerate() {
-        *slot = word(size + AUDIT_AT + i * 4)?;
+    if cfg!(target_os = "linux") {
+        for (i, slot) in audit.iter_mut().enumerate() {
+            *slot = word(size + AUDIT_AT + i * 4)?;
+        }
     }
     Some((
         arrived_on,

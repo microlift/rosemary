@@ -84,6 +84,10 @@ pub fn audit() -> Audit {
     Audit::default()
 }
 
+pub fn audit_of(_pid: i32) -> Audit {
+    Audit::default()
+}
+
 pub fn set_name(_name: &std::ffi::CStr) -> io::Result<()> {
     Err(unsupported())
 }
@@ -94,6 +98,10 @@ pub fn memory() -> Memory {
 
 pub fn cpu_ticks() -> CpuTicks {
     CpuTicks::default()
+}
+
+pub fn processors() -> io::Result<Vec<crate::system::Processor>> {
+    Err(unsupported())
 }
 
 pub fn physical_cores() -> Option<u32> {

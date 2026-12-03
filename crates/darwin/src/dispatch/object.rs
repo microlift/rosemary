@@ -42,14 +42,22 @@ pub struct Header {
 
 impl Header {
     pub fn new(kind: Kind) -> Header {
+        Self::with_class(kind, objc::class::os_object_class())
+    }
+
+    pub(crate) fn with_class(kind: Kind, class: &'static objc::class::Class) -> Header {
         objc::arc::set_os_object_refcount(objc::arc::OsObjectRefcount {
+            owns_class: |class| {
+                std::ptr::eq(class, objc::class::os_object_class())
+                    || crate::xpc::object::owns_class(class)
+            },
             retain: |object| retain(object as u64),
             // SAFETY: ARC releases only what it holds a reference to.
             release: |object| unsafe { release(object as u64) },
             count: |object| retain_count(object as u64),
         });
         Header {
-            isa: objc::class::ptr(objc::class::os_object_class()) as u64,
+            isa: objc::class::ptr(class) as u64,
             kind,
             refs: AtomicUsize::new(1),
             global: AtomicBool::new(false),

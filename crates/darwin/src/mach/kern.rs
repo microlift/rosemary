@@ -21,6 +21,8 @@ pub const KERN_INVALID_CAPABILITY: i32 = 20;
 pub const KERN_RIGHT_EXISTS: i32 = 21;
 pub const KERN_NOT_IN_SET: i32 = 23;
 pub const KERN_INVALID_OBJECT: i32 = 29;
+pub const KERN_NOT_SUPPORTED: i32 = 46;
+pub const KERN_NAME_EXISTS: i32 = 13;
 pub const KERN_TERMINATED: i32 = 37;
 pub const KERN_OPERATION_TIMED_OUT: i32 = 49;
 pub const KERN_INSUFFICIENT_BUFFER_SIZE: i32 = 52;
@@ -29,6 +31,7 @@ pub const KERN_INSUFFICIENT_BUFFER_SIZE: i32 = 52;
 /// `0x1000_4xxx` a receive one, which is why they cannot be folded into the
 /// `KERN_` values above.
 pub const MACH_MSG_SUCCESS: i32 = 0;
+pub const MACH_MSG_VM_KERNEL: i32 = 0x0000_0400;
 pub const MACH_SEND_INVALID_DEST: i32 = 0x1000_0003u32 as i32;
 pub const MACH_SEND_TIMED_OUT: i32 = 0x1000_0004u32 as i32;
 pub const MACH_SEND_INVALID_DATA: i32 = 0x1000_0009u32 as i32;
@@ -40,17 +43,19 @@ pub const MACH_SEND_TOO_LARGE: i32 = 0x1000_0014u32 as i32;
 pub const MACH_RCV_INVALID_NAME: i32 = 0x1000_4002u32 as i32;
 pub const MACH_RCV_TIMED_OUT: i32 = 0x1000_4003u32 as i32;
 pub const MACH_RCV_TOO_LARGE: i32 = 0x1000_4004u32 as i32;
+pub const MACH_RCV_PORT_CHANGED: i32 = 0x1000_4006u32 as i32;
 pub const MACH_RCV_INVALID_DATA: i32 = 0x1000_4008u32 as i32;
+pub const MACH_RCV_INVALID_TRAILER: i32 = 0x1000_400fu32 as i32;
 pub const MACH_RCV_BODY_ERROR: i32 = 0x1000_400eu32 as i32;
 
 /// `MACH_MSG_VM_*`: what a receive that delivered a message but could not
 /// place its out-of-line memory adds to `MACH_RCV_BODY_ERROR`.
 pub const MACH_MSG_VM_SPACE: i32 = 0x1000;
-pub const MACH_MSG_VM_KERNEL: i32 = 0x400;
 
 /// `bootstrap_*`, a third numbering again, and the one `bootstrap_strerror`
 /// names.
 pub const BOOTSTRAP_SUCCESS: i32 = 0;
+pub const BOOTSTRAP_NOT_PRIVILEGED: i32 = 1100;
 pub const BOOTSTRAP_NAME_IN_USE: i32 = 1101;
 pub const BOOTSTRAP_UNKNOWN_SERVICE: i32 = 1102;
 pub const BOOTSTRAP_NO_MEMORY: i32 = 1105;
@@ -95,7 +100,9 @@ pub fn describe(code: i32) -> Option<&'static str> {
         MACH_RCV_INVALID_NAME => "(ipc/rcv) invalid name",
         MACH_RCV_TIMED_OUT => "(ipc/rcv) receive timed out",
         MACH_RCV_TOO_LARGE => "(ipc/rcv) message too large",
+        MACH_RCV_PORT_CHANGED => "(ipc/rcv) port changed",
         MACH_RCV_INVALID_DATA => "(ipc/rcv) invalid data",
+        MACH_RCV_INVALID_TRAILER => "(ipc/rcv) invalid trailer",
         MACH_RCV_BODY_ERROR => "(ipc/rcv) bad message body",
         _ => return None,
     })
@@ -163,6 +170,7 @@ pub fn send_failure(errno: i32) -> i32 {
     match errno {
         libc::ECONNREFUSED | libc::ENOENT | libc::EPIPE | libc::ENOTCONN => MACH_SEND_INVALID_DEST,
         libc::EAGAIN | libc::ENOBUFS | libc::ENOMEM => MACH_SEND_NO_BUFFER,
+        libc::ETIMEDOUT => MACH_SEND_TIMED_OUT,
         libc::EMSGSIZE => MACH_SEND_TOO_LARGE,
         _ => MACH_SEND_INVALID_DEST,
     }
@@ -192,6 +200,7 @@ mod tests {
     fn the_receive_codes_are_the_ones_a_caller_switches_on() {
         assert_eq!(MACH_RCV_TIMED_OUT as u32, 0x1000_4003);
         assert_eq!(MACH_RCV_TOO_LARGE as u32, 0x1000_4004);
+        assert_eq!(MACH_RCV_PORT_CHANGED as u32, 0x1000_4006);
         assert_eq!(MACH_SEND_INVALID_DEST as u32, 0x1000_0003);
     }
 }

@@ -2,7 +2,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// Darwin's `__progname`: the basename of `argv[0]`.
-static PROGNAME: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
+static PROGNAME: AtomicPtr<c_char> = AtomicPtr::new(c"".as_ptr().cast_mut());
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
@@ -40,6 +40,12 @@ pub fn set(argv0: &CStr) {
     };
 }
 
+/// `char **_NSGetProgname(void)`: the live slot, not a snapshot of the name.
+/// Writes through this pointer must not race with reads or `setprogname`.
+pub extern "C" fn ns_get_progname() -> *mut *mut c_char {
+    PROGNAME.as_ptr()
+}
+
 /// `const char *getprogname(void)`
 pub extern "C" fn getprogname() -> *const c_char {
     let name = PROGNAME.load(Ordering::Acquire);
@@ -72,6 +78,7 @@ pub unsafe extern "C" fn setprogname(progname: *const c_char) {
 
 exports::exports! {
     functions {
+        "_NSGetProgname" => ns_get_progname,
         "getprogname" => getprogname,
         "setprogname" => setprogname,
     }
@@ -91,5 +98,16 @@ mod tests {
         unsafe { setprogname(name.as_ptr()) };
         // SAFETY: `getprogname` returns a NUL-terminated string.
         assert_eq!(unsafe { CStr::from_ptr(getprogname()) }, c"tool");
+        let slot = ns_get_progname();
+        // SAFETY: this test owns the name changes and each string is static.
+        unsafe {
+            assert_eq!(slot.read().cast_const(), getprogname());
+            setprogname(c"/another/new-name".as_ptr());
+            assert_eq!(ns_get_progname(), slot);
+            assert_eq!(CStr::from_ptr(slot.read()), c"new-name");
+            slot.write(c"literal/path".as_ptr().cast_mut());
+            assert_eq!(CStr::from_ptr(getprogname()), c"literal/path");
+            setprogname(name.as_ptr());
+        }
     }
 }

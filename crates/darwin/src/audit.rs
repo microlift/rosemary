@@ -10,6 +10,41 @@ use std::ffi::c_int;
 
 const AU_IPV4: u32 = 4;
 
+/// `audit_token_t`: audit uid, effective ids, real ids, pid, session, generation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AuditToken {
+    pub values: [u32; 8],
+}
+
+pub extern "C" fn audit_token_to_pid(token: AuditToken) -> libc::pid_t {
+    token.values[5] as libc::pid_t
+}
+
+pub fn token_for_process(process: &server::protocol::Process) -> Option<AuditToken> {
+    let _host = crate::syscall::ScopedHostSyscallContext::new();
+    let host_pid = crate::process::host_pid(process.pid);
+    let identity = starnix::process::identity(host_pid)?;
+    let audit = starnix::process::audit_of(host_pid);
+    Some(AuditToken {
+        values: [
+            audit.login_uid.unwrap_or(process.uid),
+            process.euid,
+            process.egid,
+            process.uid,
+            process.gid,
+            process.pid as u32,
+            audit.session.unwrap_or(process.sid as u32),
+            identity.start as u32,
+        ],
+    })
+}
+
+pub fn current_token() -> Option<AuditToken> {
+    crate::process::describe(crate::process::getpid())
+        .and_then(|process| token_for_process(&process))
+}
+
 const AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS: u64 = 0x0010;
 const AU_SESSION_FLAG_HAS_TTY: u64 = 0x0020;
 const AU_SESSION_FLAG_IS_REMOTE: u64 = 0x1000;
@@ -159,6 +194,7 @@ exports::exports! {
         "getauid" => getauid,
         "setaudit_addr" => setaudit_addr,
         "audit_submit" => audit_submit,
+        "audit_token_to_pid" => audit_token_to_pid,
     }
 }
 
@@ -168,6 +204,62 @@ mod tests {
 
     /// Darwin's `AU_DEFAUDITID`: no login uid.
     const AU_DEFAUDITID: u32 = u32::MAX;
+
+    #[test]
+    fn audit_token_identifies_the_current_task_and_publishes_eight_words() {
+        let token = current_token().unwrap();
+        assert_eq!(size_of::<AuditToken>(), 32);
+        assert_eq!(token.values[5], crate::process::getpid() as u32);
+        assert_eq!(token.values[1], crate::credentials::current().euid);
+        assert_eq!(token, current_token().unwrap());
+        let mut output = [0xfeed_cafeu32; 10];
+        let mut count = 7;
+        // SAFETY: the buffer holds ten writable words, including two sentinels.
+        unsafe {
+            assert_eq!(
+                crate::mach::info::task_info(
+                    crate::mach::space::TASK_SELF,
+                    15,
+                    output.as_mut_ptr().cast(),
+                    &mut count
+                ),
+                crate::mach::kern::KERN_INVALID_ARGUMENT
+            );
+            assert_eq!(output, [0xfeed_cafe; 10]);
+            count = 10;
+            assert_eq!(
+                crate::mach::info::task_info(
+                    crate::mach::space::TASK_SELF,
+                    15,
+                    output.as_mut_ptr().cast(),
+                    &mut count
+                ),
+                0
+            );
+        }
+        assert_eq!(count, 8);
+        assert_eq!(&output[..8], &token.values);
+        assert_eq!(&output[8..], &[0xfeed_cafe; 2]);
+    }
+
+    #[test]
+    fn a_described_process_supplies_every_credential_word() {
+        let mut process = crate::process::describe(crate::process::getpid()).unwrap();
+        process.euid = 501;
+        process.egid = 20;
+        process.uid = 502;
+        process.gid = 21;
+        let token = token_for_process(&process).unwrap();
+        assert_eq!(&token.values[1..6], &[501, 20, 502, 21, process.pid as u32]);
+        let host_pid = crate::process::host_pid(process.pid);
+        let audit = starnix::process::audit_of(host_pid);
+        assert_eq!(token.values[0], audit.login_uid.unwrap_or(process.uid));
+        assert_eq!(token.values[6], audit.session.unwrap_or(process.sid as u32));
+        assert_eq!(
+            token.values[7],
+            starnix::process::identity(host_pid).unwrap().start as u32
+        );
+    }
 
     #[test]
     fn getaudit_addr_describes_an_authenticated_session() {

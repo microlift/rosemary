@@ -7,7 +7,9 @@
 
 use std::ffi::{CStr, CString, c_char};
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+use objc::class::Class;
 
 use crate::dispatch::object::{self as dispatch, Header, Kind};
 
@@ -81,12 +83,50 @@ impl Type {
 
     /// The address a guest's `XPC_TYPE_*` is.
     pub fn token(self) -> u64 {
-        &TYPE_TOKENS[self as usize] as *const u64 as u64
+        match self {
+            Type::String => objc::class::ptr(classes().string) as u64,
+            Type::Dictionary => objc::class::ptr(classes().dictionary) as u64,
+            _ => &TYPE_TOKENS[self as usize] as *const u64 as u64,
+        }
     }
 
     pub fn from_token(token: u64) -> Option<Type> {
         TYPES.into_iter().find(|t| t.token() == token)
     }
+}
+
+pub(super) struct Classes {
+    pub base: &'static Class,
+    pub string: &'static Class,
+    pub dictionary: &'static Class,
+}
+
+static CLASSES: OnceLock<Classes> = OnceLock::new();
+
+pub(super) fn classes() -> &'static Classes {
+    CLASSES.get_or_init(|| {
+        let base = register(objc::class::os_object_class(), c"OS_xpc_object");
+        Classes {
+            base,
+            string: register(base, c"OS_xpc_string"),
+            dictionary: register(base, c"OS_xpc_dictionary"),
+        }
+    })
+}
+
+pub(super) fn register(parent: &'static Class, name: &CStr) -> &'static Class {
+    let class = objc::class::allocate_pair(Some(parent), name, 0)
+        .unwrap_or_else(|| objc::fail!("xpc: class name already registered: {name:?}"));
+    objc::class::register_pair(class);
+    class
+}
+
+pub(crate) fn owns_class(class: &Class) -> bool {
+    CLASSES.get().is_some_and(|classes| {
+        std::ptr::eq(class, classes.base)
+            || std::ptr::eq(class, classes.string)
+            || std::ptr::eq(class, classes.dictionary)
+    })
 }
 
 /// One word per type; only the addresses matter.
@@ -148,8 +188,14 @@ pub type Handle = u64;
 
 /// A fresh object with one reference, which the caller owns.
 pub fn new(value: Value) -> Handle {
+    let classes = classes();
+    let class = match value {
+        Value::String(_) => classes.string,
+        Value::Dictionary(_) => classes.dictionary,
+        _ => classes.base,
+    };
     Box::into_raw(Box::new(Object {
-        header: Header::new(Kind::Xpc),
+        header: Header::with_class(Kind::Xpc, class),
         value,
     })) as Handle
 }
@@ -171,7 +217,10 @@ pub fn new_global(value: Value) -> Handle {
 /// stays alive for `'a`.
 pub unsafe fn get<'a>(handle: Handle) -> Option<&'a Object> {
     // SAFETY: the caller's guarantee.
-    unsafe { dispatch::typed(handle, Kind::Xpc) }?;
+    let class = unsafe { objc::object::class_of(handle as objc::object::Id) }?;
+    if !owns_class(class) {
+        return None;
+    }
     // SAFETY: the kind check says the allocation is an `Object`.
     Some(unsafe { &*(handle as *const Object) })
 }
@@ -186,15 +235,14 @@ pub unsafe fn value<'a>(handle: Handle) -> Option<&'a Value> {
 }
 
 pub fn retain(handle: Handle) -> Handle {
-    dispatch::retain(handle);
-    handle
+    crate::call_as_darwin!(objc::arc::retain(handle as objc::object::Id)) as Handle
 }
 
 /// # Safety
 ///
 /// `handle` is null or a live object whose reference the caller gives up.
 pub unsafe fn release(handle: Handle) {
-    unsafe { dispatch::release(handle) };
+    crate::call_as_darwin!(objc::arc::release(handle as objc::object::Id));
 }
 
 /// The two booleans, which Darwin keeps as two global objects.
