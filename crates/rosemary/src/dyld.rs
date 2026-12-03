@@ -663,26 +663,67 @@ mod synthetic {
 pub use synthetic::Links;
 pub use synthetic::register as register_synthetic;
 
+/// One entry of dyld's image list.
+struct Listed<'a> {
+    header: u64,
+    slide: u64,
+    path: &'a str,
+}
+
+/// Visit dyld's image list in its order, stopping at the first `Some`: the
+/// executable, what it was linked with, then each `dlopen`ed link, its root
+/// before the images it brought in. Every count, index and image notice is a
+/// view of this one list.
+fn find_listed<R>(mut f: impl FnMut(Listed<'_>) -> Option<R>) -> Option<R> {
+    let executable = EXECUTABLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let header = MAIN_HEADER.load(Ordering::Acquire);
+    if let Some((path, slide)) = &executable
+        && header != 0
+        && let Some(found) = f(Listed {
+            header,
+            slide: *slide,
+            path,
+        })
+    {
+        return Some(found);
+    }
+    for image in launch_dependencies() {
+        let listed = Listed {
+            header: image.header,
+            slide: image.slide,
+            path: &image.path,
+        };
+        if let Some(found) = f(listed) {
+            return Some(found);
+        }
+    }
+    find(|image| {
+        image
+            .report
+            .images
+            .iter()
+            .find_map(|i| f(listed_in_link(i)))
+    })
+}
+
+fn listed_in_link(image: &machish::report::ImageReport) -> Listed<'_> {
+    Listed {
+        header: image.base,
+        slide: image.slide,
+        path: &image.path,
+    }
+}
+
 /// Return the guest image at a dyld image-list index.
 fn indexed_image(index: u32) -> Option<(u64, u64, String)> {
-    if index == 0 {
-        let (path, slide) = EXECUTABLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()?;
-        let header = MAIN_HEADER.load(Ordering::Acquire);
-        return (header != 0).then_some((header, slide, path));
-    }
-    // The executable's own link comes next, as dyld lists everything it mapped
-    // at launch before anything `dlopen` adds. Its first image is the executable.
-    let linked = launch_dependencies();
-    let index = index as usize - 1;
-    if let Some(image) = linked.get(index) {
-        return Some((image.header, image.slide, image.path.clone()));
-    }
-    snapshot()
-        .get(index - linked.len())
-        .map(|image| (image.handle, image.slide, image.path.clone()))
+    let mut remaining = index;
+    find_listed(|image| match remaining {
+        0 => Some((image.header, image.slide, image.path.to_string())),
+        _ => {
+            remaining -= 1;
+            None
+        }
+    })
 }
 
 /// The images the executable was linked against at launch, the executable left
@@ -719,9 +760,22 @@ fn is_launch_dependency(handle: u64) -> bool {
 }
 
 fn image_count() -> u32 {
-    u32::from(MAIN_HEADER.load(Ordering::Acquire) != 0)
-        .saturating_add(launch_dependencies().len() as u32)
-        .saturating_add(IMAGE_COUNT.load(Ordering::Acquire) as u32)
+    let mut count = 0u32;
+    find_listed(|_| {
+        count += 1;
+        None::<()>
+    });
+    count
+}
+
+/// `(header, slide)` of every listed image.
+fn listed_headers() -> Vec<(u64, u64)> {
+    let mut headers = Vec::new();
+    find_listed(|image| {
+        headers.push((image.header, image.slide));
+        None::<()>
+    });
+    headers
 }
 
 /// The main executable's `mach_header` as the guest can address it.
@@ -1151,7 +1205,10 @@ fn open_with<S: MachSpec + 'static>(
 
     // Every `_dyld_register_func_for_add_image` callback, before this image's
     // own code runs. See [`announce`].
-    announce(leaked.handle, leaked.slide);
+    // dyld lists every image the link mapped, not only its root.
+    for image in &leaked.report.images {
+        announce(image.base, image.slide);
+    }
     // And every `objc_addLoadImageFunc` one, which libobjc calls as it maps an
     // image - before `+load`.
     for image in &leaked.report.images {
@@ -1447,7 +1504,9 @@ fn unload(image: &'static Image) {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     for thunk in callbacks {
-        notify(thunk, image.handle, image.slide);
+        for mapped in &image.report.images {
+            notify(thunk, mapped.base, mapped.slide);
+        }
     }
     {
         let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -2445,21 +2504,6 @@ fn announce_objc(header: u64) {
     }
 }
 
-/// The header of every guest image mapped so far: the program, what it was
-/// linked against, and everything `dlopen` mapped since.
-fn every_header() -> Vec<u64> {
-    let mut headers: Vec<u64> = match MAPPED.get() {
-        Some(images) => images.iter().map(|i| i.header).collect(),
-        None => crate::thunk::current()
-            .map(|vm| vm.program.report.images.iter().map(|i| i.base).collect())
-            .unwrap_or_default(),
-    };
-    for image in snapshot() {
-        headers.extend(image.report.images.iter().map(|i| i.base));
-    }
-    headers
-}
-
 /// Tell one callback about one image.
 ///
 /// The two arguments are dyld's: the image's `mach_header` and its slide.
@@ -3135,15 +3179,7 @@ pub(crate) mod entry {
             .unwrap_or_else(|e| e.into_inner())
             .push(f);
 
-        let mut already: Vec<(u64, u64)> = Vec::new();
-        if let Some((_, slide)) = super::EXECUTABLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            already.push((super::MAIN_HEADER.load(Ordering::Acquire), slide));
-        }
-        already.extend(super::snapshot().iter().map(|i| (i.handle, i.slide)));
+        let already = super::listed_headers();
         for (header, slide) in already {
             super::notify(f, header, slide);
         }
@@ -3163,7 +3199,7 @@ pub(crate) mod entry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(f);
-        for header in super::every_header() {
+        for (header, _) in super::listed_headers() {
             if super::has_objc(header) {
                 super::notify_objc(f, header);
             }

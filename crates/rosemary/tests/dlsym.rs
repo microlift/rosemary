@@ -223,6 +223,67 @@ fn opening_a_linked_library_gets_the_loaded_image() {
     assert_eq!(out, "same 1\ncount 1\nclose 0\n", "stderr: {err}");
 }
 
+/// A library a `dlopen`ed one links, which comes in with it.
+const IMAGE_LIST_LEAF_C: &str = r#"
+__attribute__((visibility("default"))) int leaf_marker = 7;
+"#;
+
+const IMAGE_LIST_OPENED_C: &str = r#"
+extern int leaf_marker;
+__attribute__((visibility("default"))) int opened_marker(void) { return leaf_marker; }
+"#;
+
+/// The image count and the add-image notices are two views of one list, before
+/// and after a `dlopen` that brings a dependency with it.
+const IMAGE_LIST_C: &str = r#"
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <stdio.h>
+
+extern int dep_marker;
+static uint32_t heard;
+
+static void added(const struct mach_header *header, intptr_t slide) {
+    (void)header;
+    (void)slide;
+    heard++;
+}
+
+int main(int argc, char **argv) {
+    (void)argc;
+    _dyld_register_func_for_add_image(added);
+    printf("launch %d\n", heard == _dyld_image_count() && dep_marker == 41);
+    uint32_t before = _dyld_image_count();
+    if (!dlopen(argv[1], RTLD_LAZY)) return 2;
+    printf("opened %d %d\n", _dyld_image_count() - before, heard == _dyld_image_count());
+    return 0;
+}
+"#;
+
+#[test]
+fn add_image_notices_cover_the_listed_images() {
+    let build = |name, source, extra: &[&str]| common::build_x86_64(name, source, extra);
+    let (Some(dep), Some(leaf)) = (
+        build("image_list_dep", LINKED_DEP_C, &["-dynamiclib"]),
+        build("image_list_leaf", IMAGE_LIST_LEAF_C, &["-dynamiclib"]),
+    ) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (Some(opened), Some(guest)) = (
+        build(
+            "image_list_opened",
+            IMAGE_LIST_OPENED_C,
+            &["-dynamiclib", &leaf],
+        ),
+        build("image_list", IMAGE_LIST_C, &[&dep]),
+    ) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = common::run_guest_env(&[], &guest, &[&opened]);
+    assert_eq!(status, Some(0), "stderr: {err}");
+    assert_eq!(out, "launch 1\nopened 2 1\n", "stderr: {err}");
+}
+
 /// The executable rebinds its own `dlsym` import by rewriting the pointer slot
 /// its stub jumps through, as fishhook and Unity Doorstop's plthook do.
 const REBIND_C: &str = r#"
