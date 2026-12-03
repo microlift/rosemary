@@ -214,6 +214,7 @@ pub(crate) fn classify(exit: ExitReason, code: u32) -> crate::stats::Exit {
         ExitReason::UnknownJump => match TransferKind::try_from(code) {
             Ok(TransferKind::DirectCall) => Exit::DirectCall,
             Ok(TransferKind::RegionTail | TransferKind::NoResumePoint) => Exit::RegionTail,
+            Ok(TransferKind::Superseded) => Exit::Superseded,
             Ok(TransferKind::IndirectJump) => Exit::IndirectJump,
             Ok(TransferKind::Return) => Exit::ReturnOut,
             Ok(TransferKind::DirectJump) => Exit::DirectJump,
@@ -1088,6 +1089,9 @@ impl Vm {
                     crate::stats::record_tail_exit();
                     Ok(None)
                 }
+                // An upgrade replaced the region: the loop catches up and enters the
+                // replacement at the same PC.
+                Ok(TransferKind::Superseded) => Ok(None),
                 // A tail `jmp` through a register or a memory operand, whose
                 // target may be **one of this runtime's own thunks**.
                 Ok(TransferKind::IndirectJump) => {

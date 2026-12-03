@@ -142,6 +142,8 @@ pub enum Exit {
     /// The translation declined to serve the PC - a region cut mid-instruction, or an
     /// entry point its dispatch was never offered. See [`record_tail_exit`].
     RegionTail,
+    /// The region was replaced by an upgrade; see [`crate::jit::tiered`].
+    Superseded,
     /// A tail `jmp` through a register or a memory operand.
     IndirectJump,
     /// Any other transfer out of the region.
@@ -158,7 +160,7 @@ pub enum Exit {
 
 impl Exit {
     /// Every arm, in report order.
-    const ALL: [Exit; 13] = [
+    const ALL: [Exit; 14] = [
         Exit::Return,
         Exit::ReturnOut,
         Exit::DirectJump,
@@ -166,6 +168,7 @@ impl Exit {
         Exit::Fallthrough,
         Exit::DirectCall,
         Exit::RegionTail,
+        Exit::Superseded,
         Exit::IndirectJump,
         Exit::OtherJump,
         Exit::Import,
@@ -205,6 +208,7 @@ impl Exit {
             Exit::Fallthrough => "fallthrough",
             Exit::DirectCall => "direct call",
             Exit::RegionTail => "region tail",
+            Exit::Superseded => "superseded",
             Exit::IndirectJump => "indirect jmp",
             Exit::OtherJump => "other jump",
             Exit::Import => "import call",

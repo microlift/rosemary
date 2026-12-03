@@ -777,7 +777,8 @@ impl Worker<'_, '_> {
             region < job.hot,
         );
         job.progress.started();
-        let code = lift(&self.config, job.report, planned);
+        let tier = job.stream(region < job.hot).tier;
+        let code = lift(&self.config, job.report, planned, tier);
         if let Some(code) = &code {
             self.progress.lifted(code.func.dfg.num_insts());
         }
@@ -797,10 +798,16 @@ impl Worker<'_, '_> {
 
 /// `planned`, a region of `report`, lifted as [`crate::cache`] lifts it, or `None`
 /// if it may not be cached.
-fn lift(config: &LifterConfig, report: &ImageReport, planned: &Planned) -> Option<LiftedCode> {
+fn lift(
+    config: &LifterConfig,
+    report: &ImageReport,
+    planned: &Planned,
+    tier: Tier,
+) -> Option<LiftedCode> {
     let mut region_config = config.clone();
     region_config.resume_points = planned.resume_points.clone();
     region_config.block_ranges = planned.region.blocks.clone();
+    region_config.supersedable = tier.supersedable();
     let lifted =
         lift_to_code::<X86_64>(&planned.bytes, planned.region.range.start, region_config).ok()?;
     let in_image = |va: u64| {
