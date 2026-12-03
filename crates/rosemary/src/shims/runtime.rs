@@ -88,6 +88,25 @@ pub fn host_substitute(name: &str) -> Option<u64> {
     found
 }
 
+/// The library that really exports the C identifier `name`, for a name
+/// [`provider`] defines.
+pub fn library_of(name: &str) -> Option<&'static str> {
+    use darwin::library::{DYLD, SYSTEM_C, SYSTEM_KERNEL};
+    match name {
+        "__stack_chk_guard" | "exit" | "_NSGetArgc" | "_NSGetArgv" | "_NSGetEnviron" => {
+            Some(SYSTEM_C)
+        }
+        "_tlv_bootstrap"
+        | "_tlv_atexit"
+        | "_NSGetExecutablePath"
+        | "_dyld_find_unwind_sections"
+        | "environ" => Some(DYLD),
+        "mach_task_self_" | "mach_host_self" => Some(SYSTEM_KERNEL),
+        "open" | "openat" | "sem_open" | "shm_open" | "fcntl" => Some(SYSTEM_KERNEL),
+        _ => None,
+    }
+}
+
 /// `int _NSGetExecutablePath(char *buf, uint32_t *bufsize)`.
 ///
 /// # Safety

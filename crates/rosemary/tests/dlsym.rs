@@ -143,6 +143,45 @@ fn dlsym_finds_the_dyld_family_the_imports_bind() {
     assert_eq!(out, expected, "stderr: {err}");
 }
 
+/// A sublibrary of libSystem is an image of its own: `RTLD_FIRST` finds only
+/// what it exports, and without it the search goes on into what it links.
+const SUBLIBRARY_C: &str = r#"
+#include <dlfcn.h>
+#include <stdio.h>
+
+#ifndef RTLD_FIRST
+#define RTLD_FIRST 0x100
+#endif
+
+static int has(void *handle, const char *name) { return dlsym(handle, name) != NULL; }
+
+int main(void) {
+    void *first = dlopen("/usr/lib/system/libmacho.dylib", RTLD_LAZY | RTLD_FIRST);
+    void *all = dlopen("/usr/lib/system/libmacho.dylib", RTLD_LAZY);
+    void *kernel = dlopen("/usr/lib/system/libsystem_kernel.dylib", RTLD_LAZY | RTLD_FIRST);
+    if (!first || !all || !kernel) return 2;
+    printf("first own %d dyld %d c %d\n", has(first, "getsectiondata"),
+           has(first, "_dyld_image_count"), has(first, "printf"));
+    printf("all own %d dyld %d c %d\n", has(all, "getsectiondata"),
+           has(all, "_dyld_image_count"), has(all, "printf"));
+    printf("kernel own %d c %d\n", has(kernel, "mach_absolute_time"), has(kernel, "printf"));
+    return 0;
+}
+"#;
+
+#[test]
+fn a_sublibrary_opened_first_finds_only_its_own_exports() {
+    let Some(guest) = common::build_x86_64("dlsym_sublibrary", SUBLIBRARY_C, &[]) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = common::run_guest_env(&[], &guest, &[]);
+    assert_eq!(status, Some(0), "stderr: {err}");
+    assert_eq!(
+        out, "first own 1 dyld 0 c 0\nall own 1 dyld 1 c 1\nkernel own 1 c 0\n",
+        "stderr: {err}"
+    );
+}
+
 /// The executable opens itself by its own path, as Roblox does, and looks one of
 /// its own globals up through the handle.
 const DLOPEN_SELF_C: &str = r#"

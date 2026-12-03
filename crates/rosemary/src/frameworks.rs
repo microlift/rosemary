@@ -60,7 +60,7 @@ macro_rules! framework {
 }
 
 const LIBSYSTEM: &str = "/usr/lib/libSystem.B.dylib";
-const LIBOBJC: &str = "/usr/lib/libobjc.A.dylib";
+pub(crate) const LIBOBJC: &str = "/usr/lib/libobjc.A.dylib";
 const LIBOBJC_NAMES: &[&str] = &[LIBOBJC, "/usr/lib/libobjc.dylib"];
 /// Foundation's Swift half, which Apple links into the framework itself and a
 /// Darwin base builds from swift-foundation as an image of its own.
@@ -553,14 +553,36 @@ fn register_dlopen_names() {
 }
 
 fn register_system_libraries() {
+    let (sublibraries, umbrella): (Vec<&str>, Vec<&str>) = darwin::LIBRARY_NAMES
+        .iter()
+        .partition(|name| name.starts_with(SUBLIBRARY_DIRECTORY));
     crate::dyld::register_synthetic(
-        darwin::LIBRARY_NAMES,
+        &umbrella,
         libsystem_symbol,
         Links {
             reexports: darwin::reexports(),
             dependencies: &[],
         },
     );
+    // Each is its own image, so a handle opened with `RTLD_FIRST` finds only
+    // what that library really exports.
+    // FIXME (ACCURACY): a search without `RTLD_FIRST` follows a sublibrary's
+    // links only into those `darwin::LIBRARY_NAMES` stands in for, so names it
+    // records under another (`libsystem_m`, `libsystem_info`) are not found.
+    for library in sublibraries {
+        crate::dyld::register_synthetic(
+            &[library],
+            move |name| {
+                (system_library_of(name) == Some(library))
+                    .then(|| libsystem_symbol(name))
+                    .flatten()
+            },
+            Links {
+                reexports: &[],
+                dependencies: darwin::library::links(library),
+            },
+        );
+    }
     crate::dyld::register_synthetic(
         LIBOBJC_NAMES,
         crate::objc::host::symbol,
@@ -569,6 +591,18 @@ fn register_system_libraries() {
             dependencies: &[LIBSYSTEM],
         },
     );
+}
+
+/// Where the libraries libSystem re-exports are installed.
+const SUBLIBRARY_DIRECTORY: &str = "/usr/lib/system/";
+
+/// The library re-exported by libSystem that really exports the C identifier
+/// `name`, for a name [`libsystem_symbol`] implements, in the same order.
+pub(crate) fn system_library_of(name: &str) -> Option<&'static str> {
+    crate::dyld::library_of(name)
+        .or_else(|| crate::shims::runtime::library_of(name))
+        .or_else(|| darwin::library_of(&format!("_{name}")))
+        .or_else(|| objc::block::symbol(name).map(|_| darwin::library::SYSTEM_BLOCKS))
 }
 
 /// What libSystem's own image exports: `darwin`, and libclosure, which is
@@ -1120,6 +1154,86 @@ pub fn deny_host_frameworks(provider: &mut NativeDylibProvider) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `symbol -> install name` for every library a `libSystem.B.tbd` stub
+    /// describes, from `ROSEMARY_SDK_TBD` or the installed macOS SDK.
+    fn sdk_system_owners() -> Option<std::collections::HashMap<String, String>> {
+        let path = match std::env::var("ROSEMARY_SDK_TBD") {
+            Ok(path) => path,
+            Err(_) => {
+                let sdk = std::process::Command::new("xcrun")
+                    .args(["--sdk", "macosx", "--show-sdk-path"])
+                    .output()
+                    .ok()?;
+                let sdk = String::from_utf8(sdk.stdout).ok()?;
+                format!("{}/usr/lib/libSystem.B.tbd", sdk.trim())
+            }
+        };
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut owners = std::collections::HashMap::new();
+        for document in text.split("--- !tapi-tbd").skip(1) {
+            let Some(library) = document
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("install-name:"))
+                .map(|name| name.trim().trim_matches('\'').to_string())
+            else {
+                continue;
+            };
+            for list in ["symbols:", "weak-symbols:", "thread-local-symbols:"] {
+                for (_, rest) in document
+                    .match_indices(list)
+                    .map(|(at, _)| ((), &document[at + list.len()..]))
+                {
+                    let Some(body) = rest.trim_start().strip_prefix('[') else {
+                        continue;
+                    };
+                    let body = &body[..body.find(']').unwrap_or(body.len())];
+                    for symbol in body.split(',') {
+                        let symbol = symbol.trim().trim_matches('\'');
+                        if !symbol.is_empty() {
+                            owners
+                                .entry(symbol.to_string())
+                                .or_insert_with(|| library.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Some(owners)
+    }
+
+    /// Every name libSystem's stand-in implements names the library the SDK
+    /// says really exports it, so a sublibrary handle answers what Apple's
+    /// does. Skipped without an SDK, which is not coverage: point
+    /// `ROSEMARY_SDK_TBD` at a copy of `libSystem.B.tbd` off macOS.
+    #[test]
+    fn every_system_name_records_the_library_the_sdk_does() {
+        let Some(owners) = sdk_system_owners() else {
+            eprintln!("skipped: no macOS SDK and no ROSEMARY_SDK_TBD");
+            return;
+        };
+        let mut names: Vec<String> = darwin::implemented_names()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        machish::resolve::SymbolProvider::enumerate(&crate::dyld::provider(), &mut |symbol, _| {
+            names.extend(symbol.strip_prefix('_').map(String::from))
+        });
+        machish::resolve::SymbolProvider::enumerate(
+            &crate::shims::runtime::provider(),
+            &mut |symbol, _| names.extend(symbol.strip_prefix('_').map(String::from)),
+        );
+        names.extend(objc::block::names().into_iter().map(String::from));
+        let wrong: Vec<String> = names
+            .iter()
+            .filter_map(|name| {
+                let sdk = owners.get(&format!("_{name}"))?;
+                let recorded = system_library_of(name);
+                (recorded != Some(sdk.as_str())).then(|| format!("{name}: {recorded:?}, SDK {sdk}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 
     fn published() -> exports::Recording {
         let mut out = exports::Recording::default();

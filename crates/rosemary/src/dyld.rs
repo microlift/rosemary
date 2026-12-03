@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, OnceLock};
 
 use crate::cxxlib::Flavor;
+use darwin::library;
 use machish::exports::{ExportTable, ExportValue};
 use machish::image::DependencyKind;
 use machish::image::MachObject;
@@ -3733,106 +3734,152 @@ pub(crate) mod entry {
     }
 }
 
-/// Every name [`provider`] defines, and the function it binds to.
-fn entries() -> [(&'static str, *const ()); 34] {
+/// Every name [`provider`] defines, the library that really exports it, and
+/// the function it binds to.
+fn entries() -> [(&'static str, &'static str, *const ()); 34] {
     [
-        ("_NSAddImage", entry::ns_add_image as *const ()),
+        (
+            "_NSAddImage",
+            library::DYLD,
+            entry::ns_add_image as *const (),
+        ),
         (
             "_NSLookupSymbolInImage",
+            library::DYLD,
             entry::ns_lookup_symbol_in_image as *const (),
         ),
         (
             "_NSIsSymbolNameDefined",
+            library::DYLD,
             entry::ns_is_symbol_name_defined as *const (),
         ),
         (
             "_NSLookupAndBindSymbol",
+            library::DYLD,
             entry::ns_lookup_and_bind_symbol as *const (),
         ),
         (
             "_NSAddressOfSymbol",
+            library::DYLD,
             entry::ns_address_of_symbol as *const (),
         ),
-        ("_NSLinkEditError", entry::ns_link_edit_error as *const ()),
-        ("_dlopen", entry::dlopen as *const ()),
-        ("_dlsym", entry::dlsym as *const ()),
-        ("_dlclose", entry::dlclose as *const ()),
-        ("_dlerror", entry::dlerror as *const ()),
-        ("_dladdr", entry::dladdr as *const ()),
-        ("__dyld_image_count", entry::dyld_image_count as *const ()),
+        (
+            "_NSLinkEditError",
+            library::DYLD,
+            entry::ns_link_edit_error as *const (),
+        ),
+        ("_dlopen", library::DYLD, entry::dlopen as *const ()),
+        ("_dlsym", library::DYLD, entry::dlsym as *const ()),
+        ("_dlclose", library::DYLD, entry::dlclose as *const ()),
+        ("_dlerror", library::DYLD, entry::dlerror as *const ()),
+        ("_dladdr", library::DYLD, entry::dladdr as *const ()),
+        (
+            "__dyld_image_count",
+            library::DYLD,
+            entry::dyld_image_count as *const (),
+        ),
         (
             "__dyld_get_image_header",
+            library::DYLD,
             entry::dyld_get_image_header as *const (),
         ),
         (
             "__NSGetMachExecuteHeader",
+            library::SYSTEM_C,
             entry::ns_get_mach_execute_header as *const (),
         ),
         (
             "__dyld_get_image_vmaddr_slide",
+            library::DYLD,
             entry::dyld_get_image_vmaddr_slide as *const (),
         ),
         (
             "__dyld_get_image_name",
+            library::DYLD,
             entry::dyld_get_image_name as *const (),
         ),
         (
             "__dyld_image_containing_address",
+            library::DYLD,
             entry::dyld_image_containing_address as *const (),
         ),
         (
             "_dyld_image_path_containing_address",
+            library::DYLD,
             entry::dyld_image_path_containing_address as *const (),
         ),
         (
             "_dyld_image_header_containing_address",
+            library::DYLD,
             entry::dyld_image_header_containing_address as *const (),
         ),
         (
             "_dyld_shared_cache_some_image_overridden",
+            library::DYLD,
             entry::dyld_shared_cache_some_image_overridden as *const (),
         ),
         (
             "__dyld_shared_cache_contains_path",
+            library::DYLD,
             entry::dyld_shared_cache_contains_path as *const (),
         ),
         (
             "__dyld_get_shared_cache_range",
+            library::DYLD,
             entry::dyld_get_shared_cache_range as *const (),
         ),
         (
             "__dyld_is_preoptimized_objc_image_loaded",
+            library::DYLD,
             entry::dyld_is_preoptimized_objc_image_loaded as *const (),
         ),
         (
             "__dyld_get_swift_prespecialized_data",
+            library::DYLD,
             entry::dyld_get_swift_prespecialized_data as *const (),
         ),
         (
             "__dyld_find_pointer_hash_table_entry",
+            library::DYLD,
             entry::dyld_find_pointer_hash_table_entry as *const (),
         ),
         (
             "__dyld_register_func_for_add_image",
+            library::DYLD,
             entry::dyld_register_func_for_add_image as *const (),
         ),
         (
             "_objc_addLoadImageFunc",
+            crate::frameworks::LIBOBJC,
             entry::objc_add_load_image_func as *const (),
         ),
         (
             "__dyld_register_func_for_remove_image",
+            library::DYLD,
             entry::dyld_register_func_for_remove_image as *const (),
         ),
-        ("_getsegbyname", entry::getsegbyname as *const ()),
-        ("_getsectbyname", entry::getsectbyname as *const ()),
+        (
+            "_getsegbyname",
+            library::MACHO,
+            entry::getsegbyname as *const (),
+        ),
+        (
+            "_getsectbyname",
+            library::MACHO,
+            entry::getsectbyname as *const (),
+        ),
         (
             "_getsectbynamefromheader_64",
+            library::MACHO,
             entry::getsectbynamefromheader_64 as *const (),
         ),
-        ("_getsectiondata", entry::getsectiondata as *const ()),
-        ("_get_etext", entry::get_etext as *const ()),
-        ("_get_end", entry::get_end as *const ()),
+        (
+            "_getsectiondata",
+            library::MACHO,
+            entry::getsectiondata as *const (),
+        ),
+        ("_get_etext", library::MACHO, entry::get_etext as *const ()),
+        ("_get_end", library::MACHO, entry::get_end as *const ()),
     ]
 }
 
@@ -3844,7 +3891,7 @@ fn entries() -> [(&'static str, *const ()); 34] {
 pub fn provider() -> SyntheticDylib {
     let mut lib = SyntheticDylib::new("<rosemary dyld>");
     lib.flat(true);
-    for (name, f) in entries() {
+    for (name, _, f) in entries() {
         lib.define_fn(name, f);
     }
     lib
@@ -3864,8 +3911,18 @@ pub fn provided(name: &str) -> Option<u64> {
     let mangled = format!("_{name}");
     entries()
         .into_iter()
-        .find(|(symbol, _)| *symbol == mangled)
-        .map(|(_, f)| f as u64)
+        .find(|(symbol, _, _)| *symbol == mangled)
+        .map(|(_, _, f)| f as u64)
+}
+
+/// The library that really exports the C identifier `name`, for a name
+/// [`provider`] defines.
+pub fn library_of(name: &str) -> Option<&'static str> {
+    let mangled = format!("_{name}");
+    entries()
+        .into_iter()
+        .find(|(symbol, _, _)| *symbol == mangled)
+        .map(|(_, library, _)| library)
 }
 
 #[cfg(test)]
