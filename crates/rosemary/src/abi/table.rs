@@ -1214,6 +1214,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `uint32_t`; sizes are `size_t`; `IOReturn` is an `int`.
     sig!("IOSurfaceCreate", P, P),
     sig!("IOSurfaceLookup", P, U32),
+    sig!("IOSurfaceCreateMachPort", U32, P),
+    sig!("IOSurfaceLookupFromMachPort", P, U32),
     sig!("IOSurfaceGetID", U32, P),
     sig!("IOSurfaceGetTypeID", U64),
     sig!("IOSurfaceLock", I32, P, U32, P),
