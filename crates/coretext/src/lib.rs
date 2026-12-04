@@ -26,6 +26,17 @@ const ATTRIBUTE_GLOBALS: &[(&str, &str)] = &[
     ("_kCTFontAttributeName", "NSFont"),
     ("_kCTFontCascadeListAttribute", "CTFontCascadeListAttribute"),
     ("_kCTFontFamilyNameAttribute", "CTFontFamilyNameAttribute"),
+    ("_kCTFontFormatAttribute", "NSCTFontFormatAttribute"),
+    ("_kCTFontWidthTrait", "NSCTFontProportionTrait"),
+    (
+        "_kCTFontVariationAxesAttribute",
+        "NSCTFontVariationAxesAttribute",
+    ),
+    (
+        "_kCTFontManagerRegisteredFontsChangedNotification",
+        "CTFontManagerFontChangedNotification",
+    ),
+    ("_kCTWritingDirectionAttributeName", "NSWritingDirection"),
     (
         "_kCTFontFeatureSelectorIdentifierKey",
         "CTFeatureSelectorIdentifier",

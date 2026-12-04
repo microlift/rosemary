@@ -545,6 +545,12 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     "NSApplicationLaunchUserNotificationKey",
     "NSAccessibilityException",
     "NSPrintHeaderAndFooter",
+    "NSPrintAllPages",
+    "NSPrintSaveJob",
+    "NSPrintSpoolJob",
+    "NSMenuDidChangeItemNotification",
+    "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification",
+    "NSTextInputReplacementRangeAttributeName",
 ];
 
 /// The other AppKit string globals a program reads.
@@ -724,6 +730,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "com.apple.cocoa.pasteboard.multiple-text-selection",
     ),
     ("_NSPasteboardTypePDF", "com.adobe.pdf"),
+    ("_NSPasteboardTypePNG", "public.png"),
     ("_NSPasteboardTypeRTF", "public.rtf"),
     ("_NSPasteboardTypeRTFD", "com.apple.flat-rtfd"),
     (
@@ -794,6 +801,38 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSAccessibilityTitleAttribute", "AXTitle"),
     ("_NSAccessibilityDescriptionAttribute", "AXDescription"),
     ("_NSAccessibilityRoleAttribute", "AXRole"),
+    ("_NSAccessibilityContentListSubrole", "AXContentList"),
+    ("_NSAccessibilityPopoverRole", "AXPopover"),
+    ("_NSAccessibilityScrollAreaRole", "AXScrollArea"),
+    (
+        "_NSAccessibilityMarkedMisspelledTextAttribute",
+        "AXMarkedMisspelled",
+    ),
+    (
+        "_NSAccessibilitySelectedChildrenChangedNotification",
+        "AXSelectedChildrenChanged",
+    ),
+    (
+        "_NSAccessibilityHorizontalOrientationValue",
+        "AXHorizontalOrientation",
+    ),
+    (
+        "_NSAccessibilityVerticalOrientationValue",
+        "AXVerticalOrientation",
+    ),
+    (
+        "_NSAccessibilityUnknownOrientationValue",
+        "AXUnknownOrientation",
+    ),
+    (
+        "_NSMarkedClauseSegmentAttributeName",
+        "NSMarkedClauseSegment",
+    ),
+    ("_NSVerticalGlyphFormAttributeName", "CTVerticalForms"),
+    ("_NSPrintCopies", "NSCopies"),
+    ("_NSPrintFirstPage", "NSFirstPage"),
+    ("_NSPrintLastPage", "NSLastPage"),
+    ("_NSPrintJobSavingURL", "NSJobSavingURL"),
     (
         "_NSAccessibilityRoleDescriptionAttribute",
         "AXRoleDescription",

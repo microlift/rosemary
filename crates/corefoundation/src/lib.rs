@@ -494,6 +494,15 @@ static KEY_STRINGS: &[(&str, &str)] = &[
         "_kCFBundleInfoDictionaryVersionKey",
         "CFBundleInfoDictionaryVersion",
     ),
+    // Notification names observed at startup and posted by nothing here.
+    (
+        "_kCFLocaleCurrentLocaleDidChangeNotification",
+        "kCFLocaleCurrentLocaleDidChangeNotification",
+    ),
+    (
+        "_NSSystemTimeZoneDidChangeNotification",
+        "kCFTimeZoneSystemTimeZoneDidChangeNotification",
+    ),
 ];
 
 /// `kCFNull`, the singleton `NSNull` also answers for.

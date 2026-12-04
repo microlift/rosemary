@@ -821,6 +821,8 @@ const KEY_STRINGS: &[(&str, &str)] = &[
     ("_kSCDynamicStoreDomainSetup", "Setup:"),
     ("_kSCDynamicStorePropNetPrimaryInterface", PRIMARY_INTERFACE),
     ("_kSCDynamicStorePropNetPrimaryService", "PrimaryService"),
+    ("_kSCCompAnyRegex", "[^/]+"),
+    ("_kSCEntNetDNS", "DNS"),
     ("_kSCEntNetIPv4", "IPv4"),
     ("_kSCEntNetIPv6", "IPv6"),
     ("_kSCEntNetInterface", "Interface"),
