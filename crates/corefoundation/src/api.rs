@@ -2650,21 +2650,14 @@ pub unsafe extern "C" fn CFURLCreateFromFSRef(
     crate::url::new_file_url(&path, directory)
 }
 
-/// A Carbon File Manager entry point, wherever this process has one.
+/// The Carbon File Manager entry point a guest importing `name` is given.
 ///
 /// An `FSRef` is opaque and only the File Manager that made it can read it, so
-/// these two calls are the seam between a URL and a reference. On a Mac that
-/// File Manager is Apple's and a `dlsym` finds it. Off one it is
-/// `coreservices::files`, which is published to the guest through a synthetic
-/// library and is therefore *not* in this binary's exports - so the runtime's
-/// own lookup is asked, which is the same one the loader answers a guest's
-/// import with. Without that the two would disagree: the guest would get a
-/// working `FSRefMakePath` and a `CFURLCreateFromFSRef` that answered null.
+/// these two calls must reach the same one the guest's `FSFindFolder` did.
+/// That is `coreservices::files`, published through a synthetic library rather
+/// than this binary's exports, so a process-wide `dlsym` would find Apple's
+/// instead - which cannot read this tree's references, and answered null.
 fn carbon(name: &std::ffi::CStr) -> Option<*mut c_void> {
-    #[cfg(target_os = "macos")]
-    if let Some(found) = crate::foreign::entry(name) {
-        return Some(found);
-    }
     let address = darwin::symbol(name.to_str().ok()?)?;
     Some(address as usize as *mut c_void)
 }
