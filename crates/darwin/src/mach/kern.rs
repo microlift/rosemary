@@ -41,7 +41,7 @@ pub const MACH_RCV_INVALID_NAME: i32 = 0x1000_4002u32 as i32;
 pub const MACH_RCV_TIMED_OUT: i32 = 0x1000_4003u32 as i32;
 pub const MACH_RCV_TOO_LARGE: i32 = 0x1000_4004u32 as i32;
 pub const MACH_RCV_INVALID_DATA: i32 = 0x1000_4008u32 as i32;
-pub const MACH_RCV_BODY_ERROR: i32 = 0x1000_400eu32 as i32;
+pub const MACH_RCV_BODY_ERROR: i32 = 0x1000_400cu32 as i32;
 
 /// `MACH_MSG_VM_*`: what a receive that delivered a message but could not
 /// place its out-of-line memory adds to `MACH_RCV_BODY_ERROR`.
@@ -192,6 +192,7 @@ mod tests {
     fn the_receive_codes_are_the_ones_a_caller_switches_on() {
         assert_eq!(MACH_RCV_TIMED_OUT as u32, 0x1000_4003);
         assert_eq!(MACH_RCV_TOO_LARGE as u32, 0x1000_4004);
+        assert_eq!(MACH_RCV_BODY_ERROR as u32, 0x1000_400c);
         assert_eq!(MACH_SEND_INVALID_DEST as u32, 0x1000_0003);
     }
 }
