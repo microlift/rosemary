@@ -327,6 +327,9 @@ pub(super) fn display_scratch_format(
     target: vk::Format,
     to: [vk::Offset3D; 2],
 ) -> Option<vk::Format> {
+    // FIXME (ACCURACY): a surface without an 8-bit format (10-bit, half
+    // float) still gets a plain blit, which decodes an sRGB source to linear
+    // values that are then shown as if display-encoded, darkening midtones.
     let needed = display_8bit(source)
         && display_8bit(target)
         && gpu::is_srgb(source) != gpu::is_srgb(target)
