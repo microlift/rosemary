@@ -1356,9 +1356,19 @@ pub mod bitmap {
         /// rep is half as many points as pixels - and that is exactly what the
         /// setter is for.
         declared: NSSize,
+        /// `NSBitmapFormat`, as the initialiser was given it.
+        format: usize,
     }
 
     pub const INSTANCE_SIZE: usize = size_of::<BitmapRep>();
+
+    /// `NSBitmapFormat` bits a Quartz bitmap context here cannot draw into.
+    const ALPHA_FIRST: usize = 1 << 0;
+    const ALPHA_NONPREMULTIPLIED: usize = 1 << 1;
+    const FLOATING_POINT: usize = 1 << 2;
+    /// `kCGImageAlphaPremultipliedLast` and `kCGImageAlphaNoneSkipLast`.
+    const PREMULTIPLIED_LAST: u32 = 1;
+    const NONE_SKIP_LAST: u32 = 5;
 
     fn rep_of<'a>(receiver: Id) -> &'a mut BitmapRep {
         // SAFETY: a bitmap rep of this crate's.
@@ -1453,7 +1463,7 @@ pub mod bitmap {
         has_alpha: u8,
         is_planar: u8,
         _colour_space: Id,
-        _format: usize,
+        format: usize,
         bytes_per_row: isize,
         bits_per_pixel: isize,
     ) -> Id {
@@ -1476,6 +1486,7 @@ pub mod bitmap {
         rep.samples = samples as usize;
         rep.bits_per_sample = 8;
         rep.has_alpha = (has_alpha != 0) as usize;
+        rep.format = format;
         rep.bits_per_pixel = match bits_per_pixel > 0 {
             true => bits_per_pixel as usize,
             false => samples as usize * 8,
@@ -1541,15 +1552,7 @@ pub mod bitmap {
     /// `None` rather than reinterpreted, because the bytes would be read as a
     /// format they are not.
     pub fn pixels_of(object: Id) -> Option<crate::raster::Bitmap> {
-        if object.is_null() {
-            return None;
-        }
-        // SAFETY: null or an object this runtime allocated.
-        let is_rep = unsafe { objc::object::class_of(object) }.is_some_and(|c| {
-            objc::class::lookup(c"NSBitmapImageRep")
-                .is_some_and(|k| c.chain().any(|x| std::ptr::eq(x, k)))
-        });
-        if !is_rep {
+        if !is_rep(object) {
             return None;
         }
         let rep = rep_of(object);
@@ -1573,6 +1576,54 @@ pub mod bitmap {
             height: rep.height as u32,
             pixels,
         })
+    }
+
+    fn is_rep(object: Id) -> bool {
+        // SAFETY: null or an object this runtime allocated.
+        !object.is_null()
+            && unsafe { objc::object::class_of(object) }.is_some_and(|c| {
+                objc::class::lookup(c"NSBitmapImageRep")
+                    .is_some_and(|k| c.chain().any(|x| std::ptr::eq(x, k)))
+            })
+    }
+
+    /// A Quartz bitmap context drawing into the rep's pixels, for
+    /// `+[NSGraphicsContext graphicsContextWithBitmapImageRep:]`, or `None`
+    /// for a layout Quartz cannot draw into: eight-bit RGB in four bytes a
+    /// pixel, alpha last and premultiplied or skipped.
+    pub(crate) fn drawing_context(object: Id) -> Option<corefoundation::base::CFTypeRef> {
+        if !is_rep(object) {
+            return None;
+        }
+        let rep = rep_of(object);
+        let unsupported = ALPHA_FIRST | ALPHA_NONPREMULTIPLIED | FLOATING_POINT;
+        if rep.bits_per_sample != 8 || rep.bits_per_pixel != 32 || rep.format & unsupported != 0 {
+            return None;
+        }
+        let info = match (rep.samples, rep.has_alpha != 0) {
+            (4, true) => PREMULTIPLIED_LAST,
+            (3, false) => NONE_SKIP_LAST,
+            _ => return None,
+        };
+        // SAFETY: `-bitmapData` is `void * (id, SEL)` and this module's own.
+        let data = unsafe { bitmap_data(object, objc::sel::get("bitmapData")) };
+        if data.is_null() {
+            return None;
+        }
+        // SAFETY: the rep's buffer, `bytes_per_row * height` bytes, which
+        // lives as long as the rep.
+        let context = unsafe {
+            crate::cgcontext::CGBitmapContextCreate(
+                data.cast(),
+                rep.width,
+                rep.height,
+                8,
+                rep.bytes_per_row,
+                std::ptr::null(),
+                info,
+            )
+        };
+        (!context.is_null()).then_some(context)
     }
 
     unsafe extern "C" fn bitmap_data(receiver: Id, _sel: Sel) -> *mut u8 {

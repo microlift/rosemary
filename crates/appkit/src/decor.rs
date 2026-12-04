@@ -1543,6 +1543,19 @@ pub(crate) fn close_menus() {
     }
 }
 
+/// `-[NSMenu cancelTracking]`: end all tracking if `menu` is one of the
+/// panels open.
+pub(crate) fn cancel_tracking(menu: Id) {
+    let open = TRACKING.with(|t| {
+        t.borrow()
+            .as_ref()
+            .is_some_and(|t| t.levels.iter().any(|level| level.menu == menu))
+    });
+    if open {
+        close_menus();
+    }
+}
+
 fn close_level(level: Level) {
     sdl3::video::destroy_window(level.popup);
     crate::menu::did_close(level.menu);

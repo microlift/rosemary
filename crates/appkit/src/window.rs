@@ -4063,6 +4063,7 @@ pub(crate) fn install() {
     methods!(class, {
         "appearance" => appearance, c"@16@0:8";
         "setAppearance:" => set_appearance, c"v24@0:8@16";
+        "windowTitlebarLayoutDirection" => crate::application::layout_direction, c"q16@0:8";
         "effectiveAppearance" => effective_appearance, c"@16@0:8";
         "init" => init_plain, c"@16@0:8";
         "initWithContentRect:styleMask:backing:defer:" => init_with_content_rect,

@@ -4,6 +4,7 @@ use objc::object::Id;
 use objc::sel::Sel;
 
 use crate::define::{class_methods, methods};
+use crate::props::{self, properties};
 
 #[repr(C)]
 pub struct Menu {
@@ -619,6 +620,32 @@ unsafe extern "C" fn set_autoenables_items(receiver: Id, _sel: Sel, value: u8) {
     menu_of(receiver).no_autoenable = (value == 0) as usize;
 }
 
+/// `-cancelTracking`, and `-cancelTrackingWithoutAnimation`, as panels here
+/// never animate.
+unsafe extern "C" fn cancel_tracking(receiver: Id, _sel: Sel) {
+    crate::decor::cancel_tracking(receiver);
+}
+
+/// `-[NSMenuItemBadge initWithString:]`.
+unsafe extern "C" fn init_badge_with_string(receiver: Id, _sel: Sel, string: Id) -> Id {
+    unsafe { props::set_copied(receiver, objc::sel::get("setStringValue:"), string) };
+    receiver
+}
+
+/// Where `-allowsContextMenuPlugIns` is kept, inverted so that a fresh menu
+/// allows them. Contextual menu plug-ins do not exist, so it is remembered only.
+fn disallows_plug_ins() -> *const std::ffi::c_void {
+    objc::sel::get("disallowsContextMenuPlugIns") as *const std::ffi::c_void
+}
+
+unsafe extern "C" fn allows_context_menu_plug_ins(receiver: Id, _sel: Sel) -> u8 {
+    objc::arc::associated(receiver, disallows_plug_ins()).is_null() as u8
+}
+
+unsafe extern "C" fn set_allows_context_menu_plug_ins(receiver: Id, _sel: Sel, value: u8) {
+    objc::arc::set_associated_word(receiver, disallows_plug_ins(), (value == 0) as usize);
+}
+
 /// Remembered only: the menu bar is chrome drawn by the compositor here, so
 /// hiding it has no effect, but `+menuBarVisible` should read back what was set.
 static MENU_BAR_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -792,6 +819,14 @@ pub(crate) fn install() {
         "supermenu" => supermenu, c"@16@0:8";
         "autoenablesItems" => autoenables_items, c"c16@0:8";
         "setAutoenablesItems:" => set_autoenables_items, c"v20@0:8c16";
+        // FIXME (ACCURACY): kept and read back; menus lay out left to right
+        // whatever it says.
+        "userInterfaceLayoutDirection" => crate::props::get_integer, c"q16@0:8";
+        "setUserInterfaceLayoutDirection:" => crate::props::set_integer, c"v24@0:8q16";
+        "cancelTracking" => cancel_tracking, c"v16@0:8";
+        "cancelTrackingWithoutAnimation" => cancel_tracking, c"v16@0:8";
+        "allowsContextMenuPlugIns" => allows_context_menu_plug_ins, c"c16@0:8";
+        "setAllowsContextMenuPlugIns:" => set_allows_context_menu_plug_ins, c"v20@0:8c16";
         "setMinimumWidth:" => ignored_width, c"v24@0:8d16";
         "minimumWidth" => zero_width, c"d16@0:8";
         "update" => update, c"v16@0:8";
@@ -808,6 +843,18 @@ pub(crate) fn install() {
         "separatorItem" => separator_item, c"@16@0:8";
         "usesUserKeyEquivalents" => uses_user_key_equivalents, c"c16@0:8";
         "setUsesUserKeyEquivalents:" => set_uses_user_key_equivalents, c"v20@0:8c16";
+    });
+    properties!(menu, {
+        retained "appearance", "setAppearance:";
+    });
+    properties!(item, {
+        retained "badge", "setBadge:";
+        copied "identifier", "setIdentifier:";
+    });
+    let badge = objc::class::lookup(c"NSMenuItemBadge").expect("declared before its methods");
+    methods!(badge, {
+        "initWithString:" => init_badge_with_string, c"@24@0:8@16";
+        "stringValue" => props::get_object, c"@16@0:8";
     });
     methods!(item, {
         "init" => init_plain_item, c"@16@0:8";

@@ -4699,6 +4699,18 @@ unsafe extern "C" fn context_with_port(
     objc::arc::autorelease(context)
 }
 
+/// `+graphicsContextWithBitmapImageRep:`: nil for a rep Quartz cannot draw
+/// into, as Apple answers.
+unsafe extern "C" fn context_with_bitmap_rep(class: Id, sel: Sel, rep: Id) -> Id {
+    let Some(port) = crate::image::bitmap::drawing_context(rep) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: a live context; the wrapper takes its own reference.
+    let context = unsafe { context_with_port(class, sel, port, 0) };
+    unsafe { crate::cgcontext::CGContextRelease(port) };
+    context
+}
+
 unsafe extern "C" fn context_dealloc(receiver: Id, _sel: Sel) {
     let port = {
         let mut table = WRAPPED.lock().unwrap_or_else(|e| e.into_inner());
@@ -4777,6 +4789,7 @@ pub(crate) fn install() {
         "setCurrentContext:" => set_current_context, c"v24@0:8@16";
         "graphicsContextWithGraphicsPort:flipped:" => context_with_port, c"@28@0:8^v16c24";
         "graphicsContextWithCGContext:flipped:" => context_with_port, c"@28@0:8^v16c24";
+        "graphicsContextWithBitmapImageRep:" => context_with_bitmap_rep, c"@24@0:8@16";
     });
     methods!(context, {
         "dealloc" => context_dealloc, c"v16@0:8";

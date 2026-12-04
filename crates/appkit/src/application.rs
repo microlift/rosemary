@@ -1410,6 +1410,18 @@ unsafe extern "C" fn effective_appearance(receiver: Id, sel: Sel) -> Id {
     crate::appearance::for_program()
 }
 
+/// `NSUserInterfaceLayoutDirectionLeftToRight`.
+const LEFT_TO_RIGHT: isize = 0;
+
+/// `-[NSApplication userInterfaceLayoutDirection]`, and the window title bar's.
+///
+/// FIXME (ACCURACY): Apple answers from the app's localization's script, so
+/// a right-to-left localization would answer right to left; nothing here
+/// lays out right to left.
+pub(crate) unsafe extern "C" fn layout_direction(_receiver: Id, _sel: Sel) -> isize {
+    LEFT_TO_RIGHT
+}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSApplication").expect("declared before its methods");
     class_methods!(class, {
@@ -1428,6 +1440,7 @@ pub(crate) fn install() {
         "isActive" => is_active, c"c16@0:8";
         "isFullKeyboardAccessEnabled" => is_full_keyboard_access_enabled, c"c16@0:8";
         "effectiveAppearance" => effective_appearance, c"@16@0:8";
+        "userInterfaceLayoutDirection" => layout_direction, c"q16@0:8";
         "finishLaunching" => finish_launching, c"v16@0:8";
         "run" => run, c"v16@0:8";
         "stop:" => stop, c"v24@0:8@16";

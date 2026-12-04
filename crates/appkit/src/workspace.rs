@@ -60,7 +60,7 @@ unsafe extern "C" fn shared_workspace(class: Id, _sel: Sel) -> Id {
     }) as Id
 }
 
-/// `-URLForApplicationToOpenURL:`.
+/// `-URLForApplicationToOpenURL:` and `-URLForApplicationToOpenContentType:`.
 ///
 /// Host desktop applications are not Mach-O bundles loaded by this runtime, so
 /// there is no truthful application URL to return. Cocoa callers use nil to
@@ -572,6 +572,7 @@ pub(crate) fn install() {
     });
     methods!(class, {
         "URLForApplicationToOpenURL:" => application_url_for_url, c"@24@0:8@16";
+        "URLForApplicationToOpenContentType:" => application_url_for_url, c"@24@0:8@16";
         "URLForApplicationWithBundleIdentifier:" => application_url_for_identifier,
             c"@24@0:8@16";
         "openURL:" => open_url, c"c24@0:8@16";
