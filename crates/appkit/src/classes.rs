@@ -183,6 +183,7 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ),
     ("NSWorkspace", None, 0),
     ("NSRunningApplication", None, 0),
+    ("NSWorkspaceOpenConfiguration", None, 0),
     ("NSAlert", None, crate::alert::INSTANCE_SIZE),
     ("NSNib", None, 0),
     ("NSTextInputContext", None, 0),
