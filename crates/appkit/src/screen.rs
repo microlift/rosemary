@@ -1729,6 +1729,24 @@ fn recentre(window: sdl3::Window, point: (f32, f32)) -> bool {
     false
 }
 
+/// Put the physical cursor back on the recentre target after real motion.
+/// SDL's X11 relative mode leaves the pointer free, so without this the
+/// cursor roams during the drag and snaps back when it ends; a Wayland lock
+/// already holds it still.
+pub(crate) fn hold_recentred_cursor() {
+    if !sdl3::video::is_x11() {
+        return;
+    }
+    let target = RECENTRING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .filter(|r| r.active)
+        .map(|r| r.target);
+    if let Some((x, y)) = target {
+        sdl3::video::warp_mouse_global(x, y);
+    }
+}
+
 pub(crate) fn recentring() -> bool {
     RECENTRING
         .lock()
@@ -1753,10 +1771,23 @@ pub(crate) fn note_recentring_motion() {
 /// the cursor, in the window's coordinates, for the warp's echo to be dropped.
 /// True when it ended, with the pointer now at [`crate::event::pointer_position`].
 pub(crate) fn end_recentring_if_idle(from: (f32, f32)) -> bool {
+    end_recentring(from, RECENTRE_IDLE)
+}
+
+/// End recentring as the last button comes up: the cursor is held until
+/// then, and has to be free with the drag rather than once the guest's
+/// warps have gone idle.
+pub(crate) fn end_recentring_on_release(from: (f32, f32)) {
+    if !button_held() {
+        end_recentring(from, std::time::Duration::ZERO);
+    }
+}
+
+fn end_recentring(from: (f32, f32), idle: std::time::Duration) -> bool {
     let ended = {
         let mut state = RECENTRING.lock().unwrap_or_else(|e| e.into_inner());
         match *state {
-            Some(r) if r.active && r.at.elapsed() > RECENTRE_IDLE => state.take(),
+            Some(r) if r.active && r.at.elapsed() >= idle => state.take(),
             _ => None,
         }
     };
