@@ -4251,6 +4251,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CTFontManagerCopyAvailableFontFamilyNames", P),
     sig!("CTFontManagerCreateFontDescriptorsFromURL", P, P),
     sig!("CTFontManagerCreateFontDescriptorFromData", P, P),
+    sig!("CTFontManagerRegisterFontsForURL", BOOL, P, U32, P),
+    sig!("CTFontManagerRegisterFontURLs", V, P, U32, BOOL, P),
     sig!("CTFontDescriptorCreateCopyWithAttributes", P, P, P),
     sig!("CTFontDescriptorCreateWithNameAndSize", P, P, F64),
     sig!("CTFontDescriptorCreateMatchingFontDescriptors", P, P, P),

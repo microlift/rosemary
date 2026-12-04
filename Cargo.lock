@@ -837,8 +837,10 @@ version = "0.5.0"
 dependencies = [
  "chrome",
  "corefoundation",
+ "darwin",
  "exports",
  "foundation",
+ "objc",
  "owned_ttf_parser",
  "prefix",
 ]
