@@ -217,38 +217,66 @@ impl Receiver {
         // unlikely - and the failure mode of not retrying is one run receiving
         // another's messages, which no caller could diagnose.
         for _ in 0..8 {
-            let address = fresh_address();
-            let (addr, len) = sockaddr(address)?;
-            let fd = socket()?;
-            #[cfg(target_os = "linux")]
-            if let Err(error) = pass_credentials(fd) {
-                // SAFETY: the descriptor opened above, which nothing else holds.
-                unsafe { libc::close(fd) };
-                return Err(error);
-            }
-            // SAFETY: a socket this call just opened, and an address whose
-            // length is computed from the name written into it.
-            let rc = unsafe { libc::bind(fd, (&raw const addr).cast(), len) };
-            if rc == 0 {
-                let senders = listen_for_senders(address);
-                if senders >= 0 {
-                    super::senders::track(address, senders, true, Vec::new());
-                }
-                return Ok(Receiver {
-                    fd,
-                    senders,
-                    address,
-                    held: Mutex::new(None),
-                });
-            }
-            let taken = std::io::Error::last_os_error();
-            // SAFETY: the descriptor opened above, which nothing else holds.
-            unsafe { libc::close(fd) };
-            if taken.raw_os_error() != Some(libc::EADDRINUSE) {
-                return Err(taken);
+            if let Some(port) = Self::bind_address(fresh_address())? {
+                return Ok(port);
             }
         }
         Err(std::io::Error::other("no free Mach port address"))
+    }
+
+    /// Bind a port at `address`, which only this process may own: one left
+    /// behind by a process that is gone is replaced.
+    pub fn bind_at(address: Address) -> std::io::Result<Self> {
+        if let Some(port) = Self::bind_address(address)? {
+            return Ok(port);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for path in [socket_path(address), senders_path(address)]
+                .into_iter()
+                .flatten()
+            {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Some(port) = Self::bind_address(address)? {
+                return Ok(port);
+            }
+        }
+        Err(std::io::Error::from_raw_os_error(libc::EADDRINUSE))
+    }
+
+    /// `None` when `address` is taken.
+    fn bind_address(address: Address) -> std::io::Result<Option<Self>> {
+        let (addr, len) = sockaddr(address)?;
+        let fd = socket()?;
+        #[cfg(target_os = "linux")]
+        if let Err(error) = pass_credentials(fd) {
+            // SAFETY: the descriptor opened above, which nothing else holds.
+            unsafe { libc::close(fd) };
+            return Err(error);
+        }
+        // SAFETY: a socket this call just opened, and an address whose
+        // length is computed from the name written into it.
+        let rc = unsafe { libc::bind(fd, (&raw const addr).cast(), len) };
+        if rc == 0 {
+            let senders = listen_for_senders(address);
+            if senders >= 0 {
+                super::senders::track(address, senders, true, Vec::new());
+            }
+            return Ok(Some(Receiver {
+                fd,
+                senders,
+                address,
+                held: Mutex::new(None),
+            }));
+        }
+        let taken = std::io::Error::last_os_error();
+        // SAFETY: the descriptor opened above, which nothing else holds.
+        unsafe { libc::close(fd) };
+        match taken.raw_os_error() == Some(libc::EADDRINUSE) {
+            true => Ok(None),
+            false => Err(taken),
+        }
     }
 
     /// Adopt a receive right that arrived in a message: the descriptor is the

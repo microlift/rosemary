@@ -525,6 +525,16 @@ pub fn destroy(name: Name) -> i32 {
     })
 }
 
+/// The task a port call names, when it is another one: its pid and image.
+/// `Err` for a name that is no task.
+fn other_task(task: Name) -> Result<Option<(i32, u64)>, i32> {
+    match target(task) {
+        Ok(Target::Local) => Ok(None),
+        Ok(Target::Remote { pid, image }) => Ok(Some((pid, image))),
+        Err(_) => Err(KERN_INVALID_TASK),
+    }
+}
+
 /// `kern_return_t mach_port_allocate(ipc_space_t, mach_port_right_t, mach_port_name_t *)`
 ///
 /// # Safety
@@ -534,8 +544,21 @@ pub unsafe extern "C" fn mach_port_allocate(task: Name, right: u32, out: *mut Na
     if out.is_null() {
         return KERN_INVALID_ADDRESS;
     }
-    if task != TASK_SELF {
-        return KERN_INVALID_TASK;
+    match other_task(task) {
+        Err(code) => return code,
+        Ok(Some((pid, image))) => {
+            let op = super::control::Op::Allocate { right };
+            return match super::control::request(task, pid, image, op) {
+                Ok(answer) if answer.result == KERN_SUCCESS => {
+                    // SAFETY: the caller's `mach_port_name_t`.
+                    unsafe { out.write(answer.name) };
+                    KERN_SUCCESS
+                }
+                Ok(answer) => answer.result,
+                Err(code) => code,
+            };
+        }
+        Ok(None) => {}
     }
     let name = match right {
         RIGHT_RECEIVE => match Receiver::bind() {
@@ -557,8 +580,13 @@ pub unsafe extern "C" fn mach_port_allocate(task: Name, right: u32, out: *mut Na
 
 /// `kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t)`
 pub extern "C" fn mach_port_deallocate(task: Name, name: Name) -> i32 {
-    if task != TASK_SELF {
-        return KERN_INVALID_TASK;
+    match other_task(task) {
+        Err(code) => return code,
+        Ok(Some((pid, image))) => {
+            let op = super::control::Op::Deallocate { name };
+            return super::control::request(task, pid, image, op).map_or_else(|c| c, |a| a.result);
+        }
+        Ok(None) => {}
     }
     if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
         return KERN_SUCCESS;
@@ -748,8 +776,32 @@ pub unsafe extern "C" fn mach_port_extract_right(
     out: *mut Name,
     out_type: *mut u32,
 ) -> i32 {
-    if task != TASK_SELF {
-        return KERN_INVALID_TASK;
+    match other_task(task) {
+        Err(code) => return code,
+        Ok(Some((pid, image))) => {
+            let op = super::control::Op::Extract { name, disposition };
+            let answer = match super::control::request(task, pid, image, op) {
+                Ok(answer) => answer,
+                Err(code) => return code,
+            };
+            let Some((extracted, kind)) = answer.right else {
+                return match answer.result {
+                    KERN_SUCCESS => KERN_FAILURE,
+                    error => error,
+                };
+            };
+            // SAFETY: the caller's out-parameters, written when not null.
+            unsafe {
+                if !out.is_null() {
+                    out.write(extracted);
+                }
+                if !out_type.is_null() {
+                    out_type.write(kind);
+                }
+            }
+            return KERN_SUCCESS;
+        }
+        Ok(None) => {}
     }
     let Some(address) = address_of(name) else {
         return KERN_INVALID_NAME;
@@ -857,12 +909,29 @@ pub extern "C" fn mach_port_move_member(task: Name, name: Name, after: Name) -> 
 pub extern "C" fn mach_port_set_attributes(
     task: Name,
     name: Name,
-    _flavor: i32,
-    _info: *mut std::ffi::c_void,
-    _count: u32,
+    flavor: i32,
+    info: *mut std::ffi::c_void,
+    count: u32,
 ) -> i32 {
-    if task != TASK_SELF {
-        return KERN_INVALID_TASK;
+    match other_task(task) {
+        Err(code) => return code,
+        Ok(Some((pid, image))) => {
+            let mut words = [0u32; super::control::MAX_INFO];
+            let count = (count as usize).min(words.len());
+            if !info.is_null() {
+                // SAFETY: the caller's `count` words of `mach_port_info_t`.
+                let given = unsafe { std::slice::from_raw_parts(info.cast::<u32>(), count) };
+                words[..count].copy_from_slice(given);
+            }
+            let op = super::control::Op::SetAttributes {
+                name,
+                flavor,
+                info: words,
+                count: count as u32,
+            };
+            return super::control::request(task, pid, image, op).map_or_else(|c| c, |a| a.result);
+        }
+        Ok(None) => {}
     }
     let guard = space().read().unwrap_or_else(|e| e.into_inner());
     match guard.names.contains_key(&name) {

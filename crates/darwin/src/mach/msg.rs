@@ -16,7 +16,7 @@ pub const MAKE_SEND: u32 = 20;
 pub const MAKE_SEND_ONCE: u32 = 21;
 
 /// `MACH_MSGH_BITS_*`.
-const BITS_COMPLEX: u32 = 0x8000_0000;
+pub(super) const BITS_COMPLEX: u32 = 0x8000_0000;
 pub const BITS_PORTS_MASK: u32 = 0x1f;
 pub const BITS_LOCAL_SHIFT: u32 = 8;
 
@@ -32,7 +32,7 @@ pub const RCV_TIMEOUT: i32 = 0x0000_0100;
 /// The type byte is at offset 11 of *every* descriptor, whatever its kind and
 /// whatever its length - the headers lay the bitfields out that way on purpose,
 /// so a reader can tell what it is looking at before it knows how far to step.
-mod descriptor {
+pub(super) mod descriptor {
     pub const PORT: u8 = 0;
     pub const OOL: u8 = 1;
     pub const OOL_PORTS: u8 = 2;
@@ -60,8 +60,8 @@ const VIRTUAL_COPY: u8 = 1;
 
 /// `mach_msg_header_t` and `mach_msg_body_t`, in bytes. Both are the same size
 /// on x86-64 and arm64.
-const HEADER: usize = 24;
-const BODY: usize = 4;
+pub(super) const HEADER: usize = 24;
+pub(super) const BODY: usize = 4;
 
 /// `mach_msg_trailer_t`: the eight bytes the kernel appends to a received
 /// message. `msgh_size` does not include it, but `rcv_size` has to - which is
