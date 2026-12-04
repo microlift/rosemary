@@ -4192,6 +4192,10 @@ pub(crate) fn install() {
         "titlebarAppearsTransparent" => titlebar_transparent, c"c16@0:8";
         "setTitleVisibility:" => set_title_visibility, c"v24@0:8q16";
         "titleVisibility" => title_visibility, c"q16@0:8";
+        // FIXME (ACCURACY): kept and read back; the title bar is drawn with no
+        // separator whatever the style.
+        "titlebarSeparatorStyle" => crate::props::get_integer, c"q16@0:8";
+        "setTitlebarSeparatorStyle:" => crate::props::set_integer, c"v24@0:8q16";
         "setTabbingMode:" => ignored_integer, c"v24@0:8q16";
         "setAnimationBehavior:" => ignored_integer, c"v24@0:8q16";
         "setHasShadow:" => ignored_flag, c"v20@0:8c16";

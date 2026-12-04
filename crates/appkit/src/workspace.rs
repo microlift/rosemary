@@ -544,6 +544,15 @@ unsafe extern "C" fn voice_over_enabled(_receiver: Id, _sel: Sel) -> u8 {
     0
 }
 
+/// `-accessibilityDisplayShould...`: the display options as a fresh account
+/// has them, all off.
+///
+/// FIXME (ACCURACY): the host's own contrast, motion, transparency and
+/// inversion settings are not read.
+unsafe extern "C" fn display_option_off(_receiver: Id, _sel: Sel) -> u8 {
+    0
+}
+
 /// `-setIcon:forFile:options:`: NO, the icon was not set. A custom icon is
 /// Finder metadata, which no host file manager reads.
 unsafe extern "C" fn set_icon_for_file(
@@ -567,6 +576,12 @@ pub(crate) fn install() {
             c"@24@0:8@16";
         "openURL:" => open_url, c"c24@0:8@16";
         "isVoiceOverEnabled" => voice_over_enabled, c"c16@0:8";
+        "accessibilityDisplayShouldIncreaseContrast" => display_option_off, c"c16@0:8";
+        "accessibilityDisplayShouldDifferentiateWithoutColor" => display_option_off,
+            c"c16@0:8";
+        "accessibilityDisplayShouldReduceTransparency" => display_option_off, c"c16@0:8";
+        "accessibilityDisplayShouldReduceMotion" => display_option_off, c"c16@0:8";
+        "accessibilityDisplayShouldInvertColors" => display_option_off, c"c16@0:8";
         "openFile:" => open_file, c"c24@0:8@16";
         "openFile:withApplication:" => open_file_with, c"c32@0:8@16@24";
         "notificationCenter" => notification_center, c"@16@0:8";

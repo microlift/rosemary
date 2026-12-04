@@ -3718,6 +3718,10 @@ pub(crate) fn install() {
         "appearance" => appearance, c"@16@0:8";
         "setAppearance:" => set_appearance, c"v24@0:8@16";
         "effectiveAppearance" => effective_appearance, c"@16@0:8";
+        // FIXME (ACCURACY): kept and read back, but every view lays out and
+        // draws left to right whatever it says.
+        "userInterfaceLayoutDirection" => crate::props::get_integer, c"q16@0:8";
+        "setUserInterfaceLayoutDirection:" => crate::props::set_integer, c"v24@0:8q16";
         "init" => init, c"@16@0:8";
         "initWithFrame:" => init_with_frame, c"@48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "frame" => frame, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";

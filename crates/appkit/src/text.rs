@@ -1756,6 +1756,9 @@ pub(crate) fn install() {
     let view = objc::class::lookup(c"NSTextView").expect("declared before its methods");
     methods!(view, {
         "textStorage" => text_storage, c"@16@0:8";
+        // FIXME (ACCURACY): kept and read back, but no edit registers an undo.
+        "allowsUndo" => crate::props::get_bool, c"c16@0:8";
+        "setAllowsUndo:" => crate::props::set_bool, c"v20@0:8c16";
         "drawRect:" => draw_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
     });
     let field = objc::class::lookup(c"NSTextField").expect("declared before its methods");
