@@ -903,6 +903,21 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // the file's bytes produces a `CGImage`, a bitmap context is created over
     // a buffer the *guest* allocated, and the image is drawn into it.
     sig!("CGBitmapContextCreate", P, P, U64, U64, U64, U64, P, U32),
+    // The release callback, argument seven, runs once the context is freed.
+    cbsig!(
+        [7],
+        "CGBitmapContextCreateWithData",
+        P,
+        P,
+        U64,
+        U64,
+        U64,
+        U64,
+        P,
+        U32,
+        P,
+        P
+    ),
     sig!("CGBitmapContextGetData", P, P),
     sig!("CGBitmapContextCreateImage", P, P),
     //

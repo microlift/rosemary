@@ -126,6 +126,23 @@ pub(crate) struct State {
     /// Storage the context allocated because the caller passed none, which
     /// `data` points into; held only to keep it alive.
     _storage: Option<Vec<u8>>,
+    /// The caller's storage and who to tell once the context lets go of it.
+    pub(crate) release: Option<ReleaseData>,
+}
+
+/// `CGBitmapContextReleaseDataCallback` and its arguments, run when dropped.
+pub(crate) struct ReleaseData {
+    pub callback: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    pub info: *mut c_void,
+    pub data: *mut c_void,
+}
+
+impl Drop for ReleaseData {
+    fn drop(&mut self) {
+        let callback = self.callback;
+        // SAFETY: the guest's callback, with the arguments it registered.
+        unsafe { darwin::call_as_darwin!(callback(self.info, self.data)) };
+    }
 }
 
 impl State {
@@ -135,6 +152,7 @@ impl State {
             saved: Vec::new(),
             path: Elements::default(),
             _storage: storage,
+            release: None,
         }
     }
 }
