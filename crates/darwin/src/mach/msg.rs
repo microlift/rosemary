@@ -2461,6 +2461,46 @@ mod tests {
         space::destroy(mailbox);
     }
 
+    /// Firefox's crash helper moves one end's receive right away and keeps
+    /// the send right it made at the same name.
+    #[test]
+    fn moving_a_receive_right_leaves_the_send_right_at_its_name() {
+        let port = allocate_receive();
+        let mailbox = allocate_receive();
+        assert_eq!(
+            space::mach_port_insert_right(space::TASK_SELF, port, port, MAKE_SEND),
+            0
+        );
+        let mut descriptor = Vec::new();
+        descriptor.extend_from_slice(&1u32.to_le_bytes());
+        descriptor.extend_from_slice(&port.to_le_bytes());
+        descriptor.extend_from_slice(&0u32.to_le_bytes());
+        descriptor.extend_from_slice(&[0, 0, MOVE_RECEIVE as u8, descriptor::PORT]);
+        let mut sent = message(BITS_COMPLEX, mailbox, MACH_PORT_NULL, 11, &descriptor);
+        // SAFETY: a whole message of the size in its header.
+        let rc = unsafe {
+            mach_msg(
+                sent.as_mut_ptr().cast(),
+                SEND_MSG,
+                sent.len() as u32,
+                0,
+                MACH_PORT_NULL,
+                0,
+                MACH_PORT_NULL,
+            )
+        };
+        assert_eq!(rc, MACH_MSG_SUCCESS);
+
+        assert!(space::receiver(port).is_none());
+        assert!(space::address_of(port).is_some(), "a send right is left");
+        assert_eq!(space::mach_port_deallocate(space::TASK_SELF, port), 0);
+        assert!(space::address_of(port).is_none(), "and it was the last");
+
+        let arrived = take(mailbox, 1000).expect("the message");
+        space::destroy(word(&arrived, HEADER + BODY));
+        space::destroy(mailbox);
+    }
+
     /// A crash reporter registers its handler's port and lets go of its own
     /// right at once, because the kernel keeps one.
     #[test]
