@@ -3137,6 +3137,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // BSD event notification, which is how `steamclient.dylib` waits on its
     // sockets and its pipe to the client.
     sig!("kevent", I32, I32, P, I32, P, I32, P),
+    sig!("kevent64", I32, I32, P, I32, P, I32, U32, P),
     sig!("kill", I32, I32, I32),
     sig!("kqueue", I32),
     sig!("labs", I64, I64),

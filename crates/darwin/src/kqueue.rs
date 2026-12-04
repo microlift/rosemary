@@ -113,7 +113,7 @@ const SOCKEV_CONNECTED: isize = 0x1;
 const SOCKEV_DISCONNECTED: isize = 0x2;
 
 /// `MACH_RCV_MSG` in an `EVFILT_MACHPORT` registration's `fflags`: receive the
-/// message into the event. Only `kevent64`/`kevent_qos` have room for it.
+/// message into the event, which needs the `ext` words this queue does not keep.
 const MACH_RCV_MSG: u32 = 0x0000_0002;
 
 /// What one `EV_ADD` recorded.
@@ -1348,8 +1348,8 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
                 }
             };
         } else if change.filter == EVFILT_MACHPORT {
-            // Receiving into the event needs the `ext` words only `kevent64`
-            // has; without them there is nowhere to put the message.
+            // Receiving into the event needs the `ext` words, which
+            // registrations here do not keep.
             if change.fflags & MACH_RCV_MSG != 0 {
                 return Err(crate::errno::from_host(libc::EINVAL));
             }
@@ -1646,42 +1646,25 @@ fn readable_bytes(fd: c_int) -> isize {
     }
 }
 
-/// `int kevent(int kq, const struct kevent *changelist, int nchanges,
-/// struct kevent *eventlist, int nevents, const struct timespec *timeout)`
+/// What `kevent` and `kevent64` share: apply `changes`, then wait as `timeout`
+/// says for up to `capacity` events. Fails with a host errno.
 ///
-/// # Safety
-///
-/// `changes` holds `nchanges` events and `events` has room for `nevents`.
-pub unsafe extern "C" fn kevent(
+/// `errors_only` is `KEVENT_FLAG_ERROR_EVENTS`: report the changes' errors
+/// and receipts, and never wait.
+fn run(
     queue: c_int,
-    changes: *const Kevent,
-    nchanges: c_int,
-    events: *mut Kevent,
-    nevents: c_int,
+    changes: &[Kevent],
+    capacity: usize,
     timeout: *const libc::timespec,
-) -> c_int {
-    if nchanges < 0
-        || nevents < 0
-        || (nchanges != 0 && changes.is_null())
-        || (nevents != 0 && events.is_null())
-    {
-        crate::errno::set(libc::EINVAL);
-        return -1;
-    }
+    errors_only: bool,
+) -> Result<Vec<Kevent>, c_int> {
     let Some(state) = queue_of(queue) else {
-        crate::errno::set(libc::EBADF);
-        return -1;
+        return Err(libc::EBADF);
     };
-    let capacity = nevents as usize;
     // Grown as events arrive: `nevents` is only how much room the caller has,
     // and reserving all of it up front would abort on a large one.
     let mut out: Vec<Kevent> = Vec::new();
 
-    let changes = match nchanges {
-        0 => &[][..],
-        // SAFETY: the caller states there are `nchanges` of them.
-        n => unsafe { std::slice::from_raw_parts(changes, n as usize) },
-    };
     {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         let mut unreported = None;
@@ -1705,26 +1688,17 @@ pub unsafe extern "C" fn kevent(
             }
         }
         if let Some(errno) = unreported {
-            crate::errno::set(crate::errno::to_host(errno));
-            return -1;
+            return Err(crate::errno::to_host(errno));
         }
     }
-    if capacity == 0 {
-        return 0;
-    }
-    if !out.is_empty() {
-        // SAFETY: the caller states there is room for `nevents`.
-        unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), events, out.len()) };
-        return out.len() as c_int;
+    if capacity == 0 || !out.is_empty() || errors_only {
+        return Ok(out);
     }
 
     let deadline = match timeout_ms(timeout) {
         Ok(-1) => None,
         Ok(ms) => Some(Instant::now() + Duration::from_millis(ms as u64)),
-        Err(errno) => {
-            crate::errno::set(crate::errno::to_host(errno));
-            return -1;
-        }
+        Err(errno) => return Err(crate::errno::to_host(errno)),
     };
     // A wakeup can find nothing to report (a signal another registration
     // watches, or one already collected); Darwin returns empty only once the
@@ -1738,8 +1712,7 @@ pub unsafe extern "C" fn kevent(
             if let Err(errno) =
                 sync_ports(&mut state.port_watch, &*state.backend, &state.registrations)
             {
-                crate::errno::set(crate::errno::to_host(errno));
-                return -1;
+                return Err(crate::errno::to_host(errno));
             }
             watched_ports(&state.registrations)
         };
@@ -1766,10 +1739,7 @@ pub unsafe extern "C" fn kevent(
             let batch = capacity.min(HOST_WAIT_BATCH);
             match backend.wait(queue, &port_fds, batch, wait) {
                 Ok(ready) => ready,
-                Err(errno) => {
-                    crate::errno::set(errno);
-                    return -1;
-                }
+                Err(errno) => return Err(errno),
             }
         };
 
@@ -2013,10 +1983,155 @@ pub unsafe extern "C" fn kevent(
             break;
         }
     }
-    // SAFETY: the caller states there is room for `nevents`, and `out` never
-    // grew past that.
-    unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), events, out.len()) };
-    out.len() as c_int
+    Ok(out)
+}
+
+/// `int kevent(int kq, const struct kevent *changelist, int nchanges,
+/// struct kevent *eventlist, int nevents, const struct timespec *timeout)`
+///
+/// # Safety
+///
+/// `changes` holds `nchanges` events and `events` has room for `nevents`.
+pub unsafe extern "C" fn kevent(
+    queue: c_int,
+    changes: *const Kevent,
+    nchanges: c_int,
+    events: *mut Kevent,
+    nevents: c_int,
+    timeout: *const libc::timespec,
+) -> c_int {
+    if nchanges < 0
+        || nevents < 0
+        || (nchanges != 0 && changes.is_null())
+        || (nevents != 0 && events.is_null())
+    {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    let changes = match nchanges {
+        0 => &[][..],
+        // SAFETY: the caller states there are `nchanges` of them.
+        n => unsafe { std::slice::from_raw_parts(changes, n as usize) },
+    };
+    match run(queue, changes, nevents as usize, timeout, false) {
+        Ok(out) => {
+            // SAFETY: the caller states there is room for `nevents`, and `out`
+            // never grows past that.
+            unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), events, out.len()) };
+            out.len() as c_int
+        }
+        Err(errno) => {
+            crate::errno::set(errno);
+            -1
+        }
+    }
+}
+
+/// `struct kevent64_s`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Kevent64 {
+    pub ident: u64,
+    pub filter: i16,
+    pub flags: u16,
+    pub fflags: u32,
+    pub data: i64,
+    pub udata: u64,
+    pub ext: [u64; 2],
+}
+
+const _: () = {
+    assert!(size_of::<Kevent64>() == 48);
+    assert!(std::mem::offset_of!(Kevent64, ext) == 32);
+};
+
+/// `KEVENT_FLAG_IMMEDIATE`: a zero timeout, whatever `timeout` says.
+const KEVENT_FLAG_IMMEDIATE: u32 = 0x1;
+/// `KEVENT_FLAG_ERROR_EVENTS`: report only the changes' errors, without waiting.
+const KEVENT_FLAG_ERROR_EVENTS: u32 = 0x2;
+
+/// A `kevent64` change as `kevent`'s, or `None` for one that carries `ext`
+/// words: registrations here keep none, and XNU hands them back in every event.
+fn narrow(change: &Kevent64) -> Option<Kevent> {
+    (change.ext == [0; 2]).then_some(Kevent {
+        ident: change.ident as usize,
+        filter: change.filter,
+        flags: change.flags,
+        fflags: change.fflags,
+        data: change.data as isize,
+        udata: change.udata as usize,
+    })
+}
+
+fn widen(event: &Kevent) -> Kevent64 {
+    Kevent64 {
+        ident: event.ident as u64,
+        filter: event.filter,
+        flags: event.flags,
+        fflags: event.fflags,
+        data: event.data as i64,
+        udata: event.udata as u64,
+        ext: [0; 2],
+    }
+}
+
+/// `int kevent64(int kq, const struct kevent64_s *changelist, int nchanges,
+/// struct kevent64_s *eventlist, int nevents, unsigned int flags,
+/// const struct timespec *timeout)`
+///
+/// # Safety
+///
+/// As [`kevent`].
+pub unsafe extern "C" fn kevent64(
+    queue: c_int,
+    changes: *const Kevent64,
+    nchanges: c_int,
+    events: *mut Kevent64,
+    nevents: c_int,
+    flags: u32,
+    timeout: *const libc::timespec,
+) -> c_int {
+    static IMMEDIATE: libc::timespec = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if nchanges < 0
+        || nevents < 0
+        || (nchanges != 0 && changes.is_null())
+        || (nevents != 0 && events.is_null())
+        || flags & !(KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS) != 0
+    {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    let changes = match nchanges {
+        0 => &[][..],
+        // SAFETY: the caller states there are `nchanges` of them.
+        n => unsafe { std::slice::from_raw_parts(changes, n as usize) },
+    };
+    let Some(changes) = changes.iter().map(narrow).collect::<Option<Vec<_>>>() else {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    };
+    let timeout = match flags & KEVENT_FLAG_IMMEDIATE {
+        0 => timeout,
+        _ => &raw const IMMEDIATE,
+    };
+    let errors_only = flags & KEVENT_FLAG_ERROR_EVENTS != 0;
+    match run(queue, &changes, nevents as usize, timeout, errors_only) {
+        Ok(out) => {
+            for (i, event) in out.iter().enumerate() {
+                // SAFETY: the caller states there is room for `nevents`, and
+                // `out` never grows past that.
+                unsafe { events.add(i).write(widen(event)) };
+            }
+            out.len() as c_int
+        }
+        Err(errno) => {
+            crate::errno::set(errno);
+            -1
+        }
+    }
 }
 
 /// The receive rights an `EVFILT_MACHPORT` registration on `name` watches:
@@ -2069,13 +2184,15 @@ fn signals_pending<B: ReadinessBackend>(state: &Queue<B>) -> bool {
         .any(|r| r.enabled && state.backend.signals(r.ident as i32) > r.seen)
 }
 
-/// `kevent64` and the filters `poll` cannot answer; see the module note.
-pub const REFUSED: &[&str] = &["kevent64", "kevent_qos"];
+/// `kevent_qos`, whose workloop and output-buffer flags this queue has no
+/// equivalent of.
+pub const REFUSED: &[&str] = &["kevent_qos"];
 
 exports::exports! {
     functions in crate::library::SYSTEM_KERNEL {
         "kqueue" => kqueue,
         "kevent" => kevent,
+        "kevent64" => kevent64,
     }
 }
 
@@ -3448,5 +3565,71 @@ mod tests {
         assert_eq!(n, 1);
         assert_eq!((event.ident, event.udata), (last, last));
         assert_eq!(collect(queue.0, None).0, 0);
+    }
+
+    fn user_event64(flags: u16, fflags: u32, udata: u64) -> Kevent64 {
+        Kevent64 {
+            ident: 1,
+            filter: EVFILT_USER,
+            flags,
+            fflags,
+            udata,
+            ..Kevent64::default()
+        }
+    }
+
+    /// `kevent64` with up to one event out, as `KEVENT_FLAG_*` `flags` say.
+    fn kevent64_one(queue: c_int, changes: &[Kevent64], flags: u32) -> (c_int, Kevent64) {
+        let mut event = Kevent64::default();
+        // SAFETY: `changes` as long as stated and room for one event.
+        let n = unsafe {
+            kevent64(
+                queue,
+                changes.as_ptr(),
+                changes.len() as c_int,
+                &raw mut event,
+                1,
+                flags,
+                &raw const NO_WAIT,
+            )
+        };
+        (n, event)
+    }
+
+    /// Chromium's and Firefox's message pumps wake themselves this way.
+    #[test]
+    fn kevent64_delivers_a_triggered_user_event() {
+        let queue = Descriptor(kqueue());
+        let add = user_event64(EV_ADD | EV_CLEAR, 0, 0x42);
+        assert_eq!(kevent64_one(queue.0, &[add], 0).0, 0);
+        let trigger = user_event64(0, NOTE_TRIGGER, 0);
+        let (n, event) = kevent64_one(queue.0, &[trigger], KEVENT_FLAG_IMMEDIATE);
+        assert_eq!(n, 1);
+        assert_eq!(
+            (event.ident, event.filter, event.udata),
+            (1, EVFILT_USER, 0x42)
+        );
+        assert_eq!(event.ext, [0; 2]);
+    }
+
+    #[test]
+    fn kevent64_error_events_report_receipts_without_collecting() {
+        let queue = Descriptor(kqueue());
+        let add = user_event64(EV_ADD | EV_RECEIPT, NOTE_TRIGGER, 0);
+        let (n, event) = kevent64_one(queue.0, &[add], KEVENT_FLAG_ERROR_EVENTS);
+        assert_eq!(n, 1);
+        assert_eq!((event.flags & EV_ERROR, event.data), (EV_ERROR, 0));
+        // The trigger is still pending for the next collection.
+        assert_eq!(kevent64_one(queue.0, &[], KEVENT_FLAG_IMMEDIATE).0, 1);
+    }
+
+    #[test]
+    fn kevent64_rejects_ext_words_and_unknown_flags() {
+        let queue = Descriptor(kqueue());
+        let mut add = user_event64(EV_ADD, 0, 0);
+        assert_eq!(kevent64_one(queue.0, &[add], 0x8).0, -1);
+        add.ext = [1, 0];
+        assert_eq!(kevent64_one(queue.0, &[add], 0).0, -1);
+        assert_eq!(crate::errno::get(), libc::EINVAL);
     }
 }
