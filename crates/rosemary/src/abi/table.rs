@@ -4262,6 +4262,12 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CTFontCopyFullName", P, P),
     sig!("CTFontCopyLocalizedName", P, P, P, P),
     sig!("CTFontCopyAvailableTables", P, P, U32),
+    sig!("CGFontCopyTableTags", P, P),
+    sig!("CGFontCopyVariationAxes", P, P),
+    sig!("CGFontCopyVariations", P, P),
+    sig!("CGFontCreateCopyWithVariations", P, P, P),
+    sig!("CGFontCopyPostScriptName", P, P),
+    sig!("CGFontGetCapHeight", I32, P),
     sig!("CTFontCopyCharacterSet", P, P),
     sig!("CTFontCopyVariation", P, P),
     // `CTFontRef CTFontCreateForString(CTFontRef, CFStringRef, CFRange)`, the
