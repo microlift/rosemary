@@ -946,6 +946,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `CGFloat` is `double` on both architectures, so the CTM translation is
     // two ordinary vector arguments.
     sig!("CGContextRelease", V, P),
+    sig!("sandbox_init", I32, P, U64, P),
+    sig!("sandbox_init_with_parameters", I32, P, U64, P, P),
+    sig!("sandbox_free_error", V, P),
     sig!("CGContextBeginTransparencyLayer", V, P, P),
     sig!("CGContextEndTransparencyLayer", V, P),
     sig!("NSSetFocusRingStyle", V, U64),
