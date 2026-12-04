@@ -946,6 +946,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `CGFloat` is `double` on both architectures, so the CTM translation is
     // two ordinary vector arguments.
     sig!("CGContextRelease", V, P),
+    sig!("CGContextBeginTransparencyLayer", V, P, P),
+    sig!("CGContextEndTransparencyLayer", V, P),
+    sig!("NSSetFocusRingStyle", V, U64),
     sig!("CGContextTranslateCTM", V, P, F64, F64),
     sig!("CGContextScaleCTM", V, P, F64, F64),
     sig!("CGContextSetTextDrawingMode", V, P, I32),
@@ -4758,6 +4761,7 @@ pub static REFUSED: &[(&str, &str)] = &[
     ("CGRectInset", AGGREGATE),
     ("NSMouseInRect", AGGREGATE),
     ("NSRectFill", AGGREGATE),
+    ("CGContextBeginTransparencyLayerWithRect", AGGREGATE),
     ("NSDrawNinePartImage", AGGREGATE),
     ("CTFontGetBoundingBox", AGGREGATE),
     ("CTFontGetBoundingRectsForGlyphs", AGGREGATE),

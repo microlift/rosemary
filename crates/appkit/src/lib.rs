@@ -45,6 +45,7 @@ pub mod dialog;
 mod displaylink;
 pub mod dock;
 pub mod event;
+mod focus_ring;
 mod font;
 mod globalmenu;
 pub mod hitheme;
@@ -99,9 +100,9 @@ mod tab;
 mod table;
 pub mod text;
 pub mod textinput;
-pub mod transform3d;
 mod transaction;
 mod transform;
+pub mod transform3d;
 mod tree_controller;
 pub mod uchr;
 pub mod view;
@@ -368,6 +369,7 @@ exports::exports! {
         #[cfg(not(target_os = "macos"))]
         "NSDefaultMallocZone" => darwin::malloc::malloc_default_zone,
         "NSRectFill" => color::NSRectFill,
+        "NSSetFocusRingStyle" => backing::NSSetFocusRingStyle,
         "NSDrawNinePartImage" => image::NSDrawNinePartImage,
         "NSDisableScreenUpdates" => geometry::NSDisableScreenUpdates,
         "NSEnableScreenUpdates" => geometry::NSEnableScreenUpdates,

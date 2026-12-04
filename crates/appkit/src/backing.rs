@@ -4733,6 +4733,27 @@ unsafe extern "C" fn context_is_flipped(receiver: Id, _sel: Sel) -> u8 {
     current_focus().is_some_and(|focus| focus.flipped) as u8
 }
 
+/// `NSSetFocusRingStyle`: drawing in the current context makes a focus ring
+/// until its graphics state is restored.
+///
+/// FIXME (ACCURACY): only drawing through Quartz makes the ring; AppKit's own
+/// fills of a focused view's backing ignore it.
+#[allow(non_snake_case)]
+pub extern "C" fn NSSetFocusRingStyle(placement: usize) {
+    let Some(placement) = crate::focus_ring::Placement::from_raw(placement) else {
+        eprintln!("rosemary: appkit: NSSetFocusRingStyle: no placement {placement}");
+        return;
+    };
+    let context = current_graphics_context();
+    let port = match wrapped(context) {
+        Some((port, _)) => port as *const c_void,
+        None => crate::cgcontext::focus_context(),
+    };
+    if let Some(state) = crate::quartz::state_of(port) {
+        state.current.focus_ring = Some(placement);
+    }
+}
+
 unsafe extern "C" fn cg_context(receiver: Id, _sel: Sel) -> *const c_void {
     if let Some((port, _)) = wrapped(receiver) {
         return port as *const c_void;

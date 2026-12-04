@@ -345,6 +345,22 @@ pub unsafe extern "C" fn CGContextRestoreGState(context: CFTypeRef) {
     }
 }
 
+pub unsafe extern "C" fn CGContextBeginTransparencyLayer(context: CFTypeRef, _aux: CFTypeRef) {
+    quartz::begin_layer(context, None);
+}
+
+pub unsafe extern "C" fn CGContextBeginTransparencyLayerWithRect(
+    context: CFTypeRef,
+    rect: NSRect,
+    _aux: CFTypeRef,
+) {
+    quartz::begin_layer(context, Some(rect));
+}
+
+pub unsafe extern "C" fn CGContextEndTransparencyLayer(context: CFTypeRef) {
+    quartz::end_layer(context);
+}
+
 fn gstate<'a>(context: CFTypeRef) -> Option<&'a mut quartz::GState> {
     state_of(context).map(|state| &mut state.current)
 }
@@ -1551,6 +1567,9 @@ exports::exports! {
         "CGContextRetain" => CGContextRetain,
         "CGContextRelease" => CGContextRelease,
         "CGContextSaveGState" => CGContextSaveGState,
+        "CGContextBeginTransparencyLayer" => CGContextBeginTransparencyLayer,
+        "CGContextBeginTransparencyLayerWithRect" => CGContextBeginTransparencyLayerWithRect,
+        "CGContextEndTransparencyLayer" => CGContextEndTransparencyLayer,
         "CGContextRestoreGState" => CGContextRestoreGState,
         "CGContextConcatCTM" => CGContextConcatCTM,
         "CGContextGetCTM" => CGContextGetCTM,
