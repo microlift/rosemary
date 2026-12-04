@@ -434,6 +434,19 @@ struct PreparedPresent {
     acquired: vk::Semaphore,
     done: vk::Fence,
     composite: Option<vk::Image>,
+    transfers: PresentTransfers,
+}
+
+/// What `finish_present` copies, fixed before acquisition so every scratch
+/// image it needs exists by then: a failure after acquisition retires the
+/// swapchain.
+struct PresentTransfers {
+    /// The layer into the accumulator, one entry per visible region.
+    layer: Vec<TransferRects>,
+    /// The logical window inside the swapchain image.
+    logical: Option<[vk::Offset3D; 2]>,
+    /// A direct layer straight into the swapchain image.
+    direct: Option<TransferRects>,
 }
 
 #[derive(Clone)]
@@ -4392,11 +4405,11 @@ impl Swapchain {
                     self.record_scene(device, command_buffer, composite, source, work)?;
                 } else {
                     let format = self.composite.as_ref().expect("created above").format;
+                    let transfers = layer_transfers(source, frame, regions, self.extent);
                     self.record_layer_transfer(
                         command_buffer,
                         source,
-                        frame,
-                        regions,
+                        &transfers,
                         (composite, format),
                     )?;
                 }
@@ -4458,7 +4471,7 @@ impl Swapchain {
             )
         };
         let (prepared, request) = self
-            .prepare_present(if direct { None } else { Some(&[]) }, false)?
+            .prepare_present(&frame, source, if direct { None } else { Some(&[]) }, false)?
             .ok_or("layer compositor failed to reserve present frame")?;
         Ok(PreparedComposite {
             frame,
@@ -4477,13 +4490,7 @@ impl Swapchain {
         let before = self.handle;
         let frame_before = self.frame;
         let direct_slot = ready.prepared.slot;
-        let result = self.finish_present(
-            &ready.frame,
-            ready.source,
-            if ready.direct { None } else { Some(&[]) },
-            ready.prepared,
-            acquired,
-        );
+        let result = self.finish_present(&ready.frame, ready.source, ready.prepared, acquired);
         if ready.direct
             && self.frame != frame_before
             && let Some(single) = self.direct.as_mut()
@@ -5375,6 +5382,8 @@ impl Swapchain {
     /// state lock for the blocking image acquisition.
     fn prepare_present(
         &mut self,
+        frame: &appkit::view::Frame,
+        source: PresentSource,
         regions: Option<&[Region]>,
         nonblocking: bool,
     ) -> Result<Option<(PreparedPresent, AcquireRequest)>, String> {
@@ -5391,6 +5400,7 @@ impl Swapchain {
         if let Some(corners) = self.corners.as_mut() {
             corners.prepare(self.extent.width, self.extent.height)?;
         }
+        let transfers = self.plan_present_transfers(frame, source, regions, direct)?;
 
         let in_flight = frame_slots(self.present_mode);
         let slot = self.frame % in_flight;
@@ -5434,6 +5444,7 @@ impl Swapchain {
                 acquired,
                 done,
                 composite,
+                transfers,
             },
             AcquireRequest {
                 handle: self.handle,
@@ -5444,12 +5455,54 @@ impl Swapchain {
         )))
     }
 
+    fn plan_present_transfers(
+        &mut self,
+        frame: &appkit::view::Frame,
+        source: PresentSource,
+        regions: Option<&[Region]>,
+        direct: bool,
+    ) -> Result<PresentTransfers, String> {
+        let logical = logical_image_clip(frame.window, self.extent);
+        if direct {
+            let direct = direct_blit_to(
+                frame,
+                self.extent,
+                appkit::window::presentation_clip(frame.window),
+                (source.width, source.height),
+            );
+            if let Some((from, into)) = direct {
+                self.reserve_display_scratch(source.format, from, self.format, into)?;
+            }
+            return Ok(PresentTransfers {
+                layer: Vec::new(),
+                logical,
+                direct,
+            });
+        }
+        let accumulated = self.composite.as_ref().expect("made above").format;
+        let layer = layer_transfers(source, frame, regions, self.extent);
+        for &(from, into) in &layer {
+            self.reserve_display_scratch(source.format, from, accumulated, into)?;
+        }
+        let shown = match self.corners {
+            Some(_) => corners::FORMAT,
+            None => accumulated,
+        };
+        if let Some(clipped) = logical {
+            self.reserve_display_scratch(shown, clipped, self.format, clipped)?;
+        }
+        Ok(PresentTransfers {
+            layer,
+            logical,
+            direct: None,
+        })
+    }
+
     /// Finish a prepared frame after the presentation engine returns an image.
     fn finish_present(
         &mut self,
         frame: &appkit::view::Frame,
         source: PresentSource,
-        regions: Option<&[Region]>,
         prepared: PreparedPresent,
         acquired: Result<Option<(u32, bool)>, vk::Result>,
     ) -> Result<Option<vk::Result>, String> {
@@ -5473,6 +5526,7 @@ impl Swapchain {
             acquired,
             done,
             composite,
+            transfers,
         } = prepared;
         self.frames[slot].acquire_pending = true;
         // Until a successful queue submission consumes the acquired
@@ -5547,7 +5601,7 @@ impl Swapchain {
             // an overlay blended on the GPU can otherwise escape the frame.
             // Transfer clear is guaranteed to cover stale pixels from prior
             // presents; the compositor's excluded region is opaque black.
-            let logical = logical_image_clip(frame.window, self.extent);
+            let logical = transfers.logical;
             let restricted = logical != Some(whole);
             transition_to_transfer_dst(device, command_buffer, target);
             if restricted {
@@ -5590,8 +5644,7 @@ impl Swapchain {
                     self.record_layer_transfer(
                         command_buffer,
                         source,
-                        frame,
-                        regions,
+                        &transfers.layer,
                         (composite, format),
                     )?;
                     let accumulated = self.composite.as_ref().expect("made above");
@@ -5636,12 +5689,7 @@ impl Swapchain {
                     }
                 }
                 None => {
-                    if let Some((from, into)) = direct_blit_to(
-                        frame,
-                        self.extent,
-                        appkit::window::presentation_clip(frame.window),
-                        (source.width, source.height),
-                    ) {
+                    if let Some((from, into)) = transfers.direct {
                         self.transfer_for_display(
                             command_buffer,
                             (source.image, source.format),

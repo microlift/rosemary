@@ -314,11 +314,55 @@ pub(super) unsafe fn copy_or_blit(
     }
 }
 
+/// A source rectangle and the destination rectangle it lands on.
+pub(super) type TransferRects = ([vk::Offset3D; 2], [vk::Offset3D; 2]);
+
+/// The intermediate encoding a display transfer goes through, if any. A
+/// blit decodes sRGB inputs and encodes sRGB outputs, so when only one image
+/// is sRGB and a copy cannot be used, scale or swizzle into the target's
+/// twin first and let the copy carry the encoded texels across.
+fn display_scratch_format(
+    source: vk::Format,
+    from: [vk::Offset3D; 2],
+    target: vk::Format,
+    to: [vk::Offset3D; 2],
+) -> Option<vk::Format> {
+    let needed = display_8bit(source)
+        && display_8bit(target)
+        && gpu::is_srgb(source) != gpu::is_srgb(target)
+        && copy_extent(source, from, target, to).is_none();
+    needed.then(|| gpu::srgb_twin(target).expect("8-bit display format has an sRGB twin"))
+}
+
+/// Where each visible part of a layer lands in an image of `extent`, and the
+/// part of `source` that fills it.
+pub(super) fn layer_transfers(
+    source: PresentSource,
+    frame: &appkit::view::Frame,
+    regions: Option<&[Region]>,
+    extent: vk::Extent2D,
+) -> Vec<TransferRects> {
+    let parts: Vec<appkit::view::Frame> = match regions {
+        Some(regions) => regions
+            .iter()
+            .map(|region| appkit::view::Frame {
+                x: region.x,
+                y: region.y,
+                width: region.width.max(0) as u32,
+                height: region.height.max(0) as u32,
+                ..*frame
+            })
+            .collect(),
+        None => vec![*frame],
+    };
+    parts
+        .iter()
+        .filter_map(|part| clamp(part, extent))
+        .map(|into| (source_of(into, frame, (source.width, source.height)), into))
+        .collect()
+}
+
 impl Swapchain {
-    /// A blit decodes sRGB inputs and encodes sRGB outputs. When only one
-    /// image is sRGB, scale or swizzle into a matching encoding first so
-    /// the subsequent copy preserves display-referred texels.
-    ///
     /// # Safety
     ///
     /// The distinct images belong to this device and have transfer usage.
@@ -333,46 +377,42 @@ impl Swapchain {
         target_layout: vk::ImageLayout,
         to: [vk::Offset3D; 2],
     ) -> Result<(), String> {
-        let device = &self.gpu.device;
-        let needs_scratch = display_8bit(source.1)
-            && display_8bit(target.1)
-            && gpu::is_srgb(source.1) != gpu::is_srgb(target.1)
-            && copy_extent(source.1, from, target.1, to).is_none();
-        let (source, from) = if needs_scratch {
-            let format = gpu::srgb_twin(target.1).expect("8-bit display format has an sRGB twin");
-            let scratch = self.display_blit_scratch(format)?;
-            let layout = vk::ImageLayout::GENERAL;
-            // SAFETY: this queue serializes use of the shared scratch image.
-            unsafe {
-                barrier(
-                    device,
-                    command_buffer,
-                    scratch,
-                    layout,
-                    layout,
-                    vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                );
-                blit(device, command_buffer, source.0, from, scratch, layout, to);
-                barrier(
-                    device,
-                    command_buffer,
-                    scratch,
-                    layout,
-                    layout,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                );
+        let (source, from) = match display_scratch_format(source.1, from, target.1, to) {
+            Some(format) => {
+                let scratch = self.display_blit_scratch(format)?;
+                let device = &self.gpu.device;
+                let layout = vk::ImageLayout::GENERAL;
+                // SAFETY: this queue serializes use of the shared scratch image.
+                unsafe {
+                    barrier(
+                        device,
+                        command_buffer,
+                        scratch,
+                        layout,
+                        layout,
+                        vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    );
+                    blit(device, command_buffer, source.0, from, scratch, layout, to);
+                    barrier(
+                        device,
+                        command_buffer,
+                        scratch,
+                        layout,
+                        layout,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                    );
+                }
+                ((scratch, format), to)
             }
-            ((scratch, format), to)
-        } else {
-            (source, from)
+            None => (source, from),
         };
         // SAFETY: layouts, distinct images and the contained regions are
         // guaranteed by the caller or the scratch allocation above.
         unsafe {
             copy_or_blit(
-                device,
+                &self.gpu.device,
                 command_buffer,
                 source,
                 from,
@@ -380,6 +420,21 @@ impl Swapchain {
                 target_layout,
                 to,
             );
+        }
+        Ok(())
+    }
+
+    /// Allocate the scratch image a later `transfer_for_display` with these
+    /// arguments needs, while a failure can still abandon the frame cheaply.
+    pub(super) fn reserve_display_scratch(
+        &mut self,
+        source: vk::Format,
+        from: [vk::Offset3D; 2],
+        target: vk::Format,
+        to: [vk::Offset3D; 2],
+    ) -> Result<(), String> {
+        if let Some(format) = display_scratch_format(source, from, target, to) {
+            self.display_blit_scratch(format)?;
         }
         Ok(())
     }
@@ -422,38 +477,21 @@ impl Swapchain {
         &mut self,
         command_buffer: vk::CommandBuffer,
         source: PresentSource,
-        frame: &appkit::view::Frame,
-        regions: Option<&[Region]>,
+        transfers: &[TransferRects],
         target: (vk::Image, vk::Format),
     ) -> Result<(), String> {
-        let mut transfer = |part: &appkit::view::Frame| -> Result<(), String> {
-            if let Some(into) = clamp(part, self.extent) {
-                // SAFETY: clamp stays within the stated frame and swapchain extent.
-                unsafe {
-                    self.transfer_for_display(
-                        command_buffer,
-                        (source.image, source.format),
-                        source_of(into, frame, (source.width, source.height)),
-                        target,
-                        vk::ImageLayout::GENERAL,
-                        into,
-                    )?;
-                }
+        for &(from, into) in transfers {
+            // SAFETY: layer_transfers clamps to the frame and swapchain extent.
+            unsafe {
+                self.transfer_for_display(
+                    command_buffer,
+                    (source.image, source.format),
+                    from,
+                    target,
+                    vk::ImageLayout::GENERAL,
+                    into,
+                )?;
             }
-            Ok(())
-        };
-        if let Some(regions) = regions {
-            for region in regions {
-                transfer(&appkit::view::Frame {
-                    x: region.x,
-                    y: region.y,
-                    width: region.width.max(0) as u32,
-                    height: region.height.max(0) as u32,
-                    ..*frame
-                })?;
-            }
-        } else {
-            transfer(frame)?;
         }
         Ok(())
     }
