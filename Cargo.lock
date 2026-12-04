@@ -1441,6 +1441,7 @@ dependencies = [
  "libc",
  "objc",
  "prefix",
+ "static_init",
  "ureq",
 ]
 

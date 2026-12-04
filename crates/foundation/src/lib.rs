@@ -358,33 +358,50 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     out.extend(corefoundation::base::named_string_globals(
         NOTIFICATION_NAMES,
     ));
-    // `NSZeroPoint`, `NSZeroSize` and `NSZeroRect` are **structs** in Foundation's `__DATA`,
-    // not pointers to them: the guest loads the symbol's address and reads two
-    // or four doubles out of it. A one-word cell would leave the rest of the
-    // read off the end of the allocation.
     // `const int64_t`, read as a number.
     out.push((
         "_NSURLSessionTransferSizeUnknown".to_string(),
         corefoundation::base::global_cell("_NSURLSessionTransferSizeUnknown", (-1i64) as u64),
     ));
-    out.push(("_NSZeroPoint".to_string(), zeroed::<geometry::NSPoint>()));
-    out.push(("_NSZeroSize".to_string(), zeroed::<geometry::NSSize>()));
-    out.push(("_NSZeroRect".to_string(), zeroed::<geometry::NSRect>()));
-    // `{top, left, bottom, right}`, four doubles.
-    out.push(("_NSEdgeInsetsZero".to_string(), zeroed::<[f64; 4]>()));
-    // The CoreGraphics spellings of the same three, which are separate symbols
-    // in a separate framework's `__DATA` even though the types are identical.
-    out.push(("_CGPointZero".to_string(), zeroed::<geometry::NSPoint>()));
-    out.push(("_CGSizeZero".to_string(), zeroed::<geometry::NSSize>()));
-    out.push(("_CGRectZero".to_string(), zeroed::<geometry::NSRect>()));
+    // `NSZeroPoint`, `NSZeroSize` and `NSZeroRect` are **structs** in Foundation's `__DATA`,
+    // not pointers to them: the guest loads the symbol's address and reads two
+    // or four doubles out of it. A one-word cell would leave the rest of the
+    // read off the end of the allocation.
+    out.extend(
+        zeroed_globals()
+            .iter()
+            .map(|&(name, addr)| (name.to_string(), addr)),
+    );
     out
 }
 
-/// The address of a zeroed `T` that lives for the process.
+/// The zero-valued geometry globals, each allocated once for the process.
 ///
-/// Not interned: each of these names a distinct global, and a guest that writes
-/// through one - which nothing should, but the memory is writable either way -
-/// must not disturb the other.
+/// Once, because every provider that publishes them must answer the same
+/// address: a fresh allocation per call left `dlsym` and an import of the same
+/// name pointing at different copies (and leaked one per thread that asked).
+/// Not interned with each other: each names a distinct global, and a guest that
+/// writes through one - which nothing should, but the memory is writable either
+/// way - must not disturb the others.
+fn zeroed_globals() -> &'static [(&'static str, u64)] {
+    #[static_init::dynamic]
+    static GLOBALS: [(&'static str, u64); 7] = [
+        ("_NSZeroPoint", zeroed::<geometry::NSPoint>()),
+        ("_NSZeroSize", zeroed::<geometry::NSSize>()),
+        ("_NSZeroRect", zeroed::<geometry::NSRect>()),
+        // `{top, left, bottom, right}`, four doubles.
+        ("_NSEdgeInsetsZero", zeroed::<[f64; 4]>()),
+        // The CoreGraphics spellings of the same three, which are separate
+        // symbols in a separate framework's `__DATA` even though the types
+        // are identical.
+        ("_CGPointZero", zeroed::<geometry::NSPoint>()),
+        ("_CGSizeZero", zeroed::<geometry::NSSize>()),
+        ("_CGRectZero", zeroed::<geometry::NSRect>()),
+    ];
+    &*GLOBALS
+}
+
+/// The address of a zeroed `T` that lives for the process.
 fn zeroed<T>() -> u64 {
     Box::leak(vec![0u8; size_of::<T>()].into_boxed_slice()).as_ptr() as usize as u64
 }
@@ -421,7 +438,6 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSURLIsWritableKey", "NSURLIsWritableKey"),
     ("_NSURLIsReadableKey", "NSURLIsReadableKey"),
     ("_NSURLIsExecutableKey", "NSURLIsExecutableKey"),
-    ("_NSURLTypeIdentifierKey", "NSURLTypeIdentifierKey"),
     ("_NSArgumentDomain", "NSArgumentDomain"),
     ("_NSGlobalDomain", "NSGlobalDomain"),
     ("_NSFileSize", "NSFileSize"),
@@ -535,6 +551,19 @@ mod tests {
         F: FnOnce(Id, Sel) -> R,
     {
         call(receiver, objc::sel::get(name))
+    }
+
+    #[test]
+    fn a_zero_geometry_global_has_one_address() {
+        let address = |name: &str| {
+            data_symbols()
+                .into_iter()
+                .find(|(symbol, _)| symbol == name)
+                .map(|(_, address)| address)
+                .expect("published")
+        };
+        assert_eq!(address("_NSZeroRect"), address("_NSZeroRect"));
+        assert_ne!(address("_NSZeroRect"), address("_CGRectZero"));
     }
 
     fn class(name: &std::ffi::CStr) -> Id {
