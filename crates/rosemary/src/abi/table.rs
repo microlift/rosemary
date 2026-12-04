@@ -594,6 +594,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFDictionaryGetValue", P, P, P),
     sig!("CFDictionaryGetValueIfPresent", BOOL, P, P, P),
     sig!("CFDictionarySetValue", V, P, P, P),
+    sig!("CFDictionaryReplaceValue", V, P, P, P),
     sig!("CFEqual", BOOL, P, P),
     sig!("CFGetTypeID", U64, P),
     sig!("CFHTTPAuthenticationCopyMethod", P, P),
@@ -659,6 +660,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFPreferencesCopyMultiple", P, P, P, P, P),
     sig!("CFPreferencesGetAppBooleanValue", U8, P, P, P),
     sig!("CFPreferencesGetAppIntegerValue", I64, P, P, P),
+    sig!("CFPreferencesAppValueIsForced", U8, P, P),
     sig!("CFReadStreamCopyError", P, P),
     sig!("CFReadStreamCopyProperty", P, P, P),
     sig!("CFReadStreamCreateForHTTPRequest", P, P, P),
@@ -757,6 +759,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `Boolean CFStringFindWithOptions(CFStringRef, CFStringRef, CFRange,
     // CFStringCompareFlags, CFRange *)`, with the range flattened.
     sig!("CFStringFindWithOptions", BOOL, P, P, I64, I64, U64, P),
+    sig!("CFStringCreateArrayBySeparatingStrings", P, P, P, P),
+    // `void CFArrayGetValues(CFArrayRef, CFRange, const void **)`, flattened.
+    sig!("CFArrayGetValues", V, P, I64, I64, P),
     sig!("CFStringConvertEncodingToIANACharSetName", P, U32),
     sig!("CFStringConvertEncodingToNSStringEncoding", U64, U32),
     sig!("CFPropertyListCreateDeepCopy", P, P, P, U64),
@@ -4730,6 +4735,7 @@ pub static REFUSED: &[(&str, &str)] = &[
     // than a doubleword to describe that with. Implemented all the same - the
     // native backend calls it directly, with no marshaller in the way.
     ("CFUUIDGetUUIDBytes", AGGREGATE),
+    ("CFStringFind", AGGREGATE),
     // Seventeen parameters: an allocator and the sixteen bytes of a UUID.
     (
         "CFUUIDGetConstantUUIDWithBytes",
@@ -4988,6 +4994,7 @@ mod tests {
             "CFStringGetBytes",
             "CFStringCompareWithOptions",
             "CFStringFindWithOptions",
+            "CFArrayGetValues",
             "CFStringCreateWithSubstring",
             "CFStringGetCharacters",
             "CFStringDelete",

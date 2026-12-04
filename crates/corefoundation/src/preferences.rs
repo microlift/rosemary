@@ -594,6 +594,14 @@ pub extern "C" fn CFPreferencesAppSynchronize(application: CFTypeRef) -> u8 {
     1
 }
 
+/// `Boolean CFPreferencesAppValueIsForced(CFStringRef key, CFStringRef application)`
+///
+/// A value is forced only by a managed-preferences profile, which a prefix has
+/// no way to install, so none is.
+pub extern "C" fn CFPreferencesAppValueIsForced(_key: CFTypeRef, _application: CFTypeRef) -> u8 {
+    0
+}
+
 /// `Boolean CFPreferencesSynchronize(CFStringRef, CFStringRef, CFStringRef)`
 pub extern "C" fn CFPreferencesSynchronize(
     application: CFTypeRef,
@@ -615,6 +623,7 @@ exports::exports! {
         "CFPreferencesCopyMultiple" => CFPreferencesCopyMultiple,
         "CFPreferencesSetMultiple" => CFPreferencesSetMultiple,
         "CFPreferencesAppSynchronize" => CFPreferencesAppSynchronize,
+        "CFPreferencesAppValueIsForced" => CFPreferencesAppValueIsForced,
         "CFPreferencesSynchronize" => CFPreferencesSynchronize,
     }
 }
