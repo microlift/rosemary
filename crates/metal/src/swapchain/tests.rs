@@ -283,7 +283,7 @@ fn vulkan_graphical_test_prerequisites_are_available() {
 }
 
 #[test]
-fn present_copy_requires_identical_format_and_unscaled_coordinates() {
+fn present_copy_requires_matching_texel_layout_and_unscaled_coordinates() {
     let bgra = vk::Format::B8G8R8A8_UNORM;
     let rgba = vk::Format::R8G8B8A8_UNORM;
     let from = [vk::Offset3D::default(), vk::Offset3D { x: 5, y: 6, z: 1 }];
@@ -304,6 +304,41 @@ fn present_copy_requires_identical_format_and_unscaled_coordinates() {
     let scaled = [to[0], vk::Offset3D { x: 9, ..to[1] }];
     assert_eq!(copy_extent(bgra, from, bgra, scaled), None);
     assert_eq!(copy_extent(bgra, from, bgra, [to[0]; 2]), None);
+}
+
+#[test]
+fn present_copy_crosses_srgb_twins_of_display_formats_only() {
+    use vk::Format as F;
+    let area = [vk::Offset3D::default(), vk::Offset3D { x: 4, y: 4, z: 1 }];
+    assert!(copy_extent(F::B8G8R8A8_SRGB, area, F::B8G8R8A8_UNORM, area).is_some());
+    assert!(copy_extent(F::R8G8B8A8_UNORM, area, F::R8G8B8A8_SRGB, area).is_some());
+    assert_eq!(
+        copy_extent(F::B8G8R8A8_SRGB, area, F::R8G8B8A8_UNORM, area),
+        None
+    );
+    assert_eq!(copy_extent(F::R8_SRGB, area, F::R8_UNORM, area), None);
+}
+
+#[test]
+fn display_transfer_uses_scratch_only_when_a_blit_would_recode() {
+    use vk::Format as F;
+    let area = [vk::Offset3D::default(), vk::Offset3D { x: 4, y: 4, z: 1 }];
+    let scaled = [vk::Offset3D::default(), vk::Offset3D { x: 8, y: 8, z: 1 }];
+    let scratch = |source, to, target| display_scratch_format(source, area, target, to);
+    assert_eq!(scratch(F::B8G8R8A8_SRGB, area, F::B8G8R8A8_UNORM), None);
+    assert_eq!(scratch(F::B8G8R8A8_UNORM, scaled, F::R8G8B8A8_UNORM), None);
+    assert_eq!(
+        scratch(F::B8G8R8A8_SRGB, scaled, F::B8G8R8A8_UNORM),
+        Some(F::B8G8R8A8_SRGB)
+    );
+    assert_eq!(
+        scratch(F::B8G8R8A8_SRGB, area, F::R8G8B8A8_UNORM),
+        Some(F::R8G8B8A8_SRGB)
+    );
+    assert_eq!(
+        scratch(F::R8G8B8A8_UNORM, scaled, F::B8G8R8A8_SRGB),
+        Some(F::B8G8R8A8_UNORM)
+    );
 }
 
 #[test]

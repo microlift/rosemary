@@ -321,7 +321,7 @@ pub(super) type TransferRects = ([vk::Offset3D; 2], [vk::Offset3D; 2]);
 /// blit decodes sRGB inputs and encodes sRGB outputs, so when only one image
 /// is sRGB and a copy cannot be used, scale or swizzle into the target's
 /// twin first and let the copy carry the encoded texels across.
-fn display_scratch_format(
+pub(super) fn display_scratch_format(
     source: vk::Format,
     from: [vk::Offset3D; 2],
     target: vk::Format,
