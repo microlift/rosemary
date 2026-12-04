@@ -149,6 +149,7 @@ mod style {
     pub const CLOSABLE: usize = 1 << 1;
     pub const MINIATURIZABLE: usize = 1 << 2;
     pub const RESIZABLE: usize = 1 << 3;
+    pub const UTILITY_WINDOW: usize = 1 << 4;
     /// `NSWindowStyleMaskFullScreen`, which AppKit sets and clears itself;
     /// see `style_mask`.
     pub const FULL_SCREEN: usize = 1 << 14;
@@ -2493,6 +2494,7 @@ fn order_front(receiver: Id, make_key: bool) {
         return;
     }
     let want = presentation(window);
+    let coming_on_screen = window.shown == 0;
     trace!(
         "{receiver:p} ordered front as {want:?}: style {:#x} level {}",
         window.style_mask, window.level,
@@ -2513,6 +2515,12 @@ fn order_front(receiver: Id, make_key: bool) {
     let window = window_of(receiver);
     let sdl = window.sdl;
     apply_style(receiver);
+    // Before it is shown, because a compositor decides whether to float a
+    // toplevel when it maps it. Not for a window already on screen, which
+    // `-orderFront:` only restacks.
+    if want == Presentation::Toplevel && coming_on_screen {
+        sdl3::video::set_window_transient_for(sdl, dialog_owner(receiver));
+    }
     // Told again here: a window remade above has a new SDL window.
     tell_desktop_level(window);
     // The frame again, now that the window is the kind it is going to be: a
@@ -2558,6 +2566,43 @@ fn order_front(receiver: Id, make_key: bool) {
     crate::event::window_geometry_changed(receiver);
 }
 
+/// The SDL window of the window `receiver` is a dialog of, or null.
+///
+/// A Mac does not link a dialog to the window it was opened over, but a tiling
+/// compositor needs that link to float the dialog instead of tiling it at the
+/// size of a document window.
+///
+/// A dialog is a titled `NSPanel` that is not a utility window, which is a
+/// palette.
+///
+/// FIXME (ACCURACY): AppKit has no such link. The main window is taken for the
+/// one the panel was opened over - a panel is never main, so a dialog is never
+/// the owner of another - and a window so linked stays above its owner where
+/// the host has the link, which on a Mac it need not.
+fn dialog_owner(receiver: Id) -> sdl3::Window {
+    let mask = window_of(receiver).style_mask;
+    if !is_panel(receiver) || mask & style::TITLED == 0 || mask & style::UTILITY_WINDOW != 0 {
+        return std::ptr::null_mut();
+    }
+    let main = crate::event::main_window();
+    // Only a window in the table is known to be alive.
+    let Some(sdl) = WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(_, object)| *object == main as usize)
+        .map(|(sdl, _)| *sdl as sdl3::Window)
+    else {
+        return std::ptr::null_mut();
+    };
+    let owner = window_of(main);
+    if owner.shown == 0 || presentation(owner) != Presentation::Toplevel {
+        return std::ptr::null_mut();
+    }
+    trace!("{receiver:p} is a dialog of {main:p}");
+    sdl
+}
+
 /// `-setIsVisible:`, which is `-orderFront:` or `-orderOut:` by its argument.
 unsafe extern "C" fn set_is_visible(receiver: Id, _sel: Sel, visible: u8) {
     match visible {
@@ -2577,6 +2622,8 @@ unsafe extern "C" fn order_out(receiver: Id, _sel: Sel, _sender: Id) {
     let sdl = window_of(receiver).sdl;
     let is_popup = !sdl.is_null() && presentation_of_sdl(sdl) != Presentation::Toplevel;
     if !sdl.is_null() {
+        // SDL hides a window's dialogs with it; AppKit leaves them up.
+        sdl3::video::release_transients(sdl);
         sdl3::video::hide_window(sdl);
     }
     window_of(receiver).shown = 0;
@@ -4439,6 +4486,44 @@ mod tests {
             make_key_window(second, objc::sel::get("makeKeyWindow"));
             assert_eq!(key_window(), first);
         }
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn a_titled_panel_is_a_dialog_of_the_window_it_was_opened_over() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let document = made_window(
+            c"NSWindow",
+            style::TITLED | style::CLOSABLE | style::MINIATURIZABLE | style::RESIZABLE,
+        );
+        unsafe {
+            order_front_selector(
+                document,
+                objc::sel::get("orderFront:"),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(crate::event::main_window(), document);
+
+        // With the miniaturize bit, which Qt 6.3 and later set on every window.
+        let dialog = made_window(
+            c"NSPanel",
+            style::TITLED | style::CLOSABLE | style::MINIATURIZABLE | style::RESIZABLE,
+        );
+        assert_eq!(dialog_owner(dialog), window_of(document).sdl);
+        // A window that is not a panel belongs to nothing, whatever its buttons.
+        let other = made_window(c"NSWindow", style::TITLED | style::CLOSABLE);
+        assert!(dialog_owner(other).is_null());
+        // Nor does a palette, or a panel with no title bar.
+        let palette = made_window(c"NSPanel", style::TITLED | style::UTILITY_WINDOW);
+        assert!(dialog_owner(palette).is_null());
+        let bare = made_window(c"NSPanel", style::RESIZABLE);
+        assert!(dialog_owner(bare).is_null());
     }
 
     #[test]
