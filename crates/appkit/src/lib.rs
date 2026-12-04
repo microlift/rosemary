@@ -99,6 +99,7 @@ mod tab;
 mod table;
 pub mod text;
 pub mod textinput;
+pub mod transform3d;
 mod transaction;
 mod transform;
 mod tree_controller;
@@ -305,6 +306,16 @@ exports::exports! {
         "CGImageDestinationCreateWithData" => graphics::CGImageDestinationCreateWithData,
         "CGImageDestinationCreateWithDataConsumer" => graphics::CGImageDestinationCreateWithData,
         "CGImageSourceCreateImageAtIndex" => graphics::CGImageSourceCreateImageAtIndex,
+        "CATransform3DIsIdentity" => transform3d::CATransform3DIsIdentity,
+        "CATransform3DEqualToTransform" => transform3d::CATransform3DEqualToTransform,
+        "CATransform3DMakeTranslation" => transform3d::CATransform3DMakeTranslation,
+        "CATransform3DMakeScale" => transform3d::CATransform3DMakeScale,
+        "CATransform3DTranslate" => transform3d::CATransform3DTranslate,
+        "CATransform3DScale" => transform3d::CATransform3DScale,
+        "CATransform3DConcat" => transform3d::CATransform3DConcat,
+        "CATransform3DMakeAffineTransform" => transform3d::CATransform3DMakeAffineTransform,
+        "CATransform3DIsAffine" => transform3d::CATransform3DIsAffine,
+        "CATransform3DGetAffineTransform" => transform3d::CATransform3DGetAffineTransform,
         "CGRectGetWidth" => geometry::CGRectGetWidth,
         "CGRectGetHeight" => geometry::CGRectGetHeight,
         "CGRectGetMinX" => geometry::CGRectGetMinX,
@@ -411,6 +422,10 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     out.push((
         "_CGAffineTransformIdentity".to_string(),
         CG_AFFINE_TRANSFORM_IDENTITY.as_ptr() as usize as u64,
+    ));
+    out.push((
+        "_CATransform3DIdentity".to_string(),
+        &transform3d::IDENTITY_DATA as *const transform3d::CATransform3D as usize as u64,
     ));
     out.push((
         "_CGRectInfinite".to_string(),
