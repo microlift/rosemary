@@ -581,6 +581,24 @@ fn receive_control_len() -> usize {
     control_len() + credentials
 }
 
+/// Bytes in front of every datagram for the sender's own host pid, on hosts
+/// whose kernel attaches no credentials to a Unix datagram.
+///
+/// FIXME (ACCURACY): the pid is the sender's word rather than the kernel's,
+/// so a trailer's audit token is only as true as the process that sent it.
+#[cfg(target_os = "linux")]
+const STATED_PID: usize = 0;
+#[cfg(not(target_os = "linux"))]
+const STATED_PID: usize = core::mem::size_of::<i32>();
+
+fn stated_pid() -> [u8; STATED_PID] {
+    #[cfg(target_os = "linux")]
+    return [];
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: no arguments.
+    unsafe { libc::getpid() }.to_ne_bytes()
+}
+
 /// Send `bytes` to `destination`, moving `fds` with it.
 ///
 /// The descriptors are *not* closed here: a caller that moved a right closes its
@@ -602,18 +620,25 @@ pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Resul
     }
 
     let (addr, addr_len) = sockaddr(destination)?;
-    let mut iov = libc::iovec {
-        iov_base: bytes.as_ptr() as *mut _,
-        iov_len: bytes.len(),
-    };
+    let stated = stated_pid();
+    let mut iov = [
+        libc::iovec {
+            iov_base: stated.as_ptr() as *mut _,
+            iov_len: stated.len(),
+        },
+        libc::iovec {
+            iov_base: bytes.as_ptr() as *mut _,
+            iov_len: bytes.len(),
+        },
+    ];
     let mut control = vec![0u8; control_len()];
     // SAFETY: `msghdr` is a plain C structure; zeroing it is what the header's
     // own examples do before filling in the fields used below.
     let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
     msg.msg_name = (&raw const addr) as *mut _;
     msg.msg_namelen = addr_len;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
+    msg.msg_iov = iov.as_mut_ptr();
+    msg.msg_iovlen = iov.len() as _;
 
     if !fds.is_empty() {
         let payload = fds.len() * core::mem::size_of::<c_int>();
@@ -653,7 +678,7 @@ pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Resul
 ///
 /// `None` when nothing was waiting or the datagram was refused by [`admit`].
 fn receive_from(fd: c_int) -> std::io::Result<Option<Datagram>> {
-    let mut bytes = vec![0u8; MAX_MESSAGE];
+    let mut bytes = vec![0u8; STATED_PID + MAX_MESSAGE];
     let mut control = vec![0u8; receive_control_len()];
     let mut iov = libc::iovec {
         iov_base: bytes.as_mut_ptr().cast(),
@@ -701,6 +726,18 @@ fn receive_from(fd: c_int) -> std::io::Result<Option<Datagram>> {
         }
     }
     bytes.truncate(received);
+    if bytes.len() < STATED_PID {
+        for fd in fds {
+            // SAFETY: a descriptor that just arrived and was never handed on.
+            unsafe { libc::close(fd) };
+        }
+        return Ok(None);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let sender = sender.or(Some(i32::from_ne_bytes(
+        bytes[..STATED_PID].try_into().expect("checked length"),
+    )));
+    bytes.drain(..STATED_PID);
     Ok(Some(Datagram { bytes, fds, sender }))
 }
 
