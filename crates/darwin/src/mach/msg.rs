@@ -547,7 +547,10 @@ impl Pending {
     fn commit(self) {
         match self {
             Pending::Copied | Pending::Memory { moved: None, .. } => {}
-            Pending::Moved(name) | Pending::Memory { moved: Some(name), .. } => {
+            Pending::Moved(name)
+            | Pending::Memory {
+                moved: Some(name), ..
+            } => {
                 super::space::mach_port_deallocate(space::TASK_SELF, name);
             }
             Pending::Receive { moved, .. } => {
@@ -1992,8 +1995,17 @@ mod tests {
             // SAFETY: a local for the out-parameter.
             let rc = unsafe {
                 super::super::vm::mach_vm_map(
-                    space::TASK_SELF, &mut at, 4096, 0, ANYWHERE, entry, 0, 0,
-                    READ_WRITE, READ_WRITE, 0,
+                    space::TASK_SELF,
+                    &mut at,
+                    4096,
+                    0,
+                    ANYWHERE,
+                    entry,
+                    0,
+                    0,
+                    READ_WRITE,
+                    READ_WRITE,
+                    0,
                 )
             };
             assert_eq!(rc, KERN_SUCCESS);

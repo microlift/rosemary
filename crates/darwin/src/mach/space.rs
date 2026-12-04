@@ -56,10 +56,7 @@ pub enum Right {
     /// which Mach keeps under the receive right's name.
     /// FIXME (ACCURACY): they make no claim, so they never count as senders
     /// for no-senders notifications.
-    Receive {
-        port: Arc<Receiver>,
-        send_refs: u32,
-    },
+    Receive { port: Arc<Receiver>, send_refs: u32 },
     /// A send right: the address of somebody else's receive right, and the user
     /// reference count Mach makes the caller balance.
     ///

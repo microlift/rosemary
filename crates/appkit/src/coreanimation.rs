@@ -776,7 +776,11 @@ unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
     let bounds = crate::layer::bounds_of(receiver);
     let (position, anchor, transform) = read_node(receiver, |node| {
         node.map_or(
-            (NSPoint::default(), NSPoint { x: 0.5, y: 0.5 }, transform3d::IDENTITY),
+            (
+                NSPoint::default(),
+                NSPoint { x: 0.5, y: 0.5 },
+                transform3d::IDENTITY,
+            ),
             |node| (node.position, node.anchor, node.transform),
         )
     });
@@ -957,9 +961,7 @@ unsafe extern "C" fn set_sublayers(receiver: Id, _sel: Sel, layers: Id) {
         // SAFETY: an NSArray of layers.
         false => unsafe {
             (0..corefoundation::api::CFArrayGetCount(layers as CFTypeRef))
-                .map(|i| {
-                    corefoundation::api::CFArrayGetValueAtIndex(layers as CFTypeRef, i) as Id
-                })
+                .map(|i| corefoundation::api::CFArrayGetValueAtIndex(layers as CFTypeRef, i) as Id)
                 .collect()
         },
     };
@@ -990,7 +992,10 @@ unsafe extern "C" fn set_transform(receiver: Id, _sel: Sel, value: CATransform3D
     changed_metadata(receiver);
 }
 
-unsafe extern "C" fn affine_transform(receiver: Id, sel: Sel) -> crate::cgcontext::CGAffineTransform {
+unsafe extern "C" fn affine_transform(
+    receiver: Id,
+    sel: Sel,
+) -> crate::cgcontext::CGAffineTransform {
     // SAFETY: forwards to the CATransform3D accessors.
     unsafe { transform3d::CATransform3DGetAffineTransform(transform(receiver, sel)) }
 }
@@ -1001,7 +1006,13 @@ unsafe extern "C" fn set_affine_transform(
     value: crate::cgcontext::CGAffineTransform,
 ) {
     // SAFETY: as above.
-    unsafe { set_transform(receiver, sel, transform3d::CATransform3DMakeAffineTransform(value)) }
+    unsafe {
+        set_transform(
+            receiver,
+            sel,
+            transform3d::CATransform3DMakeAffineTransform(value),
+        )
+    }
 }
 
 unsafe extern "C" fn sublayer_transform(receiver: Id, _sel: Sel) -> CATransform3D {
@@ -1027,7 +1038,9 @@ unsafe extern "C" fn set_geometry_flipped(receiver: Id, _sel: Sel, value: u8) {
 }
 
 unsafe extern "C" fn masked_corners(receiver: Id, _sel: Sel) -> u64 {
-    read_node(receiver, |node| node.map_or(ALL_CORNERS, |node| node.masked_corners))
+    read_node(receiver, |node| {
+        node.map_or(ALL_CORNERS, |node| node.masked_corners)
+    })
 }
 
 unsafe extern "C" fn set_masked_corners(receiver: Id, _sel: Sel, value: u64) {
@@ -6573,11 +6586,7 @@ mod tests {
             tx: 0.0,
             ty: 0.0,
         };
-        send::<crate::cgcontext::CGAffineTransform, ()>(
-            child,
-            "setAffineTransform:",
-            quarter_turn,
-        );
+        send::<crate::cgcontext::CGAffineTransform, ()>(child, "setAffineTransform:", quarter_turn);
 
         assert!(red_columns(&render_sublayers(view, 10, 4)).is_empty());
         objc::arc::pool_pop(pool);
@@ -6589,7 +6598,11 @@ mod tests {
         let (view, root) = layered_view(1.0, 4.0);
         let container = new_layer(rect(0.0, 0.0, 1.0, 4.0));
         send::<Id, ()>(root, "addSublayer:", container);
-        send::<Id, ()>(container, "addSublayer:", red_layer(rect(0.0, 0.0, 1.0, 1.0)));
+        send::<Id, ()>(
+            container,
+            "addSublayer:",
+            red_layer(rect(0.0, 0.0, 1.0, 1.0)),
+        );
 
         // An unflipped view counts y from the bottom.
         assert_eq!(red_rows(&render_sublayers(view, 1, 4)), [3]);
@@ -6605,7 +6618,11 @@ mod tests {
         let (view, root) = layered_view(10.0, 1.0);
         let container = red_layer(rect(0.0, 0.0, 1.0, 1.0));
         send::<Id, ()>(root, "addSublayer:", container);
-        send::<Id, ()>(container, "addSublayer:", red_layer(rect(0.0, 0.0, 1.0, 1.0)));
+        send::<Id, ()>(
+            container,
+            "addSublayer:",
+            red_layer(rect(0.0, 0.0, 1.0, 1.0)),
+        );
         // SAFETY: pure geometry.
         let shift = unsafe { transform3d::CATransform3DMakeTranslation(5.0, 0.0, 0.0) };
         send::<CATransform3D, ()>(container, "setSublayerTransform:", shift);

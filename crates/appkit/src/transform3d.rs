@@ -59,11 +59,7 @@ impl CATransform3D {
     pub fn axis_aligned(&self) -> Option<Axis> {
         let m = &self.m;
         let w = m[3][3];
-        let flat = m[0][1] == 0.0
-            && m[1][0] == 0.0
-            && m[0][3] == 0.0
-            && m[1][3] == 0.0
-            && w != 0.0;
+        let flat = m[0][1] == 0.0 && m[1][0] == 0.0 && m[0][3] == 0.0 && m[1][3] == 0.0 && w != 0.0;
         flat.then(|| Axis {
             scale: (m[0][0] / w, m[1][1] / w),
             offset: (m[3][0] / w, m[3][1] / w),
