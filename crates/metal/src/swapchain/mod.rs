@@ -5170,9 +5170,8 @@ impl Swapchain {
         self.composite_shape = None;
         self.composite_dirty_since = (keep_fifo || keep_direct).then(Instant::now);
         self.format = chosen.format;
-        if self.extent != extent {
-            self.display_blit_images.clear();
-        }
+        // Formats and extent may both change; present reserves what it needs.
+        self.display_blit_images.clear();
         self.extent = extent;
         self.images = images;
         if !keep_fifo {
