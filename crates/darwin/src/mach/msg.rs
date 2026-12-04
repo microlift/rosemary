@@ -122,7 +122,7 @@ fn audit_token(sender: Option<i32>) -> [u32; 8] {
 /// carry as a [`Reference`], then the payload.
 mod envelope {
     pub const MAGIC: u32 = 0x3372_4d43;
-    pub const VERSION: u32 = 2;
+    pub const VERSION: u32 = 3;
     /// Offsets in the fixed part.
     pub const BITS_AT: usize = 8;
     pub const ID_AT: usize = 12;
@@ -137,8 +137,8 @@ mod envelope {
     pub const FIXED: usize = REPLY_AT + super::REFERENCE;
 }
 
-/// A port reference as it crosses: 16 bytes, never a name.
-const REFERENCE: usize = 16;
+/// A port reference as it crosses: 24 bytes, never a name.
+const REFERENCE: usize = 24;
 
 /// A descriptor as it crosses: its type, the disposition and copy option the
 /// receiver sees, a count, and where its contents are - the index of its first
@@ -328,6 +328,9 @@ mod refkind {
     pub const TASK: u8 = 4;
     /// A send right to a thread: its host pid in `peer`, its tid in `address`.
     pub const THREAD: u8 = 5;
+    /// A send right to a memory entry: its object is the descriptor at
+    /// `fd_index`, its window `size` bytes from `address`.
+    pub const MEMORY: u8 = 6;
 }
 
 #[derive(Clone, Copy)]
@@ -349,6 +352,12 @@ struct Reference {
     /// The process a task or thread right belongs to, carried where a port
     /// right's descriptor bookkeeping would be.
     peer: i32,
+    /// A memory entry's window length, its `VM_PROT_*` limit and whether it
+    /// was made as a copy; the protection and flag ride in the bookkeeping
+    /// word too.
+    size: u64,
+    protection: i32,
+    is_copy: bool,
 }
 
 impl Reference {
@@ -361,6 +370,9 @@ impl Reference {
         complete: false,
         address: 0,
         peer: 0,
+        size: 0,
+        protection: 0,
+        is_copy: false,
     };
 
     fn names_a_process(&self) -> bool {
@@ -373,6 +385,9 @@ impl Reference {
         out.extend_from_slice(&self.fd_index.to_le_bytes());
         let extra = match self.names_a_process() {
             true => self.peer as u32,
+            false if self.kind == refkind::MEMORY => {
+                self.protection as u32 | u32::from(self.is_copy) << 16
+            }
             false => {
                 u32::from(self.claims)
                     | u32::from(self.listener) << 16
@@ -381,6 +396,7 @@ impl Reference {
         };
         out.extend_from_slice(&extra.to_le_bytes());
         out.extend_from_slice(&self.address.to_le_bytes());
+        out.extend_from_slice(&self.size.to_le_bytes());
     }
 
     fn decode(bytes: &[u8]) -> Option<Reference> {
@@ -395,16 +411,27 @@ impl Reference {
             complete: extra & 1 << 17 != 0,
             address: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
             peer: 0,
+            size: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
+            protection: 0,
+            is_copy: false,
         };
-        Some(match decoded.names_a_process() {
-            true => Reference {
-                listener: false,
-                claims: 0,
-                complete: false,
+        let bare = Reference {
+            listener: false,
+            claims: 0,
+            complete: false,
+            ..decoded
+        };
+        Some(match decoded.kind {
+            _ if decoded.names_a_process() => Reference {
                 peer: extra as i32,
-                ..decoded
+                ..bare
             },
-            false => decoded,
+            refkind::MEMORY => Reference {
+                protection: (extra & 0xffff) as i32,
+                is_copy: extra & 1 << 16 != 0,
+                ..bare
+            },
+            _ => decoded,
         })
     }
 
@@ -450,6 +477,21 @@ impl Reference {
             refkind::DEAD => MACH_PORT_DEAD,
             refkind::TASK => space::insert_task(self.peer, self.address),
             refkind::THREAD => space::insert_thread(self.peer, self.address as i32),
+            refkind::MEMORY => match usize::try_from(self.fd_index)
+                .ok()
+                .and_then(|index| message.take_fd(index))
+            {
+                // SAFETY: a descriptor that arrived over `SCM_RIGHTS`, now
+                // owned by this process.
+                Some(fd) => super::entry::adopt(
+                    unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+                    self.address,
+                    self.size,
+                    self.protection,
+                    self.is_copy,
+                ),
+                None => MACH_PORT_DEAD,
+            },
             _ => MACH_PORT_NULL,
         }
     }
@@ -469,13 +511,22 @@ enum Pending {
     Receive { moved: wire::Moved, address: u64 },
     /// Out-of-line memory, or a port array, the sender asked to give up.
     Deallocate { address: u64, size: u64 },
+    /// A memory entry, kept alive while its object's descriptor is in flight,
+    /// and the name to release once it is away when the right was moved.
+    Memory {
+        entry: std::sync::Arc<super::entry::Entry>,
+        moved: Option<Name>,
+    },
 }
 
 impl Pending {
     /// The send failed: put back whatever was taken.
     fn restore(self) {
         match self {
-            Pending::Copied | Pending::Moved(_) | Pending::Deallocate { .. } => {}
+            Pending::Copied
+            | Pending::Moved(_)
+            | Pending::Deallocate { .. }
+            | Pending::Memory { .. } => {}
             Pending::Receive { moved, address } => {
                 // SAFETY: the descriptors taken out of the space above, never
                 // handed to anything else.
@@ -495,8 +546,8 @@ impl Pending {
     /// The send succeeded: consume what the disposition said it would.
     fn commit(self) {
         match self {
-            Pending::Copied => {}
-            Pending::Moved(name) => {
+            Pending::Copied | Pending::Memory { moved: None, .. } => {}
+            Pending::Moved(name) | Pending::Memory { moved: Some(name), .. } => {
                 super::space::mach_port_deallocate(space::TASK_SELF, name);
             }
             Pending::Receive { moved, .. } => {
@@ -540,6 +591,25 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>), 
             None,
         ));
     }
+    if matches!(disposition, COPY_SEND | MOVE_SEND)
+        && let Ok(entry) = super::entry::lookup(name)
+    {
+        return Ok((
+            Reference {
+                kind: refkind::MEMORY,
+                disposition: MOVE_SEND as u8,
+                address: entry.offset,
+                size: entry.size,
+                protection: entry.protection,
+                is_copy: entry.is_copy(),
+                ..Reference::NONE
+            },
+            Some(Pending::Memory {
+                entry,
+                moved: (disposition == MOVE_SEND).then_some(name),
+            }),
+        ));
+    }
     match disposition {
         MOVE_RECEIVE => {
             let port = space::move_receive(name)?;
@@ -554,7 +624,7 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>), 
                     claims: 0,
                     complete: moved.complete,
                     address,
-                    peer: 0,
+                    ..Reference::NONE
                 },
                 Some(Pending::Receive { moved, address }),
             ))
@@ -600,7 +670,7 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>), 
                     claims: 0,
                     complete: false,
                     address,
-                    peer: 0,
+                    ..Reference::NONE
                 },
                 Some(held),
             ))
@@ -620,7 +690,7 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>), 
                     claims: 0,
                     complete: false,
                     address,
-                    peer: 0,
+                    ..Reference::NONE
                 },
                 Some(held),
             ))
@@ -729,6 +799,12 @@ fn attach(
                 fds.extend(&moved.claims[..carried]);
                 reference.claims = carried as u16;
                 reference.complete = moved.complete && carried == moved.claims.len();
+            }
+        }
+        refkind::MEMORY => {
+            if let Some(Pending::Memory { entry, .. }) = held {
+                reference.fd_index = fds.len() as i16;
+                fds.push(entry.object.fd());
             }
         }
         refkind::SEND if reference.disposition as u32 != MOVE_SEND_ONCE => {
@@ -1867,6 +1943,61 @@ mod tests {
 
         space::destroy(service);
         space::destroy(arrived);
+    }
+
+    /// Shared memory handed to a child: the receiver maps the same pages.
+    #[test]
+    fn a_port_descriptor_carries_a_memory_entry_that_maps_the_same_pages() {
+        const READ_WRITE: i32 = 3;
+        const NAMED_CREATE: i32 = 0x02_0000;
+        const ANYWHERE: i32 = 1;
+        let map = |entry: Name| {
+            let mut at = 0u64;
+            // SAFETY: a local for the out-parameter.
+            let rc = unsafe {
+                super::super::vm::mach_vm_map(
+                    space::TASK_SELF, &mut at, 4096, 0, ANYWHERE, entry, 0, 0,
+                    READ_WRITE, READ_WRITE, 0,
+                )
+            };
+            assert_eq!(rc, KERN_SUCCESS);
+            at as *mut u8
+        };
+        let mut size = 4096u64;
+        let mut entry = MACH_PORT_NULL;
+        // SAFETY: locals for the out-parameters.
+        let rc = unsafe {
+            super::super::entry::mach_make_memory_entry_64(
+                space::TASK_SELF,
+                &mut size,
+                0,
+                READ_WRITE | NAMED_CREATE,
+                &mut entry,
+                MACH_PORT_NULL,
+            )
+        };
+        assert_eq!(rc, KERN_SUCCESS);
+        let mine = map(entry);
+        // SAFETY: a fresh read-write mapping of at least a byte.
+        unsafe { *mine = 0x5a };
+
+        let port = allocate_receive();
+        let mut descriptor = entry.to_le_bytes().to_vec();
+        descriptor.extend_from_slice(&0u32.to_le_bytes());
+        descriptor.extend_from_slice(&[0, 0, COPY_SEND as u8, descriptor::PORT]);
+        assert_eq!(send_complex(port, &[descriptor], &[]), MACH_MSG_SUCCESS);
+
+        let arrived = take(port, 1000).expect("the message");
+        let name = word(&arrived, HEADER + BODY);
+        assert_ne!(name, entry, "a fresh name for the arrived right");
+        let theirs = map(name);
+        // SAFETY: both are live mappings of the same object.
+        unsafe {
+            assert_eq!(*theirs, 0x5a);
+            *theirs = 0xa5;
+            assert_eq!(*mine, 0xa5, "the pages are shared, not copied");
+        }
+        space::destroy(port);
     }
 
     /// An out-of-line descriptor: 16 bytes, the type at offset 11 as in a port
