@@ -93,44 +93,92 @@ unsafe extern "C" fn fpathconf(fd: i32, name: i32) -> i64 {
     }
 }
 
-/// Darwin's `confstr` names: POSIX's `_CS_PATH`, and the per-user temporary
-/// directory launchd makes for each user.
+/// Darwin's `confstr` names: POSIX's `_CS_PATH`, and the per-user
+/// directories launchd makes for each user.
 const CS_PATH: i32 = 1;
+const CS_DARWIN_USER_DIR: i32 = 65536;
 const CS_DARWIN_USER_TEMP_DIR: i32 = 65537;
+const CS_DARWIN_USER_CACHE_DIR: i32 = 65538;
+
+/// The per-user directory's subdirectories under a prefix, as libc's
+/// `_dirhelper` names them.
+const USER_DIR_CHILD: &str = "0";
+const USER_CACHE_DIR_CHILD: &str = "C";
+
+/// A per-user directory in a prefix, `/var/folders/<user>/<child>/`, made on
+/// first ask as `_dirhelper` makes the real one.
+///
+/// FIXME (ACCURACY): Darwin's temporary directory is a sibling of these, but a
+/// prefix's `TMPDIR` is `/tmp/`, so the two do not share a parent.
+fn prefix_user_dir(child: &str) -> Option<Vec<u8>> {
+    let guest = format!("/var/folders/{}/{child}/", prefix::layout::user_name());
+    std::fs::create_dir_all(prefix::ns::host_path(&guest)).ok()?;
+    Some(guest.into_bytes())
+}
+
+/// A per-user directory with no prefix: the host's own on a Mac, and none
+/// elsewhere, which has no such directory to name.
+fn host_user_dir(name: i32) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut out = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: Darwin's own names, and a buffer of the length given.
+        let needed = unsafe { libc::confstr(name, out.as_mut_ptr().cast(), out.len()) };
+        if needed == 0 || needed > out.len() {
+            return None;
+        }
+        out.truncate(needed - 1);
+        Some(out)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// The value of a per-user directory name, without its NUL.
+fn user_dir(name: i32) -> Option<Vec<u8>> {
+    match name {
+        // macOS sets `TMPDIR` from this very directory, so they agree.
+        CS_DARWIN_USER_TEMP_DIR => {
+            let mut value = crate::env::guest_value("TMPDIR")?.into_encoded_bytes();
+            if !value.ends_with(b"/") {
+                value.push(b'/');
+            }
+            Some(value)
+        }
+        _ if prefix::ns::current().is_none() => host_user_dir(name),
+        CS_DARWIN_USER_DIR => prefix_user_dir(USER_DIR_CHILD),
+        CS_DARWIN_USER_CACHE_DIR => prefix_user_dir(USER_CACHE_DIR_CHILD),
+        _ => None,
+    }
+}
 
 /// `size_t confstr(int name, char *buf, size_t len)`: the length the whole
 /// value needs, NUL included, with as much as fits copied into `buf`.
 unsafe extern "C" fn confstr(name: i32, out: *mut libc::c_char, len: usize) -> usize {
-    match name {
-        CS_PATH => unsafe { libc::confstr(libc::_CS_PATH, out, len) },
-        // macOS sets `TMPDIR` from this very directory, so they agree.
-        CS_DARWIN_USER_TEMP_DIR => match crate::env::guest_value("TMPDIR") {
-            Some(dir) => {
-                let mut value = dir.into_encoded_bytes();
-                if !value.ends_with(b"/") {
-                    value.push(b'/');
-                }
-                value.push(0);
-                if len > 0 && !out.is_null() {
-                    let n = value.len().min(len);
-                    // SAFETY: the caller's buffer holds `len` bytes.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(value.as_ptr().cast(), out, n);
-                        *out.add(n - 1) = 0;
-                    }
-                }
-                value.len()
-            }
-            None => {
-                crate::errno::set(libc::EINVAL);
-                0
-            }
-        },
-        _ => {
-            crate::errno::set(libc::EINVAL);
-            0
+    if name == CS_PATH {
+        return unsafe { libc::confstr(libc::_CS_PATH, out, len) };
+    }
+    let known = matches!(
+        name,
+        CS_DARWIN_USER_DIR | CS_DARWIN_USER_TEMP_DIR | CS_DARWIN_USER_CACHE_DIR
+    );
+    let Some(mut value) = known.then(|| user_dir(name)).flatten() else {
+        crate::errno::set(libc::EINVAL);
+        return 0;
+    };
+    value.push(0);
+    if len > 0 && !out.is_null() {
+        let n = value.len().min(len);
+        // SAFETY: the caller's buffer holds `len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(value.as_ptr().cast(), out, n);
+            *out.add(n - 1) = 0;
         }
     }
+    value.len()
 }
 
 /// `_SYS_NAMELEN`, the width of every field in Darwin's `struct utsname`.
