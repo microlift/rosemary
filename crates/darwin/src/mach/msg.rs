@@ -17,15 +17,15 @@ pub const MAKE_SEND_ONCE: u32 = 21;
 
 /// `MACH_MSGH_BITS_*`.
 const BITS_COMPLEX: u32 = 0x8000_0000;
-const BITS_PORTS_MASK: u32 = 0x1f;
-const BITS_LOCAL_SHIFT: u32 = 8;
+pub const BITS_PORTS_MASK: u32 = 0x1f;
+pub const BITS_LOCAL_SHIFT: u32 = 8;
 
 /// `MACH_SEND_MSG` and friends, from `<mach/message.h>`.
-const SEND_MSG: i32 = 0x0000_0001;
-const RCV_MSG: i32 = 0x0000_0002;
-const RCV_LARGE: i32 = 0x0000_0004;
-const SEND_TIMEOUT: i32 = 0x0000_0010;
-const RCV_TIMEOUT: i32 = 0x0000_0100;
+pub const SEND_MSG: i32 = 0x0000_0001;
+pub const RCV_MSG: i32 = 0x0000_0002;
+pub const RCV_LARGE: i32 = 0x0000_0004;
+pub const SEND_TIMEOUT: i32 = 0x0000_0010;
+pub const RCV_TIMEOUT: i32 = 0x0000_0100;
 
 /// `MACH_MSG_*_DESCRIPTOR`, and where a 64-bit descriptor's fields sit.
 ///
@@ -1087,6 +1087,42 @@ fn next_message(rcv_name: Name, timeout_ms: i32) -> Result<(Datagram, Name), i32
             Err(_) => return Err(MACH_RCV_INVALID_NAME),
         }
     }
+}
+
+/// Receive one waiting message on `rcv_name` without blocking, as a kqueue's
+/// `EVFILT_MACHPORT` registration with `MACH_RCV_MSG` does when it fires.
+/// Answers the result and the bytes the message filled, trailer included;
+/// `None` if no message was waiting.
+///
+/// # Safety
+///
+/// `msg` addresses `rcv_size` writable bytes.
+pub(crate) unsafe fn receive_waiting(
+    msg: *mut u8,
+    rcv_size: u32,
+    rcv_name: Name,
+    option: i32,
+) -> Option<(i32, u32)> {
+    // SAFETY: as this function's own contract.
+    let result = unsafe { receive(msg, rcv_size, rcv_name, 0, option) };
+    let header_written = rcv_size as usize >= HEADER;
+    let filled = match result {
+        MACH_RCV_TIMED_OUT => return None,
+        // SAFETY: a received message's header and trailer lie in the buffer.
+        MACH_MSG_SUCCESS => unsafe {
+            let size = msg.add(4).cast::<u32>().read_unaligned();
+            size + msg.add(size as usize + 4).cast::<u32>().read_unaligned()
+        },
+        // `MACH_RCV_LARGE` leaves the size the message needs in the header.
+        // FIXME (ACCURACY): without it the size is lost with the message, so
+        // the event reports none where Darwin reports the size it needed.
+        // SAFETY: the header was written when the buffer holds one.
+        MACH_RCV_TOO_LARGE if option & RCV_LARGE != 0 && header_written => unsafe {
+            msg.add(4).cast::<u32>().read_unaligned()
+        },
+        _ => 0,
+    };
+    Some((result, filled))
 }
 
 /// # Safety

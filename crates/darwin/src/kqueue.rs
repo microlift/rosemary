@@ -113,7 +113,7 @@ const SOCKEV_CONNECTED: isize = 0x1;
 const SOCKEV_DISCONNECTED: isize = 0x2;
 
 /// `MACH_RCV_MSG` in an `EVFILT_MACHPORT` registration's `fflags`: receive the
-/// message into the event, which needs the `ext` words this queue does not keep.
+/// message into the buffer the `ext` words name as the event fires.
 const MACH_RCV_MSG: u32 = 0x0000_0002;
 
 /// What one `EV_ADD` recorded.
@@ -129,6 +129,9 @@ struct Registration {
     /// reported, or happened before the registration. `EVFILT_SOCK`: the
     /// conditions already reported, which Darwin reports once each.
     seen: u64,
+    /// `kevent64`'s `ext` words, handed back in every event. A Mach port
+    /// registration receiving its message reads them as the buffer.
+    ext: [u64; 2],
 }
 
 impl Registration {
@@ -147,6 +150,48 @@ impl Registration {
             udata: self.udata,
         }
     }
+}
+
+impl Registration {
+    /// `event`, made from this registration, as `kevent64` hands it back.
+    fn fired64(&self, event: Kevent) -> Kevent64 {
+        Kevent64 {
+            ident: event.ident as u64,
+            filter: event.filter,
+            flags: event.flags,
+            fflags: event.fflags,
+            data: event.data as i64,
+            udata: event.udata as u64,
+            ext: self.ext,
+        }
+    }
+}
+
+/// The event an `EVFILT_MACHPORT` registration fires with for a message
+/// waiting on `member`. With `MACH_RCV_MSG` the message is received into the
+/// buffer `ext` names: `fflags` is the receive's result and `ext[1]` the bytes
+/// it filled. `None` if another receiver took the message first.
+fn port_event(registration: &Registration, member: Name) -> Option<Kevent64> {
+    let mut event = registration.fired();
+    if registration.fflags & MACH_RCV_MSG == 0 {
+        event.data = member as isize;
+        return Some(registration.fired64(event));
+    }
+    let [buffer, size] = registration.ext;
+    let size = u32::try_from(size).unwrap_or(u32::MAX);
+    // SAFETY: the guest registered `ext` as a buffer of `ext[1]` bytes.
+    let (result, filled) = unsafe {
+        crate::mach::msg::receive_waiting(
+            buffer as *mut u8,
+            size,
+            member,
+            registration.fflags as i32,
+        )
+    }?;
+    event.fflags = result as u32;
+    let mut event = registration.fired64(event);
+    event.ext[1] = u64::from(filled);
+    Some(event)
 }
 
 /// Keyed filter first, so the few signal and port registrations a wait
@@ -1348,11 +1393,6 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
                 }
             };
         } else if change.filter == EVFILT_MACHPORT {
-            // Receiving into the event needs the `ext` words, which
-            // registrations here do not keep.
-            if change.fflags & MACH_RCV_MSG != 0 {
-                return Err(crate::errno::from_host(libc::EINVAL));
-            }
             let name =
                 Name::try_from(change.ident).map_err(|_| crate::errno::from_host(libc::EINVAL))?;
             if space::receiver(name).is_none() && space::members(name).is_none() {
@@ -1383,6 +1423,7 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
             udata: change.udata,
             enabled: change.flags & EV_DISABLE == 0,
             seen,
+            ext: [0; 2],
         }
     } else {
         let Some(mut registration) = existing else {
@@ -1464,6 +1505,7 @@ fn registration(change: &Kevent, forced: u16) -> Registration {
         udata: change.udata,
         enabled: change.flags & EV_DISABLE == 0,
         seen: 0,
+        ext: [0; 2],
     }
 }
 
@@ -1653,23 +1695,31 @@ fn readable_bytes(fd: c_int) -> isize {
 /// and receipts, and never wait.
 fn run(
     queue: c_int,
-    changes: &[Kevent],
+    changes: &[Kevent64],
     capacity: usize,
     timeout: *const libc::timespec,
     errors_only: bool,
-) -> Result<Vec<Kevent>, c_int> {
+) -> Result<Vec<Kevent64>, c_int> {
     let Some(state) = queue_of(queue) else {
         return Err(libc::EBADF);
     };
     // Grown as events arrive: `nevents` is only how much room the caller has,
     // and reserving all of it up front would abort on a large one.
-    let mut out: Vec<Kevent> = Vec::new();
+    let mut out: Vec<Kevent64> = Vec::new();
 
     {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         let mut unreported = None;
         for change in changes {
-            let failure = apply(&mut state, change).err();
+            let failure = apply(&mut state, &narrow(change)).err();
+            if failure.is_none()
+                && change.flags & EV_ADD != 0
+                && let Some(registration) = state
+                    .registrations
+                    .get_mut(&(change.filter, change.ident as usize))
+            {
+                registration.ext = change.ext;
+            }
             // A failed change is an `EV_ERROR` event while there is room for
             // one, and the batch goes on; only a failure with nowhere to go
             // fails the call. `EV_RECEIPT` asks for that event on success too,
@@ -1678,9 +1728,9 @@ fn run(
                 continue;
             }
             if out.len() < capacity {
-                out.push(Kevent {
+                out.push(Kevent64 {
                     flags: change.flags | EV_ERROR,
-                    data: failure.unwrap_or(0) as isize,
+                    data: failure.unwrap_or(0).into(),
                     ..*change
                 });
             } else if failure.is_some() {
@@ -1758,7 +1808,7 @@ fn run(
             if let Some(registration) = state.registrations.get(&(EVFILT_USER, ident))
                 && registration.enabled
             {
-                out.push(registration.fired());
+                out.push(registration.fired64(registration.fired()));
             }
         }
 
@@ -1779,7 +1829,7 @@ fn run(
             let mut event = registration.fired();
             event.data = (count - registration.seen) as isize;
             registration.seen = count;
-            out.push(event);
+            out.push(registration.fired64(event));
             let (ident, flags) = (registration.ident, registration.flags);
             if flags & EV_ONESHOT != 0 {
                 state.registrations.remove(&key);
@@ -1812,8 +1862,9 @@ fn run(
             else {
                 continue;
             };
-            let mut event = registration.fired();
-            event.data = member as isize;
+            let Some(event) = port_event(registration, member) else {
+                continue;
+            };
             out.push(event);
             if registration.flags & EV_DISPATCH != 0 {
                 registration.enabled = false;
@@ -1847,8 +1898,9 @@ fn run(
                 else {
                     continue;
                 };
-                let mut event = registration.fired();
-                event.data = member as isize;
+                let Some(event) = port_event(&registration, member) else {
+                    continue;
+                };
                 out.push(event);
                 if registration.flags & EV_ONESHOT != 0 {
                     state.registrations.remove(&key);
@@ -1886,7 +1938,7 @@ fn run(
             else {
                 continue;
             };
-            out.push(event);
+            out.push(registration.fired64(event));
             if (registration.flags | event.flags) & EV_ONESHOT != 0 {
                 state.registrations.remove(&key);
                 drop_source(&mut state, key);
@@ -1960,7 +2012,7 @@ fn run(
                         }
                     }
                 }
-                out.push(event);
+                out.push(registration.fired64(event));
                 // `EV_ONESHOT` deletes the registration once it has fired and
                 // `EV_DISPATCH` disables it until it is enabled again. Both are how
                 // a caller avoids being handed the same readiness on every turn.
@@ -2013,11 +2065,14 @@ pub unsafe extern "C" fn kevent(
         // SAFETY: the caller states there are `nchanges` of them.
         n => unsafe { std::slice::from_raw_parts(changes, n as usize) },
     };
-    match run(queue, changes, nevents as usize, timeout, false) {
+    let changes: Vec<Kevent64> = changes.iter().map(widen).collect();
+    match run(queue, &changes, nevents as usize, timeout, false) {
         Ok(out) => {
-            // SAFETY: the caller states there is room for `nevents`, and `out`
-            // never grows past that.
-            unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), events, out.len()) };
+            for (i, event) in out.iter().enumerate() {
+                // SAFETY: the caller states there is room for `nevents`, and
+                // `out` never grows past that.
+                unsafe { events.add(i).write(narrow(event)) };
+            }
             out.len() as c_int
         }
         Err(errno) => {
@@ -2050,17 +2105,17 @@ const KEVENT_FLAG_IMMEDIATE: u32 = 0x1;
 /// `KEVENT_FLAG_ERROR_EVENTS`: report only the changes' errors, without waiting.
 const KEVENT_FLAG_ERROR_EVENTS: u32 = 0x2;
 
-/// A `kevent64` change as `kevent`'s, or `None` for one that carries `ext`
-/// words: registrations here keep none, and XNU hands them back in every event.
-fn narrow(change: &Kevent64) -> Option<Kevent> {
-    (change.ext == [0; 2]).then_some(Kevent {
+/// A `kevent64` change as `kevent`'s, without the `ext` words, which `run`
+/// keeps on the registration.
+fn narrow(change: &Kevent64) -> Kevent {
+    Kevent {
         ident: change.ident as usize,
         filter: change.filter,
         flags: change.flags,
         fflags: change.fflags,
         data: change.data as isize,
         udata: change.udata as usize,
-    })
+    }
 }
 
 fn widen(event: &Kevent) -> Kevent64 {
@@ -2109,10 +2164,6 @@ pub unsafe extern "C" fn kevent64(
         // SAFETY: the caller states there are `nchanges` of them.
         n => unsafe { std::slice::from_raw_parts(changes, n as usize) },
     };
-    let Some(changes) = changes.iter().map(narrow).collect::<Option<Vec<_>>>() else {
-        crate::errno::set(libc::EINVAL);
-        return -1;
-    };
     let timeout = match flags & KEVENT_FLAG_IMMEDIATE {
         0 => timeout,
         _ => &raw const IMMEDIATE,
@@ -2123,7 +2174,7 @@ pub unsafe extern "C" fn kevent64(
             for (i, event) in out.iter().enumerate() {
                 // SAFETY: the caller states there is room for `nevents`, and
                 // `out` never grows past that.
-                unsafe { events.add(i).write(widen(event)) };
+                unsafe { events.add(i).write(*event) };
             }
             out.len() as c_int
         }
@@ -3096,6 +3147,58 @@ mod tests {
         unsafe { crate::net::descriptor::close(queue) };
     }
 
+    /// Chromium's `MessagePumpKqueue` is woken this way: the wakeup message
+    /// is received into its buffer as the event fires, so it fires once.
+    #[test]
+    fn a_receiving_machport_filter_takes_the_message_into_its_buffer() {
+        /// `sizeof(mach_msg_header_t)` and the default trailer.
+        const RECEIVED: u64 = 24 + 8;
+        let queue = kqueue();
+        let mut port = space::MACH_PORT_NULL;
+        // SAFETY: a live local for the out-parameter.
+        unsafe { space::mach_port_allocate(space::TASK_SELF, space::RIGHT_RECEIVE, &mut port) };
+        let mut buffer = [0u32; 32];
+        let add = Kevent64 {
+            ident: u64::from(port),
+            filter: EVFILT_MACHPORT,
+            flags: EV_ADD,
+            fflags: MACH_RCV_MSG,
+            data: 0,
+            udata: 9,
+            ext: [buffer.as_mut_ptr() as u64, size_of_val(&buffer) as u64],
+        };
+        let wait = |changes: &[Kevent64]| {
+            let mut got = [Kevent64 { ext: [0; 2], ..add }; 1];
+            // SAFETY: the changes given, and room for one event.
+            let n = unsafe {
+                kevent64(
+                    queue,
+                    changes.as_ptr(),
+                    changes.len() as c_int,
+                    got.as_mut_ptr(),
+                    1,
+                    0,
+                    &raw const NO_WAIT,
+                )
+            };
+            (n, got[0])
+        };
+        assert_eq!(wait(&[add]).0, 0, "nothing is queued yet");
+
+        post(port, 7);
+        let (n, got) = wait(&[]);
+        assert_eq!(n, 1);
+        assert_eq!((got.ident, got.udata), (u64::from(port), 9));
+        assert_eq!(got.fflags, 0, "the receive succeeded");
+        assert_eq!(got.ext, [add.ext[0], RECEIVED]);
+        assert_eq!(buffer[5], 7, "the message id");
+        assert_eq!(wait(&[]).0, 0, "the message was taken");
+
+        space::destroy(port);
+        // SAFETY: this test's own descriptor.
+        unsafe { crate::net::descriptor::close(queue) };
+    }
+
     #[test]
     fn a_machport_filter_on_a_name_without_a_receive_right_is_refused() {
         let queue = kqueue();
@@ -3624,12 +3727,23 @@ mod tests {
     }
 
     #[test]
-    fn kevent64_rejects_ext_words_and_unknown_flags() {
+    fn kevent64_rejects_unknown_flags() {
         let queue = Descriptor(kqueue());
-        let mut add = user_event64(EV_ADD, 0, 0);
+        let add = user_event64(EV_ADD, 0, 0);
         assert_eq!(kevent64_one(queue.0, &[add], 0x8).0, -1);
-        add.ext = [1, 0];
-        assert_eq!(kevent64_one(queue.0, &[add], 0).0, -1);
         assert_eq!(crate::errno::get(), libc::EINVAL);
+    }
+
+    /// XNU keeps a registration's `ext` words and hands them back.
+    #[test]
+    fn kevent64_returns_the_ext_words_registered() {
+        let queue = Descriptor(kqueue());
+        let mut add = user_event64(EV_ADD | EV_CLEAR, 0, 0);
+        add.ext = [0x1234, 0x5678];
+        assert_eq!(kevent64_one(queue.0, &[add], 0).0, 0);
+        let trigger = user_event64(0, NOTE_TRIGGER, 0);
+        let (n, event) = kevent64_one(queue.0, &[trigger], KEVENT_FLAG_IMMEDIATE);
+        assert_eq!(n, 1);
+        assert_eq!(event.ext, [0x1234, 0x5678]);
     }
 }
