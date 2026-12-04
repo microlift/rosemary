@@ -461,3 +461,25 @@ fn the_cached_image_goes_with_its_last_holder() {
     assert_eq!(again.bytes()[..4], [8; 4]);
     unsafe { corefoundation::api::CFRelease(surface) };
 }
+
+#[test]
+fn a_surface_without_planes_answers_plane_zero_as_a_whole() {
+    let surface = bgra(64, 32);
+    // SAFETY: a surface this test made.
+    unsafe {
+        assert_eq!(IOSurfaceGetPlaneCount(surface), 0);
+        assert_eq!(IOSurfaceGetWidthOfPlane(surface, 0), 64);
+        assert_eq!(IOSurfaceGetHeightOfPlane(surface, 0), 32);
+        assert_eq!(
+            IOSurfaceGetBytesPerRowOfPlane(surface, 0),
+            IOSurfaceGetBytesPerRow(surface)
+        );
+        assert_eq!(
+            IOSurfaceGetBaseAddressOfPlane(surface, 0),
+            IOSurfaceGetBaseAddress(surface)
+        );
+        assert_eq!(IOSurfaceGetWidthOfPlane(surface, 1), 0);
+        assert!(IOSurfaceGetBaseAddressOfPlane(surface, 1).is_null());
+        corefoundation::api::CFRelease(surface);
+    }
+}

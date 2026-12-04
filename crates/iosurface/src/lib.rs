@@ -60,6 +60,17 @@ const KEYS: &[(&str, &str)] = &[
     ("_kIOSurfaceOffset", OFFSET),
     ("_kIOSurfacePixelFormat", PIXEL_FORMAT),
     ("_kIOSurfacePlaneInfo", PLANE_INFO),
+    // The plane description keys, for a caller that builds a plane info; a
+    // creation that carries one is refused.
+    ("_kIOSurfacePlaneWidth", "IOSurfacePlaneWidth"),
+    ("_kIOSurfacePlaneHeight", "IOSurfacePlaneHeight"),
+    (
+        "_kIOSurfacePlaneBytesPerElement",
+        "IOSurfacePlaneBytesPerElement",
+    ),
+    ("_kIOSurfacePlaneBytesPerRow", "IOSurfacePlaneBytesPerRow"),
+    ("_kIOSurfacePlaneOffset", "IOSurfacePlaneOffset"),
+    ("_kIOSurfacePlaneSize", "IOSurfacePlaneSize"),
     ("_kIOSurfaceCacheMode", "IOSurfaceCacheMode"),
     ("_kIOSurfaceIsGlobal", "IOSurfaceIsGlobal"),
     (
@@ -455,6 +466,36 @@ pub unsafe extern "C" fn IOSurfaceGetBaseAddress(surface: CFTypeRef) -> *mut c_v
         // SAFETY: the offset lies inside the allocation, which covers it.
         unsafe { s.memory.add(s.offset) }.cast()
     })
+}
+
+/// `size_t IOSurfaceGetPlaneCount(IOSurfaceRef)`: zero, as planar surfaces
+/// are refused at creation.
+pub unsafe extern "C" fn IOSurfaceGetPlaneCount(_surface: CFTypeRef) -> usize {
+    0
+}
+
+/// The `...OfPlane` forms. A surface with no planes answers plane zero as the
+/// non-planar call does, and any other plane with zero.
+macro_rules! of_plane {
+    ($($name:ident => $whole:ident -> $ty:ty, $none:expr;)*) => {$(
+        pub unsafe extern "C" fn $name(surface: CFTypeRef, plane: usize) -> $ty {
+            match plane {
+                // SAFETY: the caller's surface, as the non-planar call takes it.
+                0 => unsafe { $whole(surface) },
+                _ => $none,
+            }
+        }
+    )*};
+}
+
+of_plane! {
+    IOSurfaceGetWidthOfPlane => IOSurfaceGetWidth -> usize, 0;
+    IOSurfaceGetHeightOfPlane => IOSurfaceGetHeight -> usize, 0;
+    IOSurfaceGetBytesPerElementOfPlane => IOSurfaceGetBytesPerElement -> usize, 0;
+    IOSurfaceGetBytesPerRowOfPlane => IOSurfaceGetBytesPerRow -> usize, 0;
+    IOSurfaceGetElementWidthOfPlane => IOSurfaceGetElementWidth -> usize, 0;
+    IOSurfaceGetElementHeightOfPlane => IOSurfaceGetElementHeight -> usize, 0;
+    IOSurfaceGetBaseAddressOfPlane => IOSurfaceGetBaseAddress -> *mut c_void, std::ptr::null_mut();
 }
 
 pub unsafe extern "C" fn IOSurfaceIncrementUseCount(surface: CFTypeRef) {
@@ -966,6 +1007,14 @@ exports::exports! {
         "IOSurfaceGetElementHeight" => IOSurfaceGetElementHeight,
         "IOSurfaceGetPixelFormat" => IOSurfaceGetPixelFormat,
         "IOSurfaceGetBaseAddress" => IOSurfaceGetBaseAddress,
+        "IOSurfaceGetPlaneCount" => IOSurfaceGetPlaneCount,
+        "IOSurfaceGetWidthOfPlane" => IOSurfaceGetWidthOfPlane,
+        "IOSurfaceGetHeightOfPlane" => IOSurfaceGetHeightOfPlane,
+        "IOSurfaceGetBytesPerElementOfPlane" => IOSurfaceGetBytesPerElementOfPlane,
+        "IOSurfaceGetBytesPerRowOfPlane" => IOSurfaceGetBytesPerRowOfPlane,
+        "IOSurfaceGetElementWidthOfPlane" => IOSurfaceGetElementWidthOfPlane,
+        "IOSurfaceGetElementHeightOfPlane" => IOSurfaceGetElementHeightOfPlane,
+        "IOSurfaceGetBaseAddressOfPlane" => IOSurfaceGetBaseAddressOfPlane,
         "IOSurfaceIncrementUseCount" => IOSurfaceIncrementUseCount,
         "IOSurfaceDecrementUseCount" => IOSurfaceDecrementUseCount,
         "IOSurfaceGetUseCount" => IOSurfaceGetUseCount,
