@@ -512,6 +512,8 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     workspace::SCREENS_DID_WAKE,
     view::FRAME_DID_CHANGE,
     view::BOUNDS_DID_CHANGE,
+    popup::WILL_POP_UP,
+    popup::CELL_WILL_POP_UP,
     // Watched by a widget toolkit and posted by nothing here: there is no system
     // colour change to follow, no live resize to bracket, and no colour panel.
     // Published for the reason the note above gives - a name nothing posts is a
@@ -542,7 +544,6 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     "NSWorkspaceDidRenameVolumeNotification",
     "NSOutlineViewItemDidCollapseNotification",
     "NSOutlineViewItemDidExpandNotification",
-    "NSPopUpButtonWillPopUpNotification",
     // Observed by Qt's font database; no font is ever installed while running.
     "NSFontSetChangedNotification",
     // Observed by Qt's Cocoa platform plugin; no menu tracking or other

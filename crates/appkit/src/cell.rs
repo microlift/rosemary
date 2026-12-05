@@ -564,6 +564,13 @@ unsafe extern "C" fn control_view(receiver: Id, _sel: Sel) -> Id {
     control_of(receiver)
 }
 
+/// Whether a cell was made by a program on its own, backed by a control
+/// only this crate sees.
+pub(crate) fn is_standalone(cell: Id) -> bool {
+    // SAFETY: a cell this module made.
+    unsafe { (*(cell as *const Cell)).owns_control != 0 }
+}
+
 /// The control a cell keeps its state in.
 pub(crate) fn control_of(cell: Id) -> Id {
     // SAFETY: a cell this module made.
