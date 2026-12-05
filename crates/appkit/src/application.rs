@@ -1172,6 +1172,13 @@ unsafe extern "C" fn is_full_keyboard_access_enabled(_receiver: Id, _sel: Sel) -
 
 unsafe extern "C" fn ignored_nullary(_receiver: Id, _sel: Sel) {}
 
+/// `-preventWindowOrdering`: cancels the ordering front that AppKit does
+/// after a mouse-down, which this runtime never does in the first place.
+///
+/// FIXME (ACCURACY): the host window manager raises a clicked window before
+/// the event reaches the program, so a drag source's window still comes forward.
+unsafe extern "C" fn prevent_window_ordering(_receiver: Id, _sel: Sel) {}
+
 /// `-requestUserAttention:`, which bounces the Dock icon.
 ///
 /// There is no Dock. The return value is the request identifier a caller passes
@@ -1502,6 +1509,7 @@ pub(crate) fn install() {
         "orderFrontStandardAboutPanelWithOptions:" => crate::about::order_front_with_options, c"v24@0:8@16";
         "unhideWithoutActivation" => ignored_nullary, c"v16@0:8";
         "updateWindows" => ignored_nullary, c"v16@0:8";
+        "preventWindowOrdering" => prevent_window_ordering, c"v16@0:8";
         "requestUserAttention:" => request_user_attention, c"q24@0:8q16";
         "cancelUserAttentionRequest:" => cancel_user_attention_request, c"v24@0:8q16";
         "modalWindow" => modal_window, c"@16@0:8";
