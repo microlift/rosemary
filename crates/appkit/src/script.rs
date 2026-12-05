@@ -70,6 +70,8 @@ enum Action {
     /// A menu is opened by a click on one window and answers clicks on another,
     /// so which window a script drives cannot be settled before it runs.
     Window(String),
+    /// Resize the window to this many points, as dragging its edge does.
+    Resize(i32, i32),
 }
 
 struct Step {
@@ -136,6 +138,7 @@ fn action(rest: &str) -> Option<Action> {
         "type" => Some(Action::Type(argument.to_owned())),
         "window" => Some(Action::Window(argument.to_owned())),
         "tray" => Some(Action::Tray(argument.to_owned())),
+        "resize" => point(argument).map(|(w, h)| Action::Resize(w as i32, h as i32)),
         _ => None,
     }
 }
@@ -352,6 +355,12 @@ fn perform(action: &Action) {
         }
         return;
     }
+    if let Action::Resize(width, height) = action {
+        if let Some(window) = target_window() {
+            sdl3::video::set_window_size(window, *width, *height);
+        }
+        return;
+    }
     let Some(window) = target() else {
         return;
     };
@@ -402,7 +411,7 @@ fn perform(action: &Action) {
             repeat: false,
         }),
         // Performed before the target is looked up.
-        Action::Window(_) | Action::Tray(_) => {}
+        Action::Window(_) | Action::Tray(_) | Action::Resize(..) => {}
         Action::Type(text) => {
             for character in text.chars() {
                 match typed(character) {
