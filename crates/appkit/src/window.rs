@@ -3984,7 +3984,7 @@ mod window_button {
 }
 
 /// `-standardWindowButton:`: the close, minimize and zoom buttons, framed
-/// where the window shows them; nil for a window without them. Gecko sizes
+/// where the titlebar shows them; nil for a window without them. Gecko sizes
 /// the room it leaves for them from their frames.
 ///
 /// FIXME (ACCURACY): the buttons are not in the view hierarchy, and the
@@ -3997,19 +3997,18 @@ unsafe extern "C" fn standard_window_button(receiver: Id, _sel: Sel, which: usiz
         window_button::ZOOM => chrome::titlebar::Part::Zoom,
         _ => return std::ptr::null_mut(),
     };
-    let Some(rect) =
-        crate::decor::standard_buttons(receiver).and_then(|layout| layout.rect_of(part))
-    else {
+    let Some(layout) = crate::decor::standard_buttons(receiver) else {
         return std::ptr::null_mut();
     };
-    // SAFETY: `-frame` is this file's.
-    let height = unsafe { frame(receiver, objc::sel::get("frame")) }
-        .size
-        .height;
+    let Some(rect) = layout.rect_of(part) else {
+        return std::ptr::null_mut();
+    };
+    // In the titlebar's coordinates, as AppKit's buttons are its subviews:
+    // a program measures the titlebar from them.
     let frame = NSRect {
         origin: NSPoint {
             x: CGFloat::from(rect.x),
-            y: height - CGFloat::from(rect.y + rect.height),
+            y: CGFloat::from(layout.bounds.height - rect.y - rect.height),
         },
         size: NSSize {
             width: CGFloat::from(rect.width),
