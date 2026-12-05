@@ -564,6 +564,13 @@ unsafe extern "C" fn control_view(receiver: Id, _sel: Sel) -> Id {
     control_of(receiver)
 }
 
+/// Whether a cell was made by a program on its own, backed by a control
+/// only this crate sees.
+pub(crate) fn is_standalone(cell: Id) -> bool {
+    // SAFETY: a cell this module made.
+    unsafe { (*(cell as *const Cell)).owns_control != 0 }
+}
+
 /// The control a cell keeps its state in.
 pub(crate) fn control_of(cell: Id) -> Id {
     // SAFETY: a cell this module made.
@@ -610,17 +617,22 @@ enum Slot {
     Editable,
     ArrowPosition,
     UsesItemFromMenu,
+    PreferredEdge,
     /// Retained.
     MenuItem,
 }
 
 fn get(cell: Id, slot: Slot) -> usize {
+    get_or(cell, slot, 0)
+}
+
+fn get_or(cell: Id, slot: Slot, default: usize) -> usize {
     state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(cell as usize, slot))
         .copied()
-        .unwrap_or(0)
+        .unwrap_or(default)
 }
 
 fn set(cell: Id, slot: Slot, value: usize) {
@@ -671,6 +683,17 @@ macro_rules! cell_flags {
             set(receiver, $slot, usize::from(value != 0));
         }
     )*};
+}
+
+/// `NSRectEdge`'s `NSMinYEdge`, a fresh pop-up cell's preferred edge.
+const NS_MIN_Y_EDGE: usize = 1;
+
+unsafe extern "C" fn preferred_edge(receiver: Id, _sel: Sel) -> usize {
+    get_or(receiver, Slot::PreferredEdge, NS_MIN_Y_EDGE)
+}
+
+unsafe extern "C" fn set_preferred_edge(receiver: Id, _sel: Sel, edge: usize) {
+    set(receiver, Slot::PreferredEdge, edge);
 }
 
 cell_flags! {
@@ -959,6 +982,26 @@ unsafe extern "C" fn init_text_cell_pulls_down(
     cell
 }
 
+/// `-drawFocusRingMaskWithFrame:inView:`: nothing, and
+/// `-focusRingMaskBoundsForFrame:inView:`: an empty rectangle - what AppKit's
+/// cells answer, so a caller's focus ring around the mask draws nothing.
+unsafe extern "C" fn draw_focus_ring_mask(
+    _receiver: Id,
+    _sel: Sel,
+    _frame: foundation::geometry::NSRect,
+    _view: Id,
+) {
+}
+
+unsafe extern "C" fn focus_ring_mask_bounds(
+    _receiver: Id,
+    _sel: Sel,
+    _frame: foundation::geometry::NSRect,
+    _view: Id,
+) -> foundation::geometry::NSRect {
+    foundation::geometry::NSRect::default()
+}
+
 pub(crate) fn install() {
     let control = objc::class::lookup(c"NSControl").expect("declared before its methods");
     methods!(control, {
@@ -1004,6 +1047,10 @@ pub(crate) fn install() {
         "setDoubleValue:" => set_double_value, c"v24@0:8d16";
         "drawWithFrame:inView:" => draw_with_frame, c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
         "drawInteriorWithFrame:inView:" => draw_interior_with_frame, c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+        "drawFocusRingMaskWithFrame:inView:" => draw_focus_ring_mask,
+            c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+        "focusRingMaskBoundsForFrame:inView:" => focus_ring_mask_bounds,
+            c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
     });
     let combo_cell = objc::class::lookup(c"NSComboBoxCell").expect("declared before its methods");
     methods!(combo_cell, {
@@ -1017,6 +1064,8 @@ pub(crate) fn install() {
         "setArrowPosition:" => set_arrow_position, c"v24@0:8Q16";
         "usesItemFromMenu" => uses_item_from_menu, c"c16@0:8";
         "setUsesItemFromMenu:" => set_uses_item_from_menu, c"v20@0:8c16";
+        "preferredEdge" => preferred_edge, c"Q16@0:8";
+        "setPreferredEdge:" => set_preferred_edge, c"v24@0:8Q16";
     });
     // On NSStepperCell rather than NSCell: NSButtonCell and NSImageCell
     // override it in AppKit, and must not inherit NSCell's answer.
@@ -1350,6 +1399,22 @@ mod tests {
                 .iter()
                 .any(|[.., alpha]| *alpha != 0)
         );
+        objc::arc::release(cell);
+    }
+
+    #[test]
+    fn a_pop_up_button_cell_prefers_the_min_y_edge_until_told_otherwise() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSPopUpButtonCell").expect("NSPopUpButtonCell");
+        // SAFETY: a fresh cell and `-init`.
+        let cell = unsafe { send(objc::object::create_instance(class, 0), "init") } as Id;
+        // SAFETY: `NSRectEdge` is word-sized.
+        unsafe {
+            assert_eq!(send(cell, "preferredEdge"), super::NS_MIN_Y_EDGE);
+            // NSMaxXEdge.
+            send_word(cell, "setPreferredEdge:", 2);
+            assert_eq!(send(cell, "preferredEdge"), 2);
+        }
         objc::arc::release(cell);
     }
 

@@ -66,6 +66,11 @@ const DARWIN_IP_PKTINFO: i32 = 26;
 const DARWIN_IP_RECVTOS: i32 = 27;
 /// The arriving interface's `sockaddr_dl`.
 const DARWIN_IP_RECVIF: i32 = 20;
+/// The header's destination address on receive; on send, as
+/// `IP_SENDSRCADDR`, the source address to use.
+const DARWIN_IP_RECVDSTADDR: i32 = 7;
+/// A `struct in_addr`, the payload of `IP_RECVDSTADDR`.
+const IN_ADDR_LEN: usize = 4;
 const DARWIN_IPV6_TCLASS: i32 = 36;
 const DARWIN_IPV6_PKTINFO: i32 = 46;
 /// RFC 2292's spelling, which a program built without `__APPLE_USE_RFC_3542`
@@ -118,6 +123,12 @@ pub unsafe fn to_host(control: *const c_void, len: u32) -> Result<Vec<u8>, Untra
         let payload = unsafe {
             core::slice::from_raw_parts(control.cast::<u8>().add(at + DARWIN_HDR), payload_len)
         };
+        if (level, kind, payload.len()) == (libc::IPPROTO_IP, DARWIN_IP_RECVDSTADDR, IN_ADDR_LEN) {
+            let (host_kind, host_payload) = source_address(payload)?;
+            push_host(&mut out, level, host_kind, &host_payload);
+            at += darwin_align(message_len);
+            continue;
+        }
         let host_kind = match (level, kind, payload.len()) {
             (DARWIN_SOL_SOCKET, SCM_RIGHTS, _) => SCM_RIGHTS,
             (libc::IPPROTO_IP, DARWIN_IP_TOS, 1 | 4) => libc::IP_TOS,
@@ -140,6 +151,23 @@ pub unsafe fn to_host(control: *const c_void, len: u32) -> Result<Vec<u8>, Untra
         at += darwin_align(message_len);
     }
     Ok(out)
+}
+
+/// Darwin's `IP_SENDSRCADDR` as this host says it: its own option where it
+/// has one, otherwise an `IP_PKTINFO` whose `ipi_spec_dst` is the address,
+/// which is the source Linux sends from.
+fn source_address(address: &[u8]) -> Result<(i32, Vec<u8>), Untranslatable> {
+    if let Some(kind) = host::IP_RECVDSTADDR {
+        return Ok((kind, address.to_vec()));
+    }
+    let untranslatable = Untranslatable {
+        level: libc::IPPROTO_IP,
+        kind: DARWIN_IP_RECVDSTADDR,
+    };
+    let kind = host::IP_PKTINFO.ok_or(untranslatable)?;
+    let mut info = vec![0u8; IN_PKTINFO_LEN];
+    info[core::mem::offset_of!(DarwinInPktinfo, local)..][..IN_ADDR_LEN].copy_from_slice(address);
+    Ok((kind, info))
 }
 
 /// Append one host control message with `payload`.
@@ -224,6 +252,15 @@ fn message_from_host(level: i32, kind: i32, payload: &[u8]) -> Option<Message> {
             kind: DARWIN_IP_RECVIF,
             payload: payload.to_vec(),
         }),
+        (libc::IPPROTO_IP, host_kind)
+            if payload.len() == IN_ADDR_LEN && host::IP_RECVDSTADDR == Some(host_kind) =>
+        {
+            Some(Message {
+                level,
+                kind: DARWIN_IP_RECVDSTADDR,
+                payload: payload.to_vec(),
+            })
+        }
         (libc::IPPROTO_IPV6, host_kind)
             if payload.len() == IN6_PKTINFO_LEN && host::IPV6_2292PKTINFO == Some(host_kind) =>
         {
@@ -272,6 +309,14 @@ fn messages_from_host(fd: i32, level: i32, kind: i32, payload: &[u8]) -> Vec<Mes
                 level,
                 kind: DARWIN_IP_RECVIF,
                 payload: super::ifaddrs::link_of_index(index).unwrap_or_else(unnamed_link),
+            });
+        }
+        if wanted.dstaddr {
+            let at = core::mem::offset_of!(DarwinInPktinfo, destination);
+            out.push(Message {
+                level,
+                kind: DARWIN_IP_RECVDSTADDR,
+                payload: payload[at..at + IN_ADDR_LEN].to_vec(),
             });
         }
         return out;
@@ -620,6 +665,59 @@ mod tests {
             at += darwin_align(size);
         }
         messages
+    }
+
+    /// HTTP/3's UDP sockets ask which address each datagram was sent to.
+    #[test]
+    fn ip_recvdstaddr_gives_the_address_a_datagram_was_sent_to() {
+        let messages = received_over_loopback(false, libc::IPPROTO_IP, &[DARWIN_IP_RECVDSTADDR]);
+        assert_eq!(messages, [(DARWIN_IP_RECVDSTADDR, vec![127, 0, 0, 1])]);
+    }
+
+    /// The same number on send is `IP_SENDSRCADDR`, which picks the source.
+    #[test]
+    fn ip_sendsrcaddr_sends_from_the_address_given() {
+        use std::os::fd::AsRawFd;
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let sender = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let source = [127, 0, 0, 1];
+        let guest = guest_message(libc::IPPROTO_IP, DARWIN_IP_RECVDSTADDR, &source);
+        // SAFETY: the guest's buffer, whole.
+        let mut control = unsafe { to_host(guest.as_ptr().cast(), guest.len() as u32) }.unwrap();
+        let std::net::SocketAddr::V4(to) = receiver.local_addr().unwrap() else {
+            unreachable!()
+        };
+        // SAFETY: every buffer is live for the call.
+        let sent = unsafe {
+            let mut address: libc::sockaddr_in = core::mem::zeroed();
+            address.sin_family = libc::AF_INET as _;
+            address.sin_port = to.port().to_be();
+            address.sin_addr.s_addr = u32::from_ne_bytes(to.ip().octets());
+            #[cfg(not(target_os = "linux"))]
+            {
+                address.sin_len = core::mem::size_of::<libc::sockaddr_in>() as u8;
+            }
+            let mut byte = b'x';
+            let mut iov = libc::iovec {
+                iov_base: (&raw mut byte).cast(),
+                iov_len: 1,
+            };
+            let mut msg: libc::msghdr = core::mem::zeroed();
+            msg.msg_name = (&raw mut address).cast();
+            msg.msg_namelen = core::mem::size_of::<libc::sockaddr_in>() as _;
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = control.len() as _;
+            libc::sendmsg(sender.as_raw_fd(), &msg, 0)
+        };
+        assert_eq!(sent, 1, "{}", std::io::Error::last_os_error());
+        let mut byte = [0u8; 1];
+        let (_, from) = receiver.recv_from(&mut byte).unwrap();
+        assert_eq!(from.ip(), std::net::IpAddr::from(source));
     }
 
     /// libresolv's `recvmsg` is refused unless the arriving interface comes

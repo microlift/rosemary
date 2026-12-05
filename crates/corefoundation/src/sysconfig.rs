@@ -8,35 +8,6 @@ use objc::class::Class;
 use crate::base::CFTypeRef;
 use crate::callbacks::Policy;
 
-/// The host's SystemConfiguration entry point of that name, or `None`.
-///
-/// The framework is not linked by this tree, so it is opened on demand. A host
-/// that has no SystemConfiguration - anything but macOS - never finds one, which
-/// is what makes every caller below fall through to the declining answer.
-#[cfg(target_os = "macos")]
-fn host(name: &std::ffi::CStr) -> Option<*mut c_void> {
-    use std::sync::OnceLock;
-    static LOADED: OnceLock<bool> = OnceLock::new();
-    if !crate::foreign::forwarding() {
-        return None;
-    }
-    // Opened once and never closed: the entry points below are called for the
-    // life of the process. `RTLD_DEFAULT` alone is not enough - nothing in this
-    // tree links the framework, so it may not be in the process yet.
-    LOADED.get_or_init(|| {
-        // SAFETY: a NUL-terminated path, and a handle deliberately leaked.
-        !unsafe {
-            libc::dlopen(
-                c"/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration"
-                    .as_ptr(),
-                libc::RTLD_LAZY,
-            )
-        }
-        .is_null()
-    });
-    crate::foreign::entry(name)
-}
-
 /// `SCNetworkReachabilityFlags`, of which only the two below are answered.
 ///
 /// `kSCNetworkReachabilityFlagsReachable` is the bit every caller tests;
@@ -69,7 +40,6 @@ type Callback = unsafe extern "C" fn(CFTypeRef, u32, *mut c_void);
 ///
 /// A real object rather than a handle, because the caller `CFRelease`s it and
 /// that walks the isa.
-#[cfg(not(target_os = "macos"))]
 #[repr(C)]
 struct Reachability {
     isa: *const Class,
@@ -78,7 +48,6 @@ struct Reachability {
     state: *mut std::sync::Mutex<TargetState>,
 }
 
-#[cfg(not(target_os = "macos"))]
 #[derive(Default)]
 struct TargetState {
     callback: Option<Callback>,
@@ -89,7 +58,6 @@ struct TargetState {
     local: bool,
 }
 
-#[cfg(not(target_os = "macos"))]
 fn target_class() -> &'static Class {
     static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let ptr = *CLASS.get_or_init(|| {
@@ -107,14 +75,12 @@ fn target_class() -> &'static Class {
 
 /// The state of a target of *this runtime's*, or `None` for anything else.
 ///
-/// Type-checked rather than assumed, for the reason `foreign::is` exists on the
-/// other host: reading another class's second word as a `Mutex` pointer is a
-/// dereference of whatever that field happens to hold.
+/// Type-checked rather than assumed: reading another class's second word as a
+/// `Mutex` pointer is a dereference of whatever that field happens to hold.
 ///
 /// # Safety
 ///
 /// `target` must be null or an object this runtime allocated.
-#[cfg(not(target_os = "macos"))]
 unsafe fn target_state(target: CFTypeRef) -> Option<&'static std::sync::Mutex<TargetState>> {
     if !unsafe { crate::base::is_kind_of(target, target_class()) } {
         return None;
@@ -124,7 +90,6 @@ unsafe fn target_state(target: CFTypeRef) -> Option<&'static std::sync::Mutex<Ta
 }
 
 /// A target for something at `local`, as a new object the caller owns.
-#[cfg(not(target_os = "macos"))]
 fn new_target(local: bool) -> CFTypeRef {
     // SAFETY: `Reachability` begins with `isa` and is the layout `target_class`
     // was registered with.
@@ -142,7 +107,6 @@ fn new_target(local: bool) -> CFTypeRef {
 }
 
 /// Whether a packet leaving this machine has anywhere to go.
-#[cfg(not(target_os = "macos"))]
 fn reachable_flags(local: bool) -> u32 {
     match local {
         true => flag::REACHABLE | flag::IS_LOCAL_ADDRESS,
@@ -168,7 +132,6 @@ fn reachable_flags(local: bool) -> u32 {
 /// # Safety
 ///
 /// `address` must be null or a readable Darwin `struct sockaddr`.
-#[cfg(not(target_os = "macos"))]
 unsafe fn names_this_machine(address: *const c_void) -> bool {
     const DARWIN_AF_INET: u8 = 2;
     const DARWIN_AF_INET6: u8 = 30;
@@ -199,140 +162,9 @@ unsafe fn names_this_machine(address: *const c_void) -> bool {
     }
 }
 
-/// The five reachability entry points, forwarded to Apple's framework.
-///
-/// A Mac has the configuration daemon and its opinion is the true one, so
-/// nothing here is answered locally. The asynchronous half stays declined: a
-/// foreign target scheduled on this tree's run loop would be read as a
-/// structure it is not.
-#[cfg(target_os = "macos")]
-mod darwin {
-    use super::*;
-
-    /// `SCNetworkReachabilityRef SCNetworkReachabilityCreateWithAddress(CFAllocatorRef, const struct sockaddr *)`
-    pub unsafe extern "C" fn SCNetworkReachabilityCreateWithAddress(
-        allocator: CFTypeRef,
-        address: *const c_void,
-    ) -> CFTypeRef {
-        let Some(f) = host(c"SCNetworkReachabilityCreateWithAddress") else {
-            return std::ptr::null();
-        };
-        // SAFETY: the declaration above is the framework's own, and `address` is
-        // the caller's `struct sockaddr` - a host layout on the one host this
-        // reaches. The allocator is this runtime's, so the host gets its own.
-        unsafe {
-            let f: unsafe extern "C" fn(CFTypeRef, *const c_void) -> CFTypeRef =
-                std::mem::transmute(f);
-            f(crate::api::host_allocator(allocator), address)
-        }
-    }
-
-    /// `SCNetworkReachabilityRef SCNetworkReachabilityCreateWithName(CFAllocatorRef, const char *)`
-    pub unsafe extern "C" fn SCNetworkReachabilityCreateWithName(
-        allocator: CFTypeRef,
-        name: *const c_void,
-    ) -> CFTypeRef {
-        let Some(f) = host(c"SCNetworkReachabilityCreateWithName") else {
-            return std::ptr::null();
-        };
-        // SAFETY: as above; `name` is the caller's NUL-terminated host name.
-        unsafe {
-            let f: unsafe extern "C" fn(CFTypeRef, *const c_void) -> CFTypeRef =
-                std::mem::transmute(f);
-            f(crate::api::host_allocator(allocator), name)
-        }
-    }
-
-    /// `Boolean SCNetworkReachabilityGetFlags(SCNetworkReachabilityRef, SCNetworkReachabilityFlags *)`
-    ///
-    /// False for a target this tree did not get from the host, and the flags are
-    /// left alone: a caller that reads them after a false return is reading its
-    /// own uninitialised memory on Apple's too.
-    pub unsafe extern "C" fn SCNetworkReachabilityGetFlags(
-        target: CFTypeRef,
-        flags: *mut u32,
-    ) -> u8 {
-        if target.is_null() {
-            return 0;
-        }
-        // Checked rather than assumed: reading one of this runtime's objects as
-        // Apple's structure is the failure `crate::foreign` exists to stop.
-        // SAFETY: null or an object.
-        if !unsafe { crate::foreign::is(target) } {
-            return 0;
-        }
-        let Some(f) = host(c"SCNetworkReachabilityGetFlags") else {
-            return 0;
-        };
-        // SAFETY: a target Apple's framework made, handed back to it, and a
-        // `u32` out-parameter the caller owns.
-        unsafe {
-            let f: unsafe extern "C" fn(CFTypeRef, *mut u32) -> u8 = std::mem::transmute(f);
-            f(target, flags)
-        }
-    }
-
-    /// `Boolean SCNetworkReachabilitySetCallback(SCNetworkReachabilityRef, SCNetworkReachabilityCallBack, SCNetworkReachabilityContext *)`
-    ///
-    /// Declined even where the target is the host's: a callback only ever
-    /// arrives through the run loop the target is scheduled on, and scheduling
-    /// is what cannot be forwarded.
-    pub unsafe extern "C" fn SCNetworkReachabilitySetCallback(
-        _target: CFTypeRef,
-        _callback: *const c_void,
-        _context: *mut c_void,
-    ) -> u8 {
-        0
-    }
-
-    /// `Boolean SCNetworkReachabilityScheduleWithRunLoop(SCNetworkReachabilityRef, CFRunLoopRef, CFStringRef)`
-    pub unsafe extern "C" fn SCNetworkReachabilityScheduleWithRunLoop(
-        _target: CFTypeRef,
-        _loop: CFTypeRef,
-        _mode: CFTypeRef,
-    ) -> u8 {
-        0
-    }
-
-    /// `Boolean SCNetworkReachabilitySetDispatchQueue(SCNetworkReachabilityRef, dispatch_queue_t)`,
-    /// declined for the reason scheduling on a run loop is.
-    pub unsafe extern "C" fn SCNetworkReachabilitySetDispatchQueue(
-        _target: CFTypeRef,
-        _queue: *const c_void,
-    ) -> u8 {
-        0
-    }
-
-    /// `SCNetworkReachabilityRef SCNetworkReachabilityCreateWithAddressPair(CFAllocatorRef, const struct sockaddr *, const struct sockaddr *)`
-    pub unsafe extern "C" fn SCNetworkReachabilityCreateWithAddressPair(
-        allocator: CFTypeRef,
-        local: *const c_void,
-        remote: *const c_void,
-    ) -> CFTypeRef {
-        let Some(f) = host(c"SCNetworkReachabilityCreateWithAddressPair") else {
-            return std::ptr::null();
-        };
-        // SAFETY: as `SCNetworkReachabilityCreateWithAddress`.
-        unsafe {
-            let f: unsafe extern "C" fn(CFTypeRef, *const c_void, *const c_void) -> CFTypeRef =
-                std::mem::transmute(f);
-            f(crate::api::host_allocator(allocator), local, remote)
-        }
-    }
-
-    /// `Boolean SCNetworkReachabilityUnscheduleFromRunLoop(SCNetworkReachabilityRef, CFRunLoopRef, CFStringRef)`
-    pub unsafe extern "C" fn SCNetworkReachabilityUnscheduleFromRunLoop(
-        _target: CFTypeRef,
-        _loop: CFTypeRef,
-        _mode: CFTypeRef,
-    ) -> u8 {
-        0
-    }
-}
-
-/// The same five, answered here, because there is no daemon to ask. See the
-/// module note for why NULL was the wrong answer.
-#[cfg(not(target_os = "macos"))]
+/// The reachability entry points, answered from the routing table on every
+/// host: a target of the host's own framework could not be scheduled on this
+/// runtime's run loop, and a client that cannot schedule one gives up.
 mod local {
     use super::*;
 
@@ -537,9 +369,6 @@ mod local {
     }
 }
 
-#[cfg(target_os = "macos")]
-use darwin::*;
-#[cfg(not(target_os = "macos"))]
 use local::*;
 
 /// `CFDictionaryRef SCDynamicStoreCopyProxies(SCDynamicStoreRef)`
@@ -642,25 +471,103 @@ pub unsafe extern "C" fn SCDynamicStoreCopyConsoleUser(
     crate::string::from_bytes(prefix::layout::user_name().as_bytes(), false)
 }
 
-/// `CFStringRef SCDynamicStoreKeyCreateNetworkGlobalEntity(CFAllocatorRef, CFStringRef domain, CFStringRef entity)`
+/// `kSCStatus*`, the codes [`SCError`] answers.
+mod status {
+    pub const OK: i32 = 0;
+    pub const INVALID_ARGUMENT: i32 = 1002;
+}
+
+std::thread_local! {
+    static LAST_STATUS: std::cell::Cell<i32> = const { std::cell::Cell::new(status::OK) };
+}
+
+/// `int SCError(void)`, the status of the last call on this thread that failed.
 ///
-/// The key is a path, and its spelling is the interface: `State:` and `IPv4`
+/// FIXME (ACCURACY): only the key constructors record why they failed; any
+/// other entry point here that fails leaves the previous status in place.
+pub extern "C" fn SCError() -> i32 {
+    LAST_STATUS.with(|last| last.get())
+}
+
+/// NULL, recording that an argument was not one the call takes.
+fn invalid() -> CFTypeRef {
+    LAST_STATUS.with(|last| last.set(status::INVALID_ARGUMENT));
+    std::ptr::null()
+}
+
+/// A dynamic store key: `domain`, then `path`, joined with `/`, each a string
+/// of this runtime's; NULL, recording why, if one is not.
+///
+/// The spelling is the interface: `State:` and `IPv4` under `Network/Global`
 /// make `State:/Network/Global/IPv4`, which is what [`SCDynamicStoreCopyValue`]
-/// matches on.
+/// matches on. An absent `entity` ends the key one component early, as Apple's
+/// does.
+///
+/// # Safety
+///
+/// Every component is null or an object this runtime allocated.
+unsafe fn store_key(
+    domain: CFTypeRef,
+    path: &[&[u8]],
+    named: &[CFTypeRef],
+    entity: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: the caller's obligation.
+    let Some(mut key) = (unsafe { text_of(domain) }) else {
+        return invalid();
+    };
+    for part in path {
+        key.push(b'/');
+        key.extend_from_slice(part);
+    }
+    for part in named.iter().chain((!entity.is_null()).then_some(&entity)) {
+        // SAFETY: the caller's obligation.
+        let Some(part) = (unsafe { text_of(*part) }) else {
+            return invalid();
+        };
+        key.push(b'/');
+        key.extend_from_slice(&part);
+    }
+    crate::string::from_bytes(&key, false)
+}
+
+/// `CFStringRef SCDynamicStoreKeyCreateNetworkGlobalEntity(CFAllocatorRef, CFStringRef domain, CFStringRef entity)`
 pub unsafe extern "C" fn SCDynamicStoreKeyCreateNetworkGlobalEntity(
     _allocator: CFTypeRef,
     domain: CFTypeRef,
     entity: CFTypeRef,
 ) -> CFTypeRef {
-    // SAFETY: null or an object of this runtime's.
-    let (Some(domain), Some(entity)) = (unsafe { text_of(domain) }, unsafe { text_of(entity) })
-    else {
-        return std::ptr::null();
-    };
-    let mut key = domain;
-    key.extend_from_slice(b"/Network/Global/");
-    key.extend_from_slice(&entity);
-    crate::string::from_bytes(&key, false)
+    // Apple's requires the entity here, unlike the two below.
+    if entity.is_null() {
+        return invalid();
+    }
+    // SAFETY: null or objects of this runtime's.
+    unsafe { store_key(domain, &[b"Network", b"Global"], &[], entity) }
+}
+
+/// `CFStringRef SCDynamicStoreKeyCreateNetworkServiceEntity(CFAllocatorRef, CFStringRef domain, CFStringRef serviceID, CFStringRef entity)`
+///
+/// A pattern as readily as a key: `kSCCompAnyRegex` for the service makes the
+/// key every service's entity matches.
+pub unsafe extern "C" fn SCDynamicStoreKeyCreateNetworkServiceEntity(
+    _allocator: CFTypeRef,
+    domain: CFTypeRef,
+    service: CFTypeRef,
+    entity: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: null or objects of this runtime's.
+    unsafe { store_key(domain, &[b"Network", b"Service"], &[service], entity) }
+}
+
+/// `CFStringRef SCDynamicStoreKeyCreateNetworkInterfaceEntity(CFAllocatorRef, CFStringRef domain, CFStringRef ifname, CFStringRef entity)`
+pub unsafe extern "C" fn SCDynamicStoreKeyCreateNetworkInterfaceEntity(
+    _allocator: CFTypeRef,
+    domain: CFTypeRef,
+    interface: CFTypeRef,
+    entity: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: null or objects of this runtime's.
+    unsafe { store_key(domain, &[b"Network", b"Interface"], &[interface], entity) }
 }
 
 /// `CFStringRef SCDynamicStoreKeyCreateProxies(CFAllocatorRef)`
@@ -801,7 +708,6 @@ fn primary_interface() -> Option<String> {
 
 /// Whether the routing table has a way out to the public internet, by either
 /// family. `network`'s path monitor asks the same question.
-#[cfg(not(target_os = "macos"))]
 fn routed() -> bool {
     starnix::net::route_v4().is_some() || starnix::net::route_v6().is_some()
 }
@@ -821,6 +727,8 @@ const KEY_STRINGS: &[(&str, &str)] = &[
     ("_kSCDynamicStoreDomainSetup", "Setup:"),
     ("_kSCDynamicStorePropNetPrimaryInterface", PRIMARY_INTERFACE),
     ("_kSCDynamicStorePropNetPrimaryService", "PrimaryService"),
+    ("_kSCCompAnyRegex", "[^/]+"),
+    ("_kSCEntNetDNS", "DNS"),
     ("_kSCEntNetIPv4", "IPv4"),
     ("_kSCEntNetIPv6", "IPv6"),
     ("_kSCEntNetInterface", "Interface"),
@@ -894,6 +802,9 @@ exports::exports! {
         "SCDynamicStoreCopyComputerName" => SCDynamicStoreCopyComputerName,
         "SCDynamicStoreCopyConsoleUser" => SCDynamicStoreCopyConsoleUser,
         "SCDynamicStoreKeyCreateNetworkGlobalEntity" => SCDynamicStoreKeyCreateNetworkGlobalEntity,
+        "SCDynamicStoreKeyCreateNetworkServiceEntity" => SCDynamicStoreKeyCreateNetworkServiceEntity,
+        "SCDynamicStoreKeyCreateNetworkInterfaceEntity" => SCDynamicStoreKeyCreateNetworkInterfaceEntity,
+        "SCError" => SCError,
         "SCDynamicStoreCopyValue" => SCDynamicStoreCopyValue,
         "SCDynamicStoreKeyCreateProxies" => SCDynamicStoreKeyCreateProxies,
         "SCDynamicStoreSetNotificationKeys" => SCDynamicStoreSetNotificationKeys,
@@ -927,9 +838,55 @@ mod tests {
         }
     }
 
+    /// Keys are spelled as Apple's, patterns included, and an argument that is
+    /// not a string makes no key and says so through `SCError`.
+    #[test]
+    fn service_and_interface_keys_are_spelled_as_apples() {
+        crate::bootstrap();
+        let text = |s: &str| crate::string::from_bytes(s.as_bytes(), false);
+        let (state, any, ipv4, eapol) =
+            (text("State:"), text("[^/]+"), text("IPv4"), text("EAPOL"));
+        let spelled = |key: CFTypeRef| {
+            // SAFETY: a string this runtime made.
+            let bytes = unsafe { text_of(key) }.expect("a key");
+            unsafe { crate::api::CFRelease(key) };
+            String::from_utf8(bytes).expect("UTF-8")
+        };
+        // SAFETY: strings of this runtime's, and nulls where an entity may be absent.
+        unsafe {
+            let n = std::ptr::null();
+            assert_eq!(
+                spelled(SCDynamicStoreKeyCreateNetworkServiceEntity(
+                    n, state, any, ipv4
+                )),
+                "State:/Network/Service/[^/]+/IPv4"
+            );
+            assert_eq!(
+                spelled(SCDynamicStoreKeyCreateNetworkServiceEntity(
+                    n, state, any, n
+                )),
+                "State:/Network/Service/[^/]+"
+            );
+            assert_eq!(
+                spelled(SCDynamicStoreKeyCreateNetworkInterfaceEntity(
+                    n, state, any, eapol
+                )),
+                "State:/Network/Interface/[^/]+/EAPOL"
+            );
+            assert_eq!(
+                spelled(SCDynamicStoreKeyCreateNetworkGlobalEntity(n, state, ipv4)),
+                "State:/Network/Global/IPv4"
+            );
+            assert!(SCDynamicStoreKeyCreateNetworkServiceEntity(n, n, any, ipv4).is_null());
+            assert_eq!(SCError(), status::INVALID_ARGUMENT);
+            for s in [state, any, ipv4, eapol] {
+                crate::api::CFRelease(s);
+            }
+        }
+    }
+
     /// A Darwin `sockaddr_in` for `address`, laid out as the *guest* writes one:
     /// `sa_len` then `sa_family`, which is the divergence this reads by hand.
-    #[cfg(not(target_os = "macos"))]
     fn darwin_sockaddr_in(address: [u8; 4]) -> [u8; 16] {
         let mut bytes = [0u8; 16];
         bytes[0] = 16;
@@ -942,7 +899,6 @@ mod tests {
     /// answered, and a scheduled callback *arrives*. A client that registers one
     /// and waits is the case NULL never served.
     #[test]
-    #[cfg(not(target_os = "macos"))]
     fn a_scheduled_callback_arrives_for_a_local_target() {
         crate::bootstrap();
         static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1012,7 +968,6 @@ mod tests {
     /// A context whose version this does not know is refused rather than read,
     /// and a target of another class is refused rather than cast.
     #[test]
-    #[cfg(not(target_os = "macos"))]
     fn a_target_that_is_not_one_and_a_context_that_is_not_v0_are_both_refused() {
         crate::bootstrap();
         let not_a_target = crate::string::from_bytes(b"not a target", false);
@@ -1063,7 +1018,6 @@ mod tests {
     /// takes the *length* byte for the low half of `sa_family` and sees 16, not
     /// `AF_INET` - so a loopback address would come back as not local.
     #[test]
-    #[cfg(not(target_os = "macos"))]
     fn the_family_is_read_out_of_darwins_second_byte() {
         // SAFETY: both are sixteen readable bytes in Darwin's layout.
         unsafe {
@@ -1076,48 +1030,6 @@ mod tests {
             assert!(!names_this_machine(
                 std::ptr::from_ref(&darwin_sockaddr_in([0, 0, 0, 0])).cast()
             ));
-        }
-    }
-
-    /// The property that keeps the forwarding safe: a target that is not the
-    /// host's is never read as one. Nothing here makes an object of this
-    /// runtime's a target, so a string stands in for whatever a guest might
-    /// pass by mistake.
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn a_target_this_runtime_made_is_refused_rather_than_forwarded() {
-        crate::bootstrap();
-        let not_a_target = crate::string::from_bytes(b"not a target", false);
-        let mut flags = 0u32;
-        // SAFETY: a live object of this runtime's, and a `u32` out-parameter.
-        unsafe {
-            assert_eq!(SCNetworkReachabilityGetFlags(not_a_target, &mut flags), 0);
-            assert_eq!(flags, 0, "the flags of a refused target are left alone");
-            crate::api::CFRelease(not_a_target);
-        }
-    }
-
-    /// The host's own opinion, asked the way a program asks it. Reachability to
-    /// a name that never resolves is still a *reachable* answer - the flags say
-    /// how - so the assertion is that a target is made at all, which is what
-    /// declining to answer never did.
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn a_name_gets_a_target_from_the_host() {
-        crate::bootstrap();
-        // SAFETY: a null allocator is the default one, and the name is a
-        // NUL-terminated C string.
-        unsafe {
-            let target =
-                SCNetworkReachabilityCreateWithName(std::ptr::null(), c"localhost".as_ptr().cast());
-            assert!(!target.is_null(), "the host answers for a resolvable name");
-            let mut flags = 0u32;
-            assert_ne!(
-                SCNetworkReachabilityGetFlags(target, &mut flags),
-                0,
-                "a target the host made answers its own flags"
-            );
-            crate::api::CFRelease(target);
         }
     }
 }

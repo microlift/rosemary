@@ -99,6 +99,7 @@ static NAMED: &[(&str, f64, f64, f64, f64)] = &[
     ("textBackgroundColor", 1.0, 1.0, 1.0, 1.0),
     ("selectedTextColor", 0.0, 0.0, 0.0, 1.0),
     ("windowFrameTextColor", 0.0, 0.0, 0.0, 1.0),
+    ("windowFrameColor", 0.667, 0.667, 0.667, 1.0),
     ("disabledControlTextColor", 0.53, 0.53, 0.53, 1.0),
     // The selection and header colours a widget toolkit builds a palette out of.
     // Qt asks for all of these while its Cocoa plugin is still loading, and one

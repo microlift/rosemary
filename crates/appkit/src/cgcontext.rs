@@ -141,6 +141,48 @@ pub unsafe extern "C" fn CGBitmapContextCreate(
     context as CFTypeRef
 }
 
+/// `CGContextRef CGBitmapContextCreateWithData(void *data, size_t width,
+/// size_t height, size_t bitsPerComponent, size_t bytesPerRow, CGColorSpaceRef,
+/// uint32_t bitmapInfo, CGBitmapContextReleaseDataCallback, void *releaseInfo)`
+///
+/// The callback hears of caller-supplied `data` once the context is freed; a
+/// context that allocated its own storage has nothing to report.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn CGBitmapContextCreateWithData(
+    data: *mut c_void,
+    width: usize,
+    height: usize,
+    bits_per_component: usize,
+    bytes_per_row: usize,
+    space: CFTypeRef,
+    bitmap_info: u32,
+    release: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    release_info: *mut c_void,
+) -> CFTypeRef {
+    // SAFETY: the caller's arguments, as `CGBitmapContextCreate` takes them.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            data,
+            width,
+            height,
+            bits_per_component,
+            bytes_per_row,
+            space,
+            bitmap_info,
+        )
+    };
+    if let (Some(callback), false, Some(state)) =
+        (release, data.is_null(), crate::quartz::state_of(context))
+    {
+        state.release = Some(crate::quartz::ReleaseData {
+            callback,
+            info: release_info,
+            data,
+        });
+    }
+    context
+}
+
 thread_local! {
     /// The focus context, and the focus it was last answered for.
     static FOCUS_CONTEXT: std::cell::Cell<(usize, Option<(usize, usize)>)> =
@@ -301,6 +343,22 @@ pub unsafe extern "C" fn CGContextRestoreGState(context: CFTypeRef) {
     {
         state.current = saved;
     }
+}
+
+pub unsafe extern "C" fn CGContextBeginTransparencyLayer(context: CFTypeRef, _aux: CFTypeRef) {
+    quartz::begin_layer(context, None);
+}
+
+pub unsafe extern "C" fn CGContextBeginTransparencyLayerWithRect(
+    context: CFTypeRef,
+    rect: NSRect,
+    _aux: CFTypeRef,
+) {
+    quartz::begin_layer(context, Some(rect));
+}
+
+pub unsafe extern "C" fn CGContextEndTransparencyLayer(context: CFTypeRef) {
+    quartz::end_layer(context);
 }
 
 fn gstate<'a>(context: CFTypeRef) -> Option<&'a mut quartz::GState> {
@@ -1496,6 +1554,7 @@ const NULL_RECT: NSRect = NSRect {
 exports::exports! {
     functions {
         "CGBitmapContextCreate" => CGBitmapContextCreate,
+        "CGBitmapContextCreateWithData" => CGBitmapContextCreateWithData,
         "CGBitmapContextGetData" => CGBitmapContextGetData,
         "CGBitmapContextGetWidth" => CGBitmapContextGetWidth,
         "CGBitmapContextGetHeight" => CGBitmapContextGetHeight,
@@ -1508,6 +1567,9 @@ exports::exports! {
         "CGContextRetain" => CGContextRetain,
         "CGContextRelease" => CGContextRelease,
         "CGContextSaveGState" => CGContextSaveGState,
+        "CGContextBeginTransparencyLayer" => CGContextBeginTransparencyLayer,
+        "CGContextBeginTransparencyLayerWithRect" => CGContextBeginTransparencyLayerWithRect,
+        "CGContextEndTransparencyLayer" => CGContextEndTransparencyLayer,
         "CGContextRestoreGState" => CGContextRestoreGState,
         "CGContextConcatCTM" => CGContextConcatCTM,
         "CGContextGetCTM" => CGContextGetCTM,

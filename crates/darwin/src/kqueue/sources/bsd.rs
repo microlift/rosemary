@@ -1,4 +1,4 @@
-//! The host objects behind the filters on FreeBSD: a private host kqueue per
+//! The host objects behind the filters on FreeBSD and macOS: a private host kqueue per
 //! registration, holding the host's own filter of the same name. A kqueue
 //! polls readable while it has an event, which is all the backend needs.
 
@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use super::*;
 use crate::kqueue::host_kevent;
 
-/// The `EVFILT_VNODE` notes FreeBSD shares with Darwin, bit for bit; the
+/// The `EVFILT_VNODE` notes the host shares with Darwin, bit for bit; the
 /// host is asked for all of them, so a registration can be told every part of
 /// an event it asked for any part of, as Darwin does.
 const VNODE_NOTES: u32 =
@@ -34,7 +34,8 @@ impl VnodeWatch {
         }
         // FreeBSD reports an unlink as `NOTE_DELETE` alone; Darwin adds
         // `NOTE_LINK`, as the link count changed too.
-        if hints != 0
+        if cfg!(target_os = "freebsd")
+            && hints != 0
             && let Ok(now) = status(self.file.as_raw_fd())
             && now.st_nlink as u64 != self.links
         {
@@ -75,7 +76,8 @@ fn queue_with(change: libc::kevent) -> Result<OwnedFd, c_int> {
 fn host_change(ident: usize, filter: i16, flags: u16, fflags: u32, data: i64) -> libc::kevent {
     let mut change = host_kevent(ident, filter, flags, 0);
     change.fflags = fflags;
-    change.data = data;
+    // `int64_t` on FreeBSD and `intptr_t` on macOS: both 64 bits.
+    change.data = data as _;
     change
 }
 
@@ -152,7 +154,7 @@ pub(super) fn process(pid: libc::pid_t) -> Result<OwnedFd, c_int> {
         pid as usize,
         libc::EVFILT_PROC,
         libc::EV_ADD,
-        libc::NOTE_EXIT,
+        exit_notes(pid),
         0,
     ))?;
     // The host reports a zombie's exit at once; Darwin finds no process that
@@ -168,9 +170,35 @@ pub(super) fn exit_status(queue: c_int) -> Option<u32> {
     let mut status = None;
     while let Some(event) = next_event(queue) {
         if event.fflags & NOTE_EXIT != 0 {
-            status = Some(crate::wait::status_to_darwin(event.data as c_int) as u32);
+            status = Some(status_to_darwin(event.data as c_int) as u32);
         }
     }
+    status
+}
+
+/// The notes that report `pid`'s exit with its status. FreeBSD always gives
+/// the status; a Mac only when asked, and only to the parent.
+#[cfg(target_os = "freebsd")]
+fn exit_notes(_: libc::pid_t) -> u32 {
+    libc::NOTE_EXIT
+}
+
+#[cfg(target_os = "macos")]
+fn exit_notes(pid: libc::pid_t) -> u32 {
+    match is_child(-1, pid) {
+        true => libc::NOTE_EXIT | libc::NOTE_EXITSTATUS,
+        false => libc::NOTE_EXIT,
+    }
+}
+
+/// The host's wait status as Darwin's; a Mac's already is.
+#[cfg(target_os = "freebsd")]
+fn status_to_darwin(status: c_int) -> c_int {
+    crate::wait::status_to_darwin(status)
+}
+
+#[cfg(target_os = "macos")]
+fn status_to_darwin(status: c_int) -> c_int {
     status
 }
 

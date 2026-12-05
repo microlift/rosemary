@@ -695,6 +695,9 @@ pub(crate) fn install() {
         "setMagnificationFilter:" => ignore_object, c"v24@0:8@16";
         "setMinificationFilter:" => ignore_object, c"v24@0:8@16";
         "setDrawsAsynchronously:" => ignore_flag, c"v20@0:8c16";
+        // FIXME (ACCURACY): the compositor never antialiases a layer's edges,
+        // so which edges may be is not kept.
+        "setEdgeAntialiasingMask:" => ignore_integer, c"v20@0:8I16";
     });
     let metal = objc::class::lookup(c"CAMetalLayer").expect("declared before its methods");
     methods!(metal, {
@@ -723,6 +726,8 @@ pub(crate) fn install() {
 unsafe extern "C" fn ignore_object(_receiver: Id, _sel: Sel, _value: Id) {}
 
 unsafe extern "C" fn ignore_flag(_receiver: Id, _sel: Sel, _value: u8) {}
+
+unsafe extern "C" fn ignore_integer(_receiver: Id, _sel: Sel, _value: u32) {}
 
 #[cfg(test)]
 mod tests {

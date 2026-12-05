@@ -1,4 +1,5 @@
-//! Rounded corners on a Cocoa window, cut by the window server.
+//! The host's AppKit, for what SDL does not expose: rounded corners on a
+//! Cocoa window, cut by the window server, and the process's activation policy.
 //!
 //! A window with the runtime's own titlebar is borderless to AppKit, which
 //! draws it square. Masking its content view's layer rounds every path that
@@ -44,6 +45,29 @@ send!(send_void() -> ());
 send!(send_void_id(value: Id) -> ());
 send!(send_void_bool(value: bool) -> ());
 send!(send_void_f64(value: f64) -> ());
+send!(send_bool_isize(value: isize) -> bool);
+
+/// Set the host `NSApp`'s activation policy, on the main thread AppKit wants.
+pub fn set_activation_policy(policy: isize) {
+    unsafe extern "C" fn apply(policy: *mut c_void) {
+        // SAFETY: on the main thread; `sharedApplication` exists once SDL's
+        // video is up, and the selector is sent with its own signature.
+        unsafe {
+            let pool = pool_push();
+            let app = send_id(get_class(c"NSApplication".as_ptr()), c"sharedApplication");
+            send_bool_isize(app, c"setActivationPolicy:", policy as isize);
+            pool_pop(pool);
+        }
+    }
+    let user = policy as *mut c_void;
+    if video::is_video_thread() {
+        // SAFETY: this is the main thread.
+        unsafe { apply(user) };
+    } else if let Some(run) = crate::api().and_then(|api| api.SDL_RunOnMainThread) {
+        // SAFETY: `apply` reads `user` as a number, not through it.
+        unsafe { run(apply, user, false) };
+    }
+}
 
 /// Round `window`'s corners to `radius` points, or square them for 0.
 /// False when it has no `NSWindow` to round.

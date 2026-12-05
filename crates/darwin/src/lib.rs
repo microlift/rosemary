@@ -97,6 +97,7 @@ pub mod random;
 pub mod regex;
 pub mod rlimit;
 pub mod rosemary;
+pub mod sandbox;
 pub mod sched;
 pub mod select;
 pub mod shm;
@@ -361,6 +362,7 @@ static DEFAULT_MODULES: &[exports::Module] = &[
     errno::MODULE,
     sysctl::MODULE,
     sysinfo::MODULE,
+    sandbox::MODULE,
     commoncrypto::MODULE,
     math::MODULE,
     spawn::MODULE,

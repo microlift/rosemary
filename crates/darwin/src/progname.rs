@@ -82,6 +82,9 @@ exports::exports! {
         "getprogname" => getprogname,
         "setprogname" => setprogname,
     }
+    data {
+        "__progname" => PROGNAME.as_ptr() as usize as u64,
+    }
 }
 
 #[cfg(test)]

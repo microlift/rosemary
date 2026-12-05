@@ -70,6 +70,8 @@ enum Action {
     /// A menu is opened by a click on one window and answers clicks on another,
     /// so which window a script drives cannot be settled before it runs.
     Window(String),
+    /// Resize the window to this many points, as dragging its edge does.
+    Resize(i32, i32),
 }
 
 struct Step {
@@ -136,6 +138,7 @@ fn action(rest: &str) -> Option<Action> {
         "type" => Some(Action::Type(argument.to_owned())),
         "window" => Some(Action::Window(argument.to_owned())),
         "tray" => Some(Action::Tray(argument.to_owned())),
+        "resize" => point(argument).map(|(w, h)| Action::Resize(w as i32, h as i32)),
         _ => None,
     }
 }
@@ -216,11 +219,26 @@ fn run_file() {
         None => return,
     };
     drop(partial);
-    for line in complete.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        match action(line) {
-            Some(action) => perform(&action),
-            None => eprintln!("rosemary: appkit: {FILE_ENV}: {line:?} is not an action"),
+    let mut lines = complete.lines().map(str::trim).filter(|l| !l.is_empty());
+    while let Some(line) = lines.next() {
+        let Some(action) = action(line) else {
+            eprintln!("rosemary: appkit: {FILE_ENV}: {line:?} is not an action");
+            continue;
+        };
+        // A step waits for the window it drives, which a menu or dialog the
+        // last step opened may not have shown yet; choosing a window does not.
+        if target().is_none() && !matches!(action, Action::Window(_) | Action::Tray(_)) {
+            let rest: String = std::iter::once(line)
+                .chain(lines)
+                .map(|line| format!("{line}\n"))
+                .collect();
+            PARTIAL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert_str(0, &rest);
+            return;
         }
+        perform(&action);
     }
 }
 
@@ -234,10 +252,8 @@ pub fn run() {
         Ok(value) => parse(&value),
         Err(_) => Vec::new(),
     });
+    run_file();
     let window = target().is_some();
-    if window {
-        run_file();
-    }
     let mut next = NEXT.load(Ordering::Relaxed);
     if next >= script.len() {
         return;
@@ -293,6 +309,8 @@ fn target_window() -> Option<sdl3::Window> {
         "menu" => crate::decor::menu_popup(),
         // The titlebar a full-screen window slides in at the top edge.
         "reveal" => crate::decor::reveal_popup(),
+        // The window buttons drawn over a full-size content window.
+        "buttons" => crate::decor::buttons_popup(),
         // The most recently shown window, which is the menu or dialog that has
         // just opened: the one a script has to drive to answer whether a popup
         // responds to the pointer at all.
@@ -327,9 +345,19 @@ fn perform(action: &Action) {
     // And to `ROSEMARY_EVENT_LOG`, which a guest that replaces its own stderr
     // cannot take with it.
     crate::event::debug_log(&format!("script {action:?}"));
+    if let Action::Window(name) = action {
+        *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
+        return;
+    }
     if let Action::Tray(label) = action {
         if !crate::status::click(label) {
             eprintln!("rosemary: appkit: {ENV}: no tray entry is labelled {label:?}");
+        }
+        return;
+    }
+    if let Action::Resize(width, height) = action {
+        if let Some(window) = target_window() {
+            sdl3::video::set_window_size(window, *width, *height);
         }
         return;
     }
@@ -382,10 +410,8 @@ fn perform(action: &Action) {
             down: *down,
             repeat: false,
         }),
-        Action::Tray(_) => {}
-        Action::Window(name) => {
-            *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
-        }
+        // Performed before the target is looked up.
+        Action::Window(_) | Action::Tray(_) | Action::Resize(..) => {}
         Action::Type(text) => {
             for character in text.chars() {
                 match typed(character) {

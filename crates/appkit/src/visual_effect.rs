@@ -19,6 +19,12 @@ const MATERIAL_SIDEBAR: usize = 7;
 const MATERIAL_HEADER_VIEW: usize = 10;
 const MATERIAL_CONTENT_BACKGROUND: usize = 18;
 
+/// `NSCompositingOperationDestinationIn`: keep what is drawn where the
+/// source covers it.
+const DESTINATION_IN: usize = 7;
+
+/// `-drawRect:`: the material, cut to `maskImage` stretched over the view
+/// when there is one.
 unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, dirty: NSRect) {
     let name = match props::integer(receiver, "material") {
         MATERIAL_SELECTION => "selectedContentBackgroundColor",
@@ -38,7 +44,27 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, dirty: NSRect) {
         let set: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
         set(color, objc::sel::get("set"));
     }
-    crate::color::NSRectFill(dirty);
+    let mask = props::object(receiver, "maskImage");
+    if mask.is_null() {
+        crate::color::NSRectFill(dirty);
+        return;
+    }
+    let bounds = crate::view::bounds_of(receiver);
+    crate::color::NSRectFill(bounds);
+    // SAFETY: `-drawInRect:fromRect:operation:fraction:` is
+    // `void (id, SEL, NSRect, NSRect, NSCompositingOperation, CGFloat)`.
+    unsafe {
+        let draw: unsafe extern "C" fn(Id, Sel, NSRect, NSRect, usize, f64) =
+            std::mem::transmute(objc::msg::entry());
+        draw(
+            mask,
+            objc::sel::get("drawInRect:fromRect:operation:fraction:"),
+            bounds,
+            NSRect::default(),
+            DESTINATION_IN,
+            1.0,
+        );
+    }
 }
 
 /// `NSVisualEffectBlendingModeBehindWindow`, which is also the default.

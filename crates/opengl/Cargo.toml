@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 exports.workspace = true
 appkit.workspace = true
+corefoundation.workspace = true
+iosurface.workspace = true
 sdl3.workspace = true
 static_init.workspace = true
 

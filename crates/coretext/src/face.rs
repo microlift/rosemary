@@ -4,6 +4,8 @@ use corefoundation::base::CFTypeRef;
 use corefoundation::callbacks::Policy;
 use corefoundation::collections;
 
+use corefoundation::collections::Number;
+
 use crate::{get, key, loaded, string};
 
 /// The name keys, as `kCTFont...NameKey` spell them, and the `name` table
@@ -163,4 +165,162 @@ pub unsafe extern "C" fn CTFontCopyVariation(font: CFTypeRef) -> CFTypeRef {
         Some(face) if face.face().is_variable() => crate::new_dictionary(&[]),
         _ => std::ptr::null(),
     }
+}
+
+/// A variation axis of a face's `fvar` table, as CGFont names it.
+struct Axis {
+    tag: u32,
+    name: String,
+    minimum: f64,
+    maximum: f64,
+    default: f64,
+}
+
+/// The face's variation axes, or `None` for a font that has none.
+fn axes(font: CFTypeRef) -> Option<Vec<Axis>> {
+    let face = loaded(font)?;
+    let face = face.face();
+    let axes: Vec<Axis> = face
+        .variation_axes()
+        .into_iter()
+        .map(|axis| Axis {
+            tag: axis.tag.0,
+            name: face
+                .names()
+                .into_iter()
+                .filter(|name| name.name_id == axis.name_id && name.is_unicode())
+                .find_map(|name| name.to_string())
+                .unwrap_or_default(),
+            minimum: f64::from(axis.min_value),
+            maximum: f64::from(axis.max_value),
+            default: f64::from(axis.def_value),
+        })
+        .collect();
+    (!axes.is_empty()).then_some(axes)
+}
+
+fn float(value: f64) -> CFTypeRef {
+    collections::new_number(Number::Float(value))
+}
+
+fn number_of(object: CFTypeRef) -> Option<f64> {
+    // SAFETY: null or an object this runtime allocated.
+    match unsafe { collections::number(object) }? {
+        Number::Integer(value) => Some(value as f64),
+        Number::Float(value) => Some(value),
+    }
+}
+
+/// A dictionary that takes ownership of `pairs`' keys and values.
+fn owned_dictionary(pairs: Vec<(CFTypeRef, CFTypeRef)>) -> CFTypeRef {
+    let dictionary = crate::new_dictionary(&pairs);
+    for (key, value) in pairs {
+        crate::release(key);
+        crate::release(value);
+    }
+    dictionary
+}
+
+/// The values a font's variation attribute sets, by axis tag.
+fn variation_by_tag(font: CFTypeRef) -> Vec<(u32, f64)> {
+    // SAFETY: null or an object this runtime allocated.
+    let Some(variation) =
+        (unsafe { collections::dictionary(get(font, "NSCTFontVariationAttribute")) })
+    else {
+        return Vec::new();
+    };
+    variation
+        .entries()
+        .iter()
+        .filter_map(|&(tag, value)| Some((number_of(tag)? as u32, number_of(value)?)))
+        .collect()
+}
+
+/// `CFArrayRef CGFontCopyVariationAxes(CGFontRef)`: an axis dictionary of name
+/// and range for each, or null for a font with none.
+pub fn graphics_variation_axes(font: CFTypeRef) -> CFTypeRef {
+    let Some(axes) = axes(font) else {
+        return std::ptr::null();
+    };
+    let axes: Vec<CFTypeRef> = axes
+        .iter()
+        .map(|axis| {
+            owned_dictionary(vec![
+                (string("kCGFontVariationAxisName"), string(&axis.name)),
+                (string("kCGFontVariationAxisMinValue"), float(axis.minimum)),
+                (string("kCGFontVariationAxisMaxValue"), float(axis.maximum)),
+                (
+                    string("kCGFontVariationAxisDefaultValue"),
+                    float(axis.default),
+                ),
+            ])
+        })
+        .collect();
+    let array = collections::new_array(&axes, crate::type_policy(), false);
+    axes.into_iter().for_each(crate::release);
+    array
+}
+
+/// `CFDictionaryRef CGFontCopyVariations(CGFontRef)`: each axis's value by its
+/// name, or null for a font with no axes.
+pub fn graphics_variations(font: CFTypeRef) -> CFTypeRef {
+    let Some(axes) = axes(font) else {
+        return std::ptr::null();
+    };
+    let set = variation_by_tag(font);
+    owned_dictionary(
+        axes.iter()
+            .map(|axis| {
+                let value = set
+                    .iter()
+                    .find(|(tag, _)| *tag == axis.tag)
+                    .map_or(axis.default, |(_, value)| *value);
+                (string(&axis.name), float(value))
+            })
+            .collect(),
+    )
+}
+
+/// `CGFontRef CGFontCreateCopyWithVariations(CGFontRef, CFDictionaryRef)`: the
+/// same face with the named axes set, recorded as a CTFont's variation is.
+/// Null for a font with no axes; names it lacks are ignored.
+pub fn graphics_font_with_variations(font: CFTypeRef, variations: CFTypeRef) -> CFTypeRef {
+    let Some(axes) = axes(font) else {
+        return std::ptr::null();
+    };
+    // SAFETY: null or an object this runtime allocated.
+    let wanted = unsafe { collections::dictionary(variations) };
+    let mut set: Vec<(u32, f64)> = variation_by_tag(font);
+    for &(name, value) in wanted.iter().flat_map(|wanted| wanted.entries()) {
+        // SAFETY: null or an object this runtime allocated.
+        let Some(name) = (unsafe { corefoundation::string::as_string(name) }) else {
+            continue;
+        };
+        let name = String::from_utf8_lossy(&name.utf8()).into_owned();
+        let (Some(axis), Some(value)) =
+            (axes.iter().find(|axis| axis.name == name), number_of(value))
+        else {
+            continue;
+        };
+        let value = value.clamp(axis.minimum, axis.maximum);
+        set.retain(|(tag, _)| *tag != axis.tag);
+        set.push((axis.tag, value));
+    }
+    let variation = owned_dictionary(
+        set.into_iter()
+            .map(|(tag, value)| {
+                (
+                    collections::new_number(Number::Integer(i64::from(tag))),
+                    float(value),
+                )
+            })
+            .collect(),
+    );
+    let attributes = crate::new_dictionary(&[(key("NSCTFontVariationAttribute"), variation)]);
+    crate::release(variation);
+    // SAFETY: a font this runtime made and an attributes dictionary.
+    let copy =
+        unsafe { crate::CTFontCreateCopyWithAttributes(font, 0.0, std::ptr::null(), attributes) };
+    crate::release(attributes);
+    copy
 }

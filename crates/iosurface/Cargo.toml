@@ -8,6 +8,9 @@ license.workspace = true
 [dependencies]
 exports.workspace = true
 corefoundation.workspace = true
+darwin.workspace = true
+libc.workspace = true
+starnix.workspace = true
 objc.workspace = true
 
 [lints]

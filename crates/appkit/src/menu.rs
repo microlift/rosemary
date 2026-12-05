@@ -1,9 +1,11 @@
 use std::ffi::c_void;
 
+use foundation::geometry::NSPoint;
 use objc::object::Id;
 use objc::sel::Sel;
 
 use crate::define::{class_methods, methods};
+use crate::props::{self, properties};
 
 #[repr(C)]
 pub struct Menu {
@@ -619,6 +621,32 @@ unsafe extern "C" fn set_autoenables_items(receiver: Id, _sel: Sel, value: u8) {
     menu_of(receiver).no_autoenable = (value == 0) as usize;
 }
 
+/// `-cancelTracking`, and `-cancelTrackingWithoutAnimation`, as panels here
+/// never animate.
+unsafe extern "C" fn cancel_tracking(receiver: Id, _sel: Sel) {
+    crate::decor::cancel_tracking(receiver);
+}
+
+/// `-[NSMenuItemBadge initWithString:]`.
+unsafe extern "C" fn init_badge_with_string(receiver: Id, _sel: Sel, string: Id) -> Id {
+    unsafe { props::set_copied(receiver, objc::sel::get("setStringValue:"), string) };
+    receiver
+}
+
+/// Where `-allowsContextMenuPlugIns` is kept, inverted so that a fresh menu
+/// allows them. Contextual menu plug-ins do not exist, so it is remembered only.
+fn disallows_plug_ins() -> *const std::ffi::c_void {
+    objc::sel::get("disallowsContextMenuPlugIns") as *const std::ffi::c_void
+}
+
+unsafe extern "C" fn allows_context_menu_plug_ins(receiver: Id, _sel: Sel) -> u8 {
+    objc::arc::associated(receiver, disallows_plug_ins()).is_null() as u8
+}
+
+unsafe extern "C" fn set_allows_context_menu_plug_ins(receiver: Id, _sel: Sel, value: u8) {
+    objc::arc::set_associated_word(receiver, disallows_plug_ins(), (value == 0) as usize);
+}
+
 /// Remembered only: the menu bar is chrome drawn by the compositor here, so
 /// hiding it has no effect, but `+menuBarVisible` should read back what was set.
 static MENU_BAR_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -761,14 +789,84 @@ unsafe extern "C" fn menu_bar_height(_receiver: Id, _sel: Sel) -> f64 {
     global_menu_bar_height()
 }
 
+/// Open `menu` modally at `point` in `window`'s base coordinates.
+fn track_at(menu: Id, window: Id, point: NSPoint) -> bool {
+    if menu.is_null() || window.is_null() {
+        return false;
+    }
+    let y = crate::event::base_height(window) - point.y;
+    crate::decor::track_modally(window, menu, point.x as f32, y as f32)
+}
+
+/// `+popUpContextMenu:withEvent:forView:`: at the event's location in the
+/// view's window.
+unsafe extern "C" fn pop_up_context_menu(_class: Id, _sel: Sel, menu: Id, event: Id, view: Id) {
+    // SAFETY: a view of this crate's, or null.
+    let window = match view.is_null() {
+        true => std::ptr::null_mut(),
+        false => unsafe { crate::view::window_of(view) },
+    };
+    // SAFETY: `-locationInWindow` is `NSPoint (id, SEL)` on an event.
+    let point = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> NSPoint = std::mem::transmute(objc::msg::entry());
+        f(event, objc::sel::get("locationInWindow"))
+    };
+    track_at(menu, window, point);
+}
+
+/// `-popUpMenuPositioningItem:atLocation:inView:`: the menu's top left at
+/// `location` in `view`, or on the screen when there is no view.
+///
+/// FIXME (ACCURACY): the menu is not moved to put `item` at `location`.
+unsafe extern "C" fn pop_up_positioning_item(
+    receiver: Id,
+    _sel: Sel,
+    _item: Id,
+    location: NSPoint,
+    view: Id,
+) -> u8 {
+    let (window, point) = match view.is_null() {
+        true => {
+            let window = crate::window::key_window();
+            if window.is_null() {
+                return 0;
+            }
+            // SAFETY: `-convertPointFromScreen:` is `NSPoint (id, SEL, NSPoint)`.
+            let point = unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, NSPoint) -> NSPoint =
+                    std::mem::transmute(objc::msg::entry());
+                f(window, objc::sel::get("convertPointFromScreen:"), location)
+            };
+            (window, point)
+        }
+        // SAFETY: a view of this crate's, and `-convertPoint:toView:` is
+        // `NSPoint (id, SEL, NSPoint, NSView *)`.
+        false => unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
+                std::mem::transmute(objc::msg::entry());
+            let point = f(
+                view,
+                objc::sel::get("convertPoint:toView:"),
+                location,
+                std::ptr::null_mut(),
+            );
+            (crate::view::window_of(view), point)
+        },
+    };
+    u8::from(track_at(receiver, window, point))
+}
+
 pub(crate) fn install() {
     let menu = objc::class::lookup(c"NSMenu").expect("declared before its methods");
     class_methods!(menu, {
+        "popUpContextMenu:withEvent:forView:" => pop_up_context_menu, c"v40@0:8@16@24@32";
         "menuBarVisible" => menu_bar_visible, c"c16@0:8";
         "setMenuBarVisible:" => set_menu_bar_visible, c"v20@0:8c16";
     });
     methods!(menu, {
         "initWithTitle:" => init_with_title, c"@24@0:8@16";
+        "popUpMenuPositioningItem:atLocation:inView:" => pop_up_positioning_item,
+            c"c48@0:8@16{CGPoint=dd}24@40";
         "title" => menu_title, c"@16@0:8";
         "setTitle:" => set_menu_title, c"v24@0:8@16";
         "itemArray" => menu_items, c"@16@0:8";
@@ -792,6 +890,14 @@ pub(crate) fn install() {
         "supermenu" => supermenu, c"@16@0:8";
         "autoenablesItems" => autoenables_items, c"c16@0:8";
         "setAutoenablesItems:" => set_autoenables_items, c"v20@0:8c16";
+        // FIXME (ACCURACY): kept and read back; menus lay out left to right
+        // whatever it says.
+        "userInterfaceLayoutDirection" => crate::props::get_integer, c"q16@0:8";
+        "setUserInterfaceLayoutDirection:" => crate::props::set_integer, c"v24@0:8q16";
+        "cancelTracking" => cancel_tracking, c"v16@0:8";
+        "cancelTrackingWithoutAnimation" => cancel_tracking, c"v16@0:8";
+        "allowsContextMenuPlugIns" => allows_context_menu_plug_ins, c"c16@0:8";
+        "setAllowsContextMenuPlugIns:" => set_allows_context_menu_plug_ins, c"v20@0:8c16";
         "setMinimumWidth:" => ignored_width, c"v24@0:8d16";
         "minimumWidth" => zero_width, c"d16@0:8";
         "update" => update, c"v16@0:8";
@@ -808,6 +914,18 @@ pub(crate) fn install() {
         "separatorItem" => separator_item, c"@16@0:8";
         "usesUserKeyEquivalents" => uses_user_key_equivalents, c"c16@0:8";
         "setUsesUserKeyEquivalents:" => set_uses_user_key_equivalents, c"v20@0:8c16";
+    });
+    properties!(menu, {
+        retained "appearance", "setAppearance:";
+    });
+    properties!(item, {
+        retained "badge", "setBadge:";
+        copied "identifier", "setIdentifier:";
+    });
+    let badge = objc::class::lookup(c"NSMenuItemBadge").expect("declared before its methods");
+    methods!(badge, {
+        "initWithString:" => init_badge_with_string, c"@24@0:8@16";
+        "stringValue" => props::get_object, c"@16@0:8";
     });
     methods!(item, {
         "init" => init_plain_item, c"@16@0:8";

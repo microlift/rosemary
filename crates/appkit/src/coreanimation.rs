@@ -24,6 +24,7 @@ use objc::sel::Sel;
 
 use crate::backing::{Rect, Store};
 use crate::define::{class_methods, methods};
+use crate::transform3d::{self, Axis, CATransform3D};
 
 /// The `kCAMediaTimingFunction...` names, published as data by `crate::lib`.
 pub const LINEAR: &str = "linear";
@@ -90,6 +91,91 @@ pub(crate) enum Gravity {
     BottomRight,
 }
 
+impl Gravity {
+    /// The gravity that lands contents where `self` would once the layer is
+    /// mirrored in x and y.
+    fn mirrored(self, (x, y): (bool, bool)) -> Gravity {
+        use Gravity::*;
+        let horizontal = |g| match (x, g) {
+            (true, Left) => Right,
+            (true, Right) => Left,
+            (true, TopLeft) => TopRight,
+            (true, TopRight) => TopLeft,
+            (true, BottomLeft) => BottomRight,
+            (true, BottomRight) => BottomLeft,
+            (_, g) => g,
+        };
+        let vertical = |g| match (y, g) {
+            (true, Top) => Bottom,
+            (true, Bottom) => Top,
+            (true, TopLeft) => BottomLeft,
+            (true, BottomLeft) => TopLeft,
+            (true, TopRight) => BottomRight,
+            (true, BottomRight) => TopRight,
+            (_, g) => g,
+        };
+        vertical(horizontal(self))
+    }
+}
+
+/// `CACornerMask`, in the layer's own coordinates.
+const MIN_X_MIN_Y_CORNER: u64 = 1 << 0;
+const MAX_X_MIN_Y_CORNER: u64 = 1 << 1;
+const MIN_X_MAX_Y_CORNER: u64 = 1 << 2;
+const MAX_X_MAX_Y_CORNER: u64 = 1 << 3;
+const ALL_CORNERS: u64 =
+    MIN_X_MIN_Y_CORNER | MAX_X_MIN_Y_CORNER | MIN_X_MAX_Y_CORNER | MAX_X_MAX_Y_CORNER;
+
+/// Rounded corners of a shape in window pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rounding {
+    radius: f64,
+    top_left: bool,
+    top_right: bool,
+    bottom_left: bool,
+    bottom_right: bool,
+}
+
+impl Rounding {
+    /// `radius` pixels at the `masked` corners of a layer whose x axis runs
+    /// rightwards on screen as `x_right` says, and y axis downwards as
+    /// `y_down` says.
+    fn of_layer(radius: f64, masked: u64, x_right: bool, y_down: bool) -> Rounding {
+        let corner = |left: bool, top: bool| {
+            let min_x = left == x_right;
+            let min_y = top == y_down;
+            let bit = match (min_x, min_y) {
+                (true, true) => MIN_X_MIN_Y_CORNER,
+                (false, true) => MAX_X_MIN_Y_CORNER,
+                (true, false) => MIN_X_MAX_Y_CORNER,
+                (false, false) => MAX_X_MAX_Y_CORNER,
+            };
+            masked & bit != 0
+        };
+        Rounding {
+            radius: radius.max(0.0),
+            top_left: corner(true, true),
+            top_right: corner(false, true),
+            bottom_left: corner(true, false),
+            bottom_right: corner(false, false),
+        }
+    }
+
+    fn is_square(&self) -> bool {
+        self.radius < 0.5
+            || !(self.top_left || self.top_right || self.bottom_left || self.bottom_right)
+    }
+
+    fn rounds(&self, left: bool, top: bool) -> bool {
+        match (left, top) {
+            (true, true) => self.top_left,
+            (false, true) => self.top_right,
+            (true, false) => self.bottom_left,
+            (false, false) => self.bottom_right,
+        }
+    }
+}
+
 /// The control points of each named timing function, as Apple defines them.
 fn named_timing(name: &str) -> Option<[f64; 4]> {
     Some(match name {
@@ -142,6 +228,16 @@ struct Node {
     /// `contents` as premultiplied BGRA, for the kinds that are not already:
     /// the object it was made from, its width and height, and its pixels.
     decoded: Option<(usize, usize, usize, Vec<u8>)>,
+    /// Applied about the anchor point.
+    transform: CATransform3D,
+    /// Applied to the sublayers, about the anchor point.
+    sublayer_transform: CATransform3D,
+    /// The sublayers' y axis runs the other way through the bounds.
+    geometry_flipped: bool,
+    /// `kCALayer...Corner` bits naming the corners `cornerRadius` rounds.
+    masked_corners: u64,
+    /// The contents' alpha is ignored and the layer is drawn opaque.
+    contents_opaque: bool,
 }
 
 impl Default for Node {
@@ -169,6 +265,11 @@ impl Default for Node {
             surface_retry: false,
             gravity: Gravity::Resize,
             decoded: None,
+            transform: transform3d::IDENTITY,
+            sublayer_transform: transform3d::IDENTITY,
+            geometry_flipped: false,
+            masked_corners: ALL_CORNERS,
+            contents_opaque: false,
         }
     }
 }
@@ -317,30 +418,24 @@ pub(crate) fn scene_masks_below(layer: Id, ancestor: Id, now: f64) -> Vec<(NSRec
     if ids.is_empty() {
         return Vec::new();
     }
-    let mut parent_origin = NSPoint::default();
     // Outermost frame coordinates are already relative to ancestor bounds.
     // The projection into window pixels subtracts that bounds origin once.
-    let mut parent_bounds = NSPoint::default();
+    let mut space = Space::translation(NSPoint::default());
     let mut result = Vec::new();
     // Outermost to innermost: each child's frame is expressed in the bounds
     // coordinates of its immediate CA parent, not the NSView tree.
     for id in ids.into_iter().rev() {
         let node = presentation(id as Id, now);
-        let origin = NSPoint {
-            x: parent_origin.x + node.frame.origin.x - parent_bounds.x,
-            y: parent_origin.y + node.frame.origin.y - parent_bounds.y,
+        let Some(own) = node.own_space(&space) else {
+            break;
         };
         if id != layer as usize && node.masks_to_bounds {
-            result.push((
-                NSRect {
-                    origin,
-                    size: node.frame.size,
-                },
-                node.corner_radius,
-            ));
+            result.push((own.map_rect(node.bounds()), node.corner_radius));
         }
-        parent_origin = origin;
-        parent_bounds = crate::layer::bounds_of(id as Id).origin;
+        let Some(inner) = node.sublayer_space(&own) else {
+            break;
+        };
+        space = inner;
     }
     result
 }
@@ -675,21 +770,41 @@ fn read_all_nodes<T>(f: impl FnOnce(&HashMap<usize, Node>) -> T) -> T {
     }
 }
 
+/// `-frame`: the bounds as the transform, about the anchor point, leaves
+/// them in the superlayer.
 unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
     let bounds = crate::layer::bounds_of(receiver);
-    read_node(receiver, |node| {
-        let (position, anchor) = node
-            .map_or((NSPoint::default(), NSPoint { x: 0.5, y: 0.5 }), |node| {
-                (node.position, node.anchor)
-            });
-        NSRect {
-            origin: NSPoint {
-                x: position.x - anchor.x * bounds.size.width,
-                y: position.y - anchor.y * bounds.size.height,
-            },
-            size: bounds.size,
-        }
-    })
+    let (position, anchor, transform) = read_node(receiver, |node| {
+        node.map_or(
+            (
+                NSPoint::default(),
+                NSPoint { x: 0.5, y: 0.5 },
+                transform3d::IDENTITY,
+            ),
+            |node| (node.position, node.anchor, node.transform),
+        )
+    });
+    let around_anchor = NSRect {
+        origin: NSPoint {
+            x: -anchor.x * bounds.size.width,
+            y: -anchor.y * bounds.size.height,
+        },
+        size: bounds.size,
+    };
+    // SAFETY: pure geometry.
+    let moved = unsafe {
+        crate::cgcontext::CGRectApplyAffineTransform(
+            around_anchor,
+            transform3d::CATransform3DGetAffineTransform(transform),
+        )
+    };
+    NSRect {
+        origin: NSPoint {
+            x: position.x + moved.origin.x,
+            y: position.y + moved.origin.y,
+        },
+        size: moved.size,
+    }
 }
 
 /// `-setFrame:`: the bounds take the size, and the position is placed so the
@@ -836,6 +951,112 @@ unsafe extern "C" fn insert_sublayer_at_index(receiver: Id, _sel: Sel, layer: Id
 
 unsafe extern "C" fn remove_from_superlayer(receiver: Id, _sel: Sel) {
     detach(receiver);
+}
+
+/// `-setSublayers:`: the old sublayers leave, and `layers` (or none, for
+/// nil) take their place in order.
+unsafe extern "C" fn set_sublayers(receiver: Id, _sel: Sel, layers: Id) {
+    let incoming: Vec<Id> = match layers.is_null() {
+        true => Vec::new(),
+        // SAFETY: an NSArray of layers.
+        false => unsafe {
+            (0..corefoundation::api::CFArrayGetCount(layers as CFTypeRef))
+                .map(|i| corefoundation::api::CFArrayGetValueAtIndex(layers as CFTypeRef, i) as Id)
+                .collect()
+        },
+    };
+    // A layer moving within the list must survive leaving it.
+    for &layer in &incoming {
+        objc::arc::retain(layer);
+    }
+    let outgoing = read_node(receiver, |node| {
+        node.map_or_else(Vec::new, |node| node.sublayers.clone())
+    });
+    for layer in outgoing {
+        detach(layer as Id);
+    }
+    for &layer in &incoming {
+        insert(receiver, layer, None);
+        objc::arc::release(layer);
+    }
+}
+
+unsafe extern "C" fn transform(receiver: Id, _sel: Sel) -> CATransform3D {
+    read_node(receiver, |node| {
+        node.map_or(transform3d::IDENTITY, |node| node.transform)
+    })
+}
+
+unsafe extern "C" fn set_transform(receiver: Id, _sel: Sel, value: CATransform3D) {
+    with_node(receiver, |node| node.transform = value);
+    changed_metadata(receiver);
+}
+
+unsafe extern "C" fn affine_transform(
+    receiver: Id,
+    sel: Sel,
+) -> crate::cgcontext::CGAffineTransform {
+    // SAFETY: forwards to the CATransform3D accessors.
+    unsafe { transform3d::CATransform3DGetAffineTransform(transform(receiver, sel)) }
+}
+
+unsafe extern "C" fn set_affine_transform(
+    receiver: Id,
+    sel: Sel,
+    value: crate::cgcontext::CGAffineTransform,
+) {
+    // SAFETY: as above.
+    unsafe {
+        set_transform(
+            receiver,
+            sel,
+            transform3d::CATransform3DMakeAffineTransform(value),
+        )
+    }
+}
+
+unsafe extern "C" fn sublayer_transform(receiver: Id, _sel: Sel) -> CATransform3D {
+    read_node(receiver, |node| {
+        node.map_or(transform3d::IDENTITY, |node| node.sublayer_transform)
+    })
+}
+
+unsafe extern "C" fn set_sublayer_transform(receiver: Id, _sel: Sel, value: CATransform3D) {
+    with_node(receiver, |node| node.sublayer_transform = value);
+    changed_metadata(receiver);
+}
+
+unsafe extern "C" fn is_geometry_flipped(receiver: Id, _sel: Sel) -> u8 {
+    read_node(receiver, |node| {
+        u8::from(node.is_some_and(|node| node.geometry_flipped))
+    })
+}
+
+unsafe extern "C" fn set_geometry_flipped(receiver: Id, _sel: Sel, value: u8) {
+    with_node(receiver, |node| node.geometry_flipped = value != 0);
+    changed_metadata(receiver);
+}
+
+unsafe extern "C" fn masked_corners(receiver: Id, _sel: Sel) -> u64 {
+    read_node(receiver, |node| {
+        node.map_or(ALL_CORNERS, |node| node.masked_corners)
+    })
+}
+
+unsafe extern "C" fn set_masked_corners(receiver: Id, _sel: Sel, value: u64) {
+    with_node(receiver, |node| node.masked_corners = value & ALL_CORNERS);
+    changed_metadata(receiver);
+}
+
+unsafe extern "C" fn contents_opaque(receiver: Id, _sel: Sel) -> u8 {
+    read_node(receiver, |node| {
+        u8::from(node.is_some_and(|node| node.contents_opaque))
+    })
+}
+
+unsafe extern "C" fn set_contents_opaque(receiver: Id, _sel: Sel, value: u8) {
+    with_node(receiver, |node| node.contents_opaque = value != 0);
+    changed(receiver);
 }
 
 unsafe extern "C" fn masks_to_bounds(receiver: Id, _sel: Sel) -> u8 {
@@ -1157,16 +1378,15 @@ pub(crate) fn metal_surface_publication_changed(view: Id, rect: Rect, clip: Rect
     } else {
         clip
     };
-    let origin = NSPoint {
-        x: mapping.view_bounds.origin.x - presented.bounds_origin.x,
-        y: mapping.view_bounds.origin.y - presented.bounds_origin.y,
+    let Some(space) = presented.root_sublayer_space(mapping.view_bounds) else {
+        return false;
     };
     let mut damage = Vec::new();
     for child in presented.sublayers {
         scan_surface_layer_filtered(
             child as Id,
             &mapping,
-            origin,
+            &space,
             clip,
             1.0,
             now,
@@ -1271,15 +1491,14 @@ fn scan_surface_tree(root: Id, mapping: &Mapping, clip: Rect, now: f64, damage: 
     if clip.is_empty() {
         return;
     }
-    let origin = NSPoint {
-        x: mapping.view_bounds.origin.x - presented.bounds_origin.x,
-        y: mapping.view_bounds.origin.y - presented.bounds_origin.y,
+    let Some(space) = presented.root_sublayer_space(mapping.view_bounds) else {
+        return;
     };
     for child in presented.sublayers {
         scan_surface_layer(
             child as Id,
             mapping,
-            origin,
+            &space,
             clip,
             presented.opacity,
             now,
@@ -1293,7 +1512,7 @@ fn scan_surface_tree(root: Id, mapping: &Mapping, clip: Rect, now: f64, damage: 
 fn scan_surface_layer(
     layer: Id,
     mapping: &Mapping,
-    origin: NSPoint,
+    space: &Space,
     clip: Rect,
     opacity: f64,
     now: f64,
@@ -1303,7 +1522,7 @@ fn scan_surface_layer(
     scan_surface_layer_filtered(
         layer,
         mapping,
-        origin,
+        space,
         clip,
         opacity,
         now,
@@ -1317,7 +1536,7 @@ fn scan_surface_layer(
 fn scan_surface_layer_filtered(
     layer: Id,
     mapping: &Mapping,
-    origin: NSPoint,
+    space: &Space,
     clip: Rect,
     opacity: f64,
     now: f64,
@@ -1332,15 +1551,17 @@ fn scan_surface_layer_filtered(
     if presented.hidden {
         return;
     }
-    let frame = presented.frame_at(origin);
-    let pixels = mapping.to_pixels(frame);
+    let Some(own) = presented.own_space(space) else {
+        return;
+    };
+    let pixels = mapping.to_pixels(own.map_rect(presented.bounds()));
     let opacity = opacity * presented.opacity;
     if opacity > 0.0
         && let Some(area) = surface_publication_damage(layer, |contents| {
             contents_damage(
                 contents,
                 layer,
-                presented.gravity,
+                presented.gravity.mirrored(own.mirror),
                 pixels,
                 (mapping.scale_x, mapping.scale_y),
                 clip,
@@ -1354,15 +1575,14 @@ fn scan_surface_layer_filtered(
     } else {
         clip
     };
-    let inner = NSPoint {
-        x: frame.origin.x - presented.bounds_origin.x,
-        y: frame.origin.y - presented.bounds_origin.y,
+    let Some(inner) = presented.sublayer_space(&own) else {
+        return;
     };
     for child in presented.sublayers {
         scan_surface_layer_filtered(
             child as Id,
             mapping,
-            inner,
+            &inner,
             clip,
             opacity,
             now,
@@ -2095,26 +2315,165 @@ fn retire(layer: Id, now: f64) -> bool {
 
 /// A layer's geometry as it is presented at `now`.
 struct Presented {
+    /// The untransformed frame.
     frame: NSRect,
+    position: NSPoint,
+    anchor: NSPoint,
     bounds_origin: NSPoint,
     background: Option<[f64; 4]>,
     opacity: f64,
     hidden: bool,
     masks_to_bounds: bool,
     corner_radius: f64,
+    masked_corners: u64,
     gravity: Gravity,
+    contents_opaque: bool,
     sublayers: Vec<usize>,
+    /// `None` for a transform this cannot draw.
+    transform: Option<Axis>,
+    sublayer_transform: Option<Axis>,
+    geometry_flipped: bool,
+}
+
+/// Where a layer's coordinates land in its root layer's, the space of the
+/// view's bounds. Contents are mirrored only by transforms: a flipped
+/// geometry moves sublayers but leaves contents upright, as Core Animation's
+/// `contentsAreFlipped` describes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Space {
+    map: Axis,
+    mirror: (bool, bool),
+}
+
+impl Space {
+    fn translation(offset: NSPoint) -> Space {
+        Space {
+            map: Axis::translation(offset.x, offset.y),
+            mirror: (false, false),
+        }
+    }
+
+    /// `local` in this space's coordinates, then `self`.
+    fn after(&self, local: Axis, mirrors: (bool, bool)) -> Space {
+        Space {
+            map: local.then(self.map),
+            mirror: (self.mirror.0 ^ mirrors.0, self.mirror.1 ^ mirrors.1),
+        }
+    }
+
+    fn map_rect(&self, rect: NSRect) -> NSRect {
+        let a = self.map.apply(rect.origin);
+        let b = self.map.apply(NSPoint {
+            x: rect.origin.x + rect.size.width,
+            y: rect.origin.y + rect.size.height,
+        });
+        NSRect {
+            origin: NSPoint {
+                x: a.x.min(b.x),
+                y: a.y.min(b.y),
+            },
+            size: NSSize {
+                width: (b.x - a.x).abs(),
+                height: (b.y - a.y).abs(),
+            },
+        }
+    }
+
+    /// Window pixels to the layer's point, in x and y.
+    fn pixel_scale(&self, mapping: &Mapping) -> (f64, f64) {
+        (
+            mapping.scale_x * self.map.scale.0.abs(),
+            mapping.scale_y * self.map.scale.1.abs(),
+        )
+    }
+
+    /// Where the layer's corners fall on screen, for `Rounding::of_layer`.
+    fn rounding(&self, mapping: &Mapping, radius: f64, masked: u64) -> Rounding {
+        let scale = mapping.scale_x.min(mapping.scale_y)
+            * self.map.scale.0.abs().min(self.map.scale.1.abs());
+        let y_increases = self.map.scale.1 > 0.0;
+        Rounding::of_layer(
+            radius * scale,
+            masked,
+            self.map.scale.0 > 0.0,
+            y_increases == mapping.flipped,
+        )
+    }
+}
+
+/// Say once that a layer is not drawn because of its transform.
+fn say_untransformable() {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "rosemary: appkit: a CALayer transform rotates, shears or projects the layer; only \
+             scales and translations are drawn, so that layer and its sublayers are not"
+        );
+    }
 }
 
 impl Presented {
-    fn frame_at(&self, origin: NSPoint) -> NSRect {
+    fn bounds(&self) -> NSRect {
         NSRect {
-            origin: NSPoint {
-                x: origin.x + self.frame.origin.x,
-                y: origin.y + self.frame.origin.y,
-            },
+            origin: self.bounds_origin,
             size: self.frame.size,
         }
+    }
+
+    /// The anchor point in the layer's bounds coordinates.
+    fn anchor_in_bounds(&self) -> NSPoint {
+        NSPoint {
+            x: self.bounds_origin.x + self.anchor.x * self.frame.size.width,
+            y: self.bounds_origin.y + self.anchor.y * self.frame.size.height,
+        }
+    }
+
+    /// The layer's own space, given its superlayer's sublayer space.
+    fn own_space(&self, superlayer: &Space) -> Option<Space> {
+        let Some(transform) = self.transform else {
+            say_untransformable();
+            return None;
+        };
+        let anchor = self.anchor_in_bounds();
+        let local = Axis::translation(-anchor.x, -anchor.y)
+            .then(transform)
+            .then(Axis::translation(self.position.x, self.position.y));
+        Some(superlayer.after(local, transform.mirrors()))
+    }
+
+    /// The space the layer's sublayers are placed in. A view's backing
+    /// layer takes its orientation from the view, so `flip` is false there.
+    fn sublayer_space_with(&self, own: &Space, flip: bool) -> Option<Space> {
+        let Some(transform) = self.sublayer_transform else {
+            say_untransformable();
+            return None;
+        };
+        let anchor = self.anchor_in_bounds();
+        let flipped = match flip {
+            true => Axis {
+                scale: (1.0, -1.0),
+                offset: (0.0, 2.0 * self.bounds_origin.y + self.frame.size.height),
+            },
+            false => Axis::IDENTITY,
+        };
+        let local = flipped
+            .then(Axis::translation(-anchor.x, -anchor.y))
+            .then(transform)
+            .then(Axis::translation(anchor.x, anchor.y));
+        Some(own.after(local, transform.mirrors()))
+    }
+
+    fn sublayer_space(&self, own: &Space) -> Option<Space> {
+        self.sublayer_space_with(own, self.geometry_flipped)
+    }
+
+    /// The root layer's sublayer space: its bounds fill the view's.
+    fn root_sublayer_space(&self, view_bounds: NSRect) -> Option<Space> {
+        let own = Space::translation(NSPoint {
+            x: view_bounds.origin.x - self.bounds_origin.x,
+            y: view_bounds.origin.y - self.bounds_origin.y,
+        });
+        self.sublayer_space_with(&own, false)
     }
 }
 
@@ -2136,14 +2495,21 @@ fn presentation(layer: Id, now: f64) -> Presented {
                 },
                 size: NSSize { width, height },
             },
+            position: NSPoint { x, y },
+            anchor: node.anchor,
             bounds_origin: bounds.origin,
             background: node.background,
             opacity: presented(animations, "opacity", node.opacity, now).clamp(0.0, 1.0),
             hidden: node.hidden,
             masks_to_bounds: node.masks_to_bounds,
             corner_radius: node.corner_radius,
+            masked_corners: node.masked_corners,
             gravity: node.gravity,
+            contents_opaque: node.contents_opaque,
             sublayers: drawing_order(nodes, &node.sublayers),
+            transform: node.transform.axis_aligned(),
+            sublayer_transform: node.sublayer_transform.axis_aligned(),
+            geometry_flipped: node.geometry_flipped,
         }
     })
 }
@@ -2221,20 +2587,23 @@ fn fill(store: &mut Store, rect: Rect, color: [f64; 4], opacity: f64) {
     }
 }
 
-/// [`fill`] `shape` with its corners rounded to `radius` pixels, within `clip`.
-fn rounded_coverage(shape: Rect, radius: f64, x: i64, y: i64) -> f64 {
+/// How much of pixel `x`, `y` lies inside `shape` with its corners rounded.
+fn rounded_coverage(shape: Rect, rounding: Rounding, x: i64, y: i64) -> f64 {
     // Native Core Animation honors cornerRadius beyond half the layer size.
     // Its edge raster uses a wider coverage transition than a single pixel.
-    let radius = radius.max(0.0);
-    if radius < 0.5 {
+    if rounding.is_square() {
         return 1.0;
     }
+    let radius = rounding.radius;
     let cx = x as f64 + 0.5;
     let cy = y as f64 + 0.5;
     let left = shape.x as f64;
     let top = shape.y as f64;
     let right = left + shape.width as f64;
     let bottom = top + shape.height as f64;
+    if !rounding.rounds(cx < (left + right) / 2.0, cy < (top + bottom) / 2.0) {
+        return 1.0;
+    }
     // The straight top/bottom edge already covers the central pixel strip.
     if radius <= shape.width as f64 / 2.0 && cx >= left + radius - 1.0 && cx <= right - radius + 1.0
     {
@@ -2250,19 +2619,20 @@ fn rounded_coverage(shape: Rect, radius: f64, x: i64, y: i64) -> f64 {
     (0.5 + (radius - (dx * dx + dy * dy).sqrt()) / std::f64::consts::SQRT_2).clamp(0.0, 1.0)
 }
 
+/// [`fill`] `shape` with its corners rounded, within `clip`.
 fn fill_rounded(
     store: &mut Store,
     shape: Rect,
     clip: Rect,
     color: [f64; 4],
     opacity: f64,
-    radius: f64,
+    rounding: Rounding,
 ) {
-    let radius = radius.max(0.0);
-    if radius < 0.5 {
+    if rounding.is_square() {
         fill(store, shape.intersection(&clip), color, opacity);
         return;
     }
+    let radius = rounding.radius;
     let bounds = Rect {
         x: 0,
         y: 0,
@@ -2295,7 +2665,7 @@ fn fill_rounded(
             continue;
         }
         for column in area.x..area.x + area.width {
-            let coverage = rounded_coverage(shape, radius, column, row);
+            let coverage = rounded_coverage(shape, rounding, column, row);
             if coverage > 0.0 {
                 fill(
                     store,
@@ -2574,7 +2944,10 @@ fn contents_stay_in_bounds(gravity: Gravity) -> bool {
 }
 
 /// Draw `layer`'s contents into `store` for a layer at `bounds` in window
-/// pixels, `scale` window pixels to the point, within `clip`, source-over.
+/// pixels, `scale` window pixels to the point, within `clip`, source-over,
+/// mirrored in x and y as `mirror` says. `opaque` contents have their alpha
+/// ignored.
+#[allow(clippy::too_many_arguments)]
 fn draw_contents(
     store: &mut Store,
     layer: Id,
@@ -2582,13 +2955,16 @@ fn draw_contents(
     scale: (f64, f64),
     clip: Rect,
     opacity: f64,
+    mirror: (bool, bool),
+    opaque: bool,
 ) {
     if opacity <= 0.0 || bounds.is_empty() || clip.is_empty() {
         return;
     }
     let gravity = read_node(layer, |node| {
         node.map_or(Gravity::Resize, |node| node.gravity)
-    });
+    })
+    .mirrored(mirror);
     // Do not advance the snapshot of a surface unless its *source image*
     // intersects the pixels actually being repainted. Checking layer bounds
     // alone is insufficient for aspect-fit letterboxing and overhang gravity.
@@ -2630,33 +3006,45 @@ fn draw_contents(
         // A pixel-aligned, unscaled BGRA image needs no nearest-neighbour
         // coordinate calculation. Opaque rows can be copied directly.
         if !source.swap
+            && mirror == (false, false)
             && (x - x.round()).abs() < 1e-9
             && (y - y.round()).abs() < 1e-9
             && width == source.width as f64
             && height == source.height as f64
             && opacity >= 1.0
         {
-            composite_identity_bgra(store, &source, area, x.round() as i64, y.round() as i64);
+            composite_identity_bgra(
+                store,
+                &source,
+                area,
+                x.round() as i64,
+                y.round() as i64,
+                opaque,
+            );
             return;
         }
+        let sample = |offset: f64, extent: f64, count: usize, mirrored: bool| {
+            let index = ((offset / extent * count as f64) as usize).min(count - 1);
+            match mirrored {
+                true => count - 1 - index,
+                false => index,
+            }
+        };
         let columns: Vec<usize> = (area.x..area.x + area.width)
-            .map(|column| {
-                let u = (column as f64 + 0.5 - x) / width;
-                ((u * source.width as f64) as usize).min(source.width - 1)
-            })
+            .map(|column| sample(column as f64 + 0.5 - x, width, source.width, mirror.0))
             .collect();
         let fraction = (opacity.min(1.0) * 256.0).round() as u32;
         for row in area.y..area.y + area.height {
-            let v = (row as f64 + 0.5 - y) / height;
-            let from = ((v * source.height as f64) as usize).min(source.height - 1);
+            let from = sample(row as f64 + 0.5 - y, height, source.height, mirror.1);
             let from = &source.bytes[from * source.stride..from * source.stride + source.width * 4];
             let base = (row as usize * store.width as usize + area.x as usize) * 4;
             let to = &mut store.pixels[base..base + area.width as usize * 4];
             for (target, &column) in to.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
                 let t = &from[column * 4..column * 4 + 4];
+                let alpha = if opaque { u8::MAX } else { t[3] };
                 let texel = match source.swap {
-                    true => [t[2], t[1], t[0], t[3]],
-                    false => [t[0], t[1], t[2], t[3]],
+                    true => [t[2], t[1], t[0], alpha],
+                    false => [t[0], t[1], t[2], alpha],
                 };
                 if fraction >= 256 && texel[3] == 255 {
                     *target = texel;
@@ -2674,14 +3062,26 @@ fn draw_contents(
 }
 
 /// Draw a pixel-aligned BGRA source at native scale, clipping to `area`.
-fn composite_identity_bgra(store: &mut Store, source: &Source<'_>, area: Rect, x: i64, y: i64) {
+fn composite_identity_bgra(
+    store: &mut Store,
+    source: &Source<'_>,
+    area: Rect,
+    x: i64,
+    y: i64,
+    opaque: bool,
+) {
     for row in area.y..area.y + area.height {
         let from = (row - y) as usize * source.stride + (area.x - x) as usize * 4;
         let length = area.width as usize * 4;
         let source_row = &source.bytes[from..from + length];
         let to = (row as usize * store.width as usize + area.x as usize) * 4;
         let target_row = &mut store.pixels[to..to + length];
-        if source_row
+        if opaque {
+            target_row.copy_from_slice(source_row);
+            for pixel in target_row.as_chunks_mut::<4>().0 {
+                pixel[3] = u8::MAX;
+            }
+        } else if source_row
             .as_chunks::<4>()
             .0
             .iter()
@@ -2854,13 +3254,18 @@ pub(crate) fn render_with_root_opacity(
         Pass::Background => {
             let whole = mapping.to_pixels(view_bounds);
             if let Some(color) = root_presented.background {
+                let own = Space::translation(NSPoint::default());
                 fill_rounded(
                     store,
                     whole,
                     clip,
                     color,
                     root_presented.opacity,
-                    root_presented.corner_radius * mapping.scale_x.min(mapping.scale_y),
+                    own.rounding(
+                        &mapping,
+                        root_presented.corner_radius,
+                        root_presented.masked_corners,
+                    ),
                 );
             }
             draw_contents(
@@ -2870,6 +3275,8 @@ pub(crate) fn render_with_root_opacity(
                 (mapping.scale_x, mapping.scale_y),
                 clip,
                 root_presented.opacity,
+                (false, false),
+                root_presented.contents_opaque,
             );
             false
         }
@@ -2879,10 +3286,8 @@ pub(crate) fn render_with_root_opacity(
                 false => clip,
             };
             let mut animating = retire(root, now);
-            // The root layer's space is the view's bounds.
-            let origin = NSPoint {
-                x: view_bounds.origin.x - root_presented.bounds_origin.x,
-                y: view_bounds.origin.y - root_presented.bounds_origin.y,
+            let Some(space) = root_presented.root_sublayer_space(view_bounds) else {
+                return animating;
             };
             for tile in capture_scratch_clips(root, store, clip) {
                 for &child in &root_presented.sublayers {
@@ -2890,7 +3295,7 @@ pub(crate) fn render_with_root_opacity(
                         store,
                         &mapping,
                         child as Id,
-                        origin,
+                        &space,
                         tile,
                         root_presented.opacity,
                         now,
@@ -2903,14 +3308,14 @@ pub(crate) fn render_with_root_opacity(
     }
 }
 
-/// Draw `layer`, whose superlayer's coordinate space starts at `origin` in the
-/// root's space, and its sublayers.
+/// Draw `layer`, whose superlayer places its sublayers in `space`, and its
+/// sublayers.
 #[allow(clippy::too_many_arguments)]
 fn draw_layer(
     store: &mut Store,
     mapping: &Mapping,
     layer: Id,
-    origin: NSPoint,
+    space: &Space,
     clip: Rect,
     opacity: f64,
     now: f64,
@@ -2920,7 +3325,7 @@ fn draw_layer(
         store,
         mapping,
         layer,
-        origin,
+        space,
         clip,
         opacity,
         now,
@@ -2972,10 +3377,10 @@ fn paint_rounded_contribution(
     store: &mut Store,
     shape: Rect,
     clip: Rect,
-    radius: f64,
+    rounding: Rounding,
     paint: impl FnOnce(&mut Store),
 ) {
-    if radius < 0.5 {
+    if rounding.is_square() {
         paint(store);
         return;
     }
@@ -3007,7 +3412,7 @@ fn paint_rounded_contribution(
             .zip(after.as_chunks_mut::<4>().0.iter_mut())
             .enumerate()
         {
-            let coverage = rounded_coverage(shape, radius, area.x + column as i64, y);
+            let coverage = rounded_coverage(shape, rounding, area.x + column as i64, y);
             if coverage < 1.0 {
                 for channel in 0..4 {
                     current[channel] = (f64::from(prior[channel]) * (1.0 - coverage)
@@ -3025,7 +3430,7 @@ fn draw_layer_filtered(
     store: &mut Store,
     mapping: &Mapping,
     layer: Id,
-    origin: NSPoint,
+    space: &Space,
     clip: Rect,
     opacity: f64,
     now: f64,
@@ -3045,8 +3450,11 @@ fn draw_layer_filtered(
     if presented.hidden {
         return animating;
     }
-    let frame = presented.frame_at(origin);
-    let pixels = mapping.to_pixels(frame);
+    let Some(own) = presented.own_space(space) else {
+        return animating;
+    };
+    let pixels = mapping.to_pixels(own.map_rect(presented.bounds()));
+    let contents_scale = own.pixel_scale(mapping);
     // The Metal compositor isolates any CA group whose contents include
     // independently backed NSViews. The CPU run contributes unattenuated
     // source pixels to that same retained GPU group.
@@ -3064,7 +3472,7 @@ fn draw_layer_filtered(
         layer_paint_extent(
             layer,
             mapping,
-            origin,
+            space,
             Some(clip),
             excluded,
             selected,
@@ -3101,46 +3509,42 @@ fn draw_layer_filtered(
     } else {
         clip
     };
-    let rounded_radius = presented.corner_radius * mapping.scale_x.min(mapping.scale_y);
+    let rounding = own.rounding(mapping, presented.corner_radius, presented.masked_corners);
     if selected.is_empty() || selected.contains(&(layer as usize)) {
         if let Some(color) = presented.background {
-            fill_rounded(store, pixels, clip, color, opacity, rounded_radius);
+            fill_rounded(store, pixels, clip, color, opacity, rounding);
         }
         let has_contents = read_node(layer, |node| node.is_some_and(|node| node.contents != 0));
-        if has_contents && presented.masks_to_bounds {
-            paint_rounded_contribution(store, pixels, contents_clip, rounded_radius, |store| {
-                draw_contents(
-                    store,
-                    layer,
-                    pixels,
-                    (mapping.scale_x, mapping.scale_y),
-                    contents_clip,
-                    opacity,
-                );
-            });
-        } else if has_contents {
+        let paint = |store: &mut Store| {
             draw_contents(
                 store,
                 layer,
                 pixels,
-                (mapping.scale_x, mapping.scale_y),
+                contents_scale,
                 contents_clip,
                 opacity,
-            );
+                own.mirror,
+                presented.contents_opaque,
+            )
+        };
+        if has_contents && presented.masks_to_bounds {
+            paint_rounded_contribution(store, pixels, contents_clip, rounding, paint);
+        } else if has_contents {
+            paint(store);
         }
     }
-    let inner = NSPoint {
-        x: frame.origin.x - presented.bounds_origin.x,
-        y: frame.origin.y - presented.bounds_origin.y,
+    let (inner, sublayers) = match presented.sublayer_space(&own) {
+        Some(inner) => (inner, presented.sublayers),
+        None => (own, Vec::new()),
     };
-    if presented.masks_to_bounds && !presented.sublayers.is_empty() {
-        paint_rounded_contribution(store, pixels, contents_clip, rounded_radius, |store| {
-            for child in presented.sublayers {
+    if presented.masks_to_bounds && !sublayers.is_empty() {
+        paint_rounded_contribution(store, pixels, contents_clip, rounding, |store| {
+            for child in sublayers {
                 animating |= draw_layer_filtered(
                     store,
                     mapping,
                     child as Id,
-                    inner,
+                    &inner,
                     contents_clip,
                     opacity,
                     now,
@@ -3152,12 +3556,12 @@ fn draw_layer_filtered(
             }
         });
     } else {
-        for child in presented.sublayers {
+        for child in sublayers {
             animating |= draw_layer_filtered(
                 store,
                 mapping,
                 child as Id,
-                inner,
+                &inner,
                 clip,
                 opacity,
                 now,
@@ -3301,7 +3705,7 @@ pub(crate) fn metal_sublayers_extent(view: Id, rect: Rect) -> Option<Rect> {
 fn layer_paint_extent(
     layer: Id,
     mapping: &Mapping,
-    origin: NSPoint,
+    space: &Space,
     clip: Option<Rect>,
     excluded: &[usize],
     selected: &[usize],
@@ -3315,8 +3719,9 @@ fn layer_paint_extent(
     if shown.hidden {
         return None;
     }
-    let frame = shown.frame_at(origin);
-    let pixels = mapping.to_pixels(frame);
+    let layer_space = shown.own_space(space)?;
+    let pixels = mapping.to_pixels(layer_space.map_rect(shown.bounds()));
+    let pixel_scale = layer_space.pixel_scale(mapping);
     // Empty CA containers contribute no source pixels themselves. Child
     // contents may, independently, exceed this frame under CA gravity.
     let (has_background, contents) = read_node(layer, |node| {
@@ -3340,10 +3745,10 @@ fn layer_paint_extent(
             let coverage = source
                 .and_then(|(w, h)| {
                     source_area(place(
-                        shown.gravity,
+                        shown.gravity.mirrored(layer_space.mirror),
                         pixels,
-                        w as f64 / scale * mapping.scale_x,
-                        h as f64 / scale * mapping.scale_y,
+                        w as f64 / scale * pixel_scale.0,
+                        h as f64 / scale * pixel_scale.1,
                     ))
                 })
                 .or(Some(pixels));
@@ -3360,15 +3765,14 @@ fn layer_paint_extent(
     } else {
         clip
     };
-    let inner = NSPoint {
-        x: frame.origin.x - shown.bounds_origin.x,
-        y: frame.origin.y - shown.bounds_origin.y,
+    let Some(inner) = shown.sublayer_space(&layer_space) else {
+        return union;
     };
     for child in shown.sublayers {
         if let Some(part) = layer_paint_extent(
             child as Id,
             mapping,
-            inner,
+            &inner,
             child_clip,
             excluded,
             selected,
@@ -3397,17 +3801,14 @@ pub(crate) fn metal_sublayers_extent_selected(
     let root_clip = presented
         .masks_to_bounds
         .then_some(mapping.to_pixels(mapping.view_bounds));
-    let origin = NSPoint {
-        x: mapping.view_bounds.origin.x - presented.bounds_origin.x,
-        y: mapping.view_bounds.origin.y - presented.bounds_origin.y,
-    };
+    let space = presented.root_sublayer_space(mapping.view_bounds)?;
 
     let mut union: Option<Rect> = None;
     for child in presented.sublayers {
         if let Some(part) = layer_paint_extent(
             child as Id,
             &mapping,
-            origin,
+            &space,
             root_clip,
             &excluded,
             selected,
@@ -3446,9 +3847,8 @@ pub(crate) fn render_metal_sublayers_selected(
     } else {
         clip
     };
-    let origin = NSPoint {
-        x: mapping.view_bounds.origin.x - presented.bounds_origin.x,
-        y: mapping.view_bounds.origin.y - presented.bounds_origin.y,
+    let Some(space) = presented.root_sublayer_space(mapping.view_bounds) else {
+        return false;
     };
     let mut animating = false;
     for tile in capture_scratch_clips(root, store, clip) {
@@ -3460,7 +3860,7 @@ pub(crate) fn render_metal_sublayers_selected(
                 store,
                 &mapping,
                 child as Id,
-                origin,
+                &space,
                 tile,
                 1.0,
                 now,
@@ -3497,6 +3897,19 @@ pub(crate) fn install() {
         "sublayers" => sublayers, c"@16@0:8";
         "superlayer" => superlayer, c"@16@0:8";
         "addSublayer:" => add_sublayer, c"v24@0:8@16";
+        "setSublayers:" => set_sublayers, c"v24@0:8@16";
+        "transform" => transform, c"{CATransform3D=dddddddddddddddd}16@0:8";
+        "setTransform:" => set_transform, c"v144@0:8{CATransform3D=dddddddddddddddd}16";
+        "affineTransform" => affine_transform, c"{CGAffineTransform=dddddd}16@0:8";
+        "setAffineTransform:" => set_affine_transform, c"v64@0:8{CGAffineTransform=dddddd}16";
+        "sublayerTransform" => sublayer_transform, c"{CATransform3D=dddddddddddddddd}16@0:8";
+        "setSublayerTransform:" => set_sublayer_transform, c"v144@0:8{CATransform3D=dddddddddddddddd}16";
+        "isGeometryFlipped" => is_geometry_flipped, c"c16@0:8";
+        "setGeometryFlipped:" => set_geometry_flipped, c"v20@0:8c16";
+        "maskedCorners" => masked_corners, c"Q16@0:8";
+        "setMaskedCorners:" => set_masked_corners, c"v24@0:8Q16";
+        "contentsOpaque" => contents_opaque, c"c16@0:8";
+        "setContentsOpaque:" => set_contents_opaque, c"v20@0:8c16";
         "insertSublayer:atIndex:" => insert_sublayer_at_index, c"v28@0:8@16I24";
         "removeFromSuperlayer" => remove_from_superlayer, c"v16@0:8";
         "masksToBounds" => masks_to_bounds, c"c16@0:8";
@@ -3824,6 +4237,7 @@ mod tests {
             },
             1,
             0,
+            false,
         );
         for row in 0..4usize {
             for col in 0..5usize {
@@ -6095,6 +6509,217 @@ mod tests {
             contents_rect(layer, bounds, (1., 1.), drawable),
             Some(halved)
         );
+        objc::arc::pool_pop(pool);
+    }
+
+    /// A layer-backed view of `width` by `height` points and its root layer.
+    fn layered_view(width: f64, height: f64) -> (Id, Id) {
+        crate::bootstrap();
+        let view = objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0);
+        let view: Id = send(view, "initWithFrame:", rect(0.0, 0.0, width, height));
+        send::<u8, ()>(view, "setWantsLayer:", 1);
+        let root: Id = send(view, "layer", ());
+        (view, root)
+    }
+
+    fn new_layer(frame: NSRect) -> Id {
+        let class = objc::class::ptr(objc::class::lookup(c"CALayer").unwrap()) as Id;
+        let layer: Id = send(class, "layer", ());
+        send::<NSRect, ()>(layer, "setFrame:", frame);
+        layer
+    }
+
+    fn red_layer(frame: NSRect) -> Id {
+        let layer = new_layer(frame);
+        // SAFETY: a fresh colour, retained by the layer.
+        let red = unsafe { crate::cgcontext::CGColorCreateGenericRGB(1.0, 0.0, 0.0, 1.0) };
+        send::<CFTypeRef, ()>(layer, "setBackgroundColor:", red);
+        layer
+    }
+
+    fn render_sublayers(view: Id, width: i64, height: i64) -> Store {
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let mut store = Store::for_tests(width as u32, height as u32);
+        render(view, &mut store, whole, whole, Pass::Sublayers);
+        store
+    }
+
+    fn red_rows(store: &Store) -> Vec<usize> {
+        (0..store.height as usize)
+            .filter(|y| store.pixels[y * store.width as usize * 4 + 2] == 255)
+            .collect()
+    }
+
+    #[test]
+    fn a_transform_scales_and_moves_a_layer_about_its_anchor() {
+        let pool = objc::arc::pool_push();
+        let (view, root) = layered_view(10.0, 4.0);
+        let child = red_layer(rect(0.0, 0.0, 2.0, 4.0));
+        send::<Id, ()>(root, "addSublayer:", child);
+        // SAFETY: pure geometry.
+        let wider = unsafe { transform3d::CATransform3DMakeScale(2.0, 1.0, 1.0) };
+        send::<CATransform3D, ()>(child, "setTransform:", wider);
+        send::<NSPoint, ()>(child, "setPosition:", NSPoint { x: 3.0, y: 2.0 });
+
+        assert_eq!(red_columns(&render_sublayers(view, 10, 4)), [1, 2, 3, 4]);
+        let frame: NSRect = send(child, "frame", ());
+        assert_eq!((frame.origin.x, frame.size.width), (1.0, 4.0));
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn a_rotated_layer_is_not_drawn() {
+        let pool = objc::arc::pool_push();
+        let (view, root) = layered_view(10.0, 4.0);
+        let child = red_layer(rect(0.0, 0.0, 2.0, 4.0));
+        send::<Id, ()>(root, "addSublayer:", child);
+        let quarter_turn = crate::cgcontext::CGAffineTransform {
+            a: 0.0,
+            b: 1.0,
+            c: -1.0,
+            d: 0.0,
+            tx: 0.0,
+            ty: 0.0,
+        };
+        send::<crate::cgcontext::CGAffineTransform, ()>(child, "setAffineTransform:", quarter_turn);
+
+        assert!(red_columns(&render_sublayers(view, 10, 4)).is_empty());
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn a_flipped_geometry_places_sublayers_from_the_top() {
+        let pool = objc::arc::pool_push();
+        let (view, root) = layered_view(1.0, 4.0);
+        let container = new_layer(rect(0.0, 0.0, 1.0, 4.0));
+        send::<Id, ()>(root, "addSublayer:", container);
+        send::<Id, ()>(
+            container,
+            "addSublayer:",
+            red_layer(rect(0.0, 0.0, 1.0, 1.0)),
+        );
+
+        // An unflipped view counts y from the bottom.
+        assert_eq!(red_rows(&render_sublayers(view, 1, 4)), [3]);
+        send::<u8, ()>(container, "setGeometryFlipped:", 1);
+        assert_eq!(send::<(), u8>(container, "isGeometryFlipped", ()), 1);
+        assert_eq!(red_rows(&render_sublayers(view, 1, 4)), [0]);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn a_sublayer_transform_moves_the_sublayers_only() {
+        let pool = objc::arc::pool_push();
+        let (view, root) = layered_view(10.0, 1.0);
+        let container = red_layer(rect(0.0, 0.0, 1.0, 1.0));
+        send::<Id, ()>(root, "addSublayer:", container);
+        send::<Id, ()>(
+            container,
+            "addSublayer:",
+            red_layer(rect(0.0, 0.0, 1.0, 1.0)),
+        );
+        // SAFETY: pure geometry.
+        let shift = unsafe { transform3d::CATransform3DMakeTranslation(5.0, 0.0, 0.0) };
+        send::<CATransform3D, ()>(container, "setSublayerTransform:", shift);
+
+        assert_eq!(red_columns(&render_sublayers(view, 10, 1)), [0, 5]);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn a_mirroring_transform_mirrors_the_contents() {
+        let pool = objc::arc::pool_push();
+        let (view, root) = layered_view(2.0, 1.0);
+        let child = new_layer(rect(0.0, 0.0, 2.0, 1.0));
+        let surface = surface();
+        send::<Id, ()>(child, "setContents:", surface as Id);
+        send::<Id, ()>(root, "addSublayer:", child);
+
+        let store = render_sublayers(view, 2, 1);
+        assert_eq!(&store.pixels[..], &[0, 0, 255, 255, 0, 255, 0, 255]);
+        // SAFETY: pure geometry.
+        let mirror = unsafe { transform3d::CATransform3DMakeScale(-1.0, 1.0, 1.0) };
+        send::<CATransform3D, ()>(child, "setTransform:", mirror);
+        let store = render_sublayers(view, 2, 1);
+        assert_eq!(&store.pixels[..], &[0, 255, 0, 255, 0, 0, 255, 255]);
+
+        send::<Id, ()>(child, "setContents:", std::ptr::null_mut());
+        // SAFETY: this test's surface.
+        unsafe { corefoundation::api::CFRelease(surface) };
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn opaque_contents_ignore_their_alpha() {
+        let pool = objc::arc::pool_push();
+        let (view, root) = layered_view(2.0, 1.0);
+        let child = new_layer(rect(0.0, 0.0, 2.0, 1.0));
+        let surface = surface();
+        publish(surface, [0, 0, 0, 0, 0, 0, 128, 128]);
+        send::<Id, ()>(child, "setContents:", surface as Id);
+        send::<Id, ()>(root, "addSublayer:", child);
+        send::<u8, ()>(child, "setContentsOpaque:", 1);
+
+        let store = render_sublayers(view, 2, 1);
+        assert_eq!(&store.pixels[..], &[0, 0, 0, 255, 0, 0, 128, 255]);
+
+        send::<Id, ()>(child, "setContents:", std::ptr::null_mut());
+        // SAFETY: this test's surface.
+        unsafe { corefoundation::api::CFRelease(surface) };
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn masked_corners_round_only_the_corners_named() {
+        let pool = objc::arc::pool_push();
+        let (view, root) = layered_view(8.0, 8.0);
+        let child = red_layer(rect(0.0, 0.0, 8.0, 8.0));
+        send::<f64, ()>(child, "setCornerRadius:", 4.0);
+        send::<u64, ()>(child, "setMaskedCorners:", MIN_X_MIN_Y_CORNER);
+        send::<Id, ()>(root, "addSublayer:", child);
+
+        let store = render_sublayers(view, 8, 8);
+        let alpha = |x: usize, y: usize| store.pixels[(y * 8 + x) * 4 + 3];
+        // An unflipped layer's minimum y is at the bottom of the view.
+        assert!(alpha(0, 7) < 255);
+        for (x, y) in [(0, 0), (7, 0), (7, 7)] {
+            assert_eq!(alpha(x, y), 255, "corner {x}, {y}");
+        }
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn setting_sublayers_replaces_the_old_ones() {
+        let pool = objc::arc::pool_push();
+        let parent = new_layer(rect(0.0, 0.0, 1.0, 1.0));
+        let (first, second, third) = (
+            new_layer(rect(0.0, 0.0, 1.0, 1.0)),
+            new_layer(rect(0.0, 0.0, 1.0, 1.0)),
+            new_layer(rect(0.0, 0.0, 1.0, 1.0)),
+        );
+        send::<Id, ()>(parent, "addSublayer:", first);
+        send::<Id, ()>(parent, "addSublayer:", second);
+        let array = corefoundation::collections::new_array(
+            &[third as CFTypeRef, second as CFTypeRef],
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        );
+        send::<Id, ()>(parent, "setSublayers:", array as Id);
+
+        let order = read_node(parent, |node| node.unwrap().sublayers.clone());
+        assert_eq!(order, [third as usize, second as usize]);
+        assert!(send::<(), Id>(first, "superlayer", ()).is_null());
+        assert_eq!(send::<(), Id>(second, "superlayer", ()), parent);
+
+        send::<Id, ()>(parent, "setSublayers:", std::ptr::null_mut());
+        assert!(send::<(), Id>(parent, "sublayers", ()).is_null());
+        assert!(send::<(), Id>(third, "superlayer", ()).is_null());
+        objc::arc::release(array as Id);
         objc::arc::pool_pop(pool);
     }
 }

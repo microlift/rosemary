@@ -430,6 +430,23 @@ impl Layout {
         value.filter(|v| !v.is_empty()).unwrap_or(key).to_string()
     }
 
+    /// `InfoPlist.strings` of the first localization that has one: the keys
+    /// `-localizedInfoDictionary` answers, without the rest of `Info.plist`.
+    pub fn localized_info(&self) -> Option<Value> {
+        self.string_localizations()
+            .into_iter()
+            .find_map(|directory| {
+                let bytes = std::fs::read(directory.join("InfoPlist.strings")).ok()?;
+                let table = crate::strings::parse(&bytes)?;
+                Some(Value::Dictionary(
+                    table
+                        .into_iter()
+                        .map(|(key, value)| (key, Value::String(value)))
+                        .collect(),
+                ))
+            })
+    }
+
     /// Localization identifiers declared by the bundle and present as
     /// `Resources/*.lproj` directories.
     pub fn localization_names(&self) -> Vec<String> {
@@ -1381,6 +1398,21 @@ mod tests {
     }
 
     #[test]
+    fn the_localized_info_is_infoplist_strings_alone() {
+        let exe = scratch("localized-info", INFO);
+        let root = exe.parent().unwrap().parent().unwrap().parent().unwrap();
+        assert!(Layout::at(root).unwrap().localized_info().is_none());
+
+        let strings = root.join("Contents/Resources/English.lproj/InfoPlist.strings");
+        std::fs::write(strings, "CFBundleName = \"Thing\";\n").unwrap();
+        let Some(Value::Dictionary(info)) = Layout::at(root).unwrap().localized_info() else {
+            panic!("a dictionary");
+        };
+        assert_eq!(info.len(), 1);
+        assert_eq!(info["CFBundleName"].as_str(), Some("Thing"));
+    }
+
+    #[test]
     fn a_resource_directory_is_relative_to_the_bundle_resources() {
         let exe = scratch("resource-directory", INFO);
         let layout = Layout::enclosing(&exe).expect("a bundle");
@@ -2079,6 +2111,15 @@ pub(crate) mod class {
         }
     }
 
+    /// `-localizedInfoDictionary`: nil for a bundle with no `InfoPlist.strings`.
+    unsafe extern "C" fn localized_info_dictionary(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: the receiver is an `NSBundle`.
+        match unsafe { layout_of(receiver) }.and_then(|layout| layout.localized_info()) {
+            Some(info) => crate::objectify::object(&info, "-[NSBundle localizedInfoDictionary]"),
+            None => std::ptr::null_mut(),
+        }
+    }
+
     unsafe extern "C" fn executable_name(_receiver: Id, _sel: Sel) -> *const c_char {
         std::ptr::null()
     }
@@ -2107,6 +2148,7 @@ pub(crate) mod class {
             "URLForResource:withExtension:" => url_for_resource, c"@32@0:8@16@24";
             "pathForResource:ofType:inDirectory:" => path_for_resource_in_directory, c"@40@0:8@16@24@32";
             "infoDictionary" => info_dictionary, c"@16@0:8";
+            "localizedInfoDictionary" => localized_info_dictionary, c"@16@0:8";
             "executableName" => executable_name, c"*16@0:8";
             "localizedStringForKey:value:table:" => localized_string_for_key, c"@40@0:8@16@24@32";
             "preferredLocalizations" => preferred_localizations, c"@16@0:8";

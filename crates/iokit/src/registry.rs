@@ -652,6 +652,12 @@ pub unsafe extern "C" fn IORegisterForSystemPower(
     ROOT_POWER_DOMAIN
 }
 
+/// `IOReturn IODeregisterForSystemPower(io_object_t *notifier)`: the
+/// registration above, which never calls back, has nothing to undo.
+pub unsafe extern "C" fn IODeregisterForSystemPower(_notifier: *mut IoObject) -> IOReturn {
+    SUCCESS
+}
+
 /// `IOReturn IOAllowPowerChange(io_connect_t, intptr_t)` and
 /// `IOCancelPowerChange`: answers to a notification that never comes.
 pub unsafe extern "C" fn IOAllowPowerChange(
@@ -763,6 +769,7 @@ exports::exports! {
         "IOCreatePlugInInterfaceForService" => IOCreatePlugInInterfaceForService,
         "IODestroyPlugInInterface" => IODestroyPlugInInterface,
         "IORegisterForSystemPower" => IORegisterForSystemPower,
+        "IODeregisterForSystemPower" => IODeregisterForSystemPower,
         "IOAllowPowerChange" | "IOCancelPowerChange" => IOAllowPowerChange,
     }
 }

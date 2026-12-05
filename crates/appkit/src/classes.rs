@@ -77,6 +77,8 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSTableCellView", Some("NSView"), 0),
     ("NSTableRowView", Some("NSView"), 0),
     ("NSVisualEffectView", Some("NSView"), 0),
+    // The window's root view, above the content view.
+    ("NSThemeFrame", Some("NSView"), 0),
     ("NSTableColumn", None, 0),
     ("NSCollectionView", Some("NSView"), 0),
     ("NSCollectionViewItem", Some("NSViewController"), 0),
@@ -105,6 +107,7 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSImageCell", Some("NSCell"), 0),
     ("NSText", Some("NSView"), 0),
     ("NSTextView", Some("NSText"), 0),
+    ("NSTextContainer", None, 0),
     ("NSScrollView", Some("NSView"), 0),
     ("NSScroller", Some("NSControl"), 0),
     ("NSClipView", Some("NSView"), 0),
@@ -139,6 +142,7 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ),
     ("NSMenu", None, crate::menu::MENU_INSTANCE_SIZE),
     ("NSMenuItem", None, crate::menu::ITEM_INSTANCE_SIZE),
+    ("NSMenuItemBadge", None, 0),
     ("NSScreen", None, crate::screen::INSTANCE_SIZE),
     // UIKit's screen shares `NSScreen`'s layout; see `crate::displaylink`.
     ("UIScreen", None, crate::screen::INSTANCE_SIZE),
@@ -182,6 +186,7 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ),
     ("NSWorkspace", None, 0),
     ("NSRunningApplication", None, 0),
+    ("NSWorkspaceOpenConfiguration", None, 0),
     ("NSAlert", None, crate::alert::INSTANCE_SIZE),
     ("NSNib", None, 0),
     ("NSTextInputContext", None, 0),

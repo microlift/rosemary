@@ -45,6 +45,7 @@ pub mod dialog;
 mod displaylink;
 pub mod dock;
 pub mod event;
+mod focus_ring;
 mod font;
 mod globalmenu;
 pub mod hitheme;
@@ -101,6 +102,7 @@ pub mod text;
 pub mod textinput;
 mod transaction;
 mod transform;
+pub mod transform3d;
 mod tree_controller;
 pub mod uchr;
 pub mod view;
@@ -305,6 +307,16 @@ exports::exports! {
         "CGImageDestinationCreateWithData" => graphics::CGImageDestinationCreateWithData,
         "CGImageDestinationCreateWithDataConsumer" => graphics::CGImageDestinationCreateWithData,
         "CGImageSourceCreateImageAtIndex" => graphics::CGImageSourceCreateImageAtIndex,
+        "CATransform3DIsIdentity" => transform3d::CATransform3DIsIdentity,
+        "CATransform3DEqualToTransform" => transform3d::CATransform3DEqualToTransform,
+        "CATransform3DMakeTranslation" => transform3d::CATransform3DMakeTranslation,
+        "CATransform3DMakeScale" => transform3d::CATransform3DMakeScale,
+        "CATransform3DTranslate" => transform3d::CATransform3DTranslate,
+        "CATransform3DScale" => transform3d::CATransform3DScale,
+        "CATransform3DConcat" => transform3d::CATransform3DConcat,
+        "CATransform3DMakeAffineTransform" => transform3d::CATransform3DMakeAffineTransform,
+        "CATransform3DIsAffine" => transform3d::CATransform3DIsAffine,
+        "CATransform3DGetAffineTransform" => transform3d::CATransform3DGetAffineTransform,
         "CGRectGetWidth" => geometry::CGRectGetWidth,
         "CGRectGetHeight" => geometry::CGRectGetHeight,
         "CGRectGetMinX" => geometry::CGRectGetMinX,
@@ -357,6 +369,7 @@ exports::exports! {
         #[cfg(not(target_os = "macos"))]
         "NSDefaultMallocZone" => darwin::malloc::malloc_default_zone,
         "NSRectFill" => color::NSRectFill,
+        "NSSetFocusRingStyle" => backing::NSSetFocusRingStyle,
         "NSDrawNinePartImage" => image::NSDrawNinePartImage,
         "NSDisableScreenUpdates" => geometry::NSDisableScreenUpdates,
         "NSEnableScreenUpdates" => geometry::NSEnableScreenUpdates,
@@ -411,6 +424,10 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     out.push((
         "_CGAffineTransformIdentity".to_string(),
         CG_AFFINE_TRANSFORM_IDENTITY.as_ptr() as usize as u64,
+    ));
+    out.push((
+        "_CATransform3DIdentity".to_string(),
+        &transform3d::IDENTITY_DATA as *const transform3d::CATransform3D as usize as u64,
     ));
     out.push((
         "_CGRectInfinite".to_string(),
@@ -495,6 +512,8 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     workspace::SCREENS_DID_WAKE,
     view::FRAME_DID_CHANGE,
     view::BOUNDS_DID_CHANGE,
+    popup::WILL_POP_UP,
+    popup::CELL_WILL_POP_UP,
     // Watched by a widget toolkit and posted by nothing here: there is no system
     // colour change to follow, no live resize to bracket, and no colour panel.
     // Published for the reason the note above gives - a name nothing posts is a
@@ -525,7 +544,6 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     "NSWorkspaceDidRenameVolumeNotification",
     "NSOutlineViewItemDidCollapseNotification",
     "NSOutlineViewItemDidExpandNotification",
-    "NSPopUpButtonWillPopUpNotification",
     // Observed by Qt's font database; no font is ever installed while running.
     "NSFontSetChangedNotification",
     // Observed by Qt's Cocoa platform plugin; no menu tracking or other
@@ -545,6 +563,12 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     "NSApplicationLaunchUserNotificationKey",
     "NSAccessibilityException",
     "NSPrintHeaderAndFooter",
+    "NSPrintAllPages",
+    "NSPrintSaveJob",
+    "NSPrintSpoolJob",
+    "NSMenuDidChangeItemNotification",
+    "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification",
+    "NSTextInputReplacementRangeAttributeName",
 ];
 
 /// The other AppKit string globals a program reads.
@@ -724,6 +748,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "com.apple.cocoa.pasteboard.multiple-text-selection",
     ),
     ("_NSPasteboardTypePDF", "com.adobe.pdf"),
+    ("_NSPasteboardTypePNG", "public.png"),
     ("_NSPasteboardTypeRTF", "public.rtf"),
     ("_NSPasteboardTypeRTFD", "com.apple.flat-rtfd"),
     (
@@ -794,6 +819,38 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSAccessibilityTitleAttribute", "AXTitle"),
     ("_NSAccessibilityDescriptionAttribute", "AXDescription"),
     ("_NSAccessibilityRoleAttribute", "AXRole"),
+    ("_NSAccessibilityContentListSubrole", "AXContentList"),
+    ("_NSAccessibilityPopoverRole", "AXPopover"),
+    ("_NSAccessibilityScrollAreaRole", "AXScrollArea"),
+    (
+        "_NSAccessibilityMarkedMisspelledTextAttribute",
+        "AXMarkedMisspelled",
+    ),
+    (
+        "_NSAccessibilitySelectedChildrenChangedNotification",
+        "AXSelectedChildrenChanged",
+    ),
+    (
+        "_NSAccessibilityHorizontalOrientationValue",
+        "AXHorizontalOrientation",
+    ),
+    (
+        "_NSAccessibilityVerticalOrientationValue",
+        "AXVerticalOrientation",
+    ),
+    (
+        "_NSAccessibilityUnknownOrientationValue",
+        "AXUnknownOrientation",
+    ),
+    (
+        "_NSMarkedClauseSegmentAttributeName",
+        "NSMarkedClauseSegment",
+    ),
+    ("_NSVerticalGlyphFormAttributeName", "CTVerticalForms"),
+    ("_NSPrintCopies", "NSCopies"),
+    ("_NSPrintFirstPage", "NSFirstPage"),
+    ("_NSPrintLastPage", "NSLastPage"),
+    ("_NSPrintJobSavingURL", "NSJobSavingURL"),
     (
         "_NSAccessibilityRoleDescriptionAttribute",
         "AXRoleDescription",

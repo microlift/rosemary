@@ -2,6 +2,7 @@ use objc::object::Id;
 use objc::sel::Sel;
 
 use crate::define::{class_methods, methods};
+use crate::props::{self, properties};
 
 static SHARED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 static CURRENT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -60,7 +61,7 @@ unsafe extern "C" fn shared_workspace(class: Id, _sel: Sel) -> Id {
     }) as Id
 }
 
-/// `-URLForApplicationToOpenURL:`.
+/// `-URLForApplicationToOpenURL:` and `-URLForApplicationToOpenContentType:`.
 ///
 /// Host desktop applications are not Mach-O bundles loaded by this runtime, so
 /// there is no truthful application URL to return. Cocoa callers use nil to
@@ -85,6 +86,19 @@ unsafe extern "C" fn application_url_for_identifier(
         .map_or(std::ptr::null_mut(), |url| {
             objc::arc::autorelease(url as Id)
         })
+}
+
+/// `-fullPathForApplication:`: nil unless `name` names a registered
+/// application; see [`crate::launchservices::application_path`].
+unsafe extern "C" fn full_path_for_application(_receiver: Id, _sel: Sel, name: Id) -> Id {
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: an `NSString`.
+    let name = unsafe { text(name) };
+    crate::launchservices::application_path(&name).map_or(std::ptr::null_mut(), |path| {
+        autoreleased(&path.to_string_lossy())
+    })
 }
 
 /// `-[NSWorkspace openURL:]`: to this application when it is the scheme's
@@ -400,11 +414,6 @@ pub(crate) const LAUNCH_NEW_INSTANCE: usize = 0x0008_0000;
 /// `-launchApplicationAtURL:options:configuration:error:`: LaunchServices'
 /// launch of a bundle, answered with its `NSRunningApplication`.
 ///
-/// An instance already running is the application (see [`crate::launch`]): it
-/// is reopened and brought forward, and the arguments are dropped, as they are
-/// on a Mac. Otherwise this runtime runs the bundle, which claims the
-/// application itself, so two launches at once still make one instance.
-///
 /// The other launch options are about activation and Dock behaviour, which
 /// have no meaning here. Of the configuration only the arguments are applied;
 /// another key is named, not silently dropped.
@@ -416,26 +425,6 @@ unsafe extern "C" fn launch_application(
     configuration: Id,
     error: *mut Id,
 ) -> Id {
-    // SAFETY: an `NSURL`, or nil.
-    let Some(path) = (unsafe { corefoundation::url::as_url(url as *const std::ffi::c_void) })
-        .and_then(|url| url.file_path())
-    else {
-        return launch_error(error, "the application URL is not a file URL");
-    };
-    let host = prefix::ns::host_path(&path);
-    if foundation::bundle::Layout::at(&host).is_none() {
-        return launch_error(error, &format!("{path} is not an application bundle"));
-    }
-    let new_instance = options & LAUNCH_NEW_INSTANCE != 0;
-    let mode = match new_instance {
-        true => crate::launch::Launch::NewInstance,
-        false => crate::launch::Launch::Open,
-    };
-    if let Some(running) = crate::launch::running_instance(&host, mode) {
-        crate::launch::hand_over(running.pid, &[]);
-        return objc::arc::autorelease(objc::arc::retain(object_for(&running)));
-    }
-
     let mut arguments = Vec::new();
     // SAFETY: an `NSDictionary`, or nil.
     if let Some(dictionary) =
@@ -452,10 +441,167 @@ unsafe extern "C" fn launch_application(
             }
         }
     }
-    match spawn_application(&path, &arguments, new_instance) {
-        Ok(running) => objc::arc::autorelease(objc::arc::retain(object_for(&running))),
-        Err(why) => launch_error(error, &format!("could not launch {path}: {why}")),
+    // SAFETY: an `NSURL`, or nil.
+    match unsafe { open_application(url, &arguments, options & LAUNCH_NEW_INSTANCE != 0) } {
+        Ok(running) => objc::arc::autorelease(objc::arc::retain(running)),
+        Err(why) => launch_error(error, &why),
     }
+}
+
+/// Launch the bundle `url` names, answering its `NSRunningApplication`.
+///
+/// An instance already running is the application (see [`crate::launch`]): it
+/// is reopened and brought forward, and the arguments are dropped, as they are
+/// on a Mac. Otherwise this runtime runs the bundle, which claims the
+/// application itself, so two launches at once still make one instance.
+///
+/// # Safety
+///
+/// `url` is null or an `NSURL`.
+unsafe fn open_application(
+    url: Id,
+    arguments: &[String],
+    new_instance: bool,
+) -> Result<Id, String> {
+    // SAFETY: the caller's `NSURL`, or nil.
+    let Some(path) = (unsafe { corefoundation::url::as_url(url as *const std::ffi::c_void) })
+        .and_then(|url| url.file_path())
+    else {
+        return Err("the application URL is not a file URL".to_owned());
+    };
+    let host = prefix::ns::host_path(&path);
+    if foundation::bundle::Layout::at(&host).is_none() {
+        return Err(format!("{path} is not an application bundle"));
+    }
+    let mode = match new_instance {
+        true => crate::launch::Launch::NewInstance,
+        false => crate::launch::Launch::Open,
+    };
+    if let Some(running) = crate::launch::running_instance(&host, mode) {
+        crate::launch::hand_over(running.pid, &[]);
+        return Ok(object_for(&running));
+    }
+    match spawn_application(&path, arguments, new_instance) {
+        Ok(running) => Ok(object_for(&running)),
+        Err(why) => Err(format!("could not launch {path}: {why}")),
+    }
+}
+
+/// `+[NSWorkspaceOpenConfiguration configuration]`.
+unsafe extern "C" fn open_configuration(class: Id, _sel: Sel) -> Id {
+    // SAFETY: the class this crate declared.
+    let class =
+        unsafe { objc::class::from_ptr(class as *const objc::class::Class) }.expect("a class");
+    objc::arc::autorelease(objc::object::create_instance(class, 0))
+}
+
+/// Where `-activates` is kept, inverted so that a fresh configuration
+/// activates, as Apple's does. Remembered only: nothing here is brought
+/// forward on launch.
+fn does_not_activate() -> *const std::ffi::c_void {
+    objc::sel::get("doesNotActivate") as *const std::ffi::c_void
+}
+
+unsafe extern "C" fn activates(receiver: Id, _sel: Sel) -> u8 {
+    objc::arc::associated(receiver, does_not_activate()).is_null() as u8
+}
+
+unsafe extern "C" fn set_activates(receiver: Id, _sel: Sel, value: u8) {
+    objc::arc::set_associated_word(receiver, does_not_activate(), (value == 0) as usize);
+}
+
+/// What `-openApplicationAtURL:configuration:completionHandler:` hands its
+/// handler, off the calling thread.
+struct Completion {
+    handler: Id,
+    application: Id,
+    error: Id,
+}
+
+unsafe extern "C" fn complete_open(context: *mut std::ffi::c_void) {
+    // SAFETY: the box `open_application_at_url` made, consumed once here.
+    let done = *unsafe { Box::from_raw(context.cast::<Completion>()) };
+    // SAFETY: `void (^)(NSRunningApplication *, NSError *)`, as the selector
+    // declares.
+    if let Some(invoke) = unsafe { objc::block::invoke(done.handler) } {
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Id, Id) = std::mem::transmute(invoke);
+            darwin::call_as_darwin!(f(done.handler, done.application, done.error));
+        }
+    }
+    objc::block::release(done.handler);
+    for object in [done.application, done.error] {
+        if !object.is_null() {
+            objc::arc::release(object);
+        }
+    }
+}
+
+/// `-openApplicationAtURL:configuration:completionHandler:`: as
+/// `-launchApplicationAtURL:`, with the handler called on a concurrent queue
+/// once the launch is decided.
+///
+/// The arguments and whether to make a new instance are applied; activation
+/// has no meaning here, and a non-empty environment is named, not silently
+/// dropped.
+unsafe extern "C" fn open_application_at_url(
+    _receiver: Id,
+    _sel: Sel,
+    url: Id,
+    configuration: Id,
+    handler: Id,
+) {
+    let (arguments, new_instance) = match configuration.is_null() {
+        true => (Vec::new(), false),
+        false => {
+            // SAFETY: an `NSArray` of strings, or nil.
+            let arguments = unsafe { strings_of(props::object(configuration, "arguments")) };
+            let new_instance = props::integer(configuration, "createsNewApplicationInstance") != 0;
+            let environment = props::object(configuration, "environment");
+            // SAFETY: an `NSDictionary`, or nil.
+            let entries = unsafe {
+                corefoundation::collections::dictionary(environment as *const std::ffi::c_void)
+            }
+            .map_or(0, |d| d.entries().len());
+            if entries > 0 {
+                eprintln!(
+                    "rosemary: appkit: -openApplicationAtURL: does not apply the configuration's \
+                     environment; launching with this process's"
+                );
+            }
+            (arguments, new_instance)
+        }
+    };
+    // SAFETY: an `NSURL`, or nil.
+    let (application, error) = match unsafe { open_application(url, &arguments, new_instance) } {
+        Ok(running) => (objc::arc::retain(running), std::ptr::null_mut()),
+        Err(why) => {
+            let mut error = std::ptr::null_mut();
+            launch_error(&mut error, &why);
+            (std::ptr::null_mut(), objc::arc::retain(error))
+        }
+    };
+    if handler.is_null() {
+        for object in [application, error] {
+            if !object.is_null() {
+                objc::arc::release(object);
+            }
+        }
+        return;
+    }
+    let context = Box::into_raw(Box::new(Completion {
+        handler: objc::block::copy(handler),
+        application,
+        error,
+    }));
+    // SAFETY: the box is consumed exactly once by `complete_open`.
+    unsafe {
+        darwin::dispatch::queue::async_f(
+            darwin::dispatch::queue::get_global_queue(0, 0),
+            context as u64,
+            complete_open as *const () as u64,
+        )
+    };
 }
 
 /// Run the bundle at the guest path `bundle` through this runtime, which
@@ -513,6 +659,20 @@ unsafe extern "C" fn running_applications(_class: Id, _sel: Sel, identifier: Id)
     autoreleased_array(&objects)
 }
 
+/// `+[NSRunningApplication runningApplicationWithProcessIdentifier:]`: nil
+/// for a pid that is no application, as Launch Services knows only those.
+unsafe extern "C" fn running_application_with_pid(_class: Id, _sel: Sel, pid: i32) -> Id {
+    if pid == std::process::id() as i32 {
+        return current();
+    }
+    let _host = darwin::syscall::ScopedHostSyscallContext::new();
+    server::client::applications(None)
+        .unwrap_or_default()
+        .iter()
+        .find(|application| application.pid == pid)
+        .map_or(std::ptr::null_mut(), object_for)
+}
+
 unsafe extern "C" fn is_file_package(_receiver: Id, _sel: Sel, path: Id) -> u8 {
     const PACKAGES: &[&str] = &[
         "app",
@@ -544,6 +704,15 @@ unsafe extern "C" fn voice_over_enabled(_receiver: Id, _sel: Sel) -> u8 {
     0
 }
 
+/// `-accessibilityDisplayShould...`: the display options as a fresh account
+/// has them, all off.
+///
+/// FIXME (ACCURACY): the host's own contrast, motion, transparency and
+/// inversion settings are not read.
+unsafe extern "C" fn display_option_off(_receiver: Id, _sel: Sel) -> u8 {
+    0
+}
+
 /// `-setIcon:forFile:options:`: NO, the icon was not set. A custom icon is
 /// Finder metadata, which no host file manager reads.
 unsafe extern "C" fn set_icon_for_file(
@@ -563,10 +732,18 @@ pub(crate) fn install() {
     });
     methods!(class, {
         "URLForApplicationToOpenURL:" => application_url_for_url, c"@24@0:8@16";
+        "URLForApplicationToOpenContentType:" => application_url_for_url, c"@24@0:8@16";
         "URLForApplicationWithBundleIdentifier:" => application_url_for_identifier,
             c"@24@0:8@16";
+        "fullPathForApplication:" => full_path_for_application, c"@24@0:8@16";
         "openURL:" => open_url, c"c24@0:8@16";
         "isVoiceOverEnabled" => voice_over_enabled, c"c16@0:8";
+        "accessibilityDisplayShouldIncreaseContrast" => display_option_off, c"c16@0:8";
+        "accessibilityDisplayShouldDifferentiateWithoutColor" => display_option_off,
+            c"c16@0:8";
+        "accessibilityDisplayShouldReduceTransparency" => display_option_off, c"c16@0:8";
+        "accessibilityDisplayShouldReduceMotion" => display_option_off, c"c16@0:8";
+        "accessibilityDisplayShouldInvertColors" => display_option_off, c"c16@0:8";
         "openFile:" => open_file, c"c24@0:8@16";
         "openFile:withApplication:" => open_file_with, c"c32@0:8@16@24";
         "notificationCenter" => notification_center, c"@16@0:8";
@@ -574,6 +751,8 @@ pub(crate) fn install() {
         "runningApplications" => workspace_running_applications, c"@16@0:8";
         "launchApplicationAtURL:options:configuration:error:" => launch_application,
             c"@48@0:8@16Q24@32^@40";
+        "openApplicationAtURL:configuration:completionHandler:" => open_application_at_url,
+            c"v40@0:8@16@24@?32";
         "iconForFileType:" => icon_for_file_type, c"@24@0:8@16";
         "iconForFile:" => icon_for_file_type, c"@24@0:8@16";
         "iconForContentType:" => icon_for_file_type, c"@24@0:8@16";
@@ -581,10 +760,27 @@ pub(crate) fn install() {
         "setIcon:forFile:options:" => set_icon_for_file, c"c40@0:8@16@24Q32";
     });
 
+    let configuration =
+        objc::class::lookup(c"NSWorkspaceOpenConfiguration").expect("declared before its methods");
+    class_methods!(configuration, {
+        "configuration" => open_configuration, c"@16@0:8";
+    });
+    methods!(configuration, {
+        "activates" => activates, c"c16@0:8";
+        "setActivates:" => set_activates, c"v20@0:8c16";
+    });
+    properties!(configuration, {
+        copied "arguments", "setArguments:";
+        copied "environment", "setEnvironment:";
+        bool "createsNewApplicationInstance", "setCreatesNewApplicationInstance:";
+    });
+
     let running =
         objc::class::lookup(c"NSRunningApplication").expect("declared before its methods");
     class_methods!(running, {
         "runningApplicationsWithBundleIdentifier:" => running_applications, c"@24@0:8@16";
+        "runningApplicationWithProcessIdentifier:" => running_application_with_pid,
+            c"@20@0:8i16";
         "currentApplication" => current_application, c"@16@0:8";
     });
     methods!(running, {
@@ -667,6 +863,23 @@ mod tests {
         // SAFETY: as above.
         let hidden = unsafe { running_is_hidden(object, objc::sel::get("isHidden")) };
         assert_eq!(hidden, 0);
+    }
+
+    #[test]
+    fn full_path_for_an_unregistered_application_is_nil() {
+        crate::bootstrap();
+        let name = foundation::string::from_str("No Such Application");
+        // SAFETY: `-fullPathForApplication:` takes one `NSString`.
+        let path = unsafe {
+            full_path_for_application(
+                std::ptr::null_mut(),
+                objc::sel::get("fullPathForApplication:"),
+                name as Id,
+            )
+        };
+        assert!(path.is_null());
+        // SAFETY: the string this test made.
+        unsafe { corefoundation::api::CFRelease(name as _) };
     }
 
     #[test]

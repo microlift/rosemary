@@ -2,7 +2,7 @@ use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::base::CFTypeRef;
@@ -25,6 +25,17 @@ pub struct Source {
     affinity: Option<fn(usize) -> bool>,
     /// Set when the source is invalidated, after which the loop drops it.
     valid: AtomicBool,
+    /// The wakers of the loops it was added to, for [`Source::deliver`].
+    loops: Mutex<Vec<Weak<Waker>>>,
+}
+
+/// What ends a loop's wait: a flag, set before the condition is notified.
+type Waker = (Mutex<bool>, Condvar);
+
+fn wake(waker: &Waker) {
+    let (lock, condition) = waker;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    condition.notify_all();
 }
 
 // SAFETY: the callback is a code address that outlives the process and `info` is
@@ -36,6 +47,17 @@ unsafe impl Sync for Source {}
 impl Source {
     pub fn signal(&self) {
         self.signalled.store(true, Ordering::Release);
+    }
+
+    /// Signal the source and wake every loop it is in, as a message arriving
+    /// on a version-1 source's port does; a version-0 source's signal alone
+    /// leaves waking to its owner.
+    pub fn deliver(&self) {
+        self.signal();
+        let loops = self.loops.lock().unwrap_or_else(|e| e.into_inner());
+        for waker in loops.iter().filter_map(Weak::upgrade) {
+            wake(&waker);
+        }
     }
 
     pub fn invalidate(&self) {
@@ -269,7 +291,7 @@ pub struct RunLoop {
     /// Never held while `modes` is locked by the same call.
     common: Mutex<Common>,
     stopped: AtomicBool,
-    waker: (Mutex<bool>, Condvar),
+    waker: Arc<Waker>,
     /// Set while the loop is asleep, for `CFRunLoopIsWaiting`. A caller asks it
     /// from *another* thread to decide whether it needs to wake this one.
     waiting: AtomicBool,
@@ -301,7 +323,7 @@ impl RunLoop {
                 items: Mode::default(),
             }),
             stopped: AtomicBool::new(false),
-            waker: (Mutex::new(false), Condvar::new()),
+            waker: Arc::new((Mutex::new(false), Condvar::new())),
             waiting: AtomicBool::new(false),
             running: Mutex::new(Vec::new()),
             blocks: Mutex::new(Vec::new()),
@@ -394,6 +416,15 @@ impl RunLoop {
                 entry.sources.push(Arc::clone(source));
             }
         }
+        let mut loops = source.loops.lock().unwrap_or_else(|e| e.into_inner());
+        loops.retain(|waker| waker.strong_count() != 0);
+        if !loops
+            .iter()
+            .any(|waker| std::ptr::eq(waker.as_ptr(), &*self.waker))
+        {
+            loops.push(Arc::downgrade(&self.waker));
+        }
+        drop(loops);
         self.wake();
     }
 
@@ -555,9 +586,7 @@ impl RunLoop {
 
     /// Interrupt a loop that is waiting, from any thread.
     pub fn wake(&self) {
-        let (lock, condition) = &self.waker;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        condition.notify_all();
+        wake(&self.waker);
     }
 
     /// Whether `mode` has anything at all to service.
@@ -719,7 +748,7 @@ impl RunLoop {
     }
 
     fn wait_until(&self, deadline: Instant) {
-        let (lock, condition) = &self.waker;
+        let (lock, condition) = &*self.waker;
         let mut woken = lock.lock().unwrap_or_else(|e| e.into_inner());
         if *woken {
             *woken = false;
@@ -794,6 +823,7 @@ fn make_source(
         info,
         affinity,
         valid: AtomicBool::new(true),
+        loops: Mutex::new(Vec::new()),
     });
     note(Arc::as_ptr(&source));
     source

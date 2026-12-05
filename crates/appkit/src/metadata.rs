@@ -39,6 +39,13 @@ pub fn publish(executable: &Path) {
             .map(|category| kind(category).to_string()),
         ..Default::default()
     });
+    // An `LSUIElement` or `LSBackgroundOnly` helper has no Dock icon, even
+    // once something brings up video only to ask the system theme.
+    if let Some(presence) =
+        crate::application::presence(crate::application::initial_activation_policy())
+    {
+        sdl3::video::set_presence(presence);
+    }
 }
 
 /// `LSApplicationCategoryType` as one of the three words SDL knows.

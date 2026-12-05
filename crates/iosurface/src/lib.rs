@@ -1,24 +1,27 @@
 //! IOSurface: a block of pixel memory with a size, a layout and a use count.
 //!
 //! On a Mac the memory is shared with the window server and the GPU. Here it is
-//! ordinary process memory: the only consumers are this process's compositor
-//! (`appkit`, through a layer's `contents`) and whatever the guest itself does
-//! with the base address. What has to be exact is the layout a program reads
-//! back and the use count, which is how a program such as Qt's layer backing
-//! store decides whether a buffer is still on screen and it must draw into
-//! another one.
+//! a host shared-memory object, which another process maps through the Mach
+//! port `IOSurfaceCreateMachPort` makes: a send right to a memory entry on the
+//! object. The object starts with a header every mapping shares - the layout
+//! and the counts the kernel keeps on a Mac - and the pixels follow it. What
+//! has to be exact is the layout a program reads back and the use count, which
+//! is how a program such as Qt's layer backing store decides whether a buffer
+//! is still on screen and it must draw into another one.
 //!
 //! Planar surfaces (`kIOSurfacePlaneInfo`) are refused rather than laid out as
 //! one plane.
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
-use std::alloc::Layout;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use corefoundation::base::{CFTypeID, CFTypeRef};
+use darwin::mach::local::{VM_PROT_READ, VM_PROT_WRITE};
+use darwin::mach::space::{MACH_PORT_NULL, Name};
 use objc::class::Class;
 use objc::object::Id;
 
@@ -60,6 +63,17 @@ const KEYS: &[(&str, &str)] = &[
     ("_kIOSurfaceOffset", OFFSET),
     ("_kIOSurfacePixelFormat", PIXEL_FORMAT),
     ("_kIOSurfacePlaneInfo", PLANE_INFO),
+    // The plane description keys, for a caller that builds a plane info; a
+    // creation that carries one is refused.
+    ("_kIOSurfacePlaneWidth", "IOSurfacePlaneWidth"),
+    ("_kIOSurfacePlaneHeight", "IOSurfacePlaneHeight"),
+    (
+        "_kIOSurfacePlaneBytesPerElement",
+        "IOSurfacePlaneBytesPerElement",
+    ),
+    ("_kIOSurfacePlaneBytesPerRow", "IOSurfacePlaneBytesPerRow"),
+    ("_kIOSurfacePlaneOffset", "IOSurfacePlaneOffset"),
+    ("_kIOSurfacePlaneSize", "IOSurfacePlaneSize"),
     ("_kIOSurfaceCacheMode", "IOSurfaceCacheMode"),
     ("_kIOSurfaceIsGlobal", "IOSurfaceIsGlobal"),
     (
@@ -91,6 +105,73 @@ struct Surface {
     state: State,
 }
 
+/// Marks a memory object as a surface this runtime made, so that a memory
+/// entry on anything else is not taken for one.
+const MAGIC: u64 = u64::from_be_bytes(*b"RMIOSurf");
+
+/// The generation once it can no longer advance, after which publications
+/// are no longer tracked.
+const EXHAUSTED: u64 = u64::MAX;
+
+/// The start of a surface's memory object, which every process mapping it
+/// shares: the layout its creator made, and the counts a Mac's kernel keeps.
+#[repr(C)]
+struct Shared {
+    magic: u64,
+    /// The creator's host pid and the `IOSurfaceID` it gave the surface, which
+    /// together name the surface in any process.
+    origin: u32,
+    id: u32,
+    /// Where the pixel allocation starts in the object: a host page, as a
+    /// mapping has to.
+    header: u64,
+    width: u64,
+    height: u64,
+    bytes_per_element: u64,
+    bytes_per_row: u64,
+    element_width: u64,
+    element_height: u64,
+    offset: u64,
+    alloc_size: u64,
+    pixel_format: u32,
+    use_count: AtomicI32,
+    seed: AtomicU32,
+    /// Write locks held now in every process. Only a writer can leave a
+    /// publication half done, so readers never hold a snapshot back.
+    writers: AtomicU32,
+    /// Advanced as each writer locks, after `writers`, so a copy made without
+    /// any lock can tell whether a writer started while it ran.
+    write_epoch: AtomicU64,
+    /// Completed write publications, independent of the public 32-bit seed,
+    /// which can wrap.
+    generation: AtomicU64,
+}
+
+impl Shared {
+    /// Whether this is a surface's header whose layout fits in `size` bytes
+    /// of object: another process wrote it, so it is checked like input.
+    fn describes(&self, size: u64) -> bool {
+        let extent = 1..=MAX_EXTENT as u64;
+        let in_range = self.magic == MAGIC
+            && self.header >= size_of::<Shared>() as u64
+            && extent.contains(&self.width)
+            && extent.contains(&self.height)
+            && (1..=MAX_BYTES_PER_ELEMENT as u64).contains(&self.bytes_per_element)
+            && self.element_width > 0
+            && self.element_height > 0;
+        let fits = || {
+            let row = self.width.div_ceil(self.element_width) * self.bytes_per_element;
+            let end = self
+                .bytes_per_row
+                .checked_mul(self.height.div_ceil(self.element_height))?
+                .checked_add(self.offset)?;
+            let total = self.header.checked_add(self.alloc_size)?;
+            Some(self.bytes_per_row >= row && end <= self.alloc_size && total <= size)
+        };
+        in_range && fits() == Some(true)
+    }
+}
+
 struct State {
     id: u32,
     width: usize,
@@ -102,25 +183,72 @@ struct State {
     pixel_format: u32,
     offset: usize,
     alloc_size: usize,
+    /// The pixel allocation, `Shared::header` bytes into `mapping`.
     memory: *mut u8,
-    layout: Layout,
-    use_count: AtomicI32,
-    seed: AtomicU32,
+    /// This process's mapping of the whole object, which starts with `Shared`.
+    mapping: *mut u8,
+    mapped: usize,
+    object: OwnedFd,
     cpu_access: Mutex<CpuAccess>,
     /// `IOSurfaceSetValue`'s pairs, both retained.
+    ///
+    /// FIXME (ACCURACY): kept by each process, where a Mac keeps them with the
+    /// surface, so another process's lookup does not see them.
     values: Mutex<Vec<(usize, usize)>>,
 }
 
+impl State {
+    /// The state of the surface whose object is `object`, mapped `mapped`
+    /// bytes long at `mapping` and holding a header that describes it.
+    fn new(object: OwnedFd, mapping: *mut u8, mapped: usize) -> State {
+        // SAFETY: the caller's mapping starts with a header.
+        let shared = unsafe { &*mapping.cast::<Shared>() };
+        State {
+            id: shared.id,
+            width: shared.width as usize,
+            height: shared.height as usize,
+            bytes_per_element: shared.bytes_per_element as usize,
+            bytes_per_row: shared.bytes_per_row as usize,
+            element_width: shared.element_width as usize,
+            element_height: shared.element_height as usize,
+            pixel_format: shared.pixel_format,
+            offset: shared.offset as usize,
+            alloc_size: shared.alloc_size as usize,
+            // SAFETY: the header says the allocation lies inside the mapping.
+            memory: unsafe { mapping.add(shared.header as usize) },
+            mapping,
+            mapped,
+            object,
+            cpu_access: Mutex::new(CpuAccess {
+                locks: 0,
+                writers: 0,
+                identity: Arc::new(()),
+                cached: None,
+            }),
+            values: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn shared(&self) -> &Shared {
+        // SAFETY: the mapping starts with the header and outlives `self`.
+        unsafe { &*self.mapping.cast::<Shared>() }
+    }
+
+    /// The publication generation, or `None` once it is exhausted.
+    fn generation(&self) -> Option<u64> {
+        Some(self.shared().generation.load(Ordering::Acquire)).filter(|g| *g != EXHAUSTED)
+    }
+
+    fn writing(&self) -> bool {
+        self.shared().writers.load(Ordering::SeqCst) != 0
+    }
+}
+
 struct CpuAccess {
+    /// Locks this process holds, which its unlocks are checked against.
     locks: usize,
-    /// Locks without kIOSurfaceLockReadOnly. Only a writer can leave a
-    /// publication half done, so readers never hold a snapshot back.
-    writers: usize,
-    /// Advanced as each writer locks, so a copy made outside this mutex can
-    /// tell whether a writer started while it ran.
-    write_epoch: u64,
-    /// Independent of the public 32-bit seed, which can wrap.
-    generation: Option<u64>,
+    /// How many of them are write locks, counted in `Shared::writers` too.
+    writers: u32,
     /// Replaced when a revalidation finds bytes written without a lock, which
     /// leave the generation alone, so older snapshots stop matching.
     identity: Arc<()>,
@@ -128,10 +256,30 @@ struct CpuAccess {
     cached: Option<CachedSnapshot>,
 }
 
+/// `len` bytes of `object`, shared and writable.
+fn map(object: &OwnedFd, len: usize) -> Option<*mut u8> {
+    // SAFETY: a new shared mapping at no fixed address displaces nothing.
+    let at = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            object.as_raw_fd(),
+            0,
+        )
+    };
+    (at != libc::MAP_FAILED).then_some(at.cast())
+}
+
+fn unmap(at: *mut u8, len: usize) {
+    // SAFETY: a mapping `map` made, which nothing uses any more.
+    unsafe { libc::munmap(at.cast(), len) };
+}
+
 impl Drop for State {
     fn drop(&mut self) {
-        // SAFETY: allocated in `IOSurfaceCreate` with exactly this layout.
-        unsafe { std::alloc::dealloc(self.memory, self.layout) };
+        unmap(self.mapping, self.mapped);
         for (key, value) in self
             .values
             .get_mut()
@@ -161,15 +309,20 @@ fn class() -> &'static Class {
     unsafe { &*(p as *const Class) }
 }
 
-/// Every live surface by `IOSurfaceID`, for `IOSurfaceLookup`.
-static IDS: Mutex<Vec<(u32, usize)>> = Mutex::new(Vec::new());
+/// Every live surface in this process by its creator's pid and `IOSurfaceID`,
+/// for `IOSurfaceLookup` and so a surface arriving twice is one object.
+///
+/// FIXME (ACCURACY): IDs are numbered by each process, where a Mac numbers
+/// them across the system, so `IOSurfaceLookup` of an ID that two processes
+/// both gave out answers whichever surface this process came across first.
+static IDS: Mutex<Vec<(u32, u32, usize)>> = Mutex::new(Vec::new());
 
 unsafe extern "C" fn dealloc(receiver: Id, _sel: objc::sel::Sel) {
     // SAFETY: `-dealloc` of an `IOSurface`, whose body is `Surface`.
     let surface = unsafe { &mut *(receiver as *mut Surface) };
     IDS.lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|(_, object)| *object != receiver as usize);
+        .retain(|(_, _, object)| *object != receiver as usize);
     // SAFETY: initialized by `IOSurfaceCreate` and dropped only here.
     unsafe { std::ptr::drop_in_place(&mut surface.state) };
     objc::arc::finalize(receiver);
@@ -296,54 +449,59 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
     let Some(alloc_size) = align_up(requested_size.max(needed), PAGE) else {
         return std::ptr::null();
     };
-    let Ok(layout) = Layout::from_size_align(alloc_size, PAGE) else {
+    let header = starnix::system::page_size() as usize;
+    let Some(total) = header.checked_add(alloc_size) else {
         return std::ptr::null();
     };
-    // SAFETY: a non-zero size, since width and height are positive.
-    let memory = unsafe { std::alloc::alloc_zeroed(layout) };
-    if memory.is_null() {
-        return refuse(&format!("{alloc_size} bytes could not be allocated"));
-    }
+    let Ok(object) = starnix::memory::object(total as u64) else {
+        return refuse(&format!("{total} bytes of shared memory could not be made"));
+    };
+    let Some(mapping) = map(&object, total) else {
+        return refuse(&format!(
+            "{total} bytes of shared memory could not be mapped"
+        ));
+    };
     let pixel_format = number(properties, PIXEL_FORMAT).map_or(0, |v| v as u32);
 
     static NEXT_ID: AtomicU32 = AtomicU32::new(1);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let origin = std::process::id();
+    // SAFETY: a fresh mapping of at least a page, which a header fits in.
+    unsafe {
+        mapping.cast::<Shared>().write(Shared {
+            magic: MAGIC,
+            origin,
+            id,
+            header: header as u64,
+            width: width as u64,
+            height: height as u64,
+            bytes_per_element: bytes_per_element as u64,
+            bytes_per_row: bytes_per_row as u64,
+            element_width: element_width as u64,
+            element_height: element_height as u64,
+            offset: offset as u64,
+            alloc_size: alloc_size as u64,
+            pixel_format,
+            use_count: AtomicI32::new(0),
+            seed: AtomicU32::new(0),
+            writers: AtomicU32::new(0),
+            write_epoch: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+        })
+    };
+    let surface = surface(State::new(object, mapping, total));
+    IDS.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((origin, id, surface as usize));
+    surface
+}
+
+/// A new `IOSurface` object around `state`.
+fn surface(state: State) -> CFTypeRef {
     // SAFETY: `Surface` is the registered layout.
     let surface = unsafe { corefoundation::base::allocate::<Surface>(class()) };
     // SAFETY: a fresh, zeroed allocation whose state is written once here.
-    unsafe {
-        std::ptr::write(
-            &mut (*surface).state,
-            State {
-                id,
-                width,
-                height,
-                bytes_per_element,
-                bytes_per_row,
-                element_width,
-                element_height,
-                pixel_format,
-                offset,
-                alloc_size,
-                memory,
-                layout,
-                use_count: AtomicI32::new(0),
-                seed: AtomicU32::new(0),
-                cpu_access: Mutex::new(CpuAccess {
-                    locks: 0,
-                    writers: 0,
-                    write_epoch: 0,
-                    generation: Some(0),
-                    identity: Arc::new(()),
-                    cached: None,
-                }),
-                values: Mutex::new(Vec::new()),
-            },
-        );
-    }
-    IDS.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((id, surface as usize));
+    unsafe { std::ptr::write(&mut (*surface).state, state) };
     surface as CFTypeRef
 }
 
@@ -352,8 +510,66 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
 pub unsafe extern "C" fn IOSurfaceLookup(id: u32) -> CFTypeRef {
     let ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
     ids.iter()
-        .find(|(candidate, _)| *candidate == id)
-        .map_or(std::ptr::null(), |(_, object)| retain(*object as CFTypeRef))
+        .find(|(_, candidate, _)| *candidate == id)
+        .map_or(std::ptr::null(), |(_, _, object)| {
+            retain(*object as CFTypeRef)
+        })
+}
+
+/// `mach_port_t IOSurfaceCreateMachPort(IOSurfaceRef)`: a send right another
+/// process can look the surface up from.
+pub unsafe extern "C" fn IOSurfaceCreateMachPort(surface: CFTypeRef) -> Name {
+    let Some(state) = state(surface) else {
+        return MACH_PORT_NULL;
+    };
+    let Ok(object) = state.object.try_clone() else {
+        return MACH_PORT_NULL;
+    };
+    let protection = VM_PROT_READ | VM_PROT_WRITE;
+    darwin::mach::entry::adopt(object, 0, state.mapped as u64, protection, false)
+}
+
+/// `IOSurfaceRef IOSurfaceLookupFromMachPort(mach_port_t)`: retained, and the
+/// object this process already has for the surface if there is one.
+pub unsafe extern "C" fn IOSurfaceLookupFromMachPort(port: Name) -> CFTypeRef {
+    let Ok(entry) = darwin::mach::entry::lookup(port) else {
+        return std::ptr::null();
+    };
+    let writable = VM_PROT_READ | VM_PROT_WRITE;
+    let whole = entry.offset == 0 && !entry.is_copy() && entry.protection & writable == writable;
+    let Some(size) = usize::try_from(entry.size)
+        .ok()
+        .filter(|size| whole && *size >= size_of::<Shared>())
+    else {
+        return std::ptr::null();
+    };
+    // SAFETY: the entry's descriptor, open for as long as `entry` is held.
+    let fd = unsafe { BorrowedFd::borrow_raw(entry.object.fd()) };
+    let Ok(object) = fd.try_clone_to_owned() else {
+        return std::ptr::null();
+    };
+    let Some(mapping) = map(&object, size) else {
+        return std::ptr::null();
+    };
+    // SAFETY: at least a header's worth of mapping.
+    let shared = unsafe { &*mapping.cast::<Shared>() };
+    if !shared.describes(entry.size) {
+        unmap(mapping, size);
+        return std::ptr::null();
+    }
+    let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
+    let known = ids
+        .iter()
+        .find(|(origin, id, _)| (*origin, *id) == (shared.origin, shared.id));
+    if let Some((_, _, object)) = known {
+        let known = retain(*object as CFTypeRef);
+        unmap(mapping, size);
+        return known;
+    }
+    let (origin, id) = (shared.origin, shared.id);
+    let surface = surface(State::new(object, mapping, size));
+    ids.push((origin, id, surface as usize));
+    surface
 }
 
 pub unsafe extern "C" fn IOSurfaceGetID(surface: CFTypeRef) -> u32 {
@@ -369,6 +585,7 @@ pub unsafe extern "C" fn IOSurfaceLock(surface: CFTypeRef, options: u32, seed: *
     let Some(state) = state(surface) else {
         return BAD_ARGUMENT;
     };
+    let shared = state.shared();
     let mut access = state.cpu_access.lock().unwrap_or_else(|e| e.into_inner());
     let Some(locks) = access.locks.checked_add(1) else {
         return BAD_ARGUMENT;
@@ -376,11 +593,13 @@ pub unsafe extern "C" fn IOSurfaceLock(surface: CFTypeRef, options: u32, seed: *
     access.locks = locks;
     if options & LOCK_READ_ONLY == 0 {
         access.writers += 1;
-        access.write_epoch = access.write_epoch.wrapping_add(1);
+        // Counted before the epoch moves: see `open_gate`.
+        shared.writers.fetch_add(1, Ordering::SeqCst);
+        shared.write_epoch.fetch_add(1, Ordering::SeqCst);
     }
     if !seed.is_null() {
         // SAFETY: the caller's out-pointer.
-        unsafe { *seed = state.seed.load(Ordering::Acquire) };
+        unsafe { *seed = shared.seed.load(Ordering::Acquire) };
     }
     SUCCESS
 }
@@ -391,29 +610,38 @@ pub unsafe extern "C" fn IOSurfaceUnlock(surface: CFTypeRef, options: u32, seed:
     let Some(state) = state(surface) else {
         return BAD_ARGUMENT;
     };
+    let shared = state.shared();
     let mut access = state.cpu_access.lock().unwrap_or_else(|e| e.into_inner());
     if access.locks == 0 {
         return NOT_LOCKED;
     }
     access.locks -= 1;
     if options & LOCK_READ_ONLY == 0 {
-        access.writers = access.writers.saturating_sub(1);
-        state.seed.fetch_add(1, Ordering::AcqRel);
-        access.generation = access.generation.and_then(|n| n.checked_add(1));
+        shared.seed.fetch_add(1, Ordering::AcqRel);
+        let _ = shared
+            .generation
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n != EXHAUSTED).then(|| n + 1)
+            });
+        if access.writers > 0 {
+            access.writers -= 1;
+            shared.writers.fetch_sub(1, Ordering::SeqCst);
+        }
     }
     if access.locks == 0 {
         // Unlock options that did not match the lock's must not strand a writer.
+        shared.writers.fetch_sub(access.writers, Ordering::SeqCst);
         access.writers = 0;
     }
     if !seed.is_null() {
         // SAFETY: the caller's out-pointer.
-        unsafe { *seed = state.seed.load(Ordering::Acquire) };
+        unsafe { *seed = shared.seed.load(Ordering::Acquire) };
     }
     SUCCESS
 }
 
 pub unsafe extern "C" fn IOSurfaceGetSeed(surface: CFTypeRef) -> u32 {
-    state(surface).map_or(0, |s| s.seed.load(Ordering::Acquire))
+    state(surface).map_or(0, |s| s.shared().seed.load(Ordering::Acquire))
 }
 
 pub unsafe extern "C" fn IOSurfaceGetAllocSize(surface: CFTypeRef) -> usize {
@@ -457,15 +685,46 @@ pub unsafe extern "C" fn IOSurfaceGetBaseAddress(surface: CFTypeRef) -> *mut c_v
     })
 }
 
+/// `size_t IOSurfaceGetPlaneCount(IOSurfaceRef)`: zero, as planar surfaces
+/// are refused at creation.
+pub unsafe extern "C" fn IOSurfaceGetPlaneCount(_surface: CFTypeRef) -> usize {
+    0
+}
+
+/// The `...OfPlane` forms. A surface with no planes answers plane zero as the
+/// non-planar call does, and any other plane with zero.
+macro_rules! of_plane {
+    ($($name:ident => $whole:ident -> $ty:ty, $none:expr;)*) => {$(
+        pub unsafe extern "C" fn $name(surface: CFTypeRef, plane: usize) -> $ty {
+            match plane {
+                // SAFETY: the caller's surface, as the non-planar call takes it.
+                0 => unsafe { $whole(surface) },
+                _ => $none,
+            }
+        }
+    )*};
+}
+
+of_plane! {
+    IOSurfaceGetWidthOfPlane => IOSurfaceGetWidth -> usize, 0;
+    IOSurfaceGetHeightOfPlane => IOSurfaceGetHeight -> usize, 0;
+    IOSurfaceGetBytesPerElementOfPlane => IOSurfaceGetBytesPerElement -> usize, 0;
+    IOSurfaceGetBytesPerRowOfPlane => IOSurfaceGetBytesPerRow -> usize, 0;
+    IOSurfaceGetElementWidthOfPlane => IOSurfaceGetElementWidth -> usize, 0;
+    IOSurfaceGetElementHeightOfPlane => IOSurfaceGetElementHeight -> usize, 0;
+    IOSurfaceGetBaseAddressOfPlane => IOSurfaceGetBaseAddress -> *mut c_void, std::ptr::null_mut();
+}
+
 pub unsafe extern "C" fn IOSurfaceIncrementUseCount(surface: CFTypeRef) {
     if let Some(state) = state(surface) {
-        state.use_count.fetch_add(1, Ordering::AcqRel);
+        state.shared().use_count.fetch_add(1, Ordering::AcqRel);
     }
 }
 
 pub unsafe extern "C" fn IOSurfaceDecrementUseCount(surface: CFTypeRef) {
     if let Some(state) = state(surface) {
         let _ = state
+            .shared()
             .use_count
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n > 0).then(|| n - 1)
@@ -474,13 +733,13 @@ pub unsafe extern "C" fn IOSurfaceDecrementUseCount(surface: CFTypeRef) {
 }
 
 pub unsafe extern "C" fn IOSurfaceGetUseCount(surface: CFTypeRef) -> i32 {
-    state(surface).map_or(0, |s| s.use_count.load(Ordering::Acquire))
+    state(surface).map_or(0, |s| s.shared().use_count.load(Ordering::Acquire))
 }
 
 /// `Boolean IOSurfaceIsInUse(IOSurfaceRef)`: whether anything - here, a
 /// layer showing it - holds a use count on it.
 pub unsafe extern "C" fn IOSurfaceIsInUse(surface: CFTypeRef) -> u8 {
-    u8::from(state(surface).is_some_and(|s| s.use_count.load(Ordering::Acquire) > 0))
+    u8::from(state(surface).is_some_and(|s| s.shared().use_count.load(Ordering::Acquire) > 0))
 }
 
 pub unsafe extern "C" fn IOSurfaceSetValue(surface: CFTypeRef, key: CFTypeRef, value: CFTypeRef) {
@@ -736,13 +995,13 @@ fn packed_layout(s: &State) -> Result<(usize, usize), SnapshotError> {
 pub fn publication(object: CFTypeRef) -> Result<Publication, SnapshotError> {
     let s = state(object).ok_or(SnapshotError::Unsupported)?;
     let access = s.cpu_access.lock().unwrap_or_else(|e| e.into_inner());
-    if access.writers != 0 {
+    if s.writing() {
         return Err(SnapshotError::Busy);
     }
     packed_layout(s)?;
     Ok(Publication {
         identity: access.identity.clone(),
-        generation: access.generation.ok_or(SnapshotError::Unsupported)?,
+        generation: s.generation().ok_or(SnapshotError::Unsupported)?,
     })
 }
 
@@ -751,9 +1010,7 @@ fn is_current(object: CFTypeRef, identity: &Arc<()>, generation: u64) -> bool {
         return false;
     };
     let access = s.cpu_access.lock().unwrap_or_else(|e| e.into_inner());
-    access.writers == 0
-        && access.generation == Some(generation)
-        && Arc::ptr_eq(&access.identity, identity)
+    !s.writing() && s.generation() == Some(generation) && Arc::ptr_eq(&access.identity, identity)
 }
 
 pub fn publication_is_current(object: CFTypeRef, publication: &Publication) -> bool {
@@ -773,10 +1030,13 @@ struct Gate {
 
 fn open_gate(s: &State) -> Result<Gate, SnapshotError> {
     let access = s.cpu_access.lock().unwrap_or_else(|e| e.into_inner());
-    if access.writers != 0 {
+    // The epoch is read before the writers: a writer that locks between the
+    // two is counted, and one that locks after moves the epoch `close` reads.
+    let epoch = s.shared().write_epoch.load(Ordering::SeqCst);
+    if s.writing() {
         return Err(SnapshotError::Busy);
     }
-    let generation = access.generation.ok_or(SnapshotError::Unsupported)?;
+    let generation = s.generation().ok_or(SnapshotError::Unsupported)?;
     let (row_bytes, length) = packed_layout(s)?;
     if length > MAX_SNAPSHOT_BYTES {
         return Err(SnapshotError::Unsupported);
@@ -794,7 +1054,7 @@ fn open_gate(s: &State) -> Result<Gate, SnapshotError> {
     });
     Ok(Gate {
         generation,
-        epoch: access.write_epoch,
+        epoch,
         identity: access.identity.clone(),
         row_bytes,
         length,
@@ -850,8 +1110,8 @@ impl Gate {
         s: &'a State,
     ) -> Result<std::sync::MutexGuard<'a, CpuAccess>, SnapshotError> {
         let access = s.cpu_access.lock().unwrap_or_else(|e| e.into_inner());
-        if access.write_epoch != self.epoch
-            || access.generation != Some(self.generation)
+        if s.shared().write_epoch.load(Ordering::SeqCst) != self.epoch
+            || s.generation() != Some(self.generation)
             || !Arc::ptr_eq(&access.identity, &self.identity)
         {
             return Err(SnapshotError::Busy);
@@ -934,13 +1194,7 @@ pub fn snapshot_is_current(object: CFTypeRef, snapshot: &Snapshot) -> bool {
 /// A CPU producer has an outstanding write lock, so there is no new complete
 /// image to render yet. Read-only locks and GPU writes are not counted.
 pub fn cpu_access_active(object: CFTypeRef) -> bool {
-    state(object).is_some_and(|s| {
-        s.cpu_access
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .writers
-            != 0
-    })
+    state(object).is_some_and(State::writing)
 }
 
 /// Whether `object` is an `IOSurfaceRef`.
@@ -952,6 +1206,8 @@ exports::exports! {
     functions {
         "IOSurfaceCreate" => IOSurfaceCreate,
         "IOSurfaceLookup" => IOSurfaceLookup,
+        "IOSurfaceCreateMachPort" => IOSurfaceCreateMachPort,
+        "IOSurfaceLookupFromMachPort" => IOSurfaceLookupFromMachPort,
         "IOSurfaceGetID" => IOSurfaceGetID,
         "IOSurfaceGetTypeID" => IOSurfaceGetTypeID,
         "IOSurfaceLock" => IOSurfaceLock,
@@ -966,6 +1222,14 @@ exports::exports! {
         "IOSurfaceGetElementHeight" => IOSurfaceGetElementHeight,
         "IOSurfaceGetPixelFormat" => IOSurfaceGetPixelFormat,
         "IOSurfaceGetBaseAddress" => IOSurfaceGetBaseAddress,
+        "IOSurfaceGetPlaneCount" => IOSurfaceGetPlaneCount,
+        "IOSurfaceGetWidthOfPlane" => IOSurfaceGetWidthOfPlane,
+        "IOSurfaceGetHeightOfPlane" => IOSurfaceGetHeightOfPlane,
+        "IOSurfaceGetBytesPerElementOfPlane" => IOSurfaceGetBytesPerElementOfPlane,
+        "IOSurfaceGetBytesPerRowOfPlane" => IOSurfaceGetBytesPerRowOfPlane,
+        "IOSurfaceGetElementWidthOfPlane" => IOSurfaceGetElementWidthOfPlane,
+        "IOSurfaceGetElementHeightOfPlane" => IOSurfaceGetElementHeightOfPlane,
+        "IOSurfaceGetBaseAddressOfPlane" => IOSurfaceGetBaseAddressOfPlane,
         "IOSurfaceIncrementUseCount" => IOSurfaceIncrementUseCount,
         "IOSurfaceDecrementUseCount" => IOSurfaceDecrementUseCount,
         "IOSurfaceGetUseCount" => IOSurfaceGetUseCount,

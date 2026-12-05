@@ -119,6 +119,27 @@ pub struct Entry {
     is_copy: bool,
 }
 
+impl Entry {
+    pub fn is_copy(&self) -> bool {
+        self.is_copy
+    }
+}
+
+/// A send right to an entry that arrived from another task, on the object
+/// whose descriptor came with it.
+pub fn adopt(fd: OwnedFd, offset: u64, size: u64, protection: i32, is_copy: bool) -> Name {
+    space::insert(Right::Memory {
+        entry: Arc::new(Entry {
+            object: Arc::new(Object { fd }),
+            offset,
+            size,
+            protection,
+            is_copy,
+        }),
+        refs: 1,
+    })
+}
+
 /// The entry `name` is a send right to. `Err` is what `mach_vm_map` answers
 /// for a name that is not one.
 pub fn lookup(name: Name) -> Result<Arc<Entry>, i32> {

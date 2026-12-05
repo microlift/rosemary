@@ -4033,7 +4033,7 @@ fn present_dirty() {
                     };
                 }
             }
-            if transparent && rows > 0 && columns > 0 {
+            if transparent && !crate::window::shows_guest_alpha(window) && rows > 0 && columns > 0 {
                 // SAFETY: SDL reported `pitch` bytes per row for `height` rows.
                 let pixels = unsafe {
                     std::slice::from_raw_parts_mut(surface.pixels, surface.pitch as usize * rows)
@@ -4699,6 +4699,18 @@ unsafe extern "C" fn context_with_port(
     objc::arc::autorelease(context)
 }
 
+/// `+graphicsContextWithBitmapImageRep:`: nil for a rep Quartz cannot draw
+/// into, as Apple answers.
+unsafe extern "C" fn context_with_bitmap_rep(class: Id, sel: Sel, rep: Id) -> Id {
+    let Some(port) = crate::image::bitmap::drawing_context(rep) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: a live context; the wrapper takes its own reference.
+    let context = unsafe { context_with_port(class, sel, port, 0) };
+    unsafe { crate::cgcontext::CGContextRelease(port) };
+    context
+}
+
 unsafe extern "C" fn context_dealloc(receiver: Id, _sel: Sel) {
     let port = {
         let mut table = WRAPPED.lock().unwrap_or_else(|e| e.into_inner());
@@ -4719,6 +4731,27 @@ unsafe extern "C" fn context_is_flipped(receiver: Id, _sel: Sel) -> u8 {
         return u8::from(flipped);
     }
     current_focus().is_some_and(|focus| focus.flipped) as u8
+}
+
+/// `NSSetFocusRingStyle`: drawing in the current context makes a focus ring
+/// until its graphics state is restored.
+///
+/// FIXME (ACCURACY): only drawing through Quartz makes the ring; AppKit's own
+/// fills of a focused view's backing ignore it.
+#[allow(non_snake_case)]
+pub extern "C" fn NSSetFocusRingStyle(placement: usize) {
+    let Some(placement) = crate::focus_ring::Placement::from_raw(placement) else {
+        eprintln!("rosemary: appkit: NSSetFocusRingStyle: no placement {placement}");
+        return;
+    };
+    let context = current_graphics_context();
+    let port = match wrapped(context) {
+        Some((port, _)) => port as *const c_void,
+        None => crate::cgcontext::focus_context(),
+    };
+    if let Some(state) = crate::quartz::state_of(port) {
+        state.current.focus_ring = Some(placement);
+    }
 }
 
 unsafe extern "C" fn cg_context(receiver: Id, _sel: Sel) -> *const c_void {
@@ -4777,6 +4810,7 @@ pub(crate) fn install() {
         "setCurrentContext:" => set_current_context, c"v24@0:8@16";
         "graphicsContextWithGraphicsPort:flipped:" => context_with_port, c"@28@0:8^v16c24";
         "graphicsContextWithCGContext:flipped:" => context_with_port, c"@28@0:8^v16c24";
+        "graphicsContextWithBitmapImageRep:" => context_with_bitmap_rep, c"@24@0:8@16";
     });
     methods!(context, {
         "dealloc" => context_dealloc, c"v16@0:8";

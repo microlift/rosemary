@@ -3712,12 +3712,56 @@ unsafe extern "C" fn effective_appearance(receiver: Id, sel: Sel) -> Id {
     crate::appearance::effective_of(source)
 }
 
+/// `-menuForEvent:`: the view's own menu.
+unsafe extern "C" fn menu_for_event(receiver: Id, _sel: Sel, _event: Id) -> Id {
+    // SAFETY: `-menu` is `NSMenu *(id, SEL)`, sent so an override answers.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        f(receiver, objc::sel::get("menu"))
+    }
+}
+
+/// `-rightMouseDown:`: the menu `-menuForEvent:` answers, as a context menu;
+/// up the responder chain when there is none.
+unsafe extern "C" fn right_mouse_down(receiver: Id, sel: Sel, event: Id) {
+    // SAFETY: `-menuForEvent:` is `NSMenu *(id, SEL, NSEvent *)`, sent so an
+    // override answers.
+    let menu = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc::msg::entry());
+        f(receiver, objc::sel::get("menuForEvent:"), event)
+    };
+    if menu.is_null() {
+        // SAFETY: an event method of a view.
+        unsafe { crate::responder::forward(receiver, sel, event) };
+        return;
+    }
+    let class = objc::class::ptr(objc::class::lookup(c"NSMenu").expect("NSMenu")) as Id;
+    // SAFETY: `+popUpContextMenu:withEvent:forView:` is
+    // `void (Class, SEL, NSMenu *, NSEvent *, NSView *)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Id, Id, Id) = std::mem::transmute(objc::msg::entry());
+        f(
+            class,
+            objc::sel::get("popUpContextMenu:withEvent:forView:"),
+            menu,
+            event,
+            receiver,
+        );
+    }
+}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSView").expect("declared before its methods");
     methods!(class, {
+        "menuForEvent:" => menu_for_event, c"@24@0:8@16";
+        "rightMouseDown:" => right_mouse_down, c"v24@0:8@16";
         "appearance" => appearance, c"@16@0:8";
         "setAppearance:" => set_appearance, c"v24@0:8@16";
         "effectiveAppearance" => effective_appearance, c"@16@0:8";
+        // FIXME (ACCURACY): kept and read back, but every view lays out and
+        // draws left to right whatever it says.
+        "userInterfaceLayoutDirection" => crate::props::get_integer, c"q16@0:8";
+        "setUserInterfaceLayoutDirection:" => crate::props::set_integer, c"v24@0:8q16";
         "init" => init, c"@16@0:8";
         "initWithFrame:" => init_with_frame, c"@48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "frame" => frame, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
