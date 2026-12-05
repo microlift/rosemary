@@ -1403,6 +1403,10 @@ struct Overlay {
     id: u32,
     /// Where the popup is, in the parent's points.
     rect: Rect,
+    /// The parent's size when the popup was placed: a macOS host keeps a
+    /// child window's offset from its parent's bottom left, so resizing the
+    /// parent moves the popup off its top left.
+    parent_size: Option<(i32, i32)>,
     generation: u64,
 }
 
@@ -1483,13 +1487,19 @@ fn step_overlays() {
                         popup,
                         id: sdl3::video::window_id(popup),
                         rect,
+                        parent_size: sdl3::video::window_size(parent),
                         generation: 0,
                     })
                 }
             };
-            if overlay.rect != rect {
+            let parent_size = sdl3::video::window_size(sdl as sdl3::Window);
+            let moved = overlay.rect != rect;
+            if moved {
                 overlay.rect = rect;
                 sdl3::video::set_window_size(overlay.popup, width, height);
+            }
+            if moved || overlay.parent_size != parent_size {
+                overlay.parent_size = parent_size;
                 sdl3::video::set_window_position(overlay.popup, x, y);
             }
             if overlay.generation != pixels.generation {
