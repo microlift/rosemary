@@ -1066,7 +1066,19 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGLSetCurrentContext", I32, P),
     sig!("CGLSetParameter", I32, P, U32, P),
     sig!("CGLSetVirtualScreen", I32, P, I32),
-    sig!("CGLTexImageIOSurface2D", I32, P, U32, U32, I32, I32, U32, U32, P, U32),
+    sig!(
+        "CGLTexImageIOSurface2D",
+        I32,
+        P,
+        U32,
+        U32,
+        I32,
+        I32,
+        U32,
+        U32,
+        P,
+        U32
+    ),
     sig!("CGLUnlockContext", I32, P),
     sig!("CGLUpdateContext", I32, P),
     //
@@ -1145,7 +1157,14 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("SCDynamicStoreKeyCreateHostNames", P, P),
     sig!("SCDynamicStoreKeyCreateNetworkGlobalEntity", P, P, P, P),
     sig!("SCDynamicStoreKeyCreateNetworkServiceEntity", P, P, P, P, P),
-    sig!("SCDynamicStoreKeyCreateNetworkInterfaceEntity", P, P, P, P, P),
+    sig!(
+        "SCDynamicStoreKeyCreateNetworkInterfaceEntity",
+        P,
+        P,
+        P,
+        P,
+        P
+    ),
     sig!("SCError", I32),
     sig!("SCErrorString", P, I32),
     sig!("SCCopyLastError", P),
@@ -2701,7 +2720,18 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         P
     ),
     sig!("glCopyBufferSubData", V, U32, U32, I64, I64, I64),
-    sig!("glCopyTexImage2D", V, U32, I32, U32, I32, I32, I32, I32, I32),
+    sig!(
+        "glCopyTexImage2D",
+        V,
+        U32,
+        I32,
+        U32,
+        I32,
+        I32,
+        I32,
+        I32,
+        I32
+    ),
     sig!(
         "glCopyTexSubImage2D",
         V,

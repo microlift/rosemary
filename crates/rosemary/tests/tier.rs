@@ -44,7 +44,8 @@ fn a_loop_that_only_links_reaches_its_upgrade() {
     vm.start_tiering();
     let main = vm.program.entry().expect("an entry point");
     // `[stop, count]`, read by the guest through `argv`.
-    let shared: &'static [AtomicU64; 2] = Box::leak(Box::new([AtomicU64::new(0), AtomicU64::new(0)]));
+    let shared: &'static [AtomicU64; 2] =
+        Box::leak(Box::new([AtomicU64::new(0), AtomicU64::new(0)]));
     let count = || shared[1].load(Ordering::Relaxed);
 
     let watcher = std::thread::spawn(move || {

@@ -150,8 +150,9 @@ pub unsafe extern "C" fn create_local(
                 return std::ptr::null();
             };
             // SAFETY: a C string and a local for the out-parameter.
-            let rc =
-                unsafe { bootstrap::bootstrap_check_in(space::BOOTSTRAP, text.as_ptr(), &mut mach) };
+            let rc = unsafe {
+                bootstrap::bootstrap_check_in(space::BOOTSTRAP, text.as_ptr(), &mut mach)
+            };
             if rc != BOOTSTRAP_SUCCESS {
                 return std::ptr::null();
             }
@@ -237,13 +238,25 @@ pub unsafe extern "C" fn invalidate(port: CFTypeRef) {
         // A listener owns the receive right once it is running, and gives it
         // up when this message tells it the port is no longer valid.
         false if port.listening() => {
-            let _ = send(port.mach, msg::MAKE_SEND, 0, Some(&[]), MACH_PORT_NULL, None);
+            let _ = send(
+                port.mach,
+                msg::MAKE_SEND,
+                0,
+                Some(&[]),
+                MACH_PORT_NULL,
+                None,
+            );
         }
         false => {
             space::destroy(port.mach);
         }
     }
-    for request in port.inbox.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+    for request in port
+        .inbox
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+    {
         if request.reply != MACH_PORT_NULL {
             space::mach_port_deallocate(space::TASK_SELF, request.reply);
         }
@@ -331,7 +344,11 @@ unsafe extern "C" fn perform(info: *mut c_void) {
         return;
     };
     loop {
-        let next = port.inbox.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let next = port
+            .inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
         let Some(request) = next else {
             break;
         };
@@ -401,7 +418,14 @@ pub unsafe extern "C" fn send_request(
             return status::TRANSPORT_ERROR;
         }
     }
-    let sent = send(port.mach, msg::COPY_SEND, id, Some(&bytes), reply, timeout_ms(send_timeout));
+    let sent = send(
+        port.mach,
+        msg::COPY_SEND,
+        id,
+        Some(&bytes),
+        reply,
+        timeout_ms(send_timeout),
+    );
     let status = match sent {
         MACH_MSG_SUCCESS => status::SUCCESS,
         MACH_SEND_TIMED_OUT => status::SEND_TIMEOUT,
@@ -577,12 +601,24 @@ mod tests {
         }
         let name = cf_string("org.rosemary.test.messageport.echo");
         let local = unsafe {
-            create_local(std::ptr::null(), name, Some(callout), std::ptr::null(), std::ptr::null_mut())
+            create_local(
+                std::ptr::null(),
+                name,
+                Some(callout),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
         };
         assert!(!local.is_null());
         // A second local port cannot take a name already checked in.
         let again = unsafe {
-            create_local(std::ptr::null(), name, Some(callout), std::ptr::null(), std::ptr::null_mut())
+            create_local(
+                std::ptr::null(),
+                name,
+                Some(callout),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
         };
         assert!(again.is_null());
 
@@ -606,8 +642,16 @@ mod tests {
         let rc = unsafe { send_request(remote, 42, request, 5.0, 5.0, mode, &mut answer) };
         assert_eq!(rc, status::SUCCESS);
         assert_eq!(SEEN.load(Ordering::SeqCst), 42);
-        assert_eq!(unsafe { crate::collections::data(answer) }.unwrap().as_slice(), b"cba");
-        assert_eq!(server.join().unwrap(), crate::runloop::result::HANDLED_SOURCE);
+        assert_eq!(
+            unsafe { crate::collections::data(answer) }
+                .unwrap()
+                .as_slice(),
+            b"cba"
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            crate::runloop::result::HANDLED_SOURCE
+        );
 
         unsafe { invalidate(local) };
         assert_eq!(unsafe { is_valid(local) }, 0);

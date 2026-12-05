@@ -418,7 +418,10 @@ impl RunLoop {
         }
         let mut loops = source.loops.lock().unwrap_or_else(|e| e.into_inner());
         loops.retain(|waker| waker.strong_count() != 0);
-        if !loops.iter().any(|waker| std::ptr::eq(waker.as_ptr(), &*self.waker)) {
+        if !loops
+            .iter()
+            .any(|waker| std::ptr::eq(waker.as_ptr(), &*self.waker))
+        {
             loops.push(Arc::downgrade(&self.waker));
         }
         drop(loops);
