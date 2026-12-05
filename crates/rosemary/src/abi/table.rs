@@ -1066,6 +1066,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGLSetCurrentContext", I32, P),
     sig!("CGLSetParameter", I32, P, U32, P),
     sig!("CGLSetVirtualScreen", I32, P, I32),
+    sig!("CGLTexImageIOSurface2D", I32, P, U32, U32, I32, I32, U32, U32, P, U32),
     sig!("CGLUnlockContext", I32, P),
     sig!("CGLUpdateContext", I32, P),
     //

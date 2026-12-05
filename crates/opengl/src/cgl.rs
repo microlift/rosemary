@@ -10,7 +10,7 @@ use std::ffi::c_void;
 
 use appkit::opengl as context;
 
-/// `CGLError`. Only the two this module can produce are named.
+/// `CGLError`. Only the ones this module can produce are named.
 type CGLError = i32;
 const K_CGL_NO_ERROR: CGLError = 0;
 /// `kCGLBadProperty`: a renderer property this tree cannot answer.
@@ -20,6 +20,8 @@ const K_CGL_BAD_PROPERTY: CGLError = 10001;
 const K_CGL_BAD_RENDERER_INFO: CGLError = 10003;
 /// `kCGLBadValue`: a null out-parameter.
 const K_CGL_BAD_VALUE: CGLError = 10008;
+/// `kCGLBadMatch`: what this renderer cannot do with the arguments given.
+const K_CGL_BAD_MATCH: CGLError = 10009;
 
 /// `CGLRendererProperty`, in the numbering `<OpenGL/CGLRenderers.h>` gives.
 mod property {
@@ -310,8 +312,41 @@ pub unsafe extern "C" fn CGLDestroyRendererInfo(rend: *mut c_void) -> CGLError {
     K_CGL_NO_ERROR
 }
 
+/// `CGLError CGLTexImageIOSurface2D(CGLContextObj, GLenum target, GLenum
+/// internal_format, GLsizei width, GLsizei height, GLenum format, GLenum type,
+/// IOSurfaceRef, GLuint plane)`, refused.
+///
+/// On a Mac the texture and the surface become one memory, so drawing into
+/// one is drawing into the other. Here GL is the host driver's and a surface
+/// is ordinary shared memory, which no host texture can alias; a copy made
+/// now would be stale as soon as either side drew. Supporting it means
+/// copying the surface in when the texture is bound and the texture back out
+/// wherever the surface is handed on.
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn CGLTexImageIOSurface2D(
+    _ctx: *mut c_void,
+    _target: u32,
+    _internal_format: u32,
+    _width: i32,
+    _height: i32,
+    _format: u32,
+    _kind: u32,
+    _surface: *const c_void,
+    _plane: u32,
+) -> CGLError {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        eprintln!(
+            "rosemary: CGLTexImageIOSurface2D: refused - a GL texture cannot share an \
+             IOSurface's memory here"
+        )
+    });
+    K_CGL_BAD_MATCH
+}
+
 exports::exports! {
     functions {
+        "CGLTexImageIOSurface2D" => CGLTexImageIOSurface2D,
         "CGLChoosePixelFormat" => context::CGLChoosePixelFormat,
         "CGLDestroyPixelFormat" => context::CGLDestroyPixelFormat,
         "CGLCreateContext" => context::CGLCreateContext,
@@ -341,6 +376,17 @@ exports::exports! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_a_surface_to_a_texture_is_refused() {
+        /// `GL_TEXTURE_RECTANGLE`, `GL_RGBA`, `GL_BGRA` and
+        /// `GL_UNSIGNED_INT_8_8_8_8_REV`, as Firefox passes them.
+        const ARGUMENTS: (u32, u32, u32, u32) = (0x84f5, 0x1908, 0x80e1, 0x8367);
+        let (target, internal, format, kind) = ARGUMENTS;
+        let null = std::ptr::null_mut();
+        let rc = CGLTexImageIOSurface2D(null, target, internal, 1024, 512, format, kind, null, 0);
+        assert_eq!(rc, K_CGL_BAD_MATCH);
+    }
 
     /// One renderer, and it is accelerated and online - which is the pair a
     /// caller tests before it keeps a renderer at all.
