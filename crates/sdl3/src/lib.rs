@@ -2561,16 +2561,62 @@ pub mod video {
             // SDL inhibits the screensaver while video is up; macOS apps
             // only do so by asserting power assertions themselves.
             set_hint(HINT_ALLOW_SCREENSAVER, c"1");
+            // SDL's Cocoa backend makes the process a Dock app unless told the
+            // guest may stay in the background; the guest's own policy follows.
+            let background = presence() != Presence::Regular;
+            set_hint(
+                HINT_MAC_BACKGROUND_APP,
+                if background { c"1" } else { c"0" },
+            );
             *up = super::init(super::init::VIDEO).is_ok();
             if *up {
                 // This thread now owns the event queue: see [`super::pump`].
                 super::claim_video_thread();
+                apply_presence(presence());
             }
         }
         *up
     }
 
     static VIDEO_UP: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+    /// How the host presents this process, as `NSApplicationActivationPolicy`
+    /// does: in the Dock, as an agent without one, or not at all.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(isize)]
+    pub enum Presence {
+        Regular = 0,
+        Accessory = 1,
+        Prohibited = 2,
+    }
+
+    static PRESENCE: std::sync::atomic::AtomicIsize =
+        std::sync::atomic::AtomicIsize::new(Presence::Regular as isize);
+
+    fn presence() -> Presence {
+        match PRESENCE.load(std::sync::atomic::Ordering::Acquire) {
+            1 => Presence::Accessory,
+            2 => Presence::Prohibited,
+            _ => Presence::Regular,
+        }
+    }
+
+    /// Present the process as `presence` on hosts with a Dock, now if video is
+    /// up and when it comes up otherwise.
+    pub fn set_presence(presence: Presence) {
+        let up = VIDEO_UP.lock().unwrap_or_else(|e| e.into_inner());
+        PRESENCE.store(presence as isize, std::sync::atomic::Ordering::Release);
+        if *up {
+            apply_presence(presence);
+        }
+    }
+
+    fn apply_presence(presence: Presence) {
+        #[cfg(target_os = "macos")]
+        crate::cocoa::set_activation_policy(presence as isize);
+        #[cfg(not(target_os = "macos"))]
+        let _ = presence;
+    }
 
     /// Whether the video subsystem is running.
     pub fn video_up() -> bool {
@@ -5812,6 +5858,9 @@ pub mod video {
         set_hint(HINT_ACTIVATE_WHEN_SHOWN, c"1");
         done
     }
+
+    /// `SDL_HINT_MAC_BACKGROUND_APP`.
+    pub const HINT_MAC_BACKGROUND_APP: &CStr = c"SDL_MAC_BACKGROUND_APP";
 
     /// `SDL_HINT_VIDEO_ALLOW_SCREENSAVER`.
     pub const HINT_ALLOW_SCREENSAVER: &CStr = c"SDL_VIDEO_ALLOW_SCREENSAVER";
