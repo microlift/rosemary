@@ -654,6 +654,57 @@ fn buttons_layout(bar: &Bar, top: f32, height: f32, width: f32, theme: &Theme) -
     )
 }
 
+/// The window buttons where a window shows them unmoved, in points from the
+/// frame's top left.
+pub(crate) fn standard_buttons(window: Id) -> Option<BarLayout> {
+    let facts = crate::window::facts(window)?;
+    let (titlebar, _) = models(config(), &facts, window);
+    let (width, _) = sdl3::video::window_size(facts.sdl as sdl3::Window)?;
+    let theme = theme();
+    let layout = buttons_layout(&titlebar?, 0.0, theme.titlebar_height, width as f32, theme);
+    (!layout.parts.is_empty()).then_some(layout)
+}
+
+/// The close button where a window shows it unmoved, in points from the
+/// frame's top left.
+pub(crate) fn standard_close_button(window: Id) -> Option<Rect> {
+    close_of(&standard_buttons(window)?)
+}
+
+/// The close button's slot, which the other buttons are placed from.
+fn close_of(layout: &BarLayout) -> Option<Rect> {
+    layout
+        .rect_of(Part::Close)
+        .or_else(|| layout.parts.first().map(|(_, rect)| *rect))
+}
+
+/// A full-size content window's buttons moved to where its frame view puts
+/// the close button, `top` points below the SDL window's top; no buttons if
+/// that is above the frame, as AppKit hides them there.
+fn place_buttons(standard: BarLayout, window: Id, top: f32) -> BarLayout {
+    let Some(close) = close_of(&standard) else {
+        return standard;
+    };
+    let Some(at) = crate::window::close_button_position(window, f64::from(close.height)) else {
+        return standard;
+    };
+    let (dx, dy) = (at.x as f32 - close.x, top + at.y as f32 - close.y);
+    let moved = |rect: Rect| Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
+    let bounds = moved(standard.bounds);
+    if bounds.y + bounds.height <= top {
+        return BarLayout::default();
+    }
+    BarLayout {
+        bounds,
+        parts: standard
+            .parts
+            .into_iter()
+            .map(|(part, rect)| (part, moved(rect)))
+            .collect(),
+        title: None,
+    }
+}
+
 /// Paint a full-size content window's buttons onto a transparent popup's
 /// pixels, `bounds` in window points.
 fn paint_buttons(bar: &Bar, bounds: Rect, scale: f32, generation: u64, theme: &Theme) -> Pixels {
@@ -724,6 +775,17 @@ pub(crate) fn pump() {
             pixel_width.max(1) as u32,
             (inset * scale).round().max(1.0) as u32,
         );
+        let theme = theme();
+        let points = width as f32;
+        // Asked outside the chromes' lock: the frame view may be the guest's.
+        let buttons = titlebar.as_ref().filter(|_| overlaid).map(|bar| {
+            let height = overlaid_titlebar_height(config, facts.titled, facts.fullscreen) as f32;
+            place_buttons(
+                buttons_layout(bar, strip_height, height, points, theme),
+                window,
+                strip_height,
+            )
+        });
         let painted = with_chromes(|chromes| {
             let existing = chromes.get(&(window as usize));
             let (hover, pressed) = existing.map_or((None, None), |c| (c.hover, c.pressed));
@@ -741,21 +803,17 @@ pub(crate) fn pump() {
                     && c.size == size
                     && c.titlebar == titlebar
                     && c.strip == strip
+                    && buttons.as_ref().is_none_or(|b| *b == c.titlebar_layout)
             });
             if unchanged {
                 return None;
             }
-            let theme = theme();
-            let points = width as f32;
-            let overlay_height =
-                overlaid_titlebar_height(config, facts.titled, facts.fullscreen) as f32;
-            let titlebar_layout =
-                titlebar
-                    .as_ref()
-                    .map_or_else(BarLayout::default, |bar| match overlaid {
-                        true => buttons_layout(bar, strip_height, overlay_height, points, theme),
-                        false => bar.layout(Rect::new(0.0, 0.0, points, titlebar_height), theme),
-                    });
+            let titlebar_layout = match &buttons {
+                Some(buttons) => buttons.clone(),
+                None => titlebar.as_ref().map_or_else(BarLayout::default, |bar| {
+                    bar.layout(Rect::new(0.0, 0.0, points, titlebar_height), theme)
+                }),
+            };
             let strip_layout = strip.as_ref().map_or_else(BarLayout::default, |bar| {
                 bar.layout(Rect::new(0.0, titlebar_height, points, strip_height), theme)
             });
@@ -789,10 +847,13 @@ pub(crate) fn pump() {
                 false,
             );
             let generation = existing.map_or(1, |c| c.generation + 1);
-            let overlay = titlebar.as_ref().filter(|_| overlaid).map(|bar| {
-                let bounds = titlebar_layout.bounds;
-                Arc::new(paint_buttons(bar, bounds, scale, generation, theme))
-            });
+            let overlay = titlebar
+                .as_ref()
+                .filter(|_| overlaid && !titlebar_layout.parts.is_empty())
+                .map(|bar| {
+                    let bounds = titlebar_layout.bounds;
+                    Arc::new(paint_buttons(bar, bounds, scale, generation, theme))
+                });
             let controls: Vec<Rect> = titlebar_layout
                 .parts
                 .iter()

@@ -102,10 +102,15 @@ pub struct Window {
     /// When this window was last ordered front, from [`ORDERED`]: the stacking
     /// order, which creation order is not.
     ordered: u64,
-    /// The view the content view and the titlebar accessories share, retained,
-    /// made when the first accessory is added; null until then. It is what
-    /// AppKit's `NSThemeFrame` is to the content view: its superview.
+    /// The content view's superview, retained, as AppKit's `NSThemeFrame`
+    /// is; the titlebar accessories are its subviews too.
     frame_view: Id,
+    /// `-standardWindowButton:`'s close, minimize and zoom buttons, retained,
+    /// or null until asked for.
+    buttons: [Id; 3],
+    /// `-_closeButtonOrigin` and the frame's height when the titlebar was
+    /// last tiled, or `None` until it is.
+    close_button: Option<(NSPoint, CGFloat)>,
     /// `-titlebarAccessoryViewControllers`, an owned mutable array or null.
     accessories: Id,
     /// `-frameAutosaveName`, an owned copy, or null for none.
@@ -812,6 +817,144 @@ fn accessory_view(controller: Id) -> Id {
     }
 }
 
+/// Give the window its frame view, of the class `+frameViewClassForStyleMask:`
+/// names: a toolkit overrides that to swizzle the class's titlebar methods,
+/// as Gecko does to move the window buttons.
+fn install_frame_view(receiver: Id) {
+    let window = window_of(receiver);
+    if !window.frame_view.is_null() {
+        return;
+    }
+    // SAFETY: an object this runtime allocated.
+    let Some(class) = (unsafe { objc::object::class_of(receiver) }) else {
+        return;
+    };
+    // SAFETY: `+frameViewClassForStyleMask:` is `Class (Class, SEL, NSUInteger)`
+    // and `-initWithFrame:` is `id (id, SEL, NSRect)`.
+    let frame_view = unsafe {
+        let class_for: unsafe extern "C" fn(Id, Sel, usize) -> *const objc::class::Class =
+            std::mem::transmute(objc::msg::entry());
+        let view_class = class_for(
+            class as *const objc::class::Class as Id,
+            objc::sel::get("frameViewClassForStyleMask:"),
+            window.style_mask,
+        );
+        let Some(view_class) = view_class.as_ref() else {
+            return;
+        };
+        let init: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
+            std::mem::transmute(objc::msg::entry());
+        init(
+            objc::object::create_instance(view_class, 0),
+            objc::sel::get("initWithFrame:"),
+            NSRect::default(),
+        )
+    };
+    if frame_view.is_null() {
+        return;
+    }
+    window.frame_view = frame_view;
+    if !window.content_view.is_null() {
+        send_view(frame_view, "addSubview:", window.content_view);
+    }
+    // SAFETY: a view of this crate's, now this window's root.
+    unsafe { crate::view::set_window(frame_view, receiver) };
+}
+
+/// `+[NSWindow frameViewClassForStyleMask:]`.
+unsafe extern "C" fn frame_view_class(_receiver: Id, _sel: Sel, _style_mask: usize) -> Id {
+    objc::class::lookup(c"NSThemeFrame").map_or(std::ptr::null_mut(), |class| {
+        class as *const objc::class::Class as Id
+    })
+}
+
+/// Where the frame view puts the close button's top left, in points from
+/// the frame's top left, for a button `height` points tall.
+///
+/// As AppKit's titlebar, it stays where it was last tiled, from the top,
+/// until `-_tileTitlebarAndRedisplay:`: Gecko's origin is measured from the
+/// bottom and is stale between a resize and its next layout.
+pub(crate) fn close_button_position(object: Id, height: CGFloat) -> Option<NSPoint> {
+    let window = window_of(object);
+    if window.frame_view.is_null() {
+        return None;
+    }
+    let (origin, frame_height) = match window.close_button {
+        Some(tiled) => tiled,
+        None => tile_close_button(object)?,
+    };
+    // AppKit's origin is the button's bottom left, from the frame's bottom.
+    Some(NSPoint {
+        x: origin.x,
+        y: frame_height - origin.y - height,
+    })
+}
+
+/// Ask the frame view where the close button goes, and keep the answer.
+fn tile_close_button(object: Id) -> Option<(NSPoint, CGFloat)> {
+    let window = window_of(object);
+    if window.frame_view.is_null() {
+        return None;
+    }
+    // SAFETY: `-_closeButtonOrigin` is `NSPoint (id, SEL)`, and `-frame` is
+    // this file's.
+    let tiled = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> NSPoint = std::mem::transmute(objc::msg::entry());
+        (
+            f(window.frame_view, objc::sel::get("_closeButtonOrigin")),
+            frame(object, objc::sel::get("frame")).size.height,
+        )
+    };
+    window_of(object).close_button = Some(tiled);
+    Some(tiled)
+}
+
+/// `-[NSThemeFrame _closeButtonOrigin]`: where the close button stands
+/// unmoved, or above the frame, out of sight, for a window without one.
+unsafe extern "C" fn close_button_origin(receiver: Id, _sel: Sel) -> NSPoint {
+    // SAFETY: a view of this crate's.
+    let window = unsafe { crate::view::window_of(receiver) };
+    if window.is_null() {
+        return NSPoint::default();
+    }
+    // SAFETY: `-frame` is this file's.
+    let height = unsafe { frame(window, objc::sel::get("frame")) }
+        .size
+        .height;
+    match crate::decor::standard_close_button(window) {
+        Some(close) => NSPoint {
+            x: CGFloat::from(close.x),
+            y: height - CGFloat::from(close.y + close.height),
+        },
+        None => NSPoint { x: 0.0, y: height },
+    }
+}
+
+/// `-[NSThemeFrame _titlebarHeight]`.
+unsafe extern "C" fn theme_frame_titlebar_height(receiver: Id, _sel: Sel) -> CGFloat {
+    // SAFETY: a view of this crate's.
+    let window = unsafe { crate::view::window_of(receiver) };
+    if window.is_null() {
+        return 0.0;
+    }
+    let window = window_of(window);
+    crate::decor::overlaid_titlebar_height(
+        crate::decor::config(),
+        window.style_mask & style::TITLED != 0,
+        is_fullscreen(window.sdl),
+    )
+}
+
+/// `-[NSThemeFrame _tileTitlebarAndRedisplay:]`. The chrome is redrawn
+/// from the new place on its next pump.
+unsafe extern "C" fn tile_titlebar(receiver: Id, _sel: Sel, _redisplay: u8) {
+    // SAFETY: a view of this crate's.
+    let window = unsafe { crate::view::window_of(receiver) };
+    if !window.is_null() {
+        tile_close_button(window);
+    }
+}
+
 /// Place the accessories along the top of the frame view, each its own
 /// height, and the content view in what is left.
 ///
@@ -891,26 +1034,7 @@ unsafe extern "C" fn insert_titlebar_accessory(
             true,
         ) as Id;
     }
-    if window.frame_view.is_null() {
-        let class = objc::class::lookup(c"NSView").expect("NSView");
-        let frame_view = objc::object::create_instance(class, 0);
-        // SAFETY: `-initWithFrame:` is `id (id, SEL, NSRect)`.
-        let frame_view = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
-                std::mem::transmute(objc::msg::entry());
-            f(
-                frame_view,
-                objc::sel::get("initWithFrame:"),
-                NSRect::default(),
-            )
-        };
-        window.frame_view = frame_view;
-        if !window.content_view.is_null() {
-            send_view(frame_view, "addSubview:", window.content_view);
-        }
-        // SAFETY: a view of this crate's, now this window's root.
-        unsafe { crate::view::set_window(frame_view, receiver) };
-    }
+    install_frame_view(receiver);
     // SAFETY: the array made above, and an object to put in it.
     if let Some(array) = unsafe {
         corefoundation::collections::array(window.accessories as corefoundation::base::CFTypeRef)
@@ -1591,6 +1715,7 @@ unsafe extern "C" fn init_with_content_rect(
         .push((sdl as usize, receiver as usize));
     // AppKit gives every window a plain content view, and a toolkit adds its
     // own view to it rather than replacing it - Gecko does.
+    install_frame_view(receiver);
     if window.content_view.is_null() {
         install_default_content_view(receiver, content_size);
     }
@@ -2731,6 +2856,9 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
         &mut window.autosave_name,
         std::ptr::null_mut(),
     ));
+    for button in std::mem::take(&mut window.buttons) {
+        objc::arc::release(button);
+    }
     let frame_view = std::mem::replace(&mut window.frame_view, std::ptr::null_mut());
     // SAFETY: null or an object this runtime allocated.
     unsafe { crate::view::detach_window(frame_view, receiver) };
@@ -3848,14 +3976,66 @@ unsafe extern "C" fn set_max_size(receiver: Id, _sel: Sel, size: NSSize) {
     window_of(receiver).maximum = size;
 }
 
-/// `-standardWindowButton:`: the close, minimise and zoom buttons.
+/// `NSWindowButton`s that `-standardWindowButton:` answers with a button.
+mod window_button {
+    pub const CLOSE: usize = 0;
+    pub const MINIATURIZE: usize = 1;
+    pub const ZOOM: usize = 2;
+}
+
+/// `-standardWindowButton:`: the close, minimize and zoom buttons, framed
+/// where the window shows them; nil for a window without them. Gecko sizes
+/// the room it leaves for them from their frames.
 ///
-/// Nil, which is what AppKit answers for a button the window's style mask does
-/// not include - and an SDL window's decorations are the platform's, not
-/// objects this runtime has. A program asking for one is usually about to hide
-/// it, which is already the case.
-unsafe extern "C" fn standard_window_button(_receiver: Id, _sel: Sel, _which: usize) -> Id {
-    std::ptr::null_mut()
+/// FIXME (ACCURACY): the buttons are not in the view hierarchy, and the
+/// window buttons drawn are the chrome's, so hiding or retargeting these
+/// changes nothing.
+unsafe extern "C" fn standard_window_button(receiver: Id, _sel: Sel, which: usize) -> Id {
+    let part = match which {
+        window_button::CLOSE => chrome::titlebar::Part::Close,
+        window_button::MINIATURIZE => chrome::titlebar::Part::Minimize,
+        window_button::ZOOM => chrome::titlebar::Part::Zoom,
+        _ => return std::ptr::null_mut(),
+    };
+    let Some(rect) =
+        crate::decor::standard_buttons(receiver).and_then(|layout| layout.rect_of(part))
+    else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `-frame` is this file's.
+    let height = unsafe { frame(receiver, objc::sel::get("frame")) }
+        .size
+        .height;
+    let frame = NSRect {
+        origin: NSPoint {
+            x: CGFloat::from(rect.x),
+            y: height - CGFloat::from(rect.y + rect.height),
+        },
+        size: NSSize {
+            width: CGFloat::from(rect.width),
+            height: CGFloat::from(rect.height),
+        },
+    };
+    let window = window_of(receiver);
+    let button = &mut window.buttons[which];
+    if button.is_null() {
+        let Some(class) = objc::class::lookup(c"NSButton") else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: `-initWithFrame:` is `id (id, SEL, NSRect)`.
+        *button = unsafe {
+            let init: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            init(
+                objc::object::create_instance(class, 0),
+                objc::sel::get("initWithFrame:"),
+                frame,
+            )
+        };
+    } else {
+        send_frame(*button, frame);
+    }
+    *button
 }
 
 /// `-windowNumber`, which is SDL's own window id.
@@ -4181,6 +4361,12 @@ pub(crate) fn install() {
         "setBecomesKeyOnlyIfNeeded:" => set_becomes_key_only_if_needed, c"v20@0:8c16";
         "canBecomeMainWindow" => no, c"c16@0:8";
     });
+    let theme_frame = objc::class::lookup(c"NSThemeFrame").expect("declared before its methods");
+    methods!(theme_frame, {
+        "_closeButtonOrigin" => close_button_origin, c"{CGPoint=dd}16@0:8";
+        "_titlebarHeight" => theme_frame_titlebar_height, c"d16@0:8";
+        "_tileTitlebarAndRedisplay:" => tile_titlebar, c"v20@0:8c16";
+    });
     let class = objc::class::lookup(c"NSWindow").expect("declared before its methods");
     class_methods!(class, {
         "windowNumberAtPoint:belowWindowWithWindowNumber:" => window_number_at_point,
@@ -4189,6 +4375,7 @@ pub(crate) fn install() {
             c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16Q48";
         "frameRectForContentRect:styleMask:" => frame_rect_for_content_style,
             c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16Q48";
+        "frameViewClassForStyleMask:" => frame_view_class, c"#24@0:8Q16";
         // Windows never merge into tabs here, which is what turning it off asks.
         "setAllowsAutomaticWindowTabbing:" => ignored_flag, c"v20@0:8c16";
     });
@@ -4858,6 +5045,60 @@ mod tests {
         }
         assert_eq!(objc::arc::retain_count(view), 1);
         objc::arc::release(view);
+    }
+
+    #[test]
+    fn the_close_button_stays_where_the_frame_view_last_tiled_it() {
+        crate::bootstrap();
+        thread_local! {
+            static ORIGIN: std::cell::Cell<NSPoint> = const {
+                std::cell::Cell::new(NSPoint { x: 40.0, y: -30.0 })
+            };
+        }
+        unsafe extern "C" fn moved_origin(_receiver: Id, _sel: Sel) -> NSPoint {
+            ORIGIN.get()
+        }
+        unsafe extern "C" fn moved_frame_class(_receiver: Id, _sel: Sel, _mask: usize) -> Id {
+            objc::class::lookup(c"MovedThemeFrame").unwrap() as *const objc::class::Class as Id
+        }
+        let theme_frame = objc::class::lookup(c"NSThemeFrame").unwrap();
+        let moved = objc::class::allocate_pair(Some(theme_frame), c"MovedThemeFrame", 0).unwrap();
+        moved.add_method(
+            objc::sel::get("_closeButtonOrigin"),
+            moved_origin as objc::class::Imp,
+            c"{CGPoint=dd}16@0:8",
+        );
+        objc::class::register_pair(moved);
+        let base = objc::class::lookup(c"NSWindow").unwrap();
+        let themed = objc::class::allocate_pair(Some(base), c"MovedButtonsWindow", 0).unwrap();
+        themed.metaclass().add_method(
+            objc::sel::get("frameViewClassForStyleMask:"),
+            moved_frame_class as objc::class::Imp,
+            c"#24@0:8Q16",
+        );
+        objc::class::register_pair(themed);
+
+        let window = objc::object::create_instance(themed, 0);
+        window_of(window).style_mask = style::TITLED | style::FULL_SIZE_CONTENT;
+        install_frame_view(window);
+        let frame_view = window_of(window).frame_view;
+        assert!(
+            unsafe { objc::object::class_of(frame_view) }
+                .is_some_and(|class| std::ptr::eq(class, moved))
+        );
+        let view = objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0);
+        unsafe {
+            set_content_view(window, objc::sel::get("setContentView:"), view);
+            assert_eq!(crate::view::superview_of(view), frame_view);
+        }
+
+        // No SDL window: the frame is empty, so the top is at 0.
+        let at = |height| close_button_position(window, height).map(|p| (p.x, p.y));
+        assert_eq!(at(18.0), Some((40.0, 12.0)));
+        ORIGIN.set(NSPoint { x: 60.0, y: -50.0 });
+        assert_eq!(at(18.0), Some((40.0, 12.0)));
+        unsafe { tile_titlebar(frame_view, objc::sel::get("_tileTitlebarAndRedisplay:"), 0) };
+        assert_eq!(at(18.0), Some((60.0, 32.0)));
     }
 
     #[test]
