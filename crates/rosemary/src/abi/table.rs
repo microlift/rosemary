@@ -1196,6 +1196,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CVDisplayLinkCreateWithActiveCGDisplays", I32, P),
     sig!("CVDisplayLinkCreateWithCGDisplay", I32, U32, P),
     sig!("CVDisplayLinkGetActualOutputVideoRefreshPeriod", F64, P),
+    sig!("CVDisplayLinkGetCurrentCGDisplay", U32, P),
     // `CVTime` by value: sixteen bytes, both eightbytes integer, and the two
     // ABIs *agree* - `rax`/`rdx` on one side, `x0`/`x1` on the other.
     sig!("CVDisplayLinkGetNominalOutputVideoRefreshPeriod", V, P),
