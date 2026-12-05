@@ -501,6 +501,33 @@ fn replace(state: &mut Contents, range: NSRange, insertion: &str) {
 }
 
 /// `NSNotFound`, which is what a range with nothing in it reports.
+/// `-textContainer`: the container a text view lays its text out in, made
+/// the first time it is asked for, as `-initWithFrame:` makes one in AppKit.
+///
+/// FIXME (ACCURACY): kept and read back only; layout wraps to the view's
+/// width whatever the container says.
+unsafe extern "C" fn text_container(receiver: Id, _sel: Sel) -> Id {
+    let existing = crate::props::object(receiver, "textContainer");
+    if !existing.is_null() {
+        return existing;
+    }
+    let class = objc::class::lookup(c"NSTextContainer").expect("declared at bootstrap");
+    let container = objc::object::create_instance(class, 0);
+    crate::props::set_integer_of(container, "widthTracksTextView", 1);
+    crate::props::set_integer_of(
+        container,
+        "lineFragmentPadding",
+        f64::from(LINE_PADDING).to_bits() as usize,
+    );
+    // SAFETY: the setters `props` installs, with an object for each.
+    unsafe {
+        crate::props::set_assigned(container, objc::sel::get("setTextView:"), receiver);
+        crate::props::set_retained(receiver, objc::sel::get("setTextContainer:"), container);
+    }
+    objc::arc::release(container);
+    container
+}
+
 const NOT_FOUND: usize = isize::MAX as usize;
 
 unsafe extern "C" fn string(receiver: Id, _sel: Sel) -> Id {
@@ -1756,10 +1783,18 @@ pub(crate) fn install() {
     let view = objc::class::lookup(c"NSTextView").expect("declared before its methods");
     methods!(view, {
         "textStorage" => text_storage, c"@16@0:8";
+        "textContainer" => text_container, c"@16@0:8";
         // FIXME (ACCURACY): kept and read back, but no edit registers an undo.
         "allowsUndo" => crate::props::get_bool, c"c16@0:8";
         "setAllowsUndo:" => crate::props::set_bool, c"v20@0:8c16";
         "drawRect:" => draw_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+    });
+    let container = objc::class::lookup(c"NSTextContainer").expect("declared before its methods");
+    crate::props::properties!(container, {
+        assigned "textView", "setTextView:";
+        bool "widthTracksTextView", "setWidthTracksTextView:";
+        bool "heightTracksTextView", "setHeightTracksTextView:";
+        double "lineFragmentPadding", "setLineFragmentPadding:";
     });
     let field = objc::class::lookup(c"NSTextField").expect("declared before its methods");
     methods!(field, {
@@ -1785,6 +1820,34 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Firefox's crash reporter tells its text view's container to track the
+    /// view's width; the container is one object, made on first use.
+    #[test]
+    fn a_text_view_has_one_container_that_tracks_its_width() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSTextView").expect("NSTextView");
+        let view = objc::object::create_instance(class, 0);
+        let send = |receiver: Id, name: &str| -> Id {
+            // SAFETY: getters that are `id (id, SEL)`.
+            unsafe {
+                let f: unsafe extern "C" fn(Id, Sel) -> Id =
+                    std::mem::transmute(objc::msg::entry());
+                f(receiver, objc::sel::get(name))
+            }
+        };
+        let container = send(view, "textContainer");
+        assert!(!container.is_null());
+        assert_eq!(send(view, "textContainer"), container);
+        assert_eq!(send(container, "textView"), view);
+        // SAFETY: `-widthTracksTextView` is `BOOL (id, SEL)`.
+        let tracks = unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) -> u8 = std::mem::transmute(objc::msg::entry());
+            f(container, objc::sel::get("widthTracksTextView"))
+        };
+        assert_eq!(tracks, 1);
+        objc::arc::release(view);
+    }
 
     /// CrossOver binds a package's description, an attributed string, to a
     /// label's value.

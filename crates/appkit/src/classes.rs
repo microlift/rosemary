@@ -105,6 +105,7 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSImageCell", Some("NSCell"), 0),
     ("NSText", Some("NSView"), 0),
     ("NSTextView", Some("NSText"), 0),
+    ("NSTextContainer", None, 0),
     ("NSScrollView", Some("NSView"), 0),
     ("NSScroller", Some("NSControl"), 0),
     ("NSClipView", Some("NSView"), 0),
