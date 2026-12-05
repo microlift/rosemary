@@ -379,14 +379,22 @@ pub fn key_target(focused: Id) -> Id {
     }
 }
 
-/// The window a popup is positioned against: the key window, else the largest
-/// window on the screen.
+/// The window a popup is positioned against: the window it is a child of,
+/// else the key window, else the largest window on the screen.
 ///
 /// AppKit needs no such thing - a menu is placed in screen coordinates - and
-/// this Qt does not call `-addChildWindow:ordered:`, so there is nothing to
-/// read the answer off. The largest shown window is the program's own interface,
-/// which is what a menu of that program belongs to.
+/// Qt does not call `-addChildWindow:ordered:`, so there is not always a parent
+/// to read the answer off. The largest shown window is the program's own
+/// interface, which is what a menu of that program belongs to.
 fn popup_parent(receiver: Id) -> sdl3::Window {
+    let parent = parent_of(receiver);
+    if !parent.is_null() && is_shown(parent) {
+        // SAFETY: a window this crate made.
+        let sdl = unsafe { sdl_window(parent) };
+        if !sdl.is_null() {
+            return sdl;
+        }
+    }
     let candidates = || {
         all()
             .into_iter()
@@ -3858,13 +3866,23 @@ fn children() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
     &TABLE
 }
 
+/// `-addChildWindow:ordered:`. A child of a window on the screen is ordered
+/// onto it too, which is how Gecko shows a popup that belongs to its window.
+///
+/// FIXME (ACCURACY): a child ordered below its parent is shown above it, as
+/// the host offers no stacking against a particular window.
 unsafe extern "C" fn add_child_window(receiver: Id, _sel: Sel, child: Id, _ordered: isize) {
     if child.is_null() {
         return;
     }
-    let mut table = children().lock().unwrap_or_else(|e| e.into_inner());
-    table.retain(|(_, c)| *c != child as usize);
-    table.push((receiver as usize, child as usize));
+    {
+        let mut table = children().lock().unwrap_or_else(|e| e.into_inner());
+        table.retain(|(_, c)| *c != child as usize);
+        table.push((receiver as usize, child as usize));
+    }
+    if window_of(receiver).shown != 0 && window_of(child).shown == 0 {
+        order_front(child, false);
+    }
 }
 
 unsafe extern "C" fn remove_child_window(receiver: Id, _sel: Sel, child: Id) {
@@ -3895,11 +3913,16 @@ unsafe extern "C" fn child_windows(receiver: Id, _sel: Sel) -> Id {
 }
 
 unsafe extern "C" fn parent_window(receiver: Id, _sel: Sel) -> Id {
+    parent_of(receiver)
+}
+
+/// The window `-addChildWindow:ordered:` made `child` a child of, or nil.
+fn parent_of(child: Id) -> Id {
     children()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .find(|(_, c)| *c == receiver as usize)
+        .find(|(_, c)| *c == child as usize)
         .map_or(std::ptr::null_mut(), |(p, _)| *p as Id)
 }
 
