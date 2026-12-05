@@ -765,14 +765,30 @@ fn holding_window(format: Id) -> sdl3::Window {
             .cloned()
             .unwrap_or_default(),
     };
-    let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, window)) = windows.iter().find(|(held, _)| *held == key) {
-        return *window as sdl3::Window;
+    let held = |windows: &[(Vec<u32>, usize)]| {
+        windows
+            .iter()
+            .find(|(held, _)| *held == key)
+            .map(|(_, window)| *window as sdl3::Window)
+    };
+    if let Some(window) = held(&WINDOWS.lock().unwrap_or_else(|e| e.into_inner())) {
+        return window;
     }
+    // A render thread is where a viewless context is usually made, and only
+    // the main thread may make a window. Not under the lock, which the main
+    // thread may be waiting on for a context of its own.
     let flags = sdl3::video::flags::OPENGL | sdl3::video::flags::HIDDEN;
-    let Some(window) = sdl3::video::create_window(c"rosemary offscreen GL", 1, 1, flags) else {
+    let title = c"rosemary offscreen GL";
+    let Some(window) = sdl3::video::create_window_from_any_thread(title, 1, 1, flags, HANDOFF)
+    else {
         return std::ptr::null_mut();
     };
+    let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(raced) = held(&windows) {
+        drop(windows);
+        sdl3::video::destroy_window(window);
+        return raced;
+    }
     windows.push((key, window as usize));
     window
 }
@@ -801,8 +817,8 @@ fn ensure(receiver: Id, sent: &str) -> sdl3::Window {
             let holding = holding_window(context.format);
             if holding.is_null() {
                 objc::fail!(
-                    "-[NSOpenGLContext {sent}]: this context has no view yet, and SDL could \
-                     not make a window to hold it until it has one: {}",
+                    "-[NSOpenGLContext {sent}]: this context has no view yet, and no window \
+                     to hold it could be made on the main thread within {HANDOFF:?}: {}",
                     sdl3::error()
                 );
             }

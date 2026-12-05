@@ -260,6 +260,9 @@ struct Api {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     SDL_Metal_GetLayer: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     SDL_CreateWindow: Option<unsafe extern "C" fn(*const c_char, c_int, c_int, u64) -> Window>,
+    SDL_IsMainThread: Option<unsafe extern "C" fn() -> bool>,
+    SDL_RunOnMainThread:
+        Option<unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void), *mut c_void, bool) -> bool>,
     SDL_CreatePopupWindow:
         Option<unsafe extern "C" fn(Window, c_int, c_int, c_int, c_int, u64) -> Window>,
     SDL_GetWindowParent: Option<unsafe extern "C" fn(Window) -> Window>,
@@ -564,6 +567,8 @@ fn api() -> Option<&'static Api> {
             SDL_Vulkan_DestroySurface,
             SDL_GL_LoadLibrary,
             SDL_GL_CreateContext,
+            SDL_IsMainThread,
+            SDL_RunOnMainThread,
             SDL_GL_DestroyContext,
             SDL_GL_MakeCurrent,
             SDL_GL_GetCurrentContext,
@@ -3469,6 +3474,85 @@ pub mod video {
             .get_mut(&(window as usize))
         {
             live.readbacks_allowed = false;
+        }
+    }
+
+    /// Whether this is the thread SDL's video belongs to, which on a Mac is
+    /// the only one that may make a window.
+    pub fn is_main_thread() -> bool {
+        // SAFETY: no arguments.
+        api()
+            .and_then(|api| api.SDL_IsMainThread)
+            .is_some_and(|f| unsafe { f() })
+    }
+
+    /// [`create_window`] from any thread: made on the main thread, which has
+    /// to reach its event pump within `wait`. `None` past that, and a window
+    /// made later is destroyed rather than leaked.
+    pub fn create_window_from_any_thread(
+        title: &CStr,
+        width: i32,
+        height: i32,
+        flags: u64,
+        wait: std::time::Duration,
+    ) -> Option<Window> {
+        if is_main_thread() {
+            return create_window(title, width, height, flags);
+        }
+        enum Slot {
+            Pending,
+            Made(Option<usize>),
+            Abandoned,
+        }
+        struct Request {
+            title: CString,
+            size: (i32, i32),
+            flags: u64,
+            slot: std::sync::Mutex<Slot>,
+            done: std::sync::Condvar,
+        }
+        unsafe extern "C" fn make(user: *mut c_void) {
+            // SAFETY: the reference `create_window_from_any_thread` gave up.
+            let request = unsafe { std::sync::Arc::from_raw(user as *const Request) };
+            let (width, height) = request.size;
+            let made = create_window(&request.title, width, height, request.flags);
+            let mut slot = request.slot.lock().unwrap_or_else(|e| e.into_inner());
+            match *slot {
+                Slot::Abandoned => {
+                    drop(slot);
+                    if let Some(window) = made {
+                        destroy_window(window);
+                    }
+                }
+                _ => {
+                    *slot = Slot::Made(made.map(|w| w as usize));
+                    request.done.notify_all();
+                }
+            }
+        }
+        let run = api()?.SDL_RunOnMainThread?;
+        let request = std::sync::Arc::new(Request {
+            title: title.to_owned(),
+            size: (width, height),
+            flags,
+            slot: std::sync::Mutex::new(Slot::Pending),
+            done: std::sync::Condvar::new(),
+        });
+        let user = std::sync::Arc::into_raw(request.clone()) as *mut c_void;
+        // SAFETY: `make` takes back the reference `user` carries.
+        if !unsafe { run(make, user, false) } {
+            // SAFETY: SDL did not take it, so it is still this call's.
+            drop(unsafe { std::sync::Arc::from_raw(user as *const Request) });
+            return None;
+        }
+        let slot = request.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut slot, _) = request
+            .done
+            .wait_timeout_while(slot, wait, |slot| matches!(slot, Slot::Pending))
+            .unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *slot, Slot::Abandoned) {
+            Slot::Made(made) => made.map(|w| w as Window),
+            _ => None,
         }
     }
 
