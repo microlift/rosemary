@@ -1335,8 +1335,34 @@ pub(crate) fn pop_up(window: Id, menu: Id, x: f32, y: f32, chooser: Id) {
     });
 }
 
+/// `+[NSMenu popUpContextMenu:withEvent:forView:]` and
+/// `-[NSMenu popUpMenuPositioningItem:atLocation:inView:]`: `menu` opened at
+/// `x`, `y` in `window`'s SDL coordinates, and the main loop run in the event
+/// tracking mode until it closes, as AppKit returns only then. Whether an
+/// item was chosen.
+pub(crate) fn track_modally(window: Id, menu: Id, x: f32, y: f32) -> bool {
+    pop_up(window, menu, x, y, std::ptr::null_mut());
+    CHOSEN.set(false);
+    let app = crate::application::shared();
+    while TRACKING.with(|t| {
+        t.borrow()
+            .as_ref()
+            .is_some_and(|t| t.levels[0].menu == menu)
+    }) {
+        // SAFETY: the shared application.
+        unsafe { crate::application::turn(app, EVENT_TRACKING_MODE) };
+    }
+    CHOSEN.get()
+}
+
+/// `NSEventTrackingRunLoopMode`, the mode AppKit tracks a menu in.
+const EVENT_TRACKING_MODE: &str = "NSEventTrackingRunLoopMode";
+
 thread_local! {
     static TRACKING: RefCell<Option<Tracking>> = const { RefCell::new(None) };
+    /// Whether the last menu closed by choosing an item, for
+    /// [`track_modally`].
+    static CHOSEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The innermost open menu's popup, for a script to drive.
@@ -1687,6 +1713,7 @@ fn choose(depth: usize, row: usize) {
     let Some((item, chooser)) = chosen else {
         return;
     };
+    CHOSEN.set(true);
     // Closed before the action runs: an action may run a modal loop, which
     // pumps events, and the menu must not be open underneath it.
     close_menus();

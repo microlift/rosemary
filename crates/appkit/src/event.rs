@@ -1052,6 +1052,12 @@ fn location(window: Id, x: f32, y: f32) -> NSPoint {
     {
         return point;
     }
+    crate::geometry::point_in_window(x as f64, y as f64, base_height(window))
+}
+
+/// The height of a window's base coordinate system: its content and the
+/// titlebar this runtime draws above it.
+pub(crate) fn base_height(window: Id) -> f64 {
     let content = window::content_view_of(window);
     let height = match content.is_null() {
         true => 0.0,
@@ -1064,8 +1070,7 @@ fn location(window: Id, x: f32, y: f32) -> NSPoint {
             f(content, objc::sel::get("bounds")).size.height
         },
     };
-    let height = height + window::content_inset(window);
-    crate::geometry::point_in_window(x as f64, y as f64, height)
+    height + window::content_inset(window)
 }
 
 /// Queue one mouse event for its window, which `-[NSApplication sendEvent:]`

@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 
+use foundation::geometry::NSPoint;
 use objc::object::Id;
 use objc::sel::Sel;
 
@@ -788,14 +789,84 @@ unsafe extern "C" fn menu_bar_height(_receiver: Id, _sel: Sel) -> f64 {
     global_menu_bar_height()
 }
 
+/// Open `menu` modally at `point` in `window`'s base coordinates.
+fn track_at(menu: Id, window: Id, point: NSPoint) -> bool {
+    if menu.is_null() || window.is_null() {
+        return false;
+    }
+    let y = crate::event::base_height(window) - point.y;
+    crate::decor::track_modally(window, menu, point.x as f32, y as f32)
+}
+
+/// `+popUpContextMenu:withEvent:forView:`: at the event's location in the
+/// view's window.
+unsafe extern "C" fn pop_up_context_menu(_class: Id, _sel: Sel, menu: Id, event: Id, view: Id) {
+    // SAFETY: a view of this crate's, or null.
+    let window = match view.is_null() {
+        true => std::ptr::null_mut(),
+        false => unsafe { crate::view::window_of(view) },
+    };
+    // SAFETY: `-locationInWindow` is `NSPoint (id, SEL)` on an event.
+    let point = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> NSPoint = std::mem::transmute(objc::msg::entry());
+        f(event, objc::sel::get("locationInWindow"))
+    };
+    track_at(menu, window, point);
+}
+
+/// `-popUpMenuPositioningItem:atLocation:inView:`: the menu's top left at
+/// `location` in `view`, or on the screen when there is no view.
+///
+/// FIXME (ACCURACY): the menu is not moved to put `item` at `location`.
+unsafe extern "C" fn pop_up_positioning_item(
+    receiver: Id,
+    _sel: Sel,
+    _item: Id,
+    location: NSPoint,
+    view: Id,
+) -> u8 {
+    let (window, point) = match view.is_null() {
+        true => {
+            let window = crate::window::key_window();
+            if window.is_null() {
+                return 0;
+            }
+            // SAFETY: `-convertPointFromScreen:` is `NSPoint (id, SEL, NSPoint)`.
+            let point = unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, NSPoint) -> NSPoint =
+                    std::mem::transmute(objc::msg::entry());
+                f(window, objc::sel::get("convertPointFromScreen:"), location)
+            };
+            (window, point)
+        }
+        // SAFETY: a view of this crate's, and `-convertPoint:toView:` is
+        // `NSPoint (id, SEL, NSPoint, NSView *)`.
+        false => unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
+                std::mem::transmute(objc::msg::entry());
+            let point = f(
+                view,
+                objc::sel::get("convertPoint:toView:"),
+                location,
+                std::ptr::null_mut(),
+            );
+            (crate::view::window_of(view), point)
+        },
+    };
+    u8::from(track_at(receiver, window, point))
+}
+
 pub(crate) fn install() {
     let menu = objc::class::lookup(c"NSMenu").expect("declared before its methods");
     class_methods!(menu, {
+        "popUpContextMenu:withEvent:forView:" => pop_up_context_menu, c"v40@0:8@16@24@32";
         "menuBarVisible" => menu_bar_visible, c"c16@0:8";
         "setMenuBarVisible:" => set_menu_bar_visible, c"v20@0:8c16";
     });
     methods!(menu, {
         "initWithTitle:" => init_with_title, c"@24@0:8@16";
+        "popUpMenuPositioningItem:atLocation:inView:" => pop_up_positioning_item,
+            c"c48@0:8@16{CGPoint=dd}24@40";
         "title" => menu_title, c"@16@0:8";
         "setTitle:" => set_menu_title, c"v24@0:8@16";
         "itemArray" => menu_items, c"@16@0:8";

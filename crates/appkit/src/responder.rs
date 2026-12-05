@@ -587,6 +587,7 @@ mod tests {
 
     /// Cocoa declares every pointer method on `NSResponder`, so a guest
     /// override may call `super` without reaching message forwarding.
+    /// `NSView` overrides only `-rightMouseDown:`, for its context menu.
     #[test]
     fn pointer_event_methods_are_inherited_from_the_responder() {
         crate::bootstrap();
@@ -595,7 +596,6 @@ mod tests {
         for name in [
             "mouseDown:",
             "mouseUp:",
-            "rightMouseDown:",
             "rightMouseUp:",
             "otherMouseDown:",
             "otherMouseUp:",
