@@ -695,10 +695,14 @@ pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Resul
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EINTR) {
-            continue;
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            // Not this datagram's: XNU connects the shared socket to each
+            // destination for the length of a send, and one closing meanwhile
+            // leaves its reset pending for whichever send comes next.
+            Some(libc::ECONNRESET) => continue,
+            _ => return Err(error),
         }
-        return Err(error);
     }
 }
 
@@ -845,6 +849,42 @@ mod tests {
             error.raw_os_error(),
             Some(libc::ECONNREFUSED | libc::ENOENT)
         ));
+    }
+
+    /// Ports closing while others send must not fail a send to a live one,
+    /// although every send goes through the same socket.
+    #[test]
+    fn a_port_closing_elsewhere_does_not_fail_a_send_to_a_live_one() {
+        const SENDS: usize = 50_000;
+        let live = Receiver::bind().expect("bind");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let churn = fresh_address();
+        let workers: Vec<_> = (0..2)
+            .map(|worker| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        match worker {
+                            0 => drop(Receiver::bind_at(churn)),
+                            _ => drop(send(churn, b"x", &[])),
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut failures = Vec::new();
+        for _ in 0..SENDS {
+            if let Err(error) = send(live.address(), b"x", &[]) {
+                failures.push(error.raw_os_error());
+            }
+            // Keep the live port's queue from filling.
+            while live.receive(0).expect("receive").is_some() {}
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(failures, [], "errnos of failed sends to a live port");
     }
 
     #[test]
