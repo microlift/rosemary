@@ -306,12 +306,32 @@ impl From<&DepthStencilState> for DepthStencilKey {
     }
 }
 
+/// `MTLMathMode`.
+pub(crate) mod math_mode {
+    pub const SAFE: u64 = 0;
+    pub const RELAXED: u64 = 1;
+    pub const FAST: u64 = 2;
+}
+
+/// `MTLMathFloatingPointFunctions`; listed whole, though only the default is
+/// named outside tests.
+#[allow(dead_code)]
+pub(crate) mod math_functions {
+    pub const FAST: u64 = 0;
+    pub const PRECISE: u64 = 1;
+}
+
+/// `MTLLanguageVersion2_2`, the dialect the translator's frontend accepts.
+const TRANSLATED_LANGUAGE_VERSION: u64 = 2 << 16 | 2;
+
 /// `MTLCompileOptions`.
 pub(crate) struct CompileOptions {
     pub macros: Vec<(String, String)>,
     // The Vulkan translator only needs macros; native Metal also needs the
     // values the guest explicitly configured. None means host defaults.
-    pub fast_math: Option<bool>,
+    /// `fastMathEnabled` is this, as Fast or Safe.
+    pub math_mode: Option<u64>,
+    pub math_functions: Option<u64>,
     pub preserve_invariance: Option<bool>,
     pub language_version: Option<u64>,
 }
@@ -323,7 +343,8 @@ unsafe extern "C" fn compile_options_init(receiver: Id, _sel: Sel) -> Id {
             receiver,
             CompileOptions {
                 macros: Vec::new(),
-                fast_math: None,
+                math_mode: None,
+                math_functions: None,
                 preserve_invariance: None,
                 language_version: None,
             },
@@ -390,10 +411,56 @@ unsafe extern "C" fn set_preprocessor_macros(receiver: Id, _sel: Sel, dictionary
 unsafe extern "C" fn set_compile_options_flag(receiver: Id, sel: Sel, value: u8) {
     let options = unsafe { object::body::<CompileOptions>(receiver) };
     match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
-        b"setFastMathEnabled:" => options.fast_math = Some(value != 0),
+        b"setFastMathEnabled:" => {
+            options.math_mode = Some(match value != 0 {
+                true => math_mode::FAST,
+                false => math_mode::SAFE,
+            })
+        }
         b"setPreserveInvariance:" => options.preserve_invariance = Some(value != 0),
         _ => unreachable!("only compile option flag setters use this callback"),
     }
+}
+
+unsafe extern "C" fn fast_math_enabled(receiver: Id, _sel: Sel) -> bool {
+    let options = unsafe { object::body::<CompileOptions>(receiver) };
+    options.math_mode.unwrap_or(math_mode::FAST) == math_mode::FAST
+}
+
+unsafe extern "C" fn set_math_mode(receiver: Id, _sel: Sel, value: u64) {
+    unsafe { object::body::<CompileOptions>(receiver) }.math_mode = Some(value);
+}
+
+unsafe extern "C" fn get_math_mode(receiver: Id, _sel: Sel) -> u64 {
+    let options = unsafe { object::body::<CompileOptions>(receiver) };
+    options.math_mode.unwrap_or(math_mode::FAST)
+}
+
+unsafe extern "C" fn set_math_functions(receiver: Id, _sel: Sel, value: u64) {
+    unsafe { object::body::<CompileOptions>(receiver) }.math_functions = Some(value);
+}
+
+unsafe extern "C" fn get_math_functions(receiver: Id, _sel: Sel) -> u64 {
+    let options = unsafe { object::body::<CompileOptions>(receiver) };
+    options.math_functions.unwrap_or(math_functions::FAST)
+}
+
+unsafe extern "C" fn preserve_invariance(receiver: Id, _sel: Sel) -> bool {
+    let options = unsafe { object::body::<CompileOptions>(receiver) };
+    options.preserve_invariance.unwrap_or(false)
+}
+
+/// Unset, the newest version the compiler takes, as on a Mac.
+unsafe extern "C" fn compile_language_version(receiver: Id, _sel: Sel) -> u64 {
+    let options = unsafe { object::body::<CompileOptions>(receiver) };
+    if let Some(version) = options.language_version {
+        return version;
+    }
+    #[cfg(target_os = "macos")]
+    if crate::native::enabled() {
+        return crate::native::default_language_version();
+    }
+    TRANSLATED_LANGUAGE_VERSION
 }
 
 unsafe extern "C" fn set_compile_language_version(receiver: Id, _sel: Sel, value: u64) {
@@ -407,7 +474,8 @@ pub(crate) fn install() {
     let color = object::register::<ColorElement>(c"RosemaryMTLColorAttachmentDescriptor");
     // Of `MTLCompileOptions` only the preprocessor macros change what a
     // library says. The frontend accepts one dialect whatever language
-    // version is asked for, and fast math is the driver's choice.
+    // version is asked for, and the math mode and functions are the
+    // driver's choice.
     // `[[invariant]]` is always honored, which preserving invariance asks for
     // and not preserving it permits.
     let options = object::register::<CompileOptions>(c"MTLCompileOptions");
@@ -415,7 +483,14 @@ pub(crate) fn install() {
         "init" => compile_options_init, c"@16@0:8";
         "dealloc" => compile_options_dealloc, c"v16@0:8";
         "setFastMathEnabled:" => set_compile_options_flag, c"v20@0:8c16";
+        "fastMathEnabled" => fast_math_enabled, c"c16@0:8";
+        "setMathMode:" => set_math_mode, c"v24@0:8q16";
+        "mathMode" => get_math_mode, c"q16@0:8";
+        "setMathFloatingPointFunctions:" => set_math_functions, c"v24@0:8q16";
+        "mathFloatingPointFunctions" => get_math_functions, c"q16@0:8";
         "setPreserveInvariance:" => set_compile_options_flag, c"v20@0:8c16";
+        "preserveInvariance" => preserve_invariance, c"c16@0:8";
+        "languageVersion" => compile_language_version, c"Q16@0:8";
         "setLanguageVersion:" => set_compile_language_version, c"v24@0:8Q16";
         "setPreprocessorMacros:" => set_preprocessor_macros, c"v24@0:8@16";
     });

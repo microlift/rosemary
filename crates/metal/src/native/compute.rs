@@ -220,6 +220,49 @@ pub(super) unsafe extern "C" fn new_default_library(receiver: Id, _sel: Sel) -> 
     }
 }
 
+/// The host compiler's own default `languageVersion`.
+pub(crate) fn default_language_version() -> u64 {
+    let _pool = HostPool::new();
+    let class = unsafe { host_get_class(c"MTLCompileOptions".as_ptr()) };
+    if class.is_null() {
+        return 0;
+    }
+    let host = unsafe { host_send_id(class, sel(c"new")) };
+    if host.is_null() {
+        return 0;
+    }
+    let version = unsafe { host_send_u64(host, sel(c"languageVersion")) };
+    unsafe { host_release(host) };
+    version
+}
+
+/// The math options, through the host's own properties where it has them. A
+/// host older than them has only `fastMathEnabled`, which is Fast or Safe mode
+/// with the functions to match; anything else is refused there.
+unsafe fn set_host_math(host: HostId, options: &pipeline::CompileOptions) -> Result<(), String> {
+    use pipeline::{math_functions, math_mode};
+    let has =
+        |name: &CStr| unsafe { host_send_bool_sel(host, sel(c"respondsToSelector:"), sel(name)) };
+    if let Some(mode) = options.math_mode {
+        if has(c"setMathMode:") {
+            unsafe { host_send_void_u64(host, sel(c"setMathMode:"), mode) };
+        } else if mode == math_mode::RELAXED {
+            return Err("host Metal has no MTLMathModeRelaxed".to_owned());
+        } else {
+            let fast = mode == math_mode::FAST;
+            unsafe { host_send_void_bool(host, sel(c"setFastMathEnabled:"), fast) };
+        }
+    }
+    if let Some(functions) = options.math_functions {
+        if has(c"setMathFloatingPointFunctions:") {
+            unsafe { host_send_void_u64(host, sel(c"setMathFloatingPointFunctions:"), functions) };
+        } else if functions != math_functions::FAST {
+            return Err("host Metal has no MTLMathFloatingPointFunctionsPrecise".to_owned());
+        }
+    }
+    Ok(())
+}
+
 /// Convert the built-in compile options into host runtime objects. An
 /// invalid macro name/value is rejected rather than silently ignored.
 fn host_compile_options(guest: Id) -> Result<HostId, String> {
@@ -238,8 +281,9 @@ fn host_compile_options(guest: Id) -> Result<HostId, String> {
     if host.is_null() {
         return Err("host MTLCompileOptions allocation failed".to_owned());
     }
-    if let Some(value) = options.fast_math {
-        unsafe { host_send_void_bool(host, sel(c"setFastMathEnabled:"), value) };
+    if let Err(error) = unsafe { set_host_math(host, options) } {
+        unsafe { host_release(host) };
+        return Err(error);
     }
     if let Some(value) = options.preserve_invariance {
         unsafe { host_send_void_bool(host, sel(c"setPreserveInvariance:"), value) };
