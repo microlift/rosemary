@@ -378,11 +378,12 @@ const LINE_PADDING: f32 = 5.0;
 const TEXT_SIZE: f64 = 12.0;
 
 /// `-drawRect:` of a text view a program shows - not the field editor, whose
-/// text its field draws: a white page, and the text wrapped to its width.
+/// text its field draws: a white page, and the text wrapped to its width, or
+/// the placeholder in its own attributes while there is no text.
 ///
-/// FIXME (ACCURACY): one font and colour for all of it, and no scrolling: a
-/// text longer than its clip view shows its last lines, which is where
-/// `-moveToEndOfDocument:` and typing leave a text view scrolled to.
+/// FIXME (ACCURACY): one font and colour for all of the text, and no
+/// scrolling: a text longer than its clip view shows its last lines, which is
+/// where `-moveToEndOfDocument:` and typing leave a text view scrolled to.
 unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
     if get(receiver).field_editor {
         return;
@@ -402,40 +403,30 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
         chrome::Color::rgba(255, 255, 255, 1.0),
     );
     let text = read(receiver).text;
-    let font = crate::label::chrome_font(std::ptr::null_mut());
-    if let Some((font, _)) = font
-        && !text.is_empty()
-    {
-        let size = TEXT_SIZE as f32;
-        let (ascent, descent) = font.metrics(size);
-        let leading = (ascent + descent).ceil();
-        let lines: Vec<String> = text
-            .split('\n')
-            .flat_map(|paragraph| match paragraph.is_empty() {
-                true => vec![String::new()],
-                false => font.wrap(paragraph, size, (w - 2.0 * LINE_PADDING).max(1.0)),
-            })
-            .collect();
-        // Visible is the clip view's height when the view is in one.
-        // SAFETY: a view of this crate's.
-        let visible = match unsafe { crate::view::superview_of(receiver) } {
-            clip if !clip.is_null() => crate::view::bounds_of(clip).size.height as f32,
-            _ => h,
-        };
-        let total = lines.len() as f32 * leading;
-        let offset = (total - visible.min(h)).max(0.0);
-        for (i, line) in lines.iter().enumerate() {
-            let baseline = ascent.round() + i as f32 * leading - offset;
-            if baseline + descent < 0.0 || baseline - ascent > h {
-                continue;
-            }
-            canvas.draw_text(
-                line,
-                &font,
-                size,
-                chrome::Point::new(LINE_PADDING, baseline),
-                chrome::Color::rgba(0, 0, 0, 1.0),
-            );
+    if !text.is_empty() {
+        if let Some((font, _)) = crate::label::chrome_font(std::ptr::null_mut()) {
+            let style = TextStyle {
+                font,
+                size: TEXT_SIZE as f32,
+                color: chrome::Color::rgba(0, 0, 0, 1.0),
+                alignment: 0,
+            };
+            // Visible is the clip view's height when the view is in one.
+            // SAFETY: a view of this crate's.
+            let visible = match unsafe { crate::view::superview_of(receiver) } {
+                clip if !clip.is_null() => crate::view::bounds_of(clip).size.height as f32,
+                _ => h,
+            };
+            draw_page_lines(&mut canvas, &style, &text, w, h, visible.min(h));
+        }
+    } else {
+        let placeholder = crate::props::object(receiver, "placeholderAttributedString");
+        // SAFETY: an attributed string the guest set, or nil.
+        if let Some((text, attributes)) =
+            unsafe { foundation::attributed_string::parts(placeholder) }
+            && let Some(style) = TextStyle::of(attributes)
+        {
+            draw_page_lines(&mut canvas, &style, &text, w, h, h);
         }
     }
     crate::backing::draw_image(
@@ -453,6 +444,51 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
         1.0,
         true,
     );
+}
+
+/// `text` wrapped to a text view's page of `w` by `h`, scrolled so its last
+/// line is at the bottom of the `visible` height when it runs past it.
+fn draw_page_lines(
+    canvas: &mut chrome::Canvas,
+    style: &TextStyle,
+    text: &str,
+    w: f32,
+    h: f32,
+    visible: f32,
+) {
+    let (ascent, descent) = style.font.metrics(style.size);
+    let leading = style.line_height();
+    let lines: Vec<String> = text
+        .split('\n')
+        .flat_map(|paragraph| match paragraph.is_empty() {
+            true => vec![String::new()],
+            false => style
+                .font
+                .wrap(paragraph, style.size, (w - 2.0 * LINE_PADDING).max(1.0)),
+        })
+        .collect();
+    let offset = (lines.len() as f32 * leading - visible).max(0.0);
+    for (i, line) in lines.iter().enumerate() {
+        let baseline = ascent.round() + i as f32 * leading - offset;
+        if baseline + descent < 0.0 || baseline - ascent > h {
+            continue;
+        }
+        canvas.draw_text(
+            line,
+            &style.font,
+            style.size,
+            chrome::Point::new(LINE_PADDING, baseline),
+            style.color,
+        );
+    }
+}
+
+/// `-[NSTextView setPlaceholderAttributedString:]`: what the view shows while
+/// it has no text.
+unsafe extern "C" fn set_placeholder_attributed_string(receiver: Id, sel: Sel, value: Id) {
+    // SAFETY: the `copy` property's setter.
+    unsafe { crate::props::set_copied(receiver, sel, value) };
+    crate::backing::needs_display(receiver);
 }
 
 fn utf16_len(text: &str) -> usize {
@@ -1802,6 +1838,9 @@ pub(crate) fn install() {
         // FIXME (ACCURACY): kept and read back, but no edit registers an undo.
         "allowsUndo" => crate::props::get_bool, c"c16@0:8";
         "setAllowsUndo:" => crate::props::set_bool, c"v20@0:8c16";
+        "placeholderAttributedString" => crate::props::get_object, c"@16@0:8";
+        "setPlaceholderAttributedString:" => set_placeholder_attributed_string,
+            c"v24@0:8@16";
         "drawRect:" => draw_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
     });
     let container = objc::class::lookup(c"NSTextContainer").expect("declared before its methods");
@@ -1867,6 +1906,41 @@ mod tests {
             f(container, objc::sel::get("widthTracksTextView"))
         };
         assert_eq!(tracks, 1);
+        objc::arc::release(view);
+    }
+
+    #[test]
+    fn a_text_view_keeps_its_placeholder_attributed_string() {
+        let view = text_view();
+        let text = foundation::string::from_str("Search for an application");
+        let class = objc::class::lookup(c"NSAttributedString").expect("NSAttributedString");
+        // SAFETY: `-initWithString:` and the setter are `id`/`void (id, SEL, id)`,
+        // the getter `id (id, SEL)`.
+        let kept = unsafe {
+            let init: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let placeholder = init(
+                objc::object::create_instance(class, 0),
+                objc::sel::get("initWithString:"),
+                text,
+            );
+            let set: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            set(
+                view,
+                objc::sel::get("setPlaceholderAttributedString:"),
+                placeholder,
+            );
+            objc::arc::release(placeholder);
+            let get: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            get(view, objc::sel::get("placeholderAttributedString"))
+        };
+        objc::arc::release(text);
+        // SAFETY: the attributed string the view kept.
+        let parts = unsafe { foundation::attributed_string::parts(kept) };
+        assert_eq!(
+            parts.map(|(text, _)| text).as_deref(),
+            Some("Search for an application")
+        );
         objc::arc::release(view);
     }
 
