@@ -1144,6 +1144,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("SCDynamicStoreKeyCreateConsoleUser", P, P),
     sig!("SCDynamicStoreKeyCreateHostNames", P, P),
     sig!("SCDynamicStoreKeyCreateNetworkGlobalEntity", P, P, P, P),
+    sig!("SCDynamicStoreKeyCreateNetworkServiceEntity", P, P, P, P, P),
+    sig!("SCDynamicStoreKeyCreateNetworkInterfaceEntity", P, P, P, P, P),
     sig!("SCError", I32),
     sig!("SCErrorString", P, I32),
     sig!("SCCopyLastError", P),
