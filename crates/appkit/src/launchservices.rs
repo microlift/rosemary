@@ -94,6 +94,27 @@ pub(crate) fn application_url(identifier: &str) -> Option<CFTypeRef> {
         .flatten()
 }
 
+/// Whether `name` names the bundle at `root`, with or without its extension,
+/// which is how LaunchServices matches an application's name.
+fn names_bundle(root: &std::path::Path, name: &str) -> bool {
+    let matches = |part: Option<&std::ffi::OsStr>| {
+        part.is_some_and(|part| part.to_string_lossy().eq_ignore_ascii_case(name))
+    };
+    matches(root.file_name()) || matches(root.file_stem())
+}
+
+fn names_main(name: &str) -> bool {
+    foundation::bundle::main().is_some_and(|layout| names_bundle(&layout.root, name))
+}
+
+/// The guest path of the application called `name`; see [`names_bundle`].
+pub(crate) fn application_path(name: &str) -> Option<std::path::PathBuf> {
+    let layout = foundation::bundle::main()?;
+    names_main(name)
+        .then(|| prefix::ns::to_guest(&layout.root))
+        .flatten()
+}
+
 /// Answer an application lookup that found the running application: through
 /// the URL, since there is no `FSRef` to give.
 fn found_main(app_ref: *mut c_void, app_url: *mut CFTypeRef) -> OSStatus {
@@ -193,14 +214,7 @@ pub unsafe extern "C" fn LSFindApplicationForInfo(
 ) -> OSStatus {
     let wanted_id = text(bundle);
     let by_id = wanted_id.is_some() && wanted_id == main_identifier();
-    let by_name = text(name).is_some_and(|name| {
-        foundation::bundle::main().is_some_and(|layout| {
-            layout
-                .root
-                .file_name()
-                .is_some_and(|leaf| leaf.to_string_lossy().eq_ignore_ascii_case(&name))
-        })
-    });
+    let by_name = text(name).is_some_and(|name| names_main(&name));
     match by_id || by_name {
         true => found_main(app_ref, app_url),
         false => APPLICATION_NOT_FOUND,
@@ -531,5 +545,19 @@ exports::exports! {
         "LSCopyApplicationForMIMEType" => LSCopyApplicationForMIMEType,
         "LSOpenCFURLRef" => LSOpenCFURLRef,
         "LSOpenFromURLSpec" => LSOpenFromURLSpec,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_application_name_matches_with_or_without_its_extension() {
+        let root = std::path::Path::new("/Applications/Some App.app");
+        assert!(names_bundle(root, "Some App"));
+        assert!(names_bundle(root, "some app.APP"));
+        assert!(!names_bundle(root, "Some"));
+        assert!(!names_bundle(root, "Other.app"));
     }
 }

@@ -88,6 +88,19 @@ unsafe extern "C" fn application_url_for_identifier(
         })
 }
 
+/// `-fullPathForApplication:`: nil unless `name` names a registered
+/// application; see [`crate::launchservices::application_path`].
+unsafe extern "C" fn full_path_for_application(_receiver: Id, _sel: Sel, name: Id) -> Id {
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: an `NSString`.
+    let name = unsafe { text(name) };
+    crate::launchservices::application_path(&name).map_or(std::ptr::null_mut(), |path| {
+        autoreleased(&path.to_string_lossy())
+    })
+}
+
 /// `-[NSWorkspace openURL:]`: to this application when it is the scheme's
 /// handler, as LaunchServices sends a running handler the URL, and to the
 /// host's registered handler otherwise.
@@ -722,6 +735,7 @@ pub(crate) fn install() {
         "URLForApplicationToOpenContentType:" => application_url_for_url, c"@24@0:8@16";
         "URLForApplicationWithBundleIdentifier:" => application_url_for_identifier,
             c"@24@0:8@16";
+        "fullPathForApplication:" => full_path_for_application, c"@24@0:8@16";
         "openURL:" => open_url, c"c24@0:8@16";
         "isVoiceOverEnabled" => voice_over_enabled, c"c16@0:8";
         "accessibilityDisplayShouldIncreaseContrast" => display_option_off, c"c16@0:8";
@@ -849,6 +863,23 @@ mod tests {
         // SAFETY: as above.
         let hidden = unsafe { running_is_hidden(object, objc::sel::get("isHidden")) };
         assert_eq!(hidden, 0);
+    }
+
+    #[test]
+    fn full_path_for_an_unregistered_application_is_nil() {
+        crate::bootstrap();
+        let name = foundation::string::from_str("No Such Application");
+        // SAFETY: `-fullPathForApplication:` takes one `NSString`.
+        let path = unsafe {
+            full_path_for_application(
+                std::ptr::null_mut(),
+                objc::sel::get("fullPathForApplication:"),
+                name as Id,
+            )
+        };
+        assert!(path.is_null());
+        // SAFETY: the string this test made.
+        unsafe { corefoundation::api::CFRelease(name as _) };
     }
 
     #[test]
