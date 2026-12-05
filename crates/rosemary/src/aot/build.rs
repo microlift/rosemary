@@ -10,9 +10,10 @@
 //! Each image's hot regions, what earlier runs executed and what start-up needs, go
 //! to part 0 of its cache, compiled at the run's level; the file is committed as soon
 //! as the last of them is written, so a run can use it while the rest compiles. Cold
-//! regions follow into further parts, compiled provisionally when the JIT tiers:
-//! most of them never run, and a run upgrades those that do as it upgrades its own.
-//! A build stopped by its deadline commits every part it started.
+//! regions follow into further parts. Every part is compiled at [`Tier::Final`]: the
+//! provisional tier saves nothing offline, where it takes about as long per region
+//! and its code is more than twice the size. A build stopped by its deadline commits
+//! every part it started.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -202,7 +203,6 @@ struct Job<'a> {
 
 /// One sequence of parts being written.
 struct Stream {
-    tier: Tier,
     /// The number reserved for the first part this stream opens; later ones take
     /// [`Job::next_part`].
     first: Option<u32>,
@@ -219,9 +219,8 @@ struct OpenPart {
 }
 
 impl Stream {
-    fn new(tier: Tier, first: Option<u32>) -> Self {
+    fn new(first: Option<u32>) -> Self {
         Stream {
-            tier,
             first,
             open: None,
             written: 0,
@@ -270,7 +269,7 @@ impl Job<'_> {
             .first
             .take()
             .unwrap_or_else(|| self.next_part.fetch_add(1, Ordering::Relaxed));
-        match self.open_part(stream.tier, number) {
+        match self.open_part(number) {
             Ok(part) => {
                 stream.open = Some(part);
                 true
@@ -282,10 +281,10 @@ impl Job<'_> {
         }
     }
 
-    fn open_part(&self, tier: Tier, number: u32) -> Result<OpenPart, String> {
+    fn open_part(&self, number: u32) -> Result<OpenPart, String> {
         let path = self.layout.part(&self.id, number);
         let directory = path.parent().expect("cache files have a directory");
-        let isa = crate::jit::region_isa(tier).map_err(|e| e.to_string())?;
+        let isa = crate::jit::region_isa(Tier::Final).map_err(|e| e.to_string())?;
         let file = AtomicFile::create(&path).map_err(|e| e.to_string())?;
         let writer = microlift::image::file::Writer::new(
             file.handle().map_err(|e| e.to_string())?,
@@ -319,7 +318,6 @@ impl Job<'_> {
         let embedded = Embedded {
             lift_slide: self.report.slide,
             profiled: self.profiled,
-            tier: stream.tier,
             source: self.report.path.clone(),
         };
         let committed = part
@@ -457,10 +455,6 @@ fn prepare<'a>(
     let (plan, hot) = plan(vm, &entries, progress);
     progress.planned(plan.len(), hot);
     layout.prune();
-    let cold_tier = match crate::jit::tiered() {
-        true => Tier::Provisional,
-        false => Tier::Final,
-    };
     Ok(Job {
         report,
         layout,
@@ -475,8 +469,8 @@ fn prepare<'a>(
         board,
         progress: progress.clone(),
         streams: [
-            Mutex::new(Stream::new(Tier::Final, Some(0))),
-            Mutex::new(Stream::new(cold_tier, None)),
+            Mutex::new(Stream::new(Some(0))),
+            Mutex::new(Stream::new(None)),
         ],
         next_part: AtomicU32::new(1),
         regions: AtomicUsize::new(0),
@@ -581,9 +575,8 @@ fn compile(vm: &Vm, jobs: &[&Job<'_>], options: &Options, board: &Board) {
                     let job = jobs[next.job];
                     let hot = next.region < job.hot;
                     let written = next.code.is_some_and(|code| {
-                        let tier = job.stream(hot).tier;
                         progress.set(Activity::Compiling);
-                        let object = worker.compile(tier, code);
+                        let object = worker.compile(code);
                         progress.set(Activity::Writing);
                         object.is_some_and(|object| job.write(hot, &object, progress))
                     });
@@ -777,18 +770,17 @@ impl Worker<'_, '_> {
             region < job.hot,
         );
         job.progress.started();
-        let tier = job.stream(region < job.hot).tier;
-        let code = lift(&self.config, job.report, planned, tier);
+        let code = lift(&self.config, job.report, planned);
         if let Some(code) = &code {
             self.progress.lifted(code.func.dfg.num_insts());
         }
         code
     }
 
-    /// Compiles `code` with the JIT's own compiler for `tier`, so the code cached is
+    /// Compiles `code` with the JIT's own final-tier compiler, so the code cached is
     /// the code the JIT would run.
-    fn compile(&self, tier: Tier, code: LiftedCode) -> Option<RegionObject> {
-        crate::jit::region_compiler(tier)
+    fn compile(&self, code: LiftedCode) -> Option<RegionObject> {
+        crate::jit::region_compiler(Tier::Final)
             .ok()?
             .compiler()
             .compile(code)
@@ -798,16 +790,11 @@ impl Worker<'_, '_> {
 
 /// `planned`, a region of `report`, lifted as [`crate::cache`] lifts it, or `None`
 /// if it may not be cached.
-fn lift(
-    config: &LifterConfig,
-    report: &ImageReport,
-    planned: &Planned,
-    tier: Tier,
-) -> Option<LiftedCode> {
+fn lift(config: &LifterConfig, report: &ImageReport, planned: &Planned) -> Option<LiftedCode> {
     let mut region_config = config.clone();
     region_config.resume_points = planned.resume_points.clone();
     region_config.block_ranges = planned.region.blocks.clone();
-    region_config.supersedable = tier.supersedable();
+    region_config.supersedable = Tier::Final.supersedable();
     let lifted =
         lift_to_code::<X86_64>(&planned.bytes, planned.region.range.start, region_config).ok()?;
     let in_image = |va: u64| {
@@ -851,8 +838,8 @@ mod tests {
             profiled: 0,
             fingerprint,
             streams: [
-                Mutex::new(Stream::new(Tier::Final, Some(0))),
-                Mutex::new(Stream::new(Tier::Final, None)),
+                Mutex::new(Stream::new(Some(0))),
+                Mutex::new(Stream::new(None)),
             ],
             next_part: AtomicU32::new(1),
             hot_left: AtomicUsize::new(1),

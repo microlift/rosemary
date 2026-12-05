@@ -34,7 +34,7 @@ pub const CACHE_ENV: &str = "ROSEMARY_AOT_CACHE";
 pub const KEEP_ENV: &str = "ROSEMARY_AOT_CACHE_KEEP";
 
 /// Bumped when what Rosemary stores beside Microlift's image changes meaning.
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 
 /// Extension of a cached image.
 const IMAGE_EXTENSION: &str = "rmc";
@@ -199,7 +199,6 @@ pub(crate) fn hold_for_fork() -> RwLockWriteGuard<'static, ()> {
 /// a time, as the run first reaches each.
 pub struct Cached {
     image: MappedImage,
-    pub tier: Tier,
     /// Part 0: what earlier runs executed and what start-up needs.
     pub hot: bool,
     /// Run-time minus lift-time address of the image's code.
@@ -286,7 +285,7 @@ fn open_part(
 ) -> Result<Cached, LoadError> {
     let mut image = MappedImage::open(file).map_err(LoadError::Image)?;
     let embedded = file::Embedded::decode(image.user()).map_err(LoadError::File)?;
-    let isa = crate::jit::region_isa(embedded.tier).map_err(LoadError::Image)?;
+    let isa = crate::jit::region_isa(Tier::Final).map_err(LoadError::Image)?;
     let header = image.header();
     if header.isa_fingerprint != microlift::backend::isa_fingerprint(isa)
         || header.config_fingerprint != config.codegen_fingerprint()
@@ -300,7 +299,6 @@ fn open_part(
     let words = (image.region_count() as usize).div_ceil(64);
     Ok(Cached {
         image,
-        tier: embedded.tier,
         hot,
         moved,
         claimed: (0..words).map(|_| Default::default()).collect(),
