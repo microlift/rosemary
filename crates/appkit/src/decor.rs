@@ -174,42 +174,83 @@ pub(crate) struct Facts {
     /// Straight RGBA the titlebar is filled with, for a window whose titlebar
     /// appears transparent; `None` draws the usual bar.
     pub titlebar_color: Option<[u8; 4]>,
+    /// `NSWindowStyleMaskFullSizeContentView`: the content runs under the
+    /// titlebar, which shows only the window buttons.
+    pub full_size: bool,
 }
 
-/// The height of chrome above a window's content, in points.
-pub(crate) fn inset_for(config: Config, titled: bool, panel: bool, fullscreen: bool) -> f64 {
+/// The height of chrome above a window's content, in points. A full-size
+/// content window's content reaches up under its titlebar, so only the menu
+/// strip is above it.
+pub(crate) fn inset_for(
+    config: Config,
+    titled: bool,
+    panel: bool,
+    fullscreen: bool,
+    full_size: bool,
+) -> f64 {
     match titled && !fullscreen {
-        true => chrome_height(config, panel, false),
+        true => chrome_height(config, panel, false, full_size),
         false => 0.0,
     }
 }
 
 /// The height of a titled window's chrome, drawn above its content or, when
 /// `revealed`, over a full-screen window.
-fn chrome_height(config: Config, panel: bool, revealed: bool) -> f64 {
+fn chrome_height(config: Config, panel: bool, revealed: bool, full_size: bool) -> f64 {
     let theme = theme();
-    let titlebar = match config.decorations {
-        Decorations::Client => theme.titlebar_height,
-        Decorations::Server => 0.0,
+    let titlebar = match config.decorations == Decorations::Client && !full_size {
+        true => theme.titlebar_height,
+        false => 0.0,
     };
-    let strip = match config.shown_menu(revealed) == MenuPlacement::Strip && !panel {
+    let strip = match strip_menus(config, revealed, full_size) && !panel {
         true => theme.strip_height,
         false => 0.0,
     };
     f64::from(titlebar + strip)
 }
 
+/// Whether the menus are in a strip of their own: a full-size content
+/// window's titlebar is the guest's, so they cannot share it.
+fn strip_menus(config: Config, revealed: bool, full_size: bool) -> bool {
+    match config.shown_menu(revealed) {
+        MenuPlacement::Strip => true,
+        MenuPlacement::Titlebar => full_size,
+        MenuPlacement::Hidden => false,
+    }
+}
+
+/// The height of the titlebar a full-size content window's content runs
+/// under, in points: the window buttons are drawn over the content there.
+pub(crate) fn overlaid_titlebar_height(config: Config, titled: bool, fullscreen: bool) -> f64 {
+    match config.decorations == Decorations::Client && titled && !fullscreen {
+        true => f64::from(theme().titlebar_height),
+        false => 0.0,
+    }
+}
+
+/// The rows of a window's chrome drawn above its content: the titlebar's
+/// and the strip's heights.
 fn rows(config: Config, facts: &Facts) -> (f32, f32) {
     let theme = theme();
     let inset = match facts.titled && !facts.fullscreen {
-        true => chrome_height(config, facts.panel, facts.revealed),
+        true => chrome_height(config, facts.panel, facts.revealed, facts.full_size),
         false => 0.0,
     } as f32;
-    let titlebar = match config.decorations == Decorations::Client && inset > 0.0 {
-        true => theme.titlebar_height,
-        false => 0.0,
-    };
+    let titlebar =
+        match config.decorations == Decorations::Client && !facts.full_size && inset > 0.0 {
+            true => theme.titlebar_height,
+            false => 0.0,
+        };
     (titlebar, inset - titlebar)
+}
+
+/// Whether a window's buttons are drawn over its content, in a popup of
+/// their own, rather than in a titlebar above it.
+fn overlays_buttons(config: Config, facts: &Facts) -> bool {
+    facts.full_size
+        && overlaid_titlebar_height(config, facts.titled, facts.fullscreen) > 0.0
+        && (facts.closable || facts.miniaturizable || facts.resizable)
 }
 
 /// A window's chrome, painted: the top rows of its presentation.
@@ -325,6 +366,7 @@ pub fn presented_opaque(sdl: sdl3::Window) {
 /// presenter goes with it, and its address may be reused.
 pub(crate) fn destroyed(sdl: sdl3::Window) {
     forget_sdl(sdl);
+    forget_overlays_of(sdl);
     crate::globalmenu::destroyed(sdl);
     OPAQUE
         .lock()
@@ -488,8 +530,6 @@ struct Chrome {
     strip: Option<Bar>,
     titlebar_layout: BarLayout,
     strip_layout: BarLayout,
-    /// Where the strip starts, in points.
-    strip_top: f32,
     hover: Option<(Row, Part)>,
     pressed: Option<(Row, Part)>,
     dark: bool,
@@ -499,6 +539,9 @@ struct Chrome {
     /// The height of the rows, in points.
     height: f32,
     pixels: Arc<Pixels>,
+    /// The window buttons of a full-size content window, shown over its
+    /// content in a popup; see [`step_overlays`].
+    overlay: Option<Arc<Pixels>>,
     generation: u64,
 }
 
@@ -557,6 +600,26 @@ fn models(config: Config, facts: &Facts, window: Id) -> (Option<Bar>, Option<Bar
         minimizable: facts.miniaturizable,
         zoomable: facts.resizable,
     });
+    let strip = |menus| {
+        (strip_height > 0.0).then(|| Bar {
+            menus,
+            active,
+            open: open.and_then(|(row, title)| (row == Row::Strip).then_some(title)),
+            separator: true,
+            ..Bar::default()
+        })
+    };
+    if overlays_buttons(config, facts) {
+        // Only the buttons: the rest of the titlebar is the guest's content.
+        let titlebar = Bar {
+            show_title: false,
+            lights,
+            background: Some(chrome::Color::rgba(0, 0, 0, 0.0)),
+            active,
+            ..Bar::default()
+        };
+        return (Some(titlebar), strip(menus));
+    }
     let titlebar = (titlebar_height > 0.0).then(|| Bar {
         title: facts.title.clone(),
         show_title: !facts.title_hidden,
@@ -573,14 +636,43 @@ fn models(config: Config, facts: &Facts, window: Id) -> (Option<Bar>, Option<Bar
         separator: strip_height <= 0.0 && facts.titlebar_color.is_none(),
         ..Bar::default()
     });
-    let strip = (strip_height > 0.0).then(|| Bar {
-        menus,
-        active,
-        open: open.and_then(|(row, title)| (row == Row::Strip).then_some(title)),
-        separator: true,
-        ..Bar::default()
-    });
-    (titlebar, strip)
+    (titlebar, strip(menus))
+}
+
+/// A full-size content window's buttons in window points: in the titlebar
+/// it overlays, under the strip, and only as wide as the buttons, so the
+/// content beside them stays the guest's.
+fn buttons_layout(bar: &Bar, top: f32, height: f32, width: f32, theme: &Theme) -> BarLayout {
+    let wide = bar.layout(Rect::new(0.0, top, width, height), theme);
+    let lights = || wide.parts.iter().map(|(_, rect)| rect);
+    let right = lights().map(|rect| rect.right()).fold(0.0, f32::max);
+    // As much room after the last button as before the first.
+    let margin = lights().map(|rect| rect.x).fold(right, f32::min);
+    bar.layout(
+        Rect::new(0.0, top, (right + margin).min(width), height),
+        theme,
+    )
+}
+
+/// Paint a full-size content window's buttons onto a transparent popup's
+/// pixels, `bounds` in window points.
+fn paint_buttons(bar: &Bar, bounds: Rect, scale: f32, generation: u64, theme: &Theme) -> Pixels {
+    let width = (bounds.width * scale).ceil().max(1.0) as usize;
+    let height = (bounds.height * scale).ceil().max(1.0) as usize;
+    let mut pixels = vec![0u8; width * height * 4];
+    let layout = bar.layout(Rect::new(0.0, 0.0, bounds.width, bounds.height), theme);
+    bar.paint(
+        &mut Canvas::new(&mut pixels, width, height, width * 4, scale),
+        &layout,
+        theme,
+    );
+    Pixels {
+        width: width as u32,
+        height: height as u32,
+        pixels,
+        generation,
+        radius: 0.0,
+    }
 }
 
 /// Bring every decorated window's chrome up to date, before the stores are
@@ -609,7 +701,8 @@ pub(crate) fn pump() {
             facts.miniaturizable = false;
         }
         let (titlebar_height, strip_height) = rows(config, &facts);
-        if !facts.shown || titlebar_height + strip_height <= 0.0 {
+        let overlaid = overlays_buttons(config, &facts);
+        if !facts.shown || (titlebar_height + strip_height <= 0.0 && !overlaid) {
             continue;
         }
         let sdl = facts.sdl as sdl3::Window;
@@ -654,9 +747,15 @@ pub(crate) fn pump() {
             }
             let theme = theme();
             let points = width as f32;
-            let titlebar_layout = titlebar.as_ref().map_or_else(BarLayout::default, |bar| {
-                bar.layout(Rect::new(0.0, 0.0, points, titlebar_height), theme)
-            });
+            let overlay_height =
+                overlaid_titlebar_height(config, facts.titled, facts.fullscreen) as f32;
+            let titlebar_layout =
+                titlebar
+                    .as_ref()
+                    .map_or_else(BarLayout::default, |bar| match overlaid {
+                        true => buttons_layout(bar, strip_height, overlay_height, points, theme),
+                        false => bar.layout(Rect::new(0.0, 0.0, points, titlebar_height), theme),
+                    });
             let strip_layout = strip.as_ref().map_or_else(BarLayout::default, |bar| {
                 bar.layout(Rect::new(0.0, titlebar_height, points, strip_height), theme)
             });
@@ -669,7 +768,7 @@ pub(crate) fn pump() {
                     size.0 as usize * 4,
                     scale,
                 );
-                if let Some(bar) = &titlebar {
+                if let Some(bar) = titlebar.as_ref().filter(|_| !overlaid) {
                     bar.paint(&mut canvas, &titlebar_layout, theme);
                 }
                 if let Some(bar) = &strip {
@@ -690,6 +789,10 @@ pub(crate) fn pump() {
                 false,
             );
             let generation = existing.map_or(1, |c| c.generation + 1);
+            let overlay = titlebar.as_ref().filter(|_| overlaid).map(|bar| {
+                let bounds = titlebar_layout.bounds;
+                Arc::new(paint_buttons(bar, bounds, scale, generation, theme))
+            });
             let controls: Vec<Rect> = titlebar_layout
                 .parts
                 .iter()
@@ -712,7 +815,6 @@ pub(crate) fn pump() {
                     strip,
                     titlebar_layout,
                     strip_layout,
-                    strip_top: titlebar_height,
                     hover,
                     pressed,
                     dark,
@@ -720,6 +822,7 @@ pub(crate) fn pump() {
                     revealed,
                     height: inset,
                     pixels: pixels.clone(),
+                    overlay,
                     generation,
                 },
             );
@@ -728,7 +831,7 @@ pub(crate) fn pump() {
         let Some((pixels, controls)) = painted else {
             continue;
         };
-        if revealed {
+        if revealed || inset <= 0.0 {
             // The content fills the window; nothing is composited over it.
             forget_sdl(sdl);
             continue;
@@ -779,6 +882,7 @@ pub(crate) fn pump() {
         forget_sdl(sdl as sdl3::Window);
     }
     step_reveal();
+    step_overlays();
 }
 
 /// Drop everything kept for an SDL window, before it is destroyed or when it
@@ -809,10 +913,9 @@ fn locate(window: Id, x: f32, y: f32) -> Option<(Row, Option<Part>)> {
     with_chromes(|chromes| {
         let chrome = chromes.get(&(window as usize))?;
         let point = Point::new(x, y);
-        let in_titlebar = chrome.titlebar.is_some() && y < chrome.strip_top;
-        let in_strip = chrome.strip.is_some()
-            && y >= chrome.strip_top
-            && y < chrome.strip_layout.bounds.bottom();
+        let in_titlebar =
+            chrome.titlebar.is_some() && chrome.titlebar_layout.bounds.contains(point);
+        let in_strip = chrome.strip.is_some() && chrome.strip_layout.bounds.contains(point);
         match (in_titlebar, in_strip) {
             (true, _) => Some((
                 Row::Titlebar,
@@ -866,8 +969,8 @@ pub(crate) fn pointer_moved(id: u32, x: f32, y: f32) -> bool {
         tracking_motion(id, x, y);
         return true;
     }
-    let (window, y) = match reveal_of_popup(id) {
-        Some((window, offset)) => (window, y + offset),
+    let (window, x, y) = match chrome_of_popup(id) {
+        Some((window, origin)) => (window, x + origin.x, y + origin.y),
         None => {
             let window = crate::event::object_for(id);
             if window.is_null() {
@@ -879,7 +982,7 @@ pub(crate) fn pointer_moved(id: u32, x: f32, y: f32) -> bool {
                 full_screen_pointer(window, y);
                 return false;
             }
-            (window, y)
+            (window, x, y)
         }
     };
     let Some((row, part)) = locate(window, x, y) else {
@@ -898,15 +1001,23 @@ pub(crate) fn pointer_moved(id: u32, x: f32, y: f32) -> bool {
     true
 }
 
-/// Whether `id` is one of the chrome's own popups: an open menu or the
-/// full-screen reveal.
+/// Whether `id` is one of the chrome's own popups: an open menu, the
+/// full-screen reveal or a window's buttons.
 pub(crate) fn is_chrome_popup(id: u32) -> bool {
-    tracking_popup(id) || reveal_of_popup(id).is_some()
+    tracking_popup(id) || chrome_of_popup(id).is_some()
+}
+
+/// The window a popup showing its chrome belongs to, and where the popup's
+/// top-left is in the window's chrome, in points.
+fn chrome_of_popup(id: u32) -> Option<(Id, Point)> {
+    reveal_of_popup(id)
+        .map(|(window, offset)| (window, Point::new(0.0, offset)))
+        .or_else(|| overlay_of_popup(id))
 }
 
 /// The pointer left a window.
 pub(crate) fn pointer_left(id: u32) {
-    let window = match reveal_of_popup(id) {
+    let window = match chrome_of_popup(id) {
         Some((window, _)) => window,
         None => crate::event::object_for(id),
     };
@@ -925,8 +1036,8 @@ pub(crate) fn pointer_button(id: u32, button: u8, down: bool, clicks: u8, x: f32
         }
         return true;
     }
-    let (window, located) = match reveal_of_popup(id) {
-        Some((window, offset)) => (window, locate(window, x, y + offset)),
+    let (window, located) = match chrome_of_popup(id) {
+        Some((window, origin)) => (window, locate(window, x + origin.x, y + origin.y)),
         None => {
             let window = crate::event::object_for(id);
             let located = match window.is_null() || crate::window::is_full_screen_titled(window) {
@@ -1108,7 +1219,7 @@ pub(crate) fn reveal_popup() -> Option<sdl3::Window> {
 /// its top: at the top edge the chrome slides in, and once the pointer is
 /// below it again the chrome slides out.
 fn full_screen_pointer(window: Id, y: f32) {
-    if chrome_height(config(), false, true) <= 0.0 {
+    if chrome_height(config(), false, true, false) <= 0.0 {
         return;
     }
     // SAFETY: a window this crate made.
@@ -1281,6 +1392,143 @@ fn paint_reveal(popup: sdl3::Window, chrome: &Pixels) {
     });
 }
 
+// A full-size content window's buttons sit over the guest's content, which
+// the presenters composite opaque under the chrome's rows. They are shown in
+// a transparent popup of their own instead, as the reveal is.
+
+struct Overlay {
+    /// The SDL window the popup hangs from.
+    parent: usize,
+    popup: sdl3::Window,
+    id: u32,
+    /// Where the popup is, in the parent's points.
+    rect: Rect,
+    generation: u64,
+}
+
+thread_local! {
+    /// Keyed by `NSWindow` address.
+    static OVERLAYS: RefCell<HashMap<usize, Overlay>> = RefCell::new(HashMap::new());
+}
+
+/// The window a buttons popup belongs to, and where the popup is in it.
+fn overlay_of_popup(id: u32) -> Option<(Id, Point)> {
+    OVERLAYS.with(|overlays| {
+        overlays
+            .borrow()
+            .iter()
+            .find(|(_, overlay)| overlay.id == id)
+            .map(|(window, overlay)| (*window as Id, Point::new(overlay.rect.x, overlay.rect.y)))
+    })
+}
+
+/// A window buttons popup, for a script to drive.
+pub(crate) fn buttons_popup() -> Option<sdl3::Window> {
+    OVERLAYS.with(|overlays| {
+        overlays
+            .borrow()
+            .values()
+            .next()
+            .map(|overlay| overlay.popup)
+    })
+}
+
+/// Show each full-size content window's buttons as last painted, once per
+/// pump after the chrome is.
+fn step_overlays() {
+    let wanted: Vec<(usize, usize, Rect, Arc<Pixels>)> = with_chromes(|chromes| {
+        chromes
+            .iter()
+            .filter_map(|(window, chrome)| {
+                let pixels = chrome.overlay.clone()?;
+                Some((*window, chrome.sdl, chrome.titlebar_layout.bounds, pixels))
+            })
+            .collect()
+    });
+    OVERLAYS.with(|overlays| {
+        let mut overlays = overlays.borrow_mut();
+        overlays.retain(|window, overlay| {
+            let keep = wanted
+                .iter()
+                .any(|(w, sdl, ..)| w == window && *sdl == overlay.parent);
+            if !keep {
+                sdl3::video::destroy_window(overlay.popup);
+            }
+            keep
+        });
+        for (window, sdl, rect, pixels) in wanted {
+            let (x, y) = (rect.x.round() as i32, rect.y.round() as i32);
+            let (width, height) = (rect.width.ceil() as i32, rect.height.ceil() as i32);
+            let overlay = match overlays.entry(window) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    // Not focusable: clicking a button leaves the keyboard
+                    // with the window.
+                    let flags = sdl3::video::flags::POPUP_MENU
+                        | sdl3::video::flags::NOT_FOCUSABLE
+                        | sdl3::video::flags::TRANSPARENT
+                        | sdl3::video::flags::HIGH_PIXEL_DENSITY;
+                    let parent = sdl as sdl3::Window;
+                    let Some(popup) =
+                        sdl3::video::create_popup_window(parent, x, y, width, height, flags)
+                    else {
+                        crate::window::trace(format_args!(
+                            "the window buttons' popup could not be made: {}",
+                            sdl3::error()
+                        ));
+                        continue;
+                    };
+                    entry.insert(Overlay {
+                        parent: sdl,
+                        popup,
+                        id: sdl3::video::window_id(popup),
+                        rect,
+                        generation: 0,
+                    })
+                }
+            };
+            if overlay.rect != rect {
+                overlay.rect = rect;
+                sdl3::video::set_window_size(overlay.popup, width, height);
+                sdl3::video::set_window_position(overlay.popup, x, y);
+            }
+            if overlay.generation != pixels.generation {
+                overlay.generation = pixels.generation;
+                paint_overlay(overlay, &pixels);
+            }
+        }
+    });
+}
+
+fn paint_overlay(overlay: &Overlay, buttons: &Pixels) {
+    sdl3::video::present_window(overlay.popup, |surface| {
+        let rows = (surface.height.max(0) as usize).min(buttons.height as usize);
+        let columns = (surface.width.max(0) as usize).min(buttons.width as usize);
+        let length = surface.pitch as usize * surface.height.max(0) as usize;
+        // SAFETY: SDL reported `pitch` bytes per row for `height` rows, and
+        // the surface is locked for the duration of this call.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(surface.pixels, length) };
+        pixels.fill(0);
+        for row in 0..rows {
+            let from = row * buttons.width as usize * 4;
+            let to = row * surface.pitch as usize;
+            pixels[to..to + columns * 4].copy_from_slice(&buttons.pixels[from..from + columns * 4]);
+        }
+        dump_popup("buttons", overlay.id, surface, pixels);
+        rows > 0 && columns > 0
+    });
+}
+
+/// Forget the popups an SDL window going away takes with it, as its parent
+/// or as the popup itself; SDL destroys them.
+fn forget_overlays_of(sdl: sdl3::Window) {
+    OVERLAYS.with(|overlays| {
+        overlays
+            .borrow_mut()
+            .retain(|_, overlay| overlay.parent != sdl as usize && overlay.popup != sdl)
+    });
+}
+
 // Menu tracking.
 
 /// One open menu panel.
@@ -1368,6 +1616,11 @@ thread_local! {
 /// The innermost open menu's popup, for a script to drive.
 pub(crate) fn menu_popup() -> Option<sdl3::Window> {
     TRACKING.with(|t| t.borrow().as_ref()?.levels.last().map(|level| level.popup))
+}
+
+/// Whether a menu of `window`'s chrome is open.
+pub(crate) fn menu_open_over(window: Id) -> bool {
+    !window.is_null() && tracking_window() == Some(window)
 }
 
 fn tracking_window() -> Option<Id> {
@@ -1922,23 +2175,49 @@ mod tests {
         let client = Config::parse(None, None);
         let titlebar = f64::from(theme.titlebar_height);
         let strip = f64::from(theme.strip_height);
-        assert_eq!(inset_for(client, true, false, false), titlebar);
-        assert_eq!(inset_for(client, false, false, false), 0.0);
-        assert_eq!(inset_for(client, true, false, true), 0.0, "full screen");
+        assert_eq!(inset_for(client, true, false, false, false), titlebar);
+        assert_eq!(inset_for(client, false, false, false, false), 0.0);
+        assert_eq!(
+            inset_for(client, true, false, true, false),
+            0.0,
+            "full screen"
+        );
 
         let client_strip = Config::parse(None, Some("strip"));
         assert_eq!(
-            inset_for(client_strip, true, false, false),
+            inset_for(client_strip, true, false, false, false),
             titlebar + strip
         );
         // A panel has no menu bar of its own.
-        assert_eq!(inset_for(client_strip, true, true, false), titlebar);
+        assert_eq!(inset_for(client_strip, true, true, false, false), titlebar);
 
         let server = Config::parse(Some("server"), None);
-        assert_eq!(inset_for(server, true, false, false), strip);
-        assert_eq!(inset_for(server, true, true, false), 0.0);
+        assert_eq!(inset_for(server, true, false, false, false), strip);
+        assert_eq!(inset_for(server, true, true, false, false), 0.0);
         let server_bare = Config::parse(Some("server"), Some("none"));
-        assert_eq!(inset_for(server_bare, true, false, false), 0.0);
+        assert_eq!(inset_for(server_bare, true, false, false, false), 0.0);
+    }
+
+    /// A full-size content window's content runs under its titlebar, so
+    /// only a menu strip is above it, and its menus go there rather than
+    /// over the content.
+    #[test]
+    fn a_full_size_content_window_is_inset_only_by_the_strip() {
+        let strip = f64::from(theme().strip_height);
+        let client = Config::parse(None, Some("titlebar"));
+        assert_eq!(inset_for(client, true, false, false, true), strip);
+        assert_eq!(inset_for(client, true, true, false, true), 0.0, "panel");
+        assert_eq!(
+            inset_for(client, true, false, true, true),
+            0.0,
+            "full screen"
+        );
+        let none = Config::parse(None, Some("none"));
+        assert_eq!(inset_for(none, true, false, false, true), 0.0);
+        let titlebar = f64::from(theme().titlebar_height);
+        assert_eq!(overlaid_titlebar_height(client, true, false), titlebar);
+        let server = Config::parse(Some("server"), Some("titlebar"));
+        assert_eq!(overlaid_titlebar_height(server, true, false), 0.0);
     }
 
     /// The reveal slides in and out over `REVEAL_SECONDS`, may turn back

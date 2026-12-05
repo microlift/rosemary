@@ -493,6 +493,9 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                         }
                     }
                 }
+                // A menu opened from this window's chrome took the keyboard,
+                // which a Mac's menu bar does without the window resigning.
+                false if crate::decor::menu_open_over(object) => {}
                 false => {
                     resign_key(key);
                     // The main window stays main while focus is on another

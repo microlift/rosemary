@@ -154,6 +154,9 @@ mod style {
     /// `NSWindowStyleMaskFullScreen`, which AppKit sets and clears itself;
     /// see `style_mask`.
     pub const FULL_SCREEN: usize = 1 << 14;
+    /// `NSWindowStyleMaskFullSizeContentView`: the content view runs up
+    /// under the titlebar and fills the frame.
+    pub const FULL_SIZE_CONTENT: usize = 1 << 15;
 }
 
 /// The `NSWindowLevel`s that say what a window is *for*.
@@ -1005,7 +1008,31 @@ fn inset_of(object: Id, style_mask: usize, fullscreen: bool) -> CGFloat {
         style_mask & style::TITLED != 0,
         is_panel(object),
         fullscreen,
+        style_mask & style::FULL_SIZE_CONTENT != 0,
     )
+}
+
+/// The chrome above the content view that is inside the frame. A full-size
+/// content window's content fills its frame, so its chrome (a menu strip)
+/// is rows of the SDL window above the frame, as a host's titlebar is.
+fn inset_in_frame(object: Id, style_mask: usize, fullscreen: bool) -> CGFloat {
+    match style_mask & style::FULL_SIZE_CONTENT != 0 {
+        true => 0.0,
+        false => inset_of(object, style_mask, fullscreen),
+    }
+}
+
+/// The rows of the SDL window above the frame; see [`inset_in_frame`].
+fn inset_above_frame(object: Id) -> CGFloat {
+    match window_of(object).style_mask & style::FULL_SIZE_CONTENT != 0 {
+        true => content_inset(object),
+        false => 0.0,
+    }
+}
+
+/// The SDL window's rectangle, in AppKit's coordinates, for a frame.
+fn host_for_frame(object: Id, rect: NSRect) -> NSRect {
+    frame_for_content(rect, inset_above_frame(object))
 }
 
 fn is_fullscreen(sdl: sdl3::Window) -> bool {
@@ -1411,6 +1438,7 @@ pub(crate) fn facts(object: Id) -> Option<crate::decor::Facts> {
             .to_string_lossy()
             .into_owned(),
         title_hidden: window.title_visibility == 1,
+        full_size: mask & style::FULL_SIZE_CONTENT != 0,
         // A transparent titlebar shows the window behind it.
         titlebar_color: (window.titlebar_transparent != 0).then(|| {
             let (r, g, b, a) = background_rgba(object);
@@ -1873,11 +1901,11 @@ unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
         }
         false => sdl3::video::window_size(window.sdl).unwrap_or((0, 0)),
     };
-    let (x, y) = match global_position(window.sdl) {
-        Some(position) => position,
-        None => return window.requested,
+    let host = match global_position(window.sdl) {
+        Some((x, y)) => crate::geometry::rect_from_sdl(x, y, w, h),
+        None => window.requested,
     };
-    crate::geometry::rect_from_sdl(x, y, w, h)
+    content_for_frame(host, inset_above_frame(receiver))
 }
 
 /// `+windowNumberAtPoint:belowWindowWithWindowNumber:`, over this runtime's own
@@ -2036,15 +2064,16 @@ fn content_for_frame(rect: NSRect, inset: CGFloat) -> NSRect {
 /// above the content. With the host's decorations that is nothing, since the
 /// host's title bar is outside SDL's window.
 unsafe extern "C" fn content_rect_for_frame(receiver: Id, _sel: Sel, rect: NSRect) -> NSRect {
-    content_for_frame(rect, content_inset(receiver))
+    content_for_frame(rect, content_inset(receiver) - inset_above_frame(receiver))
 }
 
 unsafe extern "C" fn frame_rect_for_content(receiver: Id, _sel: Sel, rect: NSRect) -> NSRect {
-    frame_for_content(rect, content_inset(receiver))
+    frame_for_content(rect, content_inset(receiver) - inset_above_frame(receiver))
 }
 
 /// `-contentLayoutRect`: in window coordinates, the part of the frame the chrome
-/// this runtime draws does not cover.
+/// this runtime draws does not cover. A full-size content window's titlebar
+/// covers the top of its content.
 unsafe extern "C" fn content_layout_rect(receiver: Id, _sel: Sel) -> NSRect {
     // SAFETY: the receiver is a window of this crate's.
     let size = unsafe { frame(receiver, objc::sel::get("frame")) }.size;
@@ -2052,7 +2081,16 @@ unsafe extern "C" fn content_layout_rect(receiver: Id, _sel: Sel) -> NSRect {
         origin: NSPoint { x: 0.0, y: 0.0 },
         size,
     };
-    content_for_frame(whole, content_inset(receiver))
+    let mask = window_of(receiver).style_mask;
+    let covered = match mask & style::FULL_SIZE_CONTENT != 0 {
+        true => crate::decor::overlaid_titlebar_height(
+            crate::decor::config(),
+            mask & style::TITLED != 0,
+            is_fullscreen(window_of(receiver).sdl),
+        ),
+        false => content_inset(receiver),
+    };
+    content_for_frame(whole, covered)
 }
 
 /// `-setMouseConfinementRect:` (10.13): keep the pointer inside `rect`, in window
@@ -2103,7 +2141,7 @@ unsafe extern "C" fn content_rect_for_frame_style(
     rect: NSRect,
     style_mask: usize,
 ) -> NSRect {
-    content_for_frame(rect, inset_of(receiver, style_mask, false))
+    content_for_frame(rect, inset_in_frame(receiver, style_mask, false))
 }
 
 unsafe extern "C" fn frame_rect_for_content_style(
@@ -2112,7 +2150,7 @@ unsafe extern "C" fn frame_rect_for_content_style(
     rect: NSRect,
     style_mask: usize,
 ) -> NSRect {
-    frame_for_content(rect, inset_of(receiver, style_mask, false))
+    frame_for_content(rect, inset_in_frame(receiver, style_mask, false))
 }
 
 unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {
@@ -2120,6 +2158,7 @@ unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {
         set_fullscreen_frame(receiver, rect);
         return;
     }
+    let rect = host_for_frame(receiver, rect);
     let window = window_of(receiver);
     window.requested = rect;
     let sdl = window.sdl;
@@ -2247,6 +2286,17 @@ unsafe extern "C" fn content_view(receiver: Id, _sel: Sel) -> Id {
 /// draws into a fraction of the window and reports a backing store that does not
 /// match it.
 unsafe extern "C" fn set_content_view(receiver: Id, _sel: Sel, view: Id) {
+    if tracing() {
+        // SAFETY: null or an object this runtime allocated.
+        let class = unsafe { objc::object::class_of(view) }.map_or(c"nil".into(), |class| {
+            // SAFETY: a class's name is a NUL-terminated string it keeps.
+            unsafe { std::ffi::CStr::from_ptr(class.name()) }.to_owned()
+        });
+        trace!(
+            "{receiver:p} content view {view:p} ({})",
+            class.to_string_lossy()
+        );
+    }
     let previous = window_of(receiver).content_view;
     if previous != view {
         crate::view::will_move_to_window(previous, receiver, std::ptr::null_mut());
@@ -5622,7 +5672,7 @@ mod tests {
         let inset = content_inset(object);
         assert_eq!(
             inset,
-            crate::decor::inset_for(crate::decor::config(), true, false, false)
+            crate::decor::inset_for(crate::decor::config(), true, false, false, false)
         );
         // SAFETY: a window this test made.
         let sdl = unsafe { sdl_window(object) };
@@ -5640,6 +5690,63 @@ mod tests {
         assert_eq!(frame.size.height, 300.0 + inset);
         assert_eq!(frame.origin, content.origin, "the frame grows upwards");
         assert_eq!(back, content);
+
+        let view =
+            objc::object::create_instance(objc::class::lookup(c"NSView").expect("NSView"), 0);
+        // SAFETY: `-setContentView:` is `void (id, SEL, id)`.
+        unsafe { set_content_view(object, objc::sel::get("setContentView:"), view) };
+        assert_eq!(crate::view::frame_of(view).size.height, 300.0);
+    }
+
+    /// A full-size content window's content fills its frame, so the frame
+    /// is its content rectangle and any chrome of this runtime's (a menu
+    /// strip) is rows of the SDL window above it.
+    #[test]
+    fn a_full_size_content_window_is_its_frame() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        if sdl3::video::create_window(c"", 1, 1, sdl3::video::flags::HIDDEN).is_none() {
+            return;
+        }
+        let object =
+            objc::object::create_instance(objc::class::lookup(c"NSWindow").expect("NSWindow"), 0);
+        let content = NSRect {
+            origin: NSPoint { x: 40.0, y: 60.0 },
+            size: NSSize {
+                width: 400.0,
+                height: 300.0,
+            },
+        };
+        // SAFETY: a fresh window, and the selector's own signature.
+        unsafe {
+            init_with_content_rect(
+                object,
+                objc::sel::get("initWithContentRect:styleMask:backing:defer:"),
+                content,
+                style::TITLED | style::FULL_SIZE_CONTENT,
+                0,
+                0,
+            )
+        };
+        let above = content_inset(object);
+        // SAFETY: a window this test made.
+        let sdl = unsafe { sdl_window(object) };
+        let (_, height) = sdl3::video::window_size(sdl).expect("a window");
+        assert_eq!(f64::from(height), 300.0 + above);
+        // SAFETY: `-frame` and the conversions are this crate's methods.
+        let (frame, back, layout) = unsafe {
+            let frame = frame(object, objc::sel::get("frame"));
+            let back =
+                content_rect_for_frame(object, objc::sel::get("contentRectForFrameRect:"), frame);
+            let layout = content_layout_rect(object, objc::sel::get("contentLayoutRect"));
+            (frame, back, layout)
+        };
+        assert_eq!(frame.size, content.size);
+        assert_eq!(back, frame, "the content fills the frame");
+        let titlebar = crate::decor::overlaid_titlebar_height(crate::decor::config(), true, false);
+        assert_eq!(layout.size.height, 300.0 - titlebar);
 
         let view =
             objc::object::create_instance(objc::class::lookup(c"NSView").expect("NSView"), 0);
