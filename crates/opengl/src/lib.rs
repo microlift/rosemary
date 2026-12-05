@@ -17,6 +17,7 @@ mod glsl;
 pub mod mipmap;
 mod names;
 mod profile;
+mod surface;
 
 use names::Library;
 

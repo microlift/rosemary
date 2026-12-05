@@ -2519,7 +2519,9 @@ name = "opengl"
 version = "0.5.0"
 dependencies = [
  "appkit",
+ "corefoundation",
  "exports",
+ "iosurface",
  "libc",
  "sdl3",
  "static_init",

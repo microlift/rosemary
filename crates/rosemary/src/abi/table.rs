@@ -2700,6 +2700,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         P
     ),
     sig!("glCopyBufferSubData", V, U32, U32, I64, I64, I64),
+    sig!("glCopyTexImage2D", V, U32, I32, U32, I32, I32, I32, I32, I32),
     sig!(
         "glCopyTexSubImage2D",
         V,

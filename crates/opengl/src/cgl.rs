@@ -20,9 +20,6 @@ const K_CGL_BAD_PROPERTY: CGLError = 10001;
 const K_CGL_BAD_RENDERER_INFO: CGLError = 10003;
 /// `kCGLBadValue`: a null out-parameter.
 const K_CGL_BAD_VALUE: CGLError = 10008;
-/// `kCGLBadMatch`: what this renderer cannot do with the arguments given.
-const K_CGL_BAD_MATCH: CGLError = 10009;
-
 /// `CGLRendererProperty`, in the numbering `<OpenGL/CGLRenderers.h>` gives.
 mod property {
     pub const OFF_SCREEN: u32 = 53;
@@ -314,34 +311,41 @@ pub unsafe extern "C" fn CGLDestroyRendererInfo(rend: *mut c_void) -> CGLError {
 
 /// `CGLError CGLTexImageIOSurface2D(CGLContextObj, GLenum target, GLenum
 /// internal_format, GLsizei width, GLsizei height, GLenum format, GLenum type,
-/// IOSurfaceRef, GLuint plane)`, refused.
-///
-/// On a Mac the texture and the surface become one memory, so drawing into
-/// one is drawing into the other. Here GL is the host driver's and a surface
-/// is ordinary shared memory, which no host texture can alias; a copy made
-/// now would be stale as soon as either side drew. Supporting it means
-/// copying the surface in when the texture is bound and the texture back out
-/// wherever the surface is handed on.
+/// IOSurfaceRef, GLuint plane)`, emulated by copies; see [`crate::surface`].
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn CGLTexImageIOSurface2D(
-    _ctx: *mut c_void,
-    _target: u32,
-    _internal_format: u32,
-    _width: i32,
-    _height: i32,
-    _format: u32,
-    _kind: u32,
-    _surface: *const c_void,
-    _plane: u32,
+    ctx: *mut c_void,
+    target: u32,
+    internal_format: u32,
+    width: i32,
+    height: i32,
+    format: u32,
+    kind: u32,
+    surface: *const c_void,
+    plane: u32,
 ) -> CGLError {
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
-        eprintln!(
-            "rosemary: CGLTexImageIOSurface2D: refused - a GL texture cannot share an \
-             IOSurface's memory here"
-        )
-    });
-    K_CGL_BAD_MATCH
+    crate::surface::bind(
+        ctx,
+        target,
+        internal_format,
+        width,
+        height,
+        format,
+        kind,
+        surface,
+        plane,
+    )
+}
+
+/// Hands the surfaces drawn into on to their readers before presenting.
+///
+/// # Safety
+///
+/// As `CGLFlushDrawable`.
+unsafe extern "C" fn flush_drawable(ctx: *mut c_void) -> CGLError {
+    crate::surface::publish();
+    // SAFETY: the caller's context, passed on.
+    unsafe { context::CGLFlushDrawable(ctx.cast()) }
 }
 
 exports::exports! {
@@ -362,7 +366,7 @@ exports::exports! {
         "CGLSetParameter" => context::CGLSetParameter,
         "CGLSetCurrentContext" => context::CGLSetCurrentContext,
         "CGLGetCurrentContext" => context::CGLGetCurrentContext,
-        "CGLFlushDrawable" => context::CGLFlushDrawable,
+        "CGLFlushDrawable" => flush_drawable,
         "CGLClearDrawable" => context::CGLClearDrawable,
         "CGLLockContext" => context::CGLLockContext,
         "CGLUnlockContext" => context::CGLUnlockContext,
@@ -378,14 +382,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn binding_a_surface_to_a_texture_is_refused() {
+    fn binding_a_surface_without_a_current_context_is_refused() {
         /// `GL_TEXTURE_RECTANGLE`, `GL_RGBA`, `GL_BGRA` and
         /// `GL_UNSIGNED_INT_8_8_8_8_REV`, as Firefox passes them.
         const ARGUMENTS: (u32, u32, u32, u32) = (0x84f5, 0x1908, 0x80e1, 0x8367);
         let (target, internal, format, kind) = ARGUMENTS;
         let null = std::ptr::null_mut();
         let rc = CGLTexImageIOSurface2D(null, target, internal, 1024, 512, format, kind, null, 0);
-        assert_eq!(rc, K_CGL_BAD_MATCH);
+        assert_eq!(rc, crate::surface::error::BAD_CONTEXT);
     }
 
     /// One renderer, and it is accelerated and online - which is the pair a
