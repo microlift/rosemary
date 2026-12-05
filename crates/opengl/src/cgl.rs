@@ -10,7 +10,7 @@ use std::ffi::c_void;
 
 use appkit::opengl as context;
 
-/// `CGLError`. Only the two this module can produce are named.
+/// `CGLError`. Only the ones this module can produce are named.
 type CGLError = i32;
 const K_CGL_NO_ERROR: CGLError = 0;
 /// `kCGLBadProperty`: a renderer property this tree cannot answer.
@@ -20,7 +20,6 @@ const K_CGL_BAD_PROPERTY: CGLError = 10001;
 const K_CGL_BAD_RENDERER_INFO: CGLError = 10003;
 /// `kCGLBadValue`: a null out-parameter.
 const K_CGL_BAD_VALUE: CGLError = 10008;
-
 /// `CGLRendererProperty`, in the numbering `<OpenGL/CGLRenderers.h>` gives.
 mod property {
     pub const OFF_SCREEN: u32 = 53;
@@ -310,8 +309,48 @@ pub unsafe extern "C" fn CGLDestroyRendererInfo(rend: *mut c_void) -> CGLError {
     K_CGL_NO_ERROR
 }
 
+/// `CGLError CGLTexImageIOSurface2D(CGLContextObj, GLenum target, GLenum
+/// internal_format, GLsizei width, GLsizei height, GLenum format, GLenum type,
+/// IOSurfaceRef, GLuint plane)`, emulated by copies; see [`crate::surface`].
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn CGLTexImageIOSurface2D(
+    ctx: *mut c_void,
+    target: u32,
+    internal_format: u32,
+    width: i32,
+    height: i32,
+    format: u32,
+    kind: u32,
+    surface: *const c_void,
+    plane: u32,
+) -> CGLError {
+    crate::surface::bind(
+        ctx,
+        target,
+        internal_format,
+        width,
+        height,
+        format,
+        kind,
+        surface,
+        plane,
+    )
+}
+
+/// Hands the surfaces drawn into on to their readers before presenting.
+///
+/// # Safety
+///
+/// As `CGLFlushDrawable`.
+unsafe extern "C" fn flush_drawable(ctx: *mut c_void) -> CGLError {
+    crate::surface::publish();
+    // SAFETY: the caller's context, passed on.
+    unsafe { context::CGLFlushDrawable(ctx.cast()) }
+}
+
 exports::exports! {
     functions {
+        "CGLTexImageIOSurface2D" => CGLTexImageIOSurface2D,
         "CGLChoosePixelFormat" => context::CGLChoosePixelFormat,
         "CGLDestroyPixelFormat" => context::CGLDestroyPixelFormat,
         "CGLCreateContext" => context::CGLCreateContext,
@@ -327,7 +366,7 @@ exports::exports! {
         "CGLSetParameter" => context::CGLSetParameter,
         "CGLSetCurrentContext" => context::CGLSetCurrentContext,
         "CGLGetCurrentContext" => context::CGLGetCurrentContext,
-        "CGLFlushDrawable" => context::CGLFlushDrawable,
+        "CGLFlushDrawable" => flush_drawable,
         "CGLClearDrawable" => context::CGLClearDrawable,
         "CGLLockContext" => context::CGLLockContext,
         "CGLUnlockContext" => context::CGLUnlockContext,
@@ -341,6 +380,17 @@ exports::exports! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_a_surface_without_a_current_context_is_refused() {
+        /// `GL_TEXTURE_RECTANGLE`, `GL_RGBA`, `GL_BGRA` and
+        /// `GL_UNSIGNED_INT_8_8_8_8_REV`, as Firefox passes them.
+        const ARGUMENTS: (u32, u32, u32, u32) = (0x84f5, 0x1908, 0x80e1, 0x8367);
+        let (target, internal, format, kind) = ARGUMENTS;
+        let null = std::ptr::null_mut();
+        let rc = CGLTexImageIOSurface2D(null, target, internal, 1024, 512, format, kind, null, 0);
+        assert_eq!(rc, crate::surface::error::BAD_CONTEXT);
+    }
 
     /// One renderer, and it is accelerated and online - which is the pair a
     /// caller tests before it keeps a renderer at all.

@@ -486,6 +486,41 @@ pub unsafe extern "C" fn CGFontCopyTableForTag(font: CFTypeRef, tag: u32) -> CFT
     unsafe { coretext::CTFontCopyTable(font, tag, 0) }
 }
 
+/// `CFArrayRef CGFontCopyTableTags(CGFontRef)`: the face's table tags, each
+/// stored as the array's value itself.
+pub unsafe extern "C" fn CGFontCopyTableTags(font: CFTypeRef) -> CFTypeRef {
+    // SAFETY: a font this runtime made, or null.
+    unsafe { coretext::CTFontCopyAvailableTables(font, 0) }
+}
+
+pub extern "C" fn CGFontCopyVariationAxes(font: CFTypeRef) -> CFTypeRef {
+    coretext::graphics_variation_axes(font)
+}
+
+pub extern "C" fn CGFontCopyVariations(font: CFTypeRef) -> CFTypeRef {
+    coretext::graphics_variations(font)
+}
+
+pub extern "C" fn CGFontCreateCopyWithVariations(
+    font: CFTypeRef,
+    variations: CFTypeRef,
+) -> CFTypeRef {
+    coretext::graphics_font_with_variations(font, variations)
+}
+
+/// `CFStringRef CGFontCopyPostScriptName(CGFontRef)`
+pub unsafe extern "C" fn CGFontCopyPostScriptName(font: CFTypeRef) -> CFTypeRef {
+    // SAFETY: a font this runtime made, or null.
+    unsafe { coretext::CTFontCopyPostScriptName(font) }
+}
+
+/// `int CGFontGetCapHeight(CGFontRef)`, in design units.
+pub extern "C" fn CGFontGetCapHeight(font: CFTypeRef) -> i32 {
+    coretext::loaded(font)
+        .and_then(|face| face.face().capital_height())
+        .map_or(0, i32::from)
+}
+
 /// `CFIndex CTFontGetGlyphCount(CTFontRef)`
 pub unsafe extern "C" fn CTFontGetGlyphCount(font: CFTypeRef) -> isize {
     coretext::loaded(font).map_or(0, |face| face.face().number_of_glyphs() as isize)
@@ -633,6 +668,12 @@ exports::exports! {
         "CGFontGetXHeight" => CGFontGetXHeight,
         "CGFontGetGlyphAdvances" => CGFontGetGlyphAdvances,
         "CGFontCopyTableForTag" => CGFontCopyTableForTag,
+        "CGFontCopyTableTags" => CGFontCopyTableTags,
+        "CGFontCopyVariationAxes" => CGFontCopyVariationAxes,
+        "CGFontCopyVariations" => CGFontCopyVariations,
+        "CGFontCreateCopyWithVariations" => CGFontCreateCopyWithVariations,
+        "CGFontCopyPostScriptName" => CGFontCopyPostScriptName,
+        "CGFontGetCapHeight" => CGFontGetCapHeight,
         "CTFontCreateWithPlatformFont" => CTFontCreateWithPlatformFont,
         "CTFontGetPlatformFont" => CTFontGetPlatformFont,
         "CTFontGetGlyphCount" => CTFontGetGlyphCount,

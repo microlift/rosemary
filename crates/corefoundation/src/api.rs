@@ -1524,6 +1524,69 @@ pub unsafe extern "C" fn CFStringFindWithOptions(
     1
 }
 
+/// `kCFNotFound`.
+const NOT_FOUND: CFIndex = -1;
+
+/// `CFRange CFStringFind(CFStringRef, CFStringRef, CFStringCompareFlags)`:
+/// the whole string searched, and `{kCFNotFound, 0}` for no match.
+pub unsafe extern "C" fn CFStringFind(
+    searched: CFTypeRef,
+    needle: CFTypeRef,
+    options: u64,
+) -> CFRange {
+    let mut found = CFRange {
+        location: NOT_FOUND,
+        length: 0,
+    };
+    // SAFETY: the caller's strings, and storage for one range.
+    unsafe {
+        let length = CFStringGetLength(searched);
+        CFStringFindWithOptions(searched, needle, 0, length, options, &raw mut found);
+    }
+    found
+}
+
+/// `CFArrayRef CFStringCreateArrayBySeparatingStrings(CFAllocatorRef,
+/// CFStringRef, CFStringRef separator)`: the pieces between non-overlapping
+/// occurrences, or the string alone when the separator never occurs.
+pub unsafe extern "C" fn CFStringCreateArrayBySeparatingStrings(
+    _allocator: CFAllocatorRef,
+    text: CFTypeRef,
+    separator: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: live strings or null.
+    let (Some(text_contents), Some(separator)) = (unsafe { string::as_string(text) }, unsafe {
+        string::as_string(separator)
+    }) else {
+        return std::ptr::null();
+    };
+    let units = text_contents.utf16();
+    let separator = separator.utf16();
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    while !separator.is_empty() && at + separator.len() <= units.len() {
+        if units[at..at + separator.len()] == separator[..] {
+            pieces.push(string::from_utf16(&units[start..at]));
+            at += separator.len();
+            start = at;
+        } else {
+            at += 1;
+        }
+    }
+    let policy = Policy::from_type_callbacks();
+    if pieces.is_empty() {
+        return collections::new_array(&[text], policy, false);
+    }
+    pieces.push(string::from_utf16(&units[start..]));
+    let array = collections::new_array(&pieces, policy, false);
+    for piece in pieces {
+        // SAFETY: each piece was created above and is now held by the array.
+        unsafe { CFRelease(piece) };
+    }
+    array
+}
+
 /// `CFRange` is flattened to its two `CFIndex` fields by both 64-bit ABIs.
 pub unsafe extern "C" fn CFStringCompareWithOptions(
     a: CFTypeRef,
@@ -1752,6 +1815,33 @@ pub unsafe extern "C" fn CFArrayGetValueAtIndex(array: CFTypeRef, index: CFIndex
     }
 }
 
+/// `void CFArrayGetValues(CFArrayRef, CFRange, const void **values)`, with the
+/// range flattened. A range outside the array copies nothing.
+pub unsafe extern "C" fn CFArrayGetValues(
+    array: CFTypeRef,
+    location: CFIndex,
+    length: CFIndex,
+    values: *mut CFTypeRef,
+) {
+    let Some(a) = (unsafe { collections::array(array) }) else {
+        return;
+    };
+    let (Ok(start), Ok(length)) = (usize::try_from(location), usize::try_from(length)) else {
+        return;
+    };
+    let Some(end) = start
+        .checked_add(length)
+        .filter(|end| *end <= a.values.len())
+    else {
+        return;
+    };
+    if values.is_null() {
+        return;
+    }
+    // SAFETY: the caller supplied room for `length` values.
+    unsafe { std::ptr::copy_nonoverlapping(a.values[start..end].as_ptr(), values, length) };
+}
+
 //
 
 pub unsafe extern "C" fn CFSetGetTypeID() -> CFTypeID {
@@ -1971,6 +2061,21 @@ pub unsafe extern "C" fn CFDictionaryAddValue(
         return;
     }
     d.set(key, value);
+}
+
+/// `void CFDictionaryReplaceValue(CFMutableDictionaryRef, const void *key,
+/// const void *value)`: a key not already present is left absent.
+pub unsafe extern "C" fn CFDictionaryReplaceValue(
+    dictionary: CFTypeRef,
+    key: CFTypeRef,
+    value: CFTypeRef,
+) {
+    let Some(d) = (unsafe { collections::dictionary(dictionary) }) else {
+        return;
+    };
+    if d.mutable && d.get(key).is_some() {
+        d.set(key, value);
+    }
 }
 
 pub unsafe extern "C" fn CFDictionaryGetCount(dictionary: CFTypeRef) -> CFIndex {
@@ -2545,21 +2650,14 @@ pub unsafe extern "C" fn CFURLCreateFromFSRef(
     crate::url::new_file_url(&path, directory)
 }
 
-/// A Carbon File Manager entry point, wherever this process has one.
+/// The Carbon File Manager entry point a guest importing `name` is given.
 ///
 /// An `FSRef` is opaque and only the File Manager that made it can read it, so
-/// these two calls are the seam between a URL and a reference. On a Mac that
-/// File Manager is Apple's and a `dlsym` finds it. Off one it is
-/// `coreservices::files`, which is published to the guest through a synthetic
-/// library and is therefore *not* in this binary's exports - so the runtime's
-/// own lookup is asked, which is the same one the loader answers a guest's
-/// import with. Without that the two would disagree: the guest would get a
-/// working `FSRefMakePath` and a `CFURLCreateFromFSRef` that answered null.
+/// these two calls must reach the same one the guest's `FSFindFolder` did.
+/// That is `coreservices::files`, published through a synthetic library rather
+/// than this binary's exports, so a process-wide `dlsym` would find Apple's
+/// instead - which cannot read this tree's references, and answered null.
 fn carbon(name: &std::ffi::CStr) -> Option<*mut c_void> {
-    #[cfg(target_os = "macos")]
-    if let Some(found) = crate::foreign::entry(name) {
-        return Some(found);
-    }
     let address = darwin::symbol(name.to_str().ok()?)?;
     Some(address as usize as *mut c_void)
 }
@@ -4291,6 +4389,90 @@ mod tests {
         assert!(scan_double("NaN").is_some_and(f64::is_nan));
         assert_eq!(scan_double("Infinity"), Some(f64::INFINITY));
         assert_eq!(scan_double("-inf"), None);
+    }
+
+    fn text(value: &core::ffi::CStr) -> CFTypeRef {
+        // SAFETY: a NUL-terminated literal.
+        unsafe {
+            CFStringCreateWithCString(core::ptr::null(), value.as_ptr(), string::encoding::UTF8)
+        }
+    }
+
+    fn texts(array: CFTypeRef) -> Vec<String> {
+        // SAFETY: an array of strings this test made.
+        unsafe {
+            (0..CFArrayGetCount(array))
+                .map(|i| {
+                    let item = string::as_string(CFArrayGetValueAtIndex(array, i)).unwrap();
+                    String::from_utf8(item.utf8()).unwrap()
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn separating_splits_at_every_separator_and_keeps_empty_pieces() {
+        crate::bootstrap();
+        // SAFETY: live strings.
+        unsafe {
+            let split = CFStringCreateArrayBySeparatingStrings(
+                core::ptr::null(),
+                text(c"a, b, , c"),
+                text(c", "),
+            );
+            assert_eq!(texts(split), ["a", "b", "", "c"]);
+            let whole =
+                CFStringCreateArrayBySeparatingStrings(core::ptr::null(), text(c"abc"), text(c"/"));
+            assert_eq!(texts(whole), ["abc"]);
+        }
+    }
+
+    #[test]
+    fn find_answers_not_found_with_a_zero_length() {
+        crate::bootstrap();
+        // SAFETY: live strings.
+        unsafe {
+            let found = CFStringFind(text(c"hello world"), text(c"WORLD"), 1);
+            assert_eq!((found.location, found.length), (6, 5));
+            let missing = CFStringFind(text(c"hello"), text(c"z"), 0);
+            assert_eq!((missing.location, missing.length), (NOT_FOUND, 0));
+        }
+    }
+
+    #[test]
+    fn replace_value_changes_only_a_present_key() {
+        crate::bootstrap();
+        // SAFETY: a mutable dictionary and strings this test made.
+        unsafe {
+            let dictionary = collections::new_dictionary(
+                &[],
+                Policy::from_key_callbacks(),
+                Policy::from_type_callbacks(),
+                true,
+            );
+            let (key, absent, value) = (text(c"key"), text(c"absent"), text(c"value"));
+            CFDictionarySetValue(dictionary, key, absent);
+            CFDictionaryReplaceValue(dictionary, key, value);
+            CFDictionaryReplaceValue(dictionary, absent, value);
+            assert_eq!(CFDictionaryGetValue(dictionary, key), value);
+            assert!(CFDictionaryGetValue(dictionary, absent).is_null());
+        }
+    }
+
+    #[test]
+    fn get_values_copies_a_range_and_ignores_one_past_the_end() {
+        crate::bootstrap();
+        let items = [1usize, 2, 3].map(|n| n as CFTypeRef);
+        let array = collections::new_array(&items, Policy::NONE, false);
+        let mut out = [core::ptr::null(); 2];
+        // SAFETY: room for two values.
+        unsafe {
+            CFArrayGetValues(array, 1, 2, out.as_mut_ptr());
+            assert_eq!(out, [items[1], items[2]]);
+            out = [core::ptr::null(); 2];
+            CFArrayGetValues(array, 2, 2, out.as_mut_ptr());
+        }
+        assert_eq!(out, [core::ptr::null(); 2]);
     }
 
     #[test]

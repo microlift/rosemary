@@ -26,6 +26,17 @@ const ATTRIBUTE_GLOBALS: &[(&str, &str)] = &[
     ("_kCTFontAttributeName", "NSFont"),
     ("_kCTFontCascadeListAttribute", "CTFontCascadeListAttribute"),
     ("_kCTFontFamilyNameAttribute", "CTFontFamilyNameAttribute"),
+    ("_kCTFontFormatAttribute", "NSCTFontFormatAttribute"),
+    ("_kCTFontWidthTrait", "NSCTFontProportionTrait"),
+    (
+        "_kCTFontVariationAxesAttribute",
+        "NSCTFontVariationAxesAttribute",
+    ),
+    (
+        "_kCTFontManagerRegisteredFontsChangedNotification",
+        "CTFontManagerFontChangedNotification",
+    ),
+    ("_kCTWritingDirectionAttributeName", "NSWritingDirection"),
     (
         "_kCTFontFeatureSelectorIdentifierKey",
         "CTFeatureSelectorIdentifier",
@@ -1080,6 +1091,70 @@ pub unsafe extern "C" fn CTFontManagerCreateFontDescriptorsFromURL(url: CFTypeRe
     descriptors_for(&fonts::register_file(&path.to_string_lossy()))
 }
 
+/// `CTFontManagerScope`. Every scope makes the fonts visible to this process,
+/// which is all the face database can express.
+const SCOPE_NONE: u32 = 0;
+
+/// The faces in the file `url` names, now available by family.
+fn register_url(url: CFTypeRef) -> Option<Vec<FaceInfo>> {
+    // SAFETY: null or an object this runtime allocated.
+    let path = unsafe { corefoundation::url::as_url(url) }?.file_path()?;
+    let faces = fonts::register_file(&prefix::ns::host_path(&path).to_string_lossy());
+    (!faces.is_empty()).then_some(faces)
+}
+
+/// `bool CTFontManagerRegisterFontsForURL(CFURLRef, CTFontManagerScope, CFErrorRef *)`
+///
+/// FIXME (ACCURACY): a failure leaves `*error` null, as there is no `CFError` to
+/// report it with.
+pub unsafe extern "C" fn CTFontManagerRegisterFontsForURL(
+    url: CFTypeRef,
+    scope: u32,
+    error: *mut CFTypeRef,
+) -> bool {
+    if !error.is_null() {
+        // SAFETY: the caller's optional out-parameter.
+        unsafe { *error = std::ptr::null() };
+    }
+    scope != SCOPE_NONE && register_url(url).is_some()
+}
+
+/// `void CTFontManagerRegisterFontURLs(CFArrayRef, CTFontManagerScope, bool enabled,
+/// bool (^)(CFArrayRef errors, bool done))`
+///
+/// Registration finishes before returning, so the handler runs once, with
+/// `done` set.
+///
+/// FIXME (ACCURACY): fonts are matchable whether or not `enabled` is set, and
+/// the handler's error array is always empty, as there is no `CFError`.
+pub unsafe extern "C" fn CTFontManagerRegisterFontURLs(
+    urls: CFTypeRef,
+    scope: u32,
+    _enabled: bool,
+    handler: objc::object::Id,
+) {
+    // SAFETY: null or an object this runtime allocated.
+    if scope != SCOPE_NONE
+        && let Some(urls) = unsafe { collections::array(urls) }
+    {
+        for &url in &urls.values {
+            register_url(url);
+        }
+    }
+    // SAFETY: null or a `bool (^)(CFArrayRef, bool)` block literal.
+    let Some(invoke) = (unsafe { objc::block::invoke(handler) }) else {
+        return;
+    };
+    let errors = collections::new_array(&[], type_policy(), false);
+    // SAFETY: `invoke` is the handler's, which takes the block first.
+    unsafe {
+        let f: unsafe extern "C" fn(objc::object::Id, CFTypeRef, bool) -> bool =
+            std::mem::transmute(invoke);
+        darwin::call_as_darwin!(f(handler, errors, true));
+    }
+    release(errors);
+}
+
 /// Write a font held in memory where the face database can read it, named by
 /// its contents so the same font is written once. The path, or `None` when it
 /// cannot be written.
@@ -1156,6 +1231,8 @@ exports::exports! {
         "CTFontManagerCopyAvailableFontFamilyNames" => CTFontManagerCopyAvailableFontFamilyNames,
         "CTFontManagerCreateFontDescriptorsFromURL" => CTFontManagerCreateFontDescriptorsFromURL,
         "CTFontManagerCreateFontDescriptorFromData" => CTFontManagerCreateFontDescriptorFromData,
+        "CTFontManagerRegisterFontsForURL" => CTFontManagerRegisterFontsForURL,
+        "CTFontManagerRegisterFontURLs" => CTFontManagerRegisterFontURLs,
         "CTFontDescriptorCreateCopyWithAttributes" => CTFontDescriptorCreateCopyWithAttributes,
         "CTFontDescriptorCreateWithNameAndSize" => CTFontDescriptorCreateWithNameAndSize,
         "CTFontDescriptorCreateMatchingFontDescriptors" => CTFontDescriptorCreateMatchingFontDescriptors,

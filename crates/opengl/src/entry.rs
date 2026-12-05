@@ -22,6 +22,14 @@ pub fn address(name: &str) -> Option<u64> {
         "glDeleteVertexArraysAPPLE" => delete_vertex_arrays as *const (),
         "glFlush" => flush as *const (),
         "glFinish" => finish as *const (),
+        "glBindTexture" => crate::surface::bind_texture as *const (),
+        "glDeleteTextures" => crate::surface::delete_textures as *const (),
+        "glTexImage2D" => crate::surface::tex_image_2d as *const (),
+        "glCopyTexImage2D" => crate::surface::copy_tex_image_2d as *const (),
+        "glTexSubImage2D" => crate::surface::tex_sub_image_2d as *const (),
+        "glCopyTexSubImage2D" => crate::surface::copy_tex_sub_image_2d as *const (),
+        "glBindFramebuffer" => crate::surface::bind_framebuffer as *const (),
+        "glBindFramebufferEXT" => crate::surface::bind_framebuffer_ext as *const (),
         "glShaderSource" => crate::glsl::shader_source as *const (),
         // SDL's GL on a macOS host is Apple's; see [`crate::mipmap`].
         #[cfg(target_os = "macos")]
@@ -136,6 +144,7 @@ unsafe extern "C" fn generate_mipmap(target: u32) {
 /// A single-buffered Mac context presents on a flush; see
 /// `appkit::opengl::present_single_buffered`.
 unsafe extern "C" fn flush() {
+    crate::surface::publish();
     if let Some(real) = FLUSH.get() {
         // SAFETY: the guest's call, passed on.
         unsafe { real() };
@@ -144,6 +153,7 @@ unsafe extern "C" fn flush() {
 }
 
 unsafe extern "C" fn finish() {
+    crate::surface::publish();
     if let Some(real) = FINISH.get() {
         // SAFETY: the guest's call, passed on.
         unsafe { real() };

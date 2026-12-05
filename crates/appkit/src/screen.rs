@@ -192,7 +192,15 @@ unsafe extern "C" fn device_description(receiver: Id, _sel: Sel) -> Id {
             ))
         }
     };
-    let entries: [(&str, corefoundation::base::CFTypeRef); 4] = [
+    let string = |text: &str| {
+        // SAFETY: a fresh string this closure owns a reference to.
+        unsafe { corefoundation::api::CFAutorelease(foundation::string::from_str(text) as _) }
+    };
+    let entries: [(&str, corefoundation::base::CFTypeRef); 6] = [
+        // A string, "YES", on a Mac. Its presence is what marks a screen, and
+        // a caller such as Firefox skips a device without it.
+        ("NSDeviceIsScreen", string("YES")),
+        ("NSDeviceColorSpaceName", string(CALIBRATED_RGB)),
         ("NSScreenNumber", number(display as i64)),
         (
             // Pixels, which on a scaled display is the frame times the scale.
@@ -332,6 +340,17 @@ unsafe extern "C" fn depth(_receiver: Id, _sel: Sel) -> i32 {
 /// `NSWindowDepthTwentyfourBitRGB`. AppKit's own value, because a caller compares
 /// against the constant it imported.
 const WINDOW_DEPTH_24_BIT_RGB: i32 = 0x208;
+const WINDOW_DEPTH_64_BIT_RGB: i32 = 0x210;
+const WINDOW_DEPTH_128_BIT_RGB: i32 = 0x220;
+
+/// An `NSWindowDepth` is bits per sample in its low byte over a color space
+/// number: 1 for white, 2 for RGB.
+const DEPTH_BITS_MASK: i32 = 0xff;
+const DEPTH_SPACE_SHIFT: i32 = 8;
+const DEPTH_SPACE_WHITE: i32 = 1;
+const DEPTH_SPACE_RGB: i32 = 2;
+
+const CALIBRATED_RGB: &str = "NSCalibratedRGBColorSpace";
 
 /// `NSBitsPerSampleFromDepth`, `NSBitsPerPixelFromDepth`,
 /// `NSNumberOfColorComponents` and `NSPlanarFromDepth` for the one depth this
@@ -341,13 +360,23 @@ const WINDOW_DEPTH_24_BIT_RGB: i32 = 0x208;
 /// anything about it through these, and an unbound one leaves it dividing by a
 /// zero it got from nowhere.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn NSBitsPerSampleFromDepth(_depth: i32) -> isize {
-    8
+pub unsafe extern "C" fn NSBitsPerSampleFromDepth(depth: i32) -> isize {
+    (depth & DEPTH_BITS_MASK) as isize
 }
 
+/// Measured on a Mac: packed RGB without alpha at 8 bits a sample, and with
+/// alpha at 16 and 32.
+///
+/// FIXME (ACCURACY): the gray depths, whose answers on a Mac follow no
+/// pattern this could be written from, answer zero.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn NSBitsPerPixelFromDepth(_depth: i32) -> isize {
-    32
+pub unsafe extern "C" fn NSBitsPerPixelFromDepth(depth: i32) -> isize {
+    match depth {
+        WINDOW_DEPTH_24_BIT_RGB => 24,
+        WINDOW_DEPTH_64_BIT_RGB => 64,
+        WINDOW_DEPTH_128_BIT_RGB => 128,
+        _ => 0,
+    }
 }
 
 #[allow(non_snake_case)]
@@ -362,8 +391,13 @@ pub unsafe extern "C" fn NSPlanarFromDepth(_depth: i32) -> u8 {
 
 /// The color-space name associated with the RGB depth this runtime reports.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn NSColorSpaceFromDepth(_depth: i32) -> Id {
-    foundation::notification::name_object("NSCalibratedRGBColorSpace") as Id
+pub unsafe extern "C" fn NSColorSpaceFromDepth(depth: i32) -> Id {
+    let name = match depth >> DEPTH_SPACE_SHIFT {
+        DEPTH_SPACE_WHITE => "NSCalibratedWhiteColorSpace",
+        DEPTH_SPACE_RGB => CALIBRATED_RGB,
+        _ => return std::ptr::null_mut(),
+    };
+    foundation::notification::name_object(name) as Id
 }
 
 /// Choose the sole window depth this backend exposes.
@@ -1282,6 +1316,32 @@ mod tests {
         assert_eq!(units.display(1 << units.unit(99)), 99);
         assert_eq!(units.unit(0), u32::MAX);
         assert_eq!(units.display(0), 0);
+    }
+
+    #[test]
+    fn a_screen_describes_itself_as_a_screen() {
+        crate::bootstrap();
+        let screen = screen_for(0);
+        // SAFETY: a screen this crate made.
+        let description =
+            unsafe { device_description(screen, objc::sel::get("deviceDescription")) };
+        let key =
+            foundation::string::from_str("NSDeviceIsScreen") as corefoundation::base::CFTypeRef;
+        // SAFETY: a dictionary and a string key.
+        let value = unsafe { corefoundation::api::CFDictionaryGetValue(description as _, key) };
+        assert!(!value.is_null());
+    }
+
+    #[test]
+    fn depths_decode_as_appkit_measures_them() {
+        // SAFETY: plain functions of an integer.
+        unsafe {
+            assert_eq!(NSBitsPerPixelFromDepth(WINDOW_DEPTH_24_BIT_RGB), 24);
+            assert_eq!(NSBitsPerPixelFromDepth(WINDOW_DEPTH_64_BIT_RGB), 64);
+            assert_eq!(NSBitsPerSampleFromDepth(WINDOW_DEPTH_64_BIT_RGB), 16);
+            assert_eq!(NSBitsPerSampleFromDepth(WINDOW_DEPTH_128_BIT_RGB), 32);
+            assert!(NSColorSpaceFromDepth(0x308).is_null());
+        }
     }
 
     #[test]

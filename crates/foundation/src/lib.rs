@@ -495,6 +495,12 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "NSProgressFileOperationKindKey",
     ),
     ("_NSProgressKindFile", "NSProgressKindFile"),
+    ("_NSProgressFileURLKey", "NSProgressFileURLKey"),
+    (
+        "_NSUserActivityTypeBrowsingWeb",
+        "NSUserActivityTypeBrowsingWeb",
+    ),
+    ("_NSUserNotificationDefaultSoundName", "DefaultSoundName"),
 ];
 
 pub const NOTIFICATION_NAMES: &[&str] = &[

@@ -59,6 +59,8 @@ struct Link {
     /// Set while the link's thread should keep calling back. Cleared by
     /// [`CVDisplayLinkStop`], which is the thread's only stop signal.
     running: Option<Arc<AtomicBool>>,
+    /// The display the link follows, as `CGDirectDisplayID`s are numbered here.
+    display: u32,
     /// Seconds between frames, from the display SDL reports.
     period: f64,
     /// How many times the callback has run, which is the `videoTime` a guest
@@ -87,16 +89,20 @@ fn link_for(handle: *mut c_void) -> Option<Arc<Mutex<Link>>> {
         .map(|(_, link)| Arc::clone(link))
 }
 
+/// The display a link made for `display` follows: a zero display names the
+/// primary display, for the active-displays spelling.
+fn followed(display: u32) -> u32 {
+    match display {
+        0 => sdl3::video::primary_display(),
+        display => display,
+    }
+}
+
 /// The refresh period of a display, in seconds.
 ///
-/// A zero display names the primary display for the active-displays spelling.
 /// Sixty hertz is only a fallback for a host with no SDL video subsystem or no
 /// desktop mode; a real display link follows the mode SDL reports.
 fn display_period(display: u32) -> f64 {
-    let display = match display {
-        0 => sdl3::video::primary_display(),
-        display => display,
-    };
     let refresh_rate = sdl3::video::display_refresh_rate(display).unwrap_or(60.0);
     1.0 / f64::from(refresh_rate)
 }
@@ -113,10 +119,12 @@ pub unsafe extern "C" fn CVDisplayLinkCreateWithCGDisplay(
     if out.is_null() {
         return INVALID_ARGUMENT;
     }
+    let display = followed(display);
     let link = Arc::new(Mutex::new(Link {
         callback: None,
         context: std::ptr::null_mut(),
         running: None,
+        display,
         period: display_period(display),
         frame: 0,
         started: std::time::Instant::now(),
@@ -169,8 +177,21 @@ pub unsafe extern "C" fn CVDisplayLinkSetCurrentCGDisplay(
     let Some(link) = link_for(handle) else {
         return INVALID_ARGUMENT;
     };
-    link.lock().unwrap_or_else(|e| e.into_inner()).period = display_period(display);
+    let display = followed(display);
+    let mut link = link.lock().unwrap_or_else(|e| e.into_inner());
+    link.display = display;
+    link.period = display_period(display);
     SUCCESS
+}
+
+/// `CGDirectDisplayID CVDisplayLinkGetCurrentCGDisplay(CVDisplayLinkRef)`, or
+/// `kCGNullDirectDisplay` for a handle that is not a link.
+pub unsafe extern "C" fn CVDisplayLinkGetCurrentCGDisplay(handle: *mut c_void) -> u32 {
+    /// `kCGNullDirectDisplay`.
+    const NULL_DISPLAY: u32 = 0;
+    link_for(handle).map_or(NULL_DISPLAY, |link| {
+        link.lock().unwrap_or_else(|e| e.into_inner()).display
+    })
 }
 
 pub unsafe extern "C" fn CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext(
@@ -355,6 +376,7 @@ exports::exports! {
         "CVDisplayLinkCreateWithActiveCGDisplays" => CVDisplayLinkCreateWithActiveCGDisplays,
         "CVDisplayLinkSetOutputCallback" => CVDisplayLinkSetOutputCallback,
         "CVDisplayLinkSetCurrentCGDisplay" => CVDisplayLinkSetCurrentCGDisplay,
+        "CVDisplayLinkGetCurrentCGDisplay" => CVDisplayLinkGetCurrentCGDisplay,
         "CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext" => CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext,
         "CVDisplayLinkGetActualOutputVideoRefreshPeriod" => CVDisplayLinkGetActualOutputVideoRefreshPeriod,
         "CVDisplayLinkGetNominalOutputVideoRefreshPeriod" => CVDisplayLinkGetNominalOutputVideoRefreshPeriod,
@@ -508,6 +530,22 @@ mod tests {
                 CVDisplayLinkGetNominalOutputVideoRefreshPeriod(0x1 as *mut c_void).flags,
                 TIME_IS_INDEFINITE
             );
+        }
+    }
+
+    /// A link answers the display it follows, which Firefox reads back to
+    /// find the screen its vsync comes from.
+    #[test]
+    fn a_link_reports_the_display_it_follows() {
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: a writable slot, then the handle it was given.
+        unsafe {
+            assert_eq!(CVDisplayLinkCreateWithCGDisplay(7, &mut handle), SUCCESS);
+            assert_eq!(CVDisplayLinkGetCurrentCGDisplay(handle), 7);
+            assert_eq!(CVDisplayLinkSetCurrentCGDisplay(handle, 9), SUCCESS);
+            assert_eq!(CVDisplayLinkGetCurrentCGDisplay(handle), 9);
+            CVDisplayLinkRelease(handle);
+            assert_eq!(CVDisplayLinkGetCurrentCGDisplay(0x1 as *mut c_void), 0);
         }
     }
 

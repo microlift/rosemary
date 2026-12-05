@@ -755,6 +755,30 @@ pub mod cf {
         super::REMOVALS.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
+    /// `CFNotificationCenterRemoveObserver(center, observer, name, object)`: a
+    /// null name or object matches every observation of that observer.
+    unsafe extern "C" fn CFNotificationCenterRemoveObserver(
+        center: Id,
+        observer: *const c_void,
+        name: Id,
+        object: *const c_void,
+    ) {
+        // SAFETY: null or a string.
+        let name = (!name.is_null()).then(|| unsafe { super::text_of(name) });
+        CALLBACK_OBSERVERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|o| {
+                o.center != center
+                    || o.observer != observer
+                    || name
+                        .as_ref()
+                        .is_some_and(|name| o.name.as_ref() != Some(name))
+                    || (!object.is_null() && o.object != object)
+            });
+        super::REMOVALS.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
     /// `CFNotificationCenterPostNotification(center, name, object, userInfo,
     /// deliverImmediately)`
     ///
@@ -790,6 +814,7 @@ pub mod cf {
             "CFNotificationCenterGetDistributedCenter" => CFNotificationCenterGetDistributedCenter,
             "CFNotificationCenterAddObserver" => CFNotificationCenterAddObserver,
             "CFNotificationCenterRemoveEveryObserver" => CFNotificationCenterRemoveEveryObserver,
+            "CFNotificationCenterRemoveObserver" => CFNotificationCenterRemoveObserver,
         }
     }
 }

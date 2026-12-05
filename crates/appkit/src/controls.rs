@@ -2526,6 +2526,23 @@ unsafe extern "C" fn label_with_string(class: Id, _sel: Sel, string: Id) -> Id {
     label
 }
 
+/// `+wrappingLabelWithString:`: a multi-line label whose text can be selected
+/// but not edited, wrapping at word boundaries.
+unsafe extern "C" fn wrapping_label_with_string(class: Id, _sel: Sel, string: Id) -> Id {
+    let Some(label) = new_view(class) else {
+        return std::ptr::null_mut();
+    };
+    send_object(label, "setStringValue:", string);
+    for (selector, value) in [("setEditable:", 0), ("setSelectable:", 1), ("setWraps:", 1)] {
+        // SAFETY: each is `void (id, SEL, BOOL)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc::msg::entry());
+            f(label, objc::sel::get(selector), value);
+        }
+    }
+    label
+}
+
 /// `+[NSScroller scrollerWidth]`, the breadth of a scroller in points.
 ///
 /// The legacy metric, which is the one a program that lays a scroller out by
@@ -3019,6 +3036,7 @@ pub(crate) fn install() {
     let class = objc::class::lookup(c"NSTextField").expect("declared before its methods");
     class_methods!(class, {
         "labelWithString:" => label_with_string, c"@24@0:8@16";
+        "wrappingLabelWithString:" => wrapping_label_with_string, c"@24@0:8@16";
     });
 
     let class = objc::class::lookup(c"NSButtonCell").expect("declared before its methods");

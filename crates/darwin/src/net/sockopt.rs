@@ -48,6 +48,7 @@ mod ip {
     pub const TOS: i32 = 3;
     pub const TTL: i32 = 4;
     pub const RECVOPTS: i32 = 5;
+    pub const RECVDSTADDR: i32 = 7;
     pub const MULTICAST_IF: i32 = 9;
     pub const MULTICAST_TTL: i32 = 10;
     pub const MULTICAST_LOOP: i32 = 11;
@@ -143,11 +144,13 @@ const IP_OPTIONS: &[(i32, i32)] = &[
 
 /// Entries only some hosts can answer; a `None` is refused, not approximated.
 ///
-/// Linux has no `IP_RECVIF`, and answers both of these through its
-/// `IP_PKTINFO`; see [`interface`], which takes them before this table.
+/// Linux has neither `IP_RECVIF` nor `IP_RECVDSTADDR`, and answers all three
+/// through its `IP_PKTINFO`; see [`interface`], which takes them before this
+/// table.
 const IP_OPTIONAL: &[(i32, Option<i32>)] = &[
     (ip::PKTINFO, host::IP_PKTINFO),
     (ip::RECVIF, host::IP_RECVIF),
+    (ip::RECVDSTADDR, host::IP_RECVDSTADDR),
 ];
 
 /// As [`IP_OPTIONAL`].
@@ -506,12 +509,13 @@ pub fn forget(fd: i32) {
     interface::forget(fd);
 }
 
-/// Darwin's `IP_PKTINFO` and `IP_RECVIF` on a host that has only the first.
+/// Darwin's `IP_PKTINFO`, `IP_RECVIF` and `IP_RECVDSTADDR` on a host that has
+/// only the first.
 ///
-/// Both ask the kernel to say which interface a datagram arrived on: the
-/// first as a `struct in_pktinfo`, the second as that interface's
-/// `sockaddr_dl`. Linux's `IP_PKTINFO` answers both, so it is on while either
-/// is, and each socket records which of the two the guest asked for so that
+/// Each asks the kernel to describe how a datagram arrived: as a `struct
+/// in_pktinfo`, as the interface's `sockaddr_dl`, or as the header's
+/// destination address. Linux's `IP_PKTINFO` answers all three, so it is on
+/// while any is, and each socket records which the guest asked for so that
 /// [`super::control`] gives it exactly those.
 #[cfg(target_os = "linux")]
 pub mod interface {
@@ -525,6 +529,7 @@ pub mod interface {
     pub struct Wanted {
         pub pktinfo: bool,
         pub recvif: bool,
+        pub dstaddr: bool,
     }
 
     /// A socket the guest set neither on, but whose host option is on - one
@@ -533,6 +538,7 @@ pub mod interface {
     const UNRECORDED: Wanted = Wanted {
         pktinfo: true,
         recvif: false,
+        dstaddr: false,
     };
 
     static WANTED: Mutex<Option<HashMap<i32, Wanted>>> = Mutex::new(None);
@@ -543,7 +549,7 @@ pub mod interface {
     }
 
     pub fn is_one(level: i32, name: i32) -> bool {
-        level == IPPROTO_IP && matches!(name, ip::PKTINFO | ip::RECVIF)
+        level == IPPROTO_IP && matches!(name, ip::PKTINFO | ip::RECVIF | ip::RECVDSTADDR)
     }
 
     pub fn wanted(fd: i32) -> Wanted {
@@ -574,12 +580,14 @@ pub mod interface {
         let mut now = with(|held| held.get(&fd).copied()).unwrap_or(Wanted {
             pktinfo: false,
             recvif: false,
+            dstaddr: false,
         });
         match name {
             ip::RECVIF => now.recvif = on,
+            ip::RECVDSTADDR => now.dstaddr = on,
             _ => now.pktinfo = on,
         }
-        let host = (now.pktinfo || now.recvif) as i32;
+        let host = (now.pktinfo || now.recvif || now.dstaddr) as i32;
         // SAFETY: an `int` this function owns, with its own size.
         let rc = unsafe {
             libc::setsockopt(
@@ -612,10 +620,11 @@ pub mod interface {
         let held = with(|held| held.get(&fd).copied());
         let on = match (held, name) {
             (Some(w), ip::RECVIF) => w.recvif,
+            (Some(w), ip::RECVDSTADDR) => w.dstaddr,
             (Some(w), _) => w.pktinfo,
             // Nothing recorded: the host's own option is the answer, and
             // only `IP_PKTINFO` has one.
-            (None, ip::RECVIF) => false,
+            (None, ip::RECVIF | ip::RECVDSTADDR) => false,
             (None, _) => {
                 let mut host = 0i32;
                 let mut host_len = core::mem::size_of::<i32>() as libc::socklen_t;

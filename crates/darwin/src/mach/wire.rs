@@ -217,38 +217,66 @@ impl Receiver {
         // unlikely - and the failure mode of not retrying is one run receiving
         // another's messages, which no caller could diagnose.
         for _ in 0..8 {
-            let address = fresh_address();
-            let (addr, len) = sockaddr(address)?;
-            let fd = socket()?;
-            #[cfg(target_os = "linux")]
-            if let Err(error) = pass_credentials(fd) {
-                // SAFETY: the descriptor opened above, which nothing else holds.
-                unsafe { libc::close(fd) };
-                return Err(error);
-            }
-            // SAFETY: a socket this call just opened, and an address whose
-            // length is computed from the name written into it.
-            let rc = unsafe { libc::bind(fd, (&raw const addr).cast(), len) };
-            if rc == 0 {
-                let senders = listen_for_senders(address);
-                if senders >= 0 {
-                    super::senders::track(address, senders, true, Vec::new());
-                }
-                return Ok(Receiver {
-                    fd,
-                    senders,
-                    address,
-                    held: Mutex::new(None),
-                });
-            }
-            let taken = std::io::Error::last_os_error();
-            // SAFETY: the descriptor opened above, which nothing else holds.
-            unsafe { libc::close(fd) };
-            if taken.raw_os_error() != Some(libc::EADDRINUSE) {
-                return Err(taken);
+            if let Some(port) = Self::bind_address(fresh_address())? {
+                return Ok(port);
             }
         }
         Err(std::io::Error::other("no free Mach port address"))
+    }
+
+    /// Bind a port at `address`, which only this process may own: one left
+    /// behind by a process that is gone is replaced.
+    pub fn bind_at(address: Address) -> std::io::Result<Self> {
+        if let Some(port) = Self::bind_address(address)? {
+            return Ok(port);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for path in [socket_path(address), senders_path(address)]
+                .into_iter()
+                .flatten()
+            {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Some(port) = Self::bind_address(address)? {
+                return Ok(port);
+            }
+        }
+        Err(std::io::Error::from_raw_os_error(libc::EADDRINUSE))
+    }
+
+    /// `None` when `address` is taken.
+    fn bind_address(address: Address) -> std::io::Result<Option<Self>> {
+        let (addr, len) = sockaddr(address)?;
+        let fd = socket()?;
+        #[cfg(target_os = "linux")]
+        if let Err(error) = pass_credentials(fd) {
+            // SAFETY: the descriptor opened above, which nothing else holds.
+            unsafe { libc::close(fd) };
+            return Err(error);
+        }
+        // SAFETY: a socket this call just opened, and an address whose
+        // length is computed from the name written into it.
+        let rc = unsafe { libc::bind(fd, (&raw const addr).cast(), len) };
+        if rc == 0 {
+            let senders = listen_for_senders(address);
+            if senders >= 0 {
+                super::senders::track(address, senders, true, Vec::new());
+            }
+            return Ok(Some(Receiver {
+                fd,
+                senders,
+                address,
+                held: Mutex::new(None),
+            }));
+        }
+        let taken = std::io::Error::last_os_error();
+        // SAFETY: the descriptor opened above, which nothing else holds.
+        unsafe { libc::close(fd) };
+        match taken.raw_os_error() == Some(libc::EADDRINUSE) {
+            true => Ok(None),
+            false => Err(taken),
+        }
     }
 
     /// Adopt a receive right that arrived in a message: the descriptor is the
@@ -581,6 +609,24 @@ fn receive_control_len() -> usize {
     control_len() + credentials
 }
 
+/// Bytes in front of every datagram for the sender's own host pid, on hosts
+/// whose kernel attaches no credentials to a Unix datagram.
+///
+/// FIXME (ACCURACY): the pid is the sender's word rather than the kernel's,
+/// so a trailer's audit token is only as true as the process that sent it.
+#[cfg(target_os = "linux")]
+const STATED_PID: usize = 0;
+#[cfg(not(target_os = "linux"))]
+const STATED_PID: usize = core::mem::size_of::<i32>();
+
+fn stated_pid() -> [u8; STATED_PID] {
+    #[cfg(target_os = "linux")]
+    return [];
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: no arguments.
+    unsafe { libc::getpid() }.to_ne_bytes()
+}
+
 /// Send `bytes` to `destination`, moving `fds` with it.
 ///
 /// The descriptors are *not* closed here: a caller that moved a right closes its
@@ -602,18 +648,25 @@ pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Resul
     }
 
     let (addr, addr_len) = sockaddr(destination)?;
-    let mut iov = libc::iovec {
-        iov_base: bytes.as_ptr() as *mut _,
-        iov_len: bytes.len(),
-    };
+    let stated = stated_pid();
+    let mut iov = [
+        libc::iovec {
+            iov_base: stated.as_ptr() as *mut _,
+            iov_len: stated.len(),
+        },
+        libc::iovec {
+            iov_base: bytes.as_ptr() as *mut _,
+            iov_len: bytes.len(),
+        },
+    ];
     let mut control = vec![0u8; control_len()];
     // SAFETY: `msghdr` is a plain C structure; zeroing it is what the header's
     // own examples do before filling in the fields used below.
     let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
     msg.msg_name = (&raw const addr) as *mut _;
     msg.msg_namelen = addr_len;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
+    msg.msg_iov = iov.as_mut_ptr();
+    msg.msg_iovlen = iov.len() as _;
 
     if !fds.is_empty() {
         let payload = fds.len() * core::mem::size_of::<c_int>();
@@ -642,10 +695,14 @@ pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Resul
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EINTR) {
-            continue;
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            // Not this datagram's: XNU connects the shared socket to each
+            // destination for the length of a send, and one closing meanwhile
+            // leaves its reset pending for whichever send comes next.
+            Some(libc::ECONNRESET) => continue,
+            _ => return Err(error),
         }
-        return Err(error);
     }
 }
 
@@ -653,7 +710,7 @@ pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Resul
 ///
 /// `None` when nothing was waiting or the datagram was refused by [`admit`].
 fn receive_from(fd: c_int) -> std::io::Result<Option<Datagram>> {
-    let mut bytes = vec![0u8; MAX_MESSAGE];
+    let mut bytes = vec![0u8; STATED_PID + MAX_MESSAGE];
     let mut control = vec![0u8; receive_control_len()];
     let mut iov = libc::iovec {
         iov_base: bytes.as_mut_ptr().cast(),
@@ -701,6 +758,18 @@ fn receive_from(fd: c_int) -> std::io::Result<Option<Datagram>> {
         }
     }
     bytes.truncate(received);
+    if bytes.len() < STATED_PID {
+        for fd in fds {
+            // SAFETY: a descriptor that just arrived and was never handed on.
+            unsafe { libc::close(fd) };
+        }
+        return Ok(None);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let sender = sender.or(Some(i32::from_ne_bytes(
+        bytes[..STATED_PID].try_into().expect("checked length"),
+    )));
+    bytes.drain(..STATED_PID);
     Ok(Some(Datagram { bytes, fds, sender }))
 }
 
@@ -780,6 +849,42 @@ mod tests {
             error.raw_os_error(),
             Some(libc::ECONNREFUSED | libc::ENOENT)
         ));
+    }
+
+    /// Ports closing while others send must not fail a send to a live one,
+    /// although every send goes through the same socket.
+    #[test]
+    fn a_port_closing_elsewhere_does_not_fail_a_send_to_a_live_one() {
+        const SENDS: usize = 50_000;
+        let live = Receiver::bind().expect("bind");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let churn = fresh_address();
+        let workers: Vec<_> = (0..2)
+            .map(|worker| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        match worker {
+                            0 => drop(Receiver::bind_at(churn)),
+                            _ => drop(send(churn, b"x", &[])),
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut failures = Vec::new();
+        for _ in 0..SENDS {
+            if let Err(error) = send(live.address(), b"x", &[]) {
+                failures.push(error.raw_os_error());
+            }
+            // Keep the live port's queue from filling.
+            while live.receive(0).expect("receive").is_some() {}
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(failures, [], "errnos of failed sends to a live port");
     }
 
     #[test]

@@ -837,8 +837,10 @@ version = "0.5.0"
 dependencies = [
  "chrome",
  "corefoundation",
+ "darwin",
  "exports",
  "foundation",
+ "objc",
  "owned_ttf_parser",
  "prefix",
 ]
@@ -2040,8 +2042,11 @@ name = "iosurface"
 version = "0.5.0"
 dependencies = [
  "corefoundation",
+ "darwin",
  "exports",
+ "libc",
  "objc",
+ "starnix",
 ]
 
 [[package]]
@@ -2514,7 +2519,9 @@ name = "opengl"
 version = "0.5.0"
 dependencies = [
  "appkit",
+ "corefoundation",
  "exports",
+ "iosurface",
  "libc",
  "sdl3",
  "static_init",

@@ -10,7 +10,6 @@
 //! recursive locking and unlocking from another thread are undefined, and the
 //! real implementation aborts on both.
 
-use std::cell::Cell;
 use std::ffi::c_void;
 use std::hint::spin_loop;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -49,13 +48,25 @@ fn die(misuse: Misuse) -> ! {
     std::process::abort()
 }
 
+/// The owner only has to be unique among this process's live threads.
+///
+/// On a Mach-O host this must not touch a `thread_local`: the first access on
+/// a thread has dyld `malloc` the TLV block, and a guest that installed its own
+/// default zone (mozjemalloc) takes an unfair lock inside that `malloc`. The
+/// Mach port is a plain read from the pthread structure there, so needs no cache.
+/// Port names index a table far smaller than 2^31, so the shift loses nothing.
+#[cfg(target_os = "macos")]
 fn me() -> u32 {
-    // The owner only has to be unique among this process's live threads. A
-    // kernel tid costs a syscall per call, and a cached one goes stale in a
+    crate::pthread::id() << 1
+}
+
+#[cfg(not(target_os = "macos"))]
+fn me() -> u32 {
+    // A kernel tid costs a syscall per call, and a cached one goes stale in a
     // fork child, where the kernel can hand it to a new thread.
     static NEXT: AtomicU32 = AtomicU32::new(1);
     thread_local! {
-        static ME: Cell<u32> = const { Cell::new(0) };
+        static ME: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
     ME.with(|me| {
         if me.get() == 0 {

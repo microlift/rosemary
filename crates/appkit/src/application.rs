@@ -881,7 +881,7 @@ static ACTIVATION_POLICY: std::sync::atomic::AtomicIsize =
 const UNSET_POLICY: isize = -1;
 
 /// The policy Launch Services starts a bundle with, from its `Info.plist`.
-fn initial_activation_policy() -> isize {
+pub(crate) fn initial_activation_policy() -> isize {
     use corefoundation::plist::Value;
     let claims = |key: &str| {
         foundation::bundle::main()
@@ -908,13 +908,26 @@ unsafe extern "C" fn activation_policy_of(_receiver: Id, _sel: Sel) -> isize {
     }
 }
 
-/// `-setActivationPolicy:`, kept so it reads back; there is no Dock or menu
-/// bar here for it to change.
-unsafe extern "C" fn set_activation_policy(_receiver: Id, _sel: Sel, policy: isize) -> u8 {
-    if !(activation_policy::REGULAR..=activation_policy::PROHIBITED).contains(&policy) {
-        return 0;
+/// The host's presentation for an activation policy, or `None` for one
+/// AppKit does not define.
+pub(crate) fn presence(policy: isize) -> Option<sdl3::video::Presence> {
+    use sdl3::video::Presence;
+    match policy {
+        activation_policy::REGULAR => Some(Presence::Regular),
+        activation_policy::ACCESSORY => Some(Presence::Accessory),
+        activation_policy::PROHIBITED => Some(Presence::Prohibited),
+        _ => None,
     }
+}
+
+/// `-setActivationPolicy:`, kept so it reads back and passed to the host,
+/// whose Dock is the one it changes.
+unsafe extern "C" fn set_activation_policy(_receiver: Id, _sel: Sel, policy: isize) -> u8 {
+    let Some(presence) = presence(policy) else {
+        return 0;
+    };
     ACTIVATION_POLICY.store(policy, std::sync::atomic::Ordering::Release);
+    sdl3::video::set_presence(presence);
     1
 }
 
@@ -1410,6 +1423,18 @@ unsafe extern "C" fn effective_appearance(receiver: Id, sel: Sel) -> Id {
     crate::appearance::for_program()
 }
 
+/// `NSUserInterfaceLayoutDirectionLeftToRight`.
+const LEFT_TO_RIGHT: isize = 0;
+
+/// `-[NSApplication userInterfaceLayoutDirection]`, and the window title bar's.
+///
+/// FIXME (ACCURACY): Apple answers from the app's localization's script, so
+/// a right-to-left localization would answer right to left; nothing here
+/// lays out right to left.
+pub(crate) unsafe extern "C" fn layout_direction(_receiver: Id, _sel: Sel) -> isize {
+    LEFT_TO_RIGHT
+}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSApplication").expect("declared before its methods");
     class_methods!(class, {
@@ -1428,6 +1453,7 @@ pub(crate) fn install() {
         "isActive" => is_active, c"c16@0:8";
         "isFullKeyboardAccessEnabled" => is_full_keyboard_access_enabled, c"c16@0:8";
         "effectiveAppearance" => effective_appearance, c"@16@0:8";
+        "userInterfaceLayoutDirection" => layout_direction, c"q16@0:8";
         "finishLaunching" => finish_launching, c"v16@0:8";
         "run" => run, c"v16@0:8";
         "stop:" => stop, c"v24@0:8@16";

@@ -6,6 +6,7 @@ use super::*;
 mod blit;
 mod callback;
 mod compute;
+pub(crate) use compute::default_language_version;
 mod depth;
 mod layer;
 mod render;
@@ -2727,7 +2728,8 @@ mod tests {
             c"MTLCompileOptions",
             pipeline::CompileOptions {
                 macros: vec![("WANT_SECOND".into(), "1".into())],
-                fast_math: Some(false),
+                math_mode: Some(pipeline::math_mode::SAFE),
+                math_functions: None,
                 preserve_invariance: Some(false),
                 language_version: None,
             },
