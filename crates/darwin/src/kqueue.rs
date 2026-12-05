@@ -11,11 +11,11 @@ use static_init::dynamic;
 use crate::mach::space::{self, Name};
 use crate::mach::wire::Receiver;
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 mod sources;
-/// Only Linux and FreeBSD have the host objects these filters are built on,
+/// Only Linux and the BSDs have the host objects these filters are built on,
 /// so elsewhere they stay refused.
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 mod sources {
     use super::Kevent;
     use std::ffi::c_int;
@@ -73,13 +73,22 @@ const HOST_WAIT_BATCH: usize = 1024;
 
 const EVFILT_READ: i16 = -1;
 const EVFILT_WRITE: i16 = -2;
-/// Answered by `sources`, which only Linux and FreeBSD hosts have.
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+/// Answered by `sources`, which only Linux and the BSDs have.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")),
+    allow(dead_code)
+)]
 const EVFILT_VNODE: i16 = -4;
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")),
+    allow(dead_code)
+)]
 const EVFILT_PROC: i16 = -5;
 const EVFILT_SIGNAL: i16 = -6;
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")),
+    allow(dead_code)
+)]
 const EVFILT_TIMER: i16 = -7;
 const EVFILT_MACHPORT: i16 = -8;
 const EVFILT_USER: i16 = -10;
@@ -3745,5 +3754,59 @@ mod tests {
         let (n, event) = kevent64_one(queue.0, &[trigger], KEVENT_FLAG_IMMEDIATE);
         assert_eq!(n, 1);
         assert_eq!(event.ext, [0x1234, 0x5678]);
+    }
+
+    /// Firefox's timer thread waits this way: a one-shot deadline in
+    /// microseconds whose `ext[1]` is a coalescing leeway, which a timer may
+    /// honour by firing exactly on time.
+    #[test]
+    fn a_kevent64_timer_with_leeway_fires_once() {
+        const NOTE_USECONDS: u32 = 0x0000_0002;
+        const NOTE_LEEWAY: u32 = 0x0000_0010;
+        const NOTE_CRITICAL: u32 = 0x0000_0020;
+        let queue = Descriptor(kqueue());
+        let timer = Kevent64 {
+            ident: 2,
+            filter: EVFILT_TIMER,
+            flags: EV_ADD | EV_ONESHOT,
+            fflags: NOTE_USECONDS | NOTE_LEEWAY | NOTE_CRITICAL,
+            data: 2_000,
+            ext: [0, 500],
+            ..Kevent64::default()
+        };
+        assert_eq!(kevent64_one(queue.0, &[timer], 0).0, 0);
+        let limit = libc::timespec {
+            tv_sec: 2,
+            tv_nsec: 0,
+        };
+        let mut event = Kevent64::default();
+        // SAFETY: no changes and room for one event.
+        let n = unsafe {
+            kevent64(
+                queue.0,
+                std::ptr::null(),
+                0,
+                &raw mut event,
+                1,
+                0,
+                &raw const limit,
+            )
+        };
+        assert_eq!(n, 1);
+        assert_eq!(
+            (event.ident, event.filter, event.data),
+            (2, EVFILT_TIMER, 1)
+        );
+        let remove = Kevent64 {
+            flags: EV_DELETE,
+            ..timer
+        };
+        let (n, error) = kevent64_one(queue.0, &[remove], 0);
+        assert_eq!(n, 1);
+        assert_eq!(
+            (error.flags & EV_ERROR, error.data),
+            (EV_ERROR, i64::from(libc::ENOENT)),
+            "the one-shot timer is gone"
+        );
     }
 }
