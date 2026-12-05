@@ -528,6 +528,21 @@ unsafe extern "C" fn text_container(receiver: Id, _sel: Sel) -> Id {
     container
 }
 
+/// `-[NSTextContainer size]`, zero until set, as `-init` leaves it.
+///
+/// FIXME (ACCURACY): kept and read back only, like the rest of the container.
+unsafe extern "C" fn container_size(receiver: Id, _sel: Sel) -> NSSize {
+    NSSize {
+        width: f64::from_bits(crate::props::integer(receiver, "width") as u64),
+        height: f64::from_bits(crate::props::integer(receiver, "height") as u64),
+    }
+}
+
+unsafe extern "C" fn container_set_size(receiver: Id, _sel: Sel, size: NSSize) {
+    crate::props::set_integer_of(receiver, "width", size.width.to_bits() as usize);
+    crate::props::set_integer_of(receiver, "height", size.height.to_bits() as usize);
+}
+
 const NOT_FOUND: usize = isize::MAX as usize;
 
 unsafe extern "C" fn string(receiver: Id, _sel: Sel) -> Id {
@@ -1796,6 +1811,12 @@ pub(crate) fn install() {
         bool "heightTracksTextView", "setHeightTracksTextView:";
         double "lineFragmentPadding", "setLineFragmentPadding:";
     });
+    methods!(container, {
+        "size" => container_size, c"{CGSize=dd}16@0:8";
+        "setSize:" => container_set_size, c"v32@0:8{CGSize=dd}16";
+        "containerSize" => container_size, c"{CGSize=dd}16@0:8";
+        "setContainerSize:" => container_set_size, c"v32@0:8{CGSize=dd}16";
+    });
     let field = objc::class::lookup(c"NSTextField").expect("declared before its methods");
     methods!(field, {
         "stringValue" => field_string_value, c"@16@0:8";
@@ -1847,6 +1868,29 @@ mod tests {
         };
         assert_eq!(tracks, 1);
         objc::arc::release(view);
+    }
+
+    /// Firefox sizes a text view's container before laying out a field.
+    #[test]
+    fn a_text_container_reads_back_its_size() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSTextContainer").expect("NSTextContainer");
+        let container = objc::object::create_instance(class, 0);
+        let size = NSSize {
+            width: 120.0,
+            height: 1.0e7,
+        };
+        // SAFETY: `-setSize:` and `-size` take and return an `NSSize`.
+        let read = unsafe {
+            let set: unsafe extern "C" fn(Id, Sel, NSSize) =
+                std::mem::transmute(objc::msg::entry());
+            set(container, objc::sel::get("setSize:"), size);
+            let get: unsafe extern "C" fn(Id, Sel) -> NSSize =
+                std::mem::transmute(objc::msg::entry());
+            get(container, objc::sel::get("size"))
+        };
+        assert_eq!((read.width, read.height), (size.width, size.height));
+        objc::arc::release(container);
     }
 
     /// CrossOver binds a package's description, an attributed string, to a
