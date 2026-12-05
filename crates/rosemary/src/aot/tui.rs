@@ -1303,7 +1303,6 @@ fn source_label(source: Source) -> &'static str {
         Source::Initializer => "initializers",
         Source::EntryPoint => "entry point",
         Source::Unwind => "with exception tables",
-        Source::LandingPad => "landing pads",
         Source::FunctionStart => "function starts",
     }
 }
@@ -1403,7 +1402,7 @@ mod tests {
     fn compiling() -> Board {
         let board = Board::new("/Applications/Game.app/Contents/MacOS/Game", true);
         let game = board.image("/Applications/Game.app/Contents/MacOS/Game");
-        game.discovered(10, &[2, 0, 3, 1, 1, 0, 0, 3]);
+        game.discovered(10, &[2, 0, 3, 1, 1, 0, 3]);
         game.planned(8, 4);
         let cached = board.image("/Applications/Game.app/Contents/Frameworks/Old.dylib");
         cached.skipped(&board, "already cached");
@@ -1522,7 +1521,7 @@ mod tests {
         let board = Board::new("Game", true);
         let image = board.image("/Game");
         board.set_phase(Phase::Discovering, "");
-        image.discovered(9, &[2, 1, 3, 0, 1, 0, 0, 2]);
+        image.discovered(9, &[2, 1, 3, 0, 1, 0, 2]);
         image.examining(4, 0x1000, 3);
         let frame = text(&render(&board.view(), &Tracker::default(), WIDE, 0, false));
         assert!(frame.contains("3 objc methods"), "{frame}");

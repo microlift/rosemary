@@ -25,19 +25,17 @@ pub enum Source {
     EntryPoint,
     /// A function with an exception table.
     Unwind,
-    LandingPad,
     FunctionStart,
 }
 
 impl Source {
-    pub const ALL: [Source; 8] = [
+    pub const ALL: [Source; 7] = [
         Source::Profiled,
         Source::Load,
         Source::Method,
         Source::Initializer,
         Source::EntryPoint,
         Source::Unwind,
-        Source::LandingPad,
         Source::FunctionStart,
     ];
     pub const COUNT: usize = Self::ALL.len();
@@ -100,7 +98,12 @@ impl Layout {
 /// What earlier runs executed comes first, since it is what the next run will
 /// execute; then what start-up reaches before `main`: every `+load`, the other
 /// Objective-C `IMP`s, initializers and the entry point. Those are hot. Then, cold, functions
-/// with an exception table and their landing pads, and every other function start.
+/// with an exception table and every other function start.
+///
+/// Landing pads are not entries of their own: they run only when an exception is
+/// thrown, and their regions mostly repeat cleanup code other pads share (in Roblox,
+/// half of every instruction compiled). One a run reaches is profiled like any other
+/// miss, and a region that holds one declares it.
 pub fn of<M: AddressSpace + ?Sized>(
     report: &ImageReport,
     memory: &M,
@@ -151,10 +154,7 @@ pub fn of<M: AddressSpace + ?Sized>(
         let Ok(table) = Lsda::parse(lsda, entry.function, memory) else {
             continue;
         };
-        for pad in table.landing_pads(memory).unwrap_or_default() {
-            order.push(pad, Source::LandingPad);
-            pads.push(pad);
-        }
+        pads.extend(table.landing_pads(memory).unwrap_or_default());
     }
 
     let starts: Vec<u64> = layout
