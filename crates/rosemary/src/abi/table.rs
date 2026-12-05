@@ -1492,6 +1492,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         P,
         P
     ),
+    sig!("IOPMAssertionCreateWithName", I32, P, U32, P, P),
     sig!("IOPMAssertionRelease", I32, U32),
     // The sleep/wake notification family is the *other* power API, and it is
     // the one an application registers with in order to be told before the
