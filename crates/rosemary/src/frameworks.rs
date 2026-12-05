@@ -1149,11 +1149,49 @@ pub fn deny_host_frameworks(provider: &mut NativeDylibProvider) {
     ] {
         provider.deny_prefix(prefix);
     }
+    deny_window_server_spaces(provider);
+}
+
+/// The window server's private Spaces calls, which a program finds with
+/// `dlsym` and does without when it cannot. They take this runtime's window
+/// numbers in this runtime's `CFArray`s, which the host's window server cannot
+/// read; it crashes reading them.
+const WINDOW_SERVER_SPACES: [&str; 5] = [
+    "_CGSGetActiveSpace",
+    "_CGSCopyManagedDisplaySpaces",
+    "_CGSCopySpacesForWindows",
+    "_CGSAddWindowsToSpaces",
+    "_CGSRemoveWindowsFromSpaces",
+];
+
+fn deny_window_server_spaces(provider: &mut NativeDylibProvider) {
+    for name in WINDOW_SERVER_SPACES {
+        provider.deny(name);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Mac's window server answers these, so the host has them to refuse.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_window_servers_spaces_calls_are_not_the_hosts() {
+        use machish::fixups::{LibraryRef, SymbolRef};
+        use machish::resolve::SymbolProvider;
+        let reference = |name| SymbolRef {
+            name,
+            library: LibraryRef::Flat,
+            weak_import: false,
+        };
+        let mut host = NativeDylibProvider::system();
+        host.allow_everything();
+        let name = "_CGSCopySpacesForWindows";
+        assert!(host.resolve(&reference(name)).is_some());
+        deny_window_server_spaces(&mut host);
+        assert!(host.resolve(&reference(name)).is_none());
+    }
 
     /// `symbol -> install name` for every library a `libSystem.B.tbd` stub
     /// describes, from `ROSEMARY_SDK_TBD` or the installed macOS SDK.
