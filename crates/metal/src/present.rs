@@ -1488,9 +1488,11 @@ fn blit_to_window(
         return false;
     };
     // A window with room for rounded corners shows its surface's alpha, and
-    // a Mac's content never shows the guest's.
+    // a Mac's content never shows the guest's unless the guest made the
+    // window non-opaque.
     let opaque = sdl3::video::presentation_window(window)
-        .is_some_and(|snapshot| snapshot.flags & sdl3::video::flags::TRANSPARENT != 0);
+        .is_some_and(|snapshot| snapshot.flags & sdl3::video::flags::TRANSPARENT != 0)
+        && !appkit::window::shows_guest_alpha(window);
     sdl3::video::present_window(window, |surface| {
         let clip = appkit::window::presentation_clip(window).unwrap_or(sdl3::Rect {
             x: 0,

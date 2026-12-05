@@ -89,6 +89,8 @@ pub struct Window {
     size_pending: usize,
     /// `-setTitlebarAppearsTransparent:`.
     titlebar_transparent: usize,
+    /// `-setOpaque:`, stored inverted so that zero is AppKit's `YES`.
+    transparent: usize,
     /// `-setTitleVisibility:`, `NSWindowTitleHidden` being 1.
     title_visibility: isize,
     /// `-windowController`, not retained: the controller owns the window.
@@ -578,9 +580,7 @@ fn rehome_popup_descendants(old: sdl3::Window, replacement: sdl3::Window) {
         } else {
             Api::Undecided
         };
-        let flags = (creation_flags(window_of(object).style_mask, api)
-            & !sdl3::video::flags::BORDERLESS)
-            | popup;
+        let flags = (flags_for(window_of(object), api) & !sdl3::video::flags::BORDERLESS) | popup;
         let Some(new) =
             sdl3::video::create_popup_window(new_parent, x, y, width.max(1), height.max(1), flags)
         else {
@@ -1070,6 +1070,16 @@ pub(crate) fn surface_frame(object: Id) -> Option<NSRect> {
     })
 }
 
+/// Whether `sdl` shows the alpha its content leaves - a window the guest made
+/// non-opaque - rather than only its chrome's, which is everything a window
+/// made with room for rounded corners shows. Any thread.
+pub fn shows_guest_alpha(sdl: sdl3::Window) -> bool {
+    let transparent = sdl3::video::presentation_window(sdl)
+        .is_some_and(|snapshot| snapshot.flags & sdl3::video::flags::TRANSPARENT != 0);
+    let window = window_for(sdl);
+    transparent && !window.is_null() && window_of(window).transparent != 0
+}
+
 /// Pixel bounds of the guest's logical NSWindow inside its SDL host surface.
 /// The host may stay display-sized in fullscreen. Round each edge separately
 /// to preserve half-point boundaries and use the same extent for every
@@ -1508,7 +1518,7 @@ unsafe extern "C" fn init_with_content_rect(
     let rect = frame_for_content(rect, inset);
     window.requested = rect;
 
-    let flags = creation_flags(style_mask, Api::Undecided);
+    let flags = creation_flags(style_mask, false, Api::Undecided);
     let (x, y, width, height) = crate::geometry::rect_to_sdl(rect);
     let (width, height) = match forced_size() {
         // A guest which sizes its first window to a fraction of the screen is
@@ -1640,7 +1650,7 @@ pub unsafe fn init_with_content_rect_for_tests(window: Id, rect: NSRect) -> bool
 /// will not convert - `SDL_GL_CreateContext` refuses a non-OpenGL window
 /// outright - so a guest which asks for an `NSOpenGLContext` has its window
 /// rebuilt as an OpenGL one; see [`rebuild_for_opengl`].
-fn creation_flags(style_mask: usize, api: Api) -> u64 {
+fn creation_flags(style_mask: usize, transparent: bool, api: Api) -> u64 {
     let mut flags = sdl3::video::flags::HIDDEN | sdl3::video::flags::HIGH_PIXEL_DENSITY;
     if matches!(api, Api::OpenGl) {
         flags |= sdl3::video::flags::OPENGL;
@@ -1665,7 +1675,18 @@ fn creation_flags(style_mask: usize, api: Api) -> u64 {
     if style_mask & style::TITLED != 0 && draws_own_titlebar() && alpha {
         flags |= sdl3::video::flags::TRANSPARENT;
     }
+    // A window that is not opaque shows what is behind it wherever it draws
+    // nothing, as a menu with rounded corners does. The macOS window server
+    // composites alpha whatever the window.
+    if transparent && (alpha || cfg!(target_os = "macos")) {
+        flags |= sdl3::video::flags::TRANSPARENT;
+    }
     flags
+}
+
+/// The SDL flags a window's current state asks for.
+fn flags_for(window: &Window, api: Api) -> u64 {
+    creation_flags(window.style_mask, window.transparent != 0, api)
 }
 
 /// Whether a titled window's titlebar is this runtime's rather than the
@@ -1754,7 +1775,7 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
     let shown = window.shown != 0;
     let (x, y, _, _) = crate::geometry::rect_to_sdl(window.requested);
 
-    let flags = creation_flags(window.style_mask, api);
+    let flags = flags_for(window, api);
     let new = match want.popup_flags() {
         Some(popup) => {
             let parent = popup_parent(receiver);
@@ -1814,7 +1835,7 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
     rehome_popup_descendants(old, new);
     destroy_sdl_window(old);
     update_text_input(receiver);
-    trace!("{receiver:p} remade as {want:?} ({api:?})");
+    trace!("{receiver:p} remade as {want:?} ({api:?}), flags {flags:#x}");
     if shown {
         sdl3::video::show_window(new);
         if want == Presentation::Toplevel {
@@ -2501,13 +2522,16 @@ fn order_front(receiver: Id, make_key: bool) {
     // window its style mask and its level after making it, and reuses one
     // window as a dialog, then as a tooltip. A popup's parent has to be on the
     // screen, so a popup with nothing to hang off stays a toplevel.
-    if want != presentation_of_sdl(window.sdl)
+    let api = match draws_with_opengl(window.sdl) {
+        true => Api::OpenGl,
+        false => Api::Undecided,
+    };
+    let transparency_changed = (flags_for(window, api) ^ sdl3::video::window_flags(window.sdl))
+        & sdl3::video::flags::TRANSPARENT
+        != 0;
+    if (want != presentation_of_sdl(window.sdl) || transparency_changed)
         && !(want != Presentation::Toplevel && popup_parent(receiver).is_null())
     {
-        let api = match draws_with_opengl(window.sdl) {
-            true => Api::OpenGl,
-            false => Api::Undecided,
-        };
         remake(receiver, api, want);
     }
     let window = window_of(receiver);
@@ -3859,6 +3883,17 @@ unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
 
 unsafe extern "C" fn ignored_object(_receiver: Id, _sel: Sel, _object: Id) {}
 
+/// `-setOpaque:`. Takes effect the next time the window is ordered front,
+/// since the host decides a window's transparency when it makes it.
+unsafe extern "C" fn set_opaque(receiver: Id, _sel: Sel, flag: u8) {
+    trace!("{receiver:p} opaque {}", flag != 0);
+    window_of(receiver).transparent = usize::from(flag == 0);
+}
+
+unsafe extern "C" fn is_opaque(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(window_of(receiver).transparent == 0)
+}
+
 unsafe extern "C" fn set_titlebar_transparent(receiver: Id, _sel: Sel, flag: u8) {
     window_of(receiver).titlebar_transparent = usize::from(flag != 0);
 }
@@ -4158,10 +4193,10 @@ pub(crate) fn install() {
         "styleMask" => style_mask, c"Q16@0:8";
         "setStyleMask:" => set_style_mask, c"v24@0:8Q16";
         "setReleasedWhenClosed:" => ignored_flag, c"v20@0:8c16";
-        "isOpaque" => yes, c"c16@0:8";
+        "isOpaque" => is_opaque, c"c16@0:8";
         "backingType" => backing_type, c"Q16@0:8";
         "setBackingType:" => set_backing_type, c"v24@0:8Q16";
-        "setOpaque:" => ignored_flag, c"v20@0:8c16";
+        "setOpaque:" => set_opaque, c"v20@0:8c16";
         "setHidesOnDeactivate:" => set_hides_on_deactivate, c"v20@0:8c16";
         "hidesOnDeactivate" => hides_on_deactivate, c"c16@0:8";
         "setExcludedFromWindowsMenu:" => set_excluded_from_windows_menu, c"v20@0:8c16";
@@ -4842,14 +4877,14 @@ mod tests {
         // The default. A window with neither flag has no `EGLSurface`, so
         // `SDL_Vulkan_CreateSurface` can convert it and Metal presentation
         // needs nothing known in advance about the guest.
-        let plain = creation_flags(style::TITLED | style::RESIZABLE, Api::Undecided);
+        let plain = creation_flags(style::TITLED | style::RESIZABLE, false, Api::Undecided);
         assert_eq!(plain & flags::OPENGL, 0);
         assert_eq!(plain & flags::VULKAN, 0);
         assert_eq!(plain & flags::METAL != 0, cfg!(target_os = "macos"));
 
         // A guest that asks for an `NSOpenGLContext` gets the window rebuilt
         // as this, because SDL will not convert to OpenGL.
-        let gl = creation_flags(style::TITLED | style::RESIZABLE, Api::OpenGl);
+        let gl = creation_flags(style::TITLED | style::RESIZABLE, false, Api::OpenGl);
         assert_ne!(gl & flags::OPENGL, 0);
         assert_eq!(gl & flags::VULKAN, 0);
         assert_eq!(gl & flags::METAL, 0);
@@ -4858,7 +4893,7 @@ mod tests {
         // whole point is that at most one driver owns the surface.
         for style in [0, style::TITLED, style::RESIZABLE, style::CLOSABLE] {
             for api in [Api::Undecided, Api::OpenGl] {
-                let flags = creation_flags(style, api);
+                let flags = creation_flags(style, false, api);
                 assert!(
                     flags & flags::OPENGL == 0 || flags & flags::VULKAN == 0,
                     "a window was asked for both graphics APIs"
@@ -4868,14 +4903,17 @@ mod tests {
 
         // The rest of the mapping is unchanged by any of it.
         let api = Api::Undecided;
-        assert_ne!(creation_flags(style::RESIZABLE, api) & flags::RESIZABLE, 0);
+        assert_ne!(
+            creation_flags(style::RESIZABLE, false, api) & flags::RESIZABLE,
+            0
+        );
         assert_eq!(
-            creation_flags(style::TITLED, api) & flags::BORDERLESS != 0,
+            creation_flags(style::TITLED, false, api) & flags::BORDERLESS != 0,
             draws_own_titlebar(),
             "a titled window is bordered exactly when the host draws its titlebar"
         );
-        assert_ne!(creation_flags(0, api) & flags::BORDERLESS, 0);
-        assert_ne!(creation_flags(0, api) & flags::HIDDEN, 0);
+        assert_ne!(creation_flags(0, false, api) & flags::BORDERLESS, 0);
+        assert_ne!(creation_flags(0, false, api) & flags::HIDDEN, 0);
     }
 
     /// A window becomes an OpenGL window only when one is asked for, and

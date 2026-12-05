@@ -4033,7 +4033,7 @@ fn present_dirty() {
                     };
                 }
             }
-            if transparent && rows > 0 && columns > 0 {
+            if transparent && !crate::window::shows_guest_alpha(window) && rows > 0 && columns > 0 {
                 // SAFETY: SDL reported `pitch` bytes per row for `height` rows.
                 let pixels = unsafe {
                     std::slice::from_raw_parts_mut(surface.pixels, surface.pitch as usize * rows)
