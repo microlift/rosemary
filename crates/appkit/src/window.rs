@@ -2582,6 +2582,30 @@ fn order_front(receiver: Id, make_key: bool) {
     crate::event::window_geometry_changed(receiver);
 }
 
+/// `NSWindowOrderingMode`.
+mod ordering {
+    pub const BELOW: isize = -1;
+    pub const OUT: isize = 0;
+    pub const ABOVE: isize = 1;
+}
+
+/// `-orderWindow:relativeTo:`. Like `-orderFront:`, it never makes the window
+/// key.
+///
+/// FIXME (ACCURACY): the host offers no stacking against a particular window,
+/// so above any window is the top, and below one leaves a window that is
+/// already on the screen where it is.
+unsafe extern "C" fn order_window_relative_to(receiver: Id, _sel: Sel, mode: isize, _other: isize) {
+    match mode {
+        ordering::OUT => unsafe {
+            order_out(receiver, objc::sel::get("orderOut:"), std::ptr::null_mut())
+        },
+        ordering::ABOVE => order_front(receiver, false),
+        ordering::BELOW if window_of(receiver).shown == 0 => order_front(receiver, false),
+        _ => {}
+    }
+}
+
 /// `-setIsVisible:`, which is `-orderFront:` or `-orderOut:` by its argument.
 unsafe extern "C" fn set_is_visible(receiver: Id, _sel: Sel, visible: u8) {
     match visible {
@@ -4161,6 +4185,7 @@ pub(crate) fn install() {
         "_setWindowNumber:" => ignored_integer, c"v24@0:8q16";
         "orderFront:" => order_front_selector, c"v24@0:8@16";
         "orderFrontRegardless" => order_front_regardless, c"v16@0:8";
+        "orderWindow:relativeTo:" => order_window_relative_to, c"v32@0:8q16q24";
         "orderOut:" => order_out, c"v24@0:8@16";
         "close" => close, c"v16@0:8";
         "dealloc" => dealloc, c"v16@0:8";
