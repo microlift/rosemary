@@ -493,6 +493,31 @@ unsafe extern "C" fn synchronize_title(receiver: Id, _sel: Sel) {
     crate::backing::needs_display(receiver);
 }
 
+/// `-preferredEdge`, which AppKit answers from the button's cell.
+unsafe extern "C" fn preferred_edge(receiver: Id, _sel: Sel) -> usize {
+    // SAFETY: `-preferredEdge` is `NSRectEdge (id, SEL)` on a pop-up cell.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc::msg::entry());
+        f(
+            crate::cell::cell_of(receiver),
+            objc::sel::get("preferredEdge"),
+        )
+    }
+}
+
+/// `-setPreferredEdge:`, which AppKit hands to the button's cell.
+unsafe extern "C" fn set_preferred_edge(receiver: Id, _sel: Sel, edge: usize) {
+    // SAFETY: `-setPreferredEdge:` is `void (id, SEL, NSRectEdge)` on a pop-up cell.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc::msg::entry());
+        f(
+            crate::cell::cell_of(receiver),
+            objc::sel::get("setPreferredEdge:"),
+            edge,
+        );
+    }
+}
+
 fn autoreleased(text: &str) -> Id {
     objc::arc::autorelease(foundation::string::from_str(text))
 }
@@ -718,8 +743,49 @@ pub(crate) fn install() {
         "setAutoenablesItems:" => set_autoenables_items, c"v20@0:8c16";
         "autoenablesItems" => autoenables_items, c"c16@0:8";
         "synchronizeTitleAndSelectedItem" => synchronize_title, c"v16@0:8";
+        "preferredEdge" => preferred_edge, c"Q16@0:8";
+        "setPreferredEdge:" => set_preferred_edge, c"v24@0:8Q16";
         "mouseDown:" => mouse_down, c"v24@0:8@16";
         "drawRect:" => draw_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "intrinsicContentSize" => intrinsic_content_size, c"{CGSize=dd}16@0:8";
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use objc::object::Id;
+    use objc::sel::Sel;
+
+    unsafe fn send(receiver: Id, selector: &str) -> usize {
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc::msg::entry());
+            f(receiver, objc::sel::get(selector))
+        }
+    }
+
+    unsafe fn send_word(receiver: Id, selector: &str, value: usize) {
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc::msg::entry());
+            f(receiver, objc::sel::get(selector), value)
+        }
+    }
+
+    #[test]
+    fn a_pop_up_button_keeps_its_preferred_edge_in_its_cell() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSPopUpButton").expect("NSPopUpButton");
+        // SAFETY: a fresh button and `-init`.
+        let button = unsafe { send(objc::object::create_instance(class, 0), "init") } as Id;
+        // SAFETY: `NSRectEdge` is word-sized; `-cell` answers an object.
+        unsafe {
+            let cell = send(button, "cell") as Id;
+            // NSMaxXEdge.
+            send_word(button, "setPreferredEdge:", 2);
+            assert_eq!(send(cell, "preferredEdge"), 2);
+            // NSMinXEdge.
+            send_word(cell, "setPreferredEdge:", 0);
+            assert_eq!(send(button, "preferredEdge"), 0);
+        }
+        objc::arc::release(button);
+    }
 }

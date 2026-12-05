@@ -610,17 +610,22 @@ enum Slot {
     Editable,
     ArrowPosition,
     UsesItemFromMenu,
+    PreferredEdge,
     /// Retained.
     MenuItem,
 }
 
 fn get(cell: Id, slot: Slot) -> usize {
+    get_or(cell, slot, 0)
+}
+
+fn get_or(cell: Id, slot: Slot, default: usize) -> usize {
     state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(cell as usize, slot))
         .copied()
-        .unwrap_or(0)
+        .unwrap_or(default)
 }
 
 fn set(cell: Id, slot: Slot, value: usize) {
@@ -671,6 +676,17 @@ macro_rules! cell_flags {
             set(receiver, $slot, usize::from(value != 0));
         }
     )*};
+}
+
+/// `NSRectEdge`'s `NSMinYEdge`, a fresh pop-up cell's preferred edge.
+const NS_MIN_Y_EDGE: usize = 1;
+
+unsafe extern "C" fn preferred_edge(receiver: Id, _sel: Sel) -> usize {
+    get_or(receiver, Slot::PreferredEdge, NS_MIN_Y_EDGE)
+}
+
+unsafe extern "C" fn set_preferred_edge(receiver: Id, _sel: Sel, edge: usize) {
+    set(receiver, Slot::PreferredEdge, edge);
 }
 
 cell_flags! {
@@ -1041,6 +1057,8 @@ pub(crate) fn install() {
         "setArrowPosition:" => set_arrow_position, c"v24@0:8Q16";
         "usesItemFromMenu" => uses_item_from_menu, c"c16@0:8";
         "setUsesItemFromMenu:" => set_uses_item_from_menu, c"v20@0:8c16";
+        "preferredEdge" => preferred_edge, c"Q16@0:8";
+        "setPreferredEdge:" => set_preferred_edge, c"v24@0:8Q16";
     });
     // On NSStepperCell rather than NSCell: NSButtonCell and NSImageCell
     // override it in AppKit, and must not inherit NSCell's answer.
@@ -1374,6 +1392,22 @@ mod tests {
                 .iter()
                 .any(|[.., alpha]| *alpha != 0)
         );
+        objc::arc::release(cell);
+    }
+
+    #[test]
+    fn a_pop_up_button_cell_prefers_the_min_y_edge_until_told_otherwise() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSPopUpButtonCell").expect("NSPopUpButtonCell");
+        // SAFETY: a fresh cell and `-init`.
+        let cell = unsafe { send(objc::object::create_instance(class, 0), "init") } as Id;
+        // SAFETY: `NSRectEdge` is word-sized.
+        unsafe {
+            assert_eq!(send(cell, "preferredEdge"), super::NS_MIN_Y_EDGE);
+            // NSMaxXEdge.
+            send_word(cell, "setPreferredEdge:", 2);
+            assert_eq!(send(cell, "preferredEdge"), 2);
+        }
         objc::arc::release(cell);
     }
 
