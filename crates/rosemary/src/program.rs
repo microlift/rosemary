@@ -711,17 +711,14 @@ impl HostProviders {
     }
 }
 
-/// Everything a lift is configured with that does not depend on which program is
-/// being lifted: the host's own capabilities, this runtime's knobs, and the two
-/// resumption settings.
+/// Whether XMM registers are lifted as one vector value rather than two halves.
 ///
-/// One definition rather than two, because a tool that dumps translations has to
-/// lift under the same settings a run does - and a copy of this list that drifts on
-/// `address_mode` produces code no run of this runtime executes.
-pub fn lifter_config_base() -> LifterConfig {
-    // Host-specific, so it is the half of the optimisation setting that
-    // belongs to the lift rather than to the lowering - see [`crate::jit`].
-    let use_vector_xmm = crate::jit::opt_level().host_specific() && {
+/// Host-specific, so it is the half of the optimisation setting that belongs to
+/// the lift rather than to the lowering - see [`crate::jit`]. Separate from
+/// [`lifter_config_base`] because the pinned ABI, which that config holds,
+/// depends on it.
+pub fn use_vector_xmm() -> bool {
+    crate::jit::opt_level().host_specific() && {
         #[cfg(target_arch = "aarch64")]
         {
             std::arch::is_aarch64_feature_detected!("neon")
@@ -734,7 +731,18 @@ pub fn lifter_config_base() -> LifterConfig {
         {
             false
         }
-    };
+    }
+}
+
+/// Everything a lift is configured with that does not depend on which program is
+/// being lifted: the host's own capabilities, this runtime's knobs, and the two
+/// resumption settings.
+///
+/// One definition rather than two, because a tool that dumps translations has to
+/// lift under the same settings a run does - and a copy of this list that drifts on
+/// `address_mode` produces code no run of this runtime executes.
+pub fn lifter_config_base() -> LifterConfig {
+    let use_vector_xmm = use_vector_xmm();
     // `CMPXCHG16B`, and the one setting here that is a correctness decision
     // rather than a tuning one.
     let atomic128 = {

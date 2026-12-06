@@ -767,9 +767,7 @@ fn parse_pinned_regs(list: &str) -> Option<PinnedAbi> {
     // representation it is two variables and microlift turns pinning off for the
     // whole lift rather than pin half a register. Refusing here says so, instead
     // of silently producing a run with no pinned links at all.
-    if abi.count(microlift::core::pin::RegClass::Vector) > 0
-        && !crate::program::lifter_config_base().use_vector_xmm
-    {
+    if abi.count(microlift::core::pin::RegClass::Vector) > 0 && !crate::program::use_vector_xmm() {
         eprintln!(
             "rosemary: {PINNED_REGS_ENV} names an XMM register, which needs the vector \
              XMM representation this run is not using; pinned links are off"
