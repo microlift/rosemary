@@ -143,6 +143,46 @@ fn selected_item(button: Id) -> Id {
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Whether selecting an item turns it on and the one it replaces off: the
+/// cell's `altersStateOfSelectedItem`, and never for a pull-down, whose
+/// selection is not shown.
+fn alters_item_state(button: Id) -> bool {
+    if state(button).pulls_down {
+        return false;
+    }
+    // SAFETY: `-altersStateOfSelectedItem` is `BOOL (id, SEL)` on a pop-up cell.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> u8 = std::mem::transmute(objc::msg::entry());
+        f(
+            crate::cell::cell_of(button),
+            objc::sel::get("altersStateOfSelectedItem"),
+        ) != 0
+    }
+}
+
+fn set_item_state(item: Id, on: bool) {
+    if item.is_null() {
+        return;
+    }
+    // SAFETY: `-setState:` is `void (id, SEL, NSControlStateValue)` on an item.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, isize) = std::mem::transmute(objc::msg::entry());
+        f(item, objc::sel::get("setState:"), isize::from(on));
+    }
+}
+
+/// Select the item at `index`, or none for -1, turning the previous
+/// selection off and the new one on when the cell alters item states.
+fn select(button: Id, index: isize) {
+    let old = selected_item(button);
+    update(button, |popup| popup.selected = index);
+    let new = selected_item(button);
+    if old != new && alters_item_state(button) {
+        set_item_state(old, false);
+        set_item_state(new, true);
+    }
+}
+
 /// Keep the selection pointing at an item, as AppKit's does after a change:
 /// the first item when there was none and one was added.
 fn settle_selection(button: Id) {
@@ -155,6 +195,9 @@ fn settle_selection(button: Id) {
             popup.selected = 0;
         }
     });
+    if alters_item_state(button) {
+        set_item_state(selected_item(button), true);
+    }
 }
 
 unsafe extern "C" fn init_with_frame_pulls_down(
@@ -388,13 +431,14 @@ unsafe extern "C" fn index_of_item_with_tag(receiver: Id, _sel: Sel, tag: isize)
 
 unsafe extern "C" fn select_item_at_index(receiver: Id, _sel: Sel, index: isize) {
     let count = items(receiver).len() as isize;
-    update(receiver, |popup| {
-        popup.selected = if (0..count).contains(&index) {
+    select(
+        receiver,
+        if (0..count).contains(&index) {
             index
         } else {
             -1
-        };
-    });
+        },
+    );
 }
 
 unsafe extern "C" fn select_item(receiver: Id, sel: Sel, item: Id) {
@@ -567,14 +611,6 @@ unsafe extern "C" fn attach_pop_up(cell: Id, _sel: Sel, frame: NSRect, view: Id)
         return;
     };
     let popup = state(button);
-    for (at, item) in items(button).into_iter().enumerate() {
-        let on = !popup.pulls_down && at as isize == popup.selected;
-        // SAFETY: `-setState:` is `void (id, SEL, NSInteger)` on an item.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, isize) = std::mem::transmute(objc::msg::entry());
-            f(item, objc::sel::get("setState:"), isize::from(on));
-        }
-    }
     let below = on_surface.origin.y + on_surface.size.height;
     crate::decor::pop_up(
         window,
@@ -593,13 +629,35 @@ unsafe extern "C" fn dismiss_pop_up(cell: Id, _sel: Sel) {
     }
 }
 
+/// `-[NSPopUpButtonCell performClickWithFrame:inView:]`: the menu, attached
+/// as a click attaches it, and tracked until it closes, as AppKit returns
+/// only then.
+unsafe extern "C" fn perform_click_with_frame(cell: Id, _sel: Sel, frame: NSRect, view: Id) {
+    let button = crate::cell::control_of(cell);
+    if button.is_null() || !crate::controls::is_enabled(button) {
+        return;
+    }
+    // SAFETY: `-attachPopUpWithFrame:inView:` is `void (id, SEL, NSRect, id)`
+    // on a pop-up cell.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, NSRect, Id) = std::mem::transmute(objc::msg::entry());
+        f(
+            cell,
+            objc::sel::get("attachPopUpWithFrame:inView:"),
+            frame,
+            view,
+        );
+    }
+    crate::decor::run_while_open(menu_of(button));
+}
+
 /// An item of `button`'s menu was chosen in the tracker: select it, then send
 /// the item's action, or the button's when the item has none.
 pub(crate) fn chose(button: Id, item: Id) {
     // SAFETY: the button the tracker was opened for, and an item of its menu.
     let index = unsafe { index_of_item(button, objc::sel::get("indexOfItem:"), item) };
     if !state(button).pulls_down {
-        update(button, |popup| popup.selected = index);
+        select(button, index);
     }
     // SAFETY: `-action` is `SEL (id, SEL)` on an item.
     let has_action = unsafe {
@@ -796,6 +854,8 @@ pub(crate) fn install() {
         "attachPopUpWithFrame:inView:" => attach_pop_up,
             c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
         "dismissPopUp" => dismiss_pop_up, c"v16@0:8";
+        "performClickWithFrame:inView:" => perform_click_with_frame,
+            c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
     });
 }
 
@@ -907,6 +967,85 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(heard, [(super::CELL_WILL_POP_UP.to_owned(), cell as usize)]);
+        objc::arc::release(cell);
+    }
+
+    fn pop_up_with_items(titles: &[&str]) -> Id {
+        let class = objc::class::lookup(c"NSPopUpButton").expect("NSPopUpButton");
+        // SAFETY: a fresh button and `-init`.
+        let button = unsafe { send(objc::object::create_instance(class, 0), "init") } as Id;
+        for title in titles {
+            let title = foundation::string::from_str(title);
+            // SAFETY: `-addItemWithTitle:` takes one string.
+            unsafe { send_word(button, "addItemWithTitle:", title as usize) };
+            objc::arc::release(title);
+        }
+        button
+    }
+
+    /// Each item's `-state`, in order.
+    fn item_states(button: Id) -> Vec<usize> {
+        super::items(button)
+            .into_iter()
+            // SAFETY: `-state` is `NSControlStateValue (id, SEL)` on an item.
+            .map(|item| unsafe { send(item, "state") })
+            .collect()
+    }
+
+    #[test]
+    fn selecting_an_item_moves_the_on_state_to_it() {
+        crate::bootstrap();
+        let button = pop_up_with_items(&["One", "Two", "Three"]);
+        // SAFETY: `-altersStateOfSelectedItem` is `BOOL (id, SEL)`.
+        let cell = unsafe { send(button, "cell") } as Id;
+        assert_eq!(unsafe { send(cell, "altersStateOfSelectedItem") } as u8, 1);
+        assert_eq!(item_states(button), [1, 0, 0]);
+        // SAFETY: `-selectItemAtIndex:` takes an NSInteger.
+        unsafe { send_word(button, "selectItemAtIndex:", 2) };
+        assert_eq!(item_states(button), [0, 0, 1]);
+        objc::arc::release(button);
+    }
+
+    #[test]
+    fn a_cell_that_does_not_alter_state_leaves_item_states_alone() {
+        crate::bootstrap();
+        let button = pop_up_with_items(&[]);
+        // SAFETY: `-setAltersStateOfSelectedItem:` takes a BOOL.
+        unsafe {
+            let cell = send(button, "cell") as Id;
+            send_word(cell, "setAltersStateOfSelectedItem:", 0);
+            assert_eq!(send(cell, "altersStateOfSelectedItem") as u8, 0);
+        }
+        for title in ["One", "Two"] {
+            let title = foundation::string::from_str(title);
+            // SAFETY: `-addItemWithTitle:` takes one string.
+            unsafe { send_word(button, "addItemWithTitle:", title as usize) };
+            objc::arc::release(title);
+        }
+        // SAFETY: `-selectItemAtIndex:` takes an NSInteger.
+        unsafe { send_word(button, "selectItemAtIndex:", 1) };
+        assert_eq!(item_states(button), [0, 0]);
+        objc::arc::release(button);
+    }
+
+    #[test]
+    fn performing_a_click_on_a_cell_without_a_window_returns() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSPopUpButtonCell").expect("NSPopUpButtonCell");
+        // SAFETY: a fresh cell and `-init`.
+        let cell = unsafe { send(objc::object::create_instance(class, 0), "init") } as Id;
+        // SAFETY: `void (id, SEL, NSRect, id)`; no view, so no menu opens and
+        // nothing is tracked.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSRect, Id) =
+                std::mem::transmute(objc::msg::entry());
+            f(
+                cell,
+                objc::sel::get("performClickWithFrame:inView:"),
+                foundation::geometry::NSRect::default(),
+                std::ptr::null_mut(),
+            );
+        }
         objc::arc::release(cell);
     }
 }

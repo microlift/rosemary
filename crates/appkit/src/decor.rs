@@ -1661,6 +1661,12 @@ pub(crate) fn pop_up(window: Id, menu: Id, x: f32, y: f32, chooser: Id) {
 /// item was chosen.
 pub(crate) fn track_modally(window: Id, menu: Id, x: f32, y: f32) -> bool {
     pop_up(window, menu, x, y, std::ptr::null_mut());
+    run_while_open(menu)
+}
+
+/// Run the main loop in the event tracking mode while `menu` is the open
+/// top-level panel. Whether it closed by choosing an item.
+pub(crate) fn run_while_open(menu: Id) -> bool {
     CHOSEN.set(false);
     let app = crate::application::shared();
     while TRACKING.with(|t| {

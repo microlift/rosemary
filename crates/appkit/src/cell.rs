@@ -618,6 +618,8 @@ enum Slot {
     ArrowPosition,
     UsesItemFromMenu,
     PreferredEdge,
+    /// Stored inverted, so a fresh pop-up cell alters its selected item's state.
+    KeepsSelectedItemState,
     /// Retained.
     MenuItem,
 }
@@ -694,6 +696,18 @@ unsafe extern "C" fn preferred_edge(receiver: Id, _sel: Sel) -> usize {
 
 unsafe extern "C" fn set_preferred_edge(receiver: Id, _sel: Sel, edge: usize) {
     set(receiver, Slot::PreferredEdge, edge);
+}
+
+unsafe extern "C" fn alters_state_of_selected_item(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(get(receiver, Slot::KeepsSelectedItemState) == 0)
+}
+
+unsafe extern "C" fn set_alters_state_of_selected_item(receiver: Id, _sel: Sel, value: u8) {
+    set(
+        receiver,
+        Slot::KeepsSelectedItemState,
+        usize::from(value == 0),
+    );
 }
 
 cell_flags! {
@@ -1066,6 +1080,8 @@ pub(crate) fn install() {
         "setUsesItemFromMenu:" => set_uses_item_from_menu, c"v20@0:8c16";
         "preferredEdge" => preferred_edge, c"Q16@0:8";
         "setPreferredEdge:" => set_preferred_edge, c"v24@0:8Q16";
+        "altersStateOfSelectedItem" => alters_state_of_selected_item, c"c16@0:8";
+        "setAltersStateOfSelectedItem:" => set_alters_state_of_selected_item, c"v20@0:8c16";
     });
     // On NSStepperCell rather than NSCell: NSButtonCell and NSImageCell
     // override it in AppKit, and must not inherit NSCell's answer.
