@@ -2178,7 +2178,7 @@ pub unsafe extern "C" fn kevent64(
         _ => &raw const IMMEDIATE,
     };
     let errors_only = flags & KEVENT_FLAG_ERROR_EVENTS != 0;
-    match run(queue, &changes, nevents as usize, timeout, errors_only) {
+    match run(queue, changes, nevents as usize, timeout, errors_only) {
         Ok(out) => {
             for (i, event) in out.iter().enumerate() {
                 // SAFETY: the caller states there is room for `nevents`, and

@@ -206,7 +206,7 @@ fn set_protection(table: &'static [Page], slot: &'static Page, prot: i32) {
     }
     let state = slot
         .state
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
             Some((state & QUEUED) | bits)
         });
     if state.is_ok_and(|state| state & GUARDED != 0) {
@@ -585,7 +585,7 @@ pub fn revoke(address: u64, len: u64) {
             continue;
         };
         slot.state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
                 Some((state & QUEUED) | REVOKED)
             })
             .ok();

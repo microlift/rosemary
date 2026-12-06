@@ -1442,11 +1442,13 @@ fn constrain_fullscreen_frame(mut rect: NSRect, host: NSRect) -> NSRect {
 /// here. On X11 an input-transparent shaped black child above the host window
 /// obscures out-of-bounds pixels immediately, including old front buffers.
 pub(crate) fn refresh_idle_opengl_clip(sdl: sdl3::Window) {
-    if sdl.is_null() || !draws_with_opengl(sdl) {
-        return;
-    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let _ = sdl;
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
+        if sdl.is_null() || !draws_with_opengl(sdl) {
+            return;
+        }
         if !sdl3::video::is_x11() && !sdl3::video::is_wayland() {
             return;
         }

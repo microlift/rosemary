@@ -116,19 +116,16 @@ pub(super) unsafe extern "C" fn new_texture(receiver: Id, _sel: Sel, descriptor:
         return std::ptr::null_mut();
     }
     for (selector, value) in [
-        (c"setTextureType:".as_ref(), described.texture_type),
-        (c"setPixelFormat:".as_ref(), described.pixel_format),
-        (c"setWidth:".as_ref(), described.width),
-        (c"setHeight:".as_ref(), described.height),
-        (c"setDepth:".as_ref(), described.depth),
-        (
-            c"setMipmapLevelCount:".as_ref(),
-            described.mipmap_level_count,
-        ),
-        (c"setSampleCount:".as_ref(), described.sample_count),
-        (c"setArrayLength:".as_ref(), described.array_length),
-        (c"setStorageMode:".as_ref(), described.storage_mode),
-        (c"setUsage:".as_ref(), described.usage),
+        (c"setTextureType:", described.texture_type),
+        (c"setPixelFormat:", described.pixel_format),
+        (c"setWidth:", described.width),
+        (c"setHeight:", described.height),
+        (c"setDepth:", described.depth),
+        (c"setMipmapLevelCount:", described.mipmap_level_count),
+        (c"setSampleCount:", described.sample_count),
+        (c"setArrayLength:", described.array_length),
+        (c"setStorageMode:", described.storage_mode),
+        (c"setUsage:", described.usage),
     ] {
         unsafe { host_send_void_u64(host_descriptor, sel(selector), value) };
     }

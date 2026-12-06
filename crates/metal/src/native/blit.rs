@@ -158,7 +158,7 @@ impl LinearCopy {
             )
         });
         let in_buffer = layout.is_some_and(|layout| {
-            self.offset % layout.block_bytes == 0
+            self.offset.is_multiple_of(layout.block_bytes)
                 && self
                     .offset
                     .checked_add(layout.bytes)
@@ -395,7 +395,7 @@ fn padded_mip_extent(base: u64, level: u64, block: u64) -> Option<u64> {
 fn within_mip_axis(base: u64, level: u64, block: u64, origin: u64, span: u64) -> bool {
     let mip = (base >> level.min(63)).max(1);
     origin < mip
-        && origin % block == 0
+        && origin.is_multiple_of(block)
         && origin
             .checked_add(span)
             .zip(padded_mip_extent(base, level, block))

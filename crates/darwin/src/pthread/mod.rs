@@ -137,6 +137,7 @@ mod thread_ids {
         None
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn get(thread: u64) -> Option<u32> {
         let start = thread as usize % CAPACITY;
         for offset in 0..CAPACITY {

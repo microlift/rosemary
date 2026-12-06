@@ -531,30 +531,6 @@ impl Gpu {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn inject_immediate_wait_failure_for_test(&self) {
-        self.fail_immediate_wait_after_submit
-            .store(true, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn immediate_quarantine_count_for_test(&self) -> usize {
-        self.immediate.lock().unwrap().quarantined.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn wait_first_quarantined_for_test(&self) -> Result<(), String> {
-        let fence = self
-            .immediate
-            .lock()
-            .unwrap()
-            .quarantined
-            .first()
-            .map(|context| context.fence)
-            .ok_or("no quarantined immediate submission")?;
-        self.wait(fence)
-    }
-
     // Move signaled quarantines back into circulation without reclaiming
     // their descriptors or upload buffers while a GPU read is outstanding.
     // Hold the count against the bound while cleanup runs outside the lock.

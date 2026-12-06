@@ -4023,7 +4023,6 @@ mod tests {
     #[test]
     fn a_global_search_finds_what_an_import_binds() {
         use machish::fixups::{LibraryRef, SymbolRef};
-        use machish::resolve::SymbolProvider;
         let hosts = HostProviders::new();
         let chain = hosts.chain(&[]);
         let mut names = std::collections::BTreeSet::new();

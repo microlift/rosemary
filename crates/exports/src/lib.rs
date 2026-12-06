@@ -225,6 +225,7 @@ macro_rules! exports {
 
         /// Every data symbol this module and its members publish as null.
         #[allow(unused_mut)]
+        #[allow(dead_code)]
         pub fn null_data() -> $crate::Names {
             let mut out = $crate::Names::new();
             $($(
@@ -238,6 +239,7 @@ macro_rules! exports {
 
         /// Publish everything this module defines into `out`.
         #[allow(unused_variables)]
+        #[allow(dead_code)]
         pub fn provide(out: &mut dyn $crate::Exports) {
             $($(
                 $(#[$fmeta])*
@@ -294,6 +296,7 @@ macro_rules! exports {
         }
 
         /// This module as a row, for the table above it.
+        #[allow(dead_code)]
         pub const MODULE: $crate::Module = $crate::Module {
             path: module_path!(),
             names,

@@ -26,6 +26,7 @@ pub mod accounts;
 #[cfg(not(target_os = "macos"))]
 pub mod acl;
 pub mod appmailbox;
+#[cfg(not(target_os = "macos"))]
 mod asl;
 mod atomics;
 pub mod attrlist;
@@ -440,6 +441,7 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
     oslog::MODULE,
     backtrace::MODULE,
     syslog::MODULE,
+    #[cfg(not(target_os = "macos"))]
     asl::MODULE,
     #[cfg(target_arch = "x86_64")]
     fenv::MODULE,

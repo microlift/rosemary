@@ -1037,7 +1037,11 @@ pub unsafe extern "C" fn CVPixelBufferGetIOSurface(buffer: CFTypeRef) -> CFTypeR
 /// this runtime's or the host cannot make one. Attachments stay behind, as
 /// their values are this runtime's objects.
 #[cfg(target_os = "macos")]
-pub fn host_copy(buffer: CFTypeRef) -> Option<CFTypeRef> {
+///
+/// # Safety
+///
+/// `buffer` is null or an object whose first word is readable.
+pub unsafe fn host_copy(buffer: CFTypeRef) -> Option<CFTypeRef> {
     type Create =
         unsafe extern "C" fn(CFTypeRef, usize, usize, u32, CFTypeRef, *mut CFTypeRef) -> i32;
     type Lock = unsafe extern "C" fn(CFTypeRef, u64) -> i32;
@@ -1109,7 +1113,11 @@ pub fn host_copy(buffer: CFTypeRef) -> Option<CFTypeRef> {
 
 /// Off Darwin there is no host CoreVideo.
 #[cfg(not(target_os = "macos"))]
-pub fn host_copy(_buffer: CFTypeRef) -> Option<CFTypeRef> {
+///
+/// # Safety
+///
+/// None; kept `unsafe` to match the Darwin signature.
+pub unsafe fn host_copy(_buffer: CFTypeRef) -> Option<CFTypeRef> {
     None
 }
 

@@ -345,10 +345,9 @@ fn forget_window(window: sdl3::Window) {
             if entry
                 .attached
                 .is_some_and(|a| a.window == key && a.window_id == id)
+                && let Some(attachment) = entry.attached.take()
             {
-                if let Some(attachment) = entry.attached.take() {
-                    retired.push(attachment);
-                }
+                retired.push(attachment);
             }
         }
     }

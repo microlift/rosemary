@@ -4,6 +4,8 @@
 //! `CATransform3DConcat(a, b)` applies `a` first and the translation sits in
 //! the fourth row.
 
+#![expect(non_snake_case, reason = "the C spelling is the interface")]
+
 use foundation::geometry::NSPoint;
 
 use crate::cgcontext::CGAffineTransform;

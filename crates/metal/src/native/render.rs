@@ -105,9 +105,9 @@ fn host_vertex_descriptor(guest: Id) -> Result<HostId, &'static str> {
             return Err("Apple Metal did not provide a vertex attribute descriptor");
         }
         for (selector, value) in [
-            (c"setFormat:".as_ref(), attr.format),
-            (c"setOffset:".as_ref(), attr.offset),
-            (c"setBufferIndex:".as_ref(), attr.buffer_index),
+            (c"setFormat:", attr.format),
+            (c"setOffset:", attr.offset),
+            (c"setBufferIndex:", attr.buffer_index),
         ] {
             unsafe { host_send_void_u64(native_attr, sel(selector), value) };
         }
@@ -139,9 +139,9 @@ fn host_vertex_descriptor(guest: Id) -> Result<HostId, &'static str> {
             return Err("Apple Metal did not provide a vertex buffer layout");
         }
         for (selector, value) in [
-            (c"setStride:".as_ref(), layout.stride),
-            (c"setStepFunction:".as_ref(), layout.step_function),
-            (c"setStepRate:".as_ref(), layout.step_rate),
+            (c"setStride:", layout.stride),
+            (c"setStepFunction:", layout.step_function),
+            (c"setStepRate:", layout.step_rate),
         ] {
             unsafe { host_send_void_u64(native_layout, sel(selector), value) };
         }
@@ -174,24 +174,15 @@ fn configure_host_color_attachment(
     }
     if described.blending {
         for (selector, value) in [
-            (c"setSourceRGBBlendFactor:".as_ref(), described.source_rgb),
+            (c"setSourceRGBBlendFactor:", described.source_rgb),
+            (c"setDestinationRGBBlendFactor:", described.destination_rgb),
+            (c"setRgbBlendOperation:", described.rgb_operation),
+            (c"setSourceAlphaBlendFactor:", described.source_alpha),
             (
-                c"setDestinationRGBBlendFactor:".as_ref(),
-                described.destination_rgb,
-            ),
-            (c"setRgbBlendOperation:".as_ref(), described.rgb_operation),
-            (
-                c"setSourceAlphaBlendFactor:".as_ref(),
-                described.source_alpha,
-            ),
-            (
-                c"setDestinationAlphaBlendFactor:".as_ref(),
+                c"setDestinationAlphaBlendFactor:",
                 described.destination_alpha,
             ),
-            (
-                c"setAlphaBlendOperation:".as_ref(),
-                described.alpha_operation,
-            ),
+            (c"setAlphaBlendOperation:", described.alpha_operation),
         ] {
             unsafe { host_send_void_u64(host, sel(selector), value) };
         }
@@ -277,32 +268,20 @@ pub(super) unsafe extern "C" fn new_render_pipeline(
         }
     }
     for (selector, value) in [
+        (c"setDepthAttachmentPixelFormat:", described.depth_format),
         (
-            c"setDepthAttachmentPixelFormat:".as_ref(),
-            described.depth_format,
-        ),
-        (
-            c"setStencilAttachmentPixelFormat:".as_ref(),
+            c"setStencilAttachmentPixelFormat:",
             described.stencil_format,
         ),
-        (c"setRasterSampleCount:".as_ref(), described.sample_count),
-        (
-            c"setInputPrimitiveTopology:".as_ref(),
-            described.input_topology,
-        ),
+        (c"setRasterSampleCount:", described.sample_count),
+        (c"setInputPrimitiveTopology:", described.input_topology),
     ] {
         unsafe { host_send_void_u64(host_descriptor, sel(selector), value) };
     }
     for (selector, value) in [
-        (
-            c"setAlphaToCoverageEnabled:".as_ref(),
-            described.alpha_to_coverage,
-        ),
-        (c"setAlphaToOneEnabled:".as_ref(), described.alpha_to_one),
-        (
-            c"setRasterizationEnabled:".as_ref(),
-            described.rasterization,
-        ),
+        (c"setAlphaToCoverageEnabled:", described.alpha_to_coverage),
+        (c"setAlphaToOneEnabled:", described.alpha_to_one),
+        (c"setRasterizationEnabled:", described.rasterization),
     ] {
         unsafe { host_send_void_bool(host_descriptor, sel(selector), value) };
     }
@@ -551,16 +530,8 @@ pub(super) unsafe extern "C" fn new_render_encoder(receiver: Id, _sel: Sel, desc
             }
         }
         for (selector, guest, kind) in [
-            (
-                c"depthAttachment".as_ref(),
-                &pass.depth,
-                AttachmentKind::Depth,
-            ),
-            (
-                c"stencilAttachment".as_ref(),
-                &pass.stencil,
-                AttachmentKind::Stencil,
-            ),
+            (c"depthAttachment", &pass.depth, AttachmentKind::Depth),
+            (c"stencilAttachment", &pass.stencil, AttachmentKind::Stencil),
         ] {
             if guest.texture.is_null() && guest.resolve_texture.is_null() {
                 continue;
@@ -1101,7 +1072,7 @@ fn native_index_buffer(
     }
     let _pool = HostPool::new();
     let capacity = unsafe { host_send_u64(native.host, sel(c"length")) };
-    if offset % stride != 0
+    if !offset.is_multiple_of(stride)
         || !count
             .checked_mul(stride)
             .and_then(|bytes| offset.checked_add(bytes))

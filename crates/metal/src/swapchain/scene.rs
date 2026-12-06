@@ -904,50 +904,6 @@ impl Swapchain {
         self.note_scene_frame(id, &frame.frame());
         self.scene_repaint_needed = true;
     }
-
-    #[cfg(test)]
-    pub(super) fn seed_accepted_native_for_budget_test(
-        &mut self,
-        id: usize,
-        frame: DirectFrame,
-        snapshot: Arc<BackingImageLease>,
-    ) {
-        self.layers.push(id);
-        self.scene_frames.push((id, frame));
-        self.scene_placements.push(ScenePlacement {
-            opacity_groups: Vec::new(),
-            id,
-            frame,
-            opacity: 1.0,
-            opaque: false,
-            clip: None,
-            rounded: vec![],
-            occluded: Some(vec![]),
-            native: Some(NativeCpuSceneSource {
-                tiles: None,
-                cpu_capture: None,
-                bytes: Arc::new(Vec::new()),
-                revision: 1,
-                dmabuf: None,
-                dma_sample: None,
-            }),
-        });
-        self.scene_layers.push(SceneLayer {
-            id,
-            frame,
-            snapshot,
-            spare: Vec::new(),
-            opacity: 1.0,
-            opaque: false,
-            clip: None,
-            rounded: vec![],
-            regions: None,
-            native_revision: Some(1),
-            native_published_revision: Some(1),
-            native_dma_sample: None,
-            ready: true,
-        });
-    }
 }
 
 impl Swapchain {

@@ -316,10 +316,7 @@ pub unsafe extern "C" fn create_run_loop_source(
 
 /// Take requests off a local port until it is invalidated.
 fn listen(port: &Port) {
-    loop {
-        let Ok(message) = receive(port.mach, None) else {
-            break;
-        };
+    while let Ok(message) = receive(port.mach, None) {
         if !port.valid.load(Ordering::Acquire) {
             break;
         }

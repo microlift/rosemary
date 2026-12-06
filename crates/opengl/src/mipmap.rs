@@ -263,7 +263,9 @@ pub mod host {
     /// This module's replacement for the framework's function `name`, if any.
     pub fn symbol(name: &str) -> Option<u64> {
         match name {
-            "glGenerateMipmap" if gl().is_some() => Some(generate_mipmap as usize as u64),
+            "glGenerateMipmap" if gl().is_some() => {
+                Some(generate_mipmap as *const () as usize as u64)
+            }
             _ => None,
         }
     }
