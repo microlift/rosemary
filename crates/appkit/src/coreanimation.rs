@@ -224,6 +224,8 @@ struct Node {
     surface_snapshot: Option<iosurface::Snapshot>,
     surface_publication: Option<iosurface::Publication>,
     surface_retry: bool,
+    /// Pixels of `surface_snapshot` changed since the compositor last took damage.
+    contents_delta: Vec<Rect>,
     gravity: Gravity,
     /// `contents` as premultiplied BGRA, for the kinds that are not already:
     /// the object it was made from, its width and height, and its pixels.
@@ -263,6 +265,7 @@ impl Default for Node {
             surface_snapshot: None,
             surface_publication: None,
             surface_retry: false,
+            contents_delta: Vec::new(),
             gravity: Gravity::Resize,
             decoded: None,
             transform: transform3d::IDENTITY,
@@ -669,6 +672,41 @@ pub(crate) fn changed(layer: Id) {
         node.contents_revision = node.contents_revision.wrapping_add(1);
     });
     changed_metadata(layer);
+}
+
+/// Past this many pending rectangles a layer merges them into one.
+const MAX_CONTENTS_DELTAS: usize = 16;
+
+/// `layer`'s new contents differ from the old only within `delta`, in the
+/// contents' own pixels.
+fn changed_contents_within(layer: Id, mut delta: Rect) {
+    with_node(layer, |node| {
+        node.contents_revision = node.contents_revision.wrapping_add(1);
+        node.metadata_revision = node.metadata_revision.wrapping_add(1);
+        if node.contents_delta.len() >= MAX_CONTENTS_DELTAS {
+            let all = node.contents_delta.drain(..);
+            delta = all.fold(delta, |all, rect| all.union(&rect));
+        }
+        node.contents_delta.push(delta);
+    });
+    // Window compose never draws a Metal view's tree, so nothing would take
+    // the rectangle there. A node still in the table is a layer not yet freed.
+    let (root, under_metal) = read_all_nodes(|nodes| {
+        let above = |at: &usize| {
+            nodes
+                .get(at)
+                .map(|node| node.superlayer)
+                .filter(|&at| at != 0)
+        };
+        let under_metal = std::iter::successors(Some(layer as usize), above)
+            .take(256)
+            .any(|at| crate::layer::is_metal(at as Id));
+        (scene_root_key(nodes, layer as usize), under_metal)
+    });
+    match under_metal {
+        true => crate::view::invalidate_ca_layer(root),
+        false => crate::view::invalidate_ca_layer_contents(root),
+    }
 }
 
 fn changed_metadata(layer: Id) {
@@ -1275,16 +1313,30 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
     };
     #[cfg(test)]
     tests::pause_after_setter_snapshot();
+    let mut delta = match (&snapshot, &previous) {
+        (Ok(new), Some(old)) => new.changed_rect(old).map(|(x, y, width, height)| Rect {
+            x: x as i64,
+            y: y as i64,
+            width: width as i64,
+            height: height as i64,
+        }),
+        _ => None,
+    };
     let (old, unchanged, committed) = with_node(receiver, |node| {
         if node.contents_revision != revision {
             // A newer assignment superseded this one while it was comparing.
             return (0, false, false);
         }
-        let unchanged = node.active_contents_reads == 0
-            && node.completed_contents_reads == completed_reads
-            && snapshot
-                .as_ref()
-                .is_ok_and(|new| previous.as_ref().is_some_and(|old| new.same_pixels(old)));
+        // A read since may have drawn an image newer than `previous`.
+        if node.active_contents_reads != 0 || node.completed_contents_reads != completed_reads {
+            delta = None;
+        }
+        if delta.is_none() {
+            // Rectangles of an older image may not fit this one.
+            node.contents_delta.clear();
+        }
+        // The same bytes are the same picture, published or not.
+        let unchanged = delta.is_some_and(|delta| delta.is_empty());
         node.surface_retry = matches!(snapshot, Err(iosurface::SnapshotError::Busy))
             || matches!(publication, Err(iosurface::SnapshotError::Busy));
         match snapshot {
@@ -1327,7 +1379,10 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
     // the layer without changing its IOSurface use-count.
     drop(held);
     if committed && !unchanged {
-        changed(receiver);
+        match delta {
+            Some(delta) => changed_contents_within(receiver, delta),
+            None => changed(receiver),
+        }
     }
     committed && unchanged
 }
@@ -1431,9 +1486,12 @@ fn surface_contents_changed(view: Id, rect: Rect, clip: Rect) -> bool {
     !surface_contents_damage(view, rect, clip).is_empty()
 }
 
+/// Where `layer`'s surface needs redrawing: all of it (`None` to `drawable`)
+/// after a publication, else its pending rectangles, of which `drawable`
+/// keeps what it could not show.
 fn surface_publication_damage(
     layer: Id,
-    drawable: impl FnOnce(usize) -> Option<Rect>,
+    drawable: impl FnOnce(usize, Option<&mut Vec<Rect>>) -> Option<Rect>,
 ) -> Option<Rect> {
     let (contents, snapshot, publication, retry) = read_node(layer, |node| {
         node.filter(|node| iosurface::is_surface(node.contents as CFTypeRef))
@@ -1457,10 +1515,16 @@ fn surface_publication_damage(
             !iosurface::publication_is_current(contents.0 as CFTypeRef, publication)
         })
     {
-        drawable(contents.0)
-    } else {
-        None
+        with_node(layer, |node| node.contents_delta.clear());
+        return drawable(contents.0, None);
     }
+    let mut delta = with_node(layer, |node| std::mem::take(&mut node.contents_delta));
+    if delta.is_empty() {
+        return None;
+    }
+    let area = drawable(contents.0, Some(&mut delta));
+    with_node(layer, |node| node.contents_delta.append(&mut delta));
+    area
 }
 
 fn scan_surface_tree(root: Id, mapping: &Mapping, clip: Rect, now: f64, damage: &mut Vec<Rect>) {
@@ -1470,7 +1534,7 @@ fn scan_surface_tree(root: Id, mapping: &Mapping, clip: Rect, now: f64, damage: 
     }
     let whole = mapping.to_pixels(mapping.view_bounds);
     if !whole.is_empty()
-        && let Some(area) = surface_publication_damage(root, |contents| {
+        && let Some(area) = surface_publication_damage(root, |contents, delta| {
             contents_damage(
                 contents,
                 root,
@@ -1478,6 +1542,8 @@ fn scan_surface_tree(root: Id, mapping: &Mapping, clip: Rect, now: f64, damage: 
                 whole,
                 (mapping.scale_x, mapping.scale_y),
                 clip,
+                (false, false),
+                delta,
             )
         })
     {
@@ -1557,14 +1623,16 @@ fn scan_surface_layer_filtered(
     let pixels = mapping.to_pixels(own.map_rect(presented.bounds()));
     let opacity = opacity * presented.opacity;
     if opacity > 0.0
-        && let Some(area) = surface_publication_damage(layer, |contents| {
+        && let Some(area) = surface_publication_damage(layer, |contents, delta| {
             contents_damage(
                 contents,
                 layer,
                 presented.gravity.mirrored(own.mirror),
                 pixels,
-                (mapping.scale_x, mapping.scale_y),
+                own.pixel_scale(mapping),
                 clip,
+                own.mirror,
+                delta,
             )
         })
     {
@@ -1649,8 +1717,9 @@ unsafe extern "C" fn set_contents_gravity(receiver: Id, _sel: Sel, name: Id) {
 }
 
 pub(crate) fn set_gravity(layer: Id, gravity: Gravity) {
-    with_node(layer, |node| node.gravity = gravity);
-    changed(layer);
+    if with_node(layer, |node| std::mem::replace(&mut node.gravity, gravity)) != gravity {
+        changed(layer);
+    }
 }
 
 //
@@ -2899,8 +2968,25 @@ pub(crate) fn contents_rect(
     ))
 }
 
+/// Whether an image of `source` pixels placed at `placed` is drawn with each
+/// of its pixels on one of the window's, in the same order.
+fn drawn_one_to_one(
+    (x, y, width, height): (f64, f64, f64, f64),
+    source: (usize, usize),
+    mirror: (bool, bool),
+) -> bool {
+    mirror == (false, false)
+        && (x - x.round()).abs() < 1e-9
+        && (y - y.round()).abs() < 1e-9
+        && width == source.0 as f64
+        && height == source.1 as f64
+}
+
 /// Use the same gravity and pixel-edge rounding as draw_contents, without
 /// snapshotting the IOSurface just to check whether it can paint any pixels.
+/// `delta` confines the answer to those source rectangles and keeps what
+/// `clip` hid. Contents not drawn one to one are answered whole.
+#[allow(clippy::too_many_arguments)]
 fn contents_damage(
     contents: usize,
     layer: Id,
@@ -2908,20 +2994,41 @@ fn contents_damage(
     bounds: Rect,
     scale: (f64, f64),
     clip: Rect,
+    mirror: (bool, bool),
+    delta: Option<&mut Vec<Rect>>,
 ) -> Option<Rect> {
-    if let Some(source) = iosurface::pixels(contents as CFTypeRef) {
-        let contents_scale = crate::layer::contents_scale_of(layer);
-        return source_area(place(
-            gravity,
-            bounds,
-            source.width as f64 / contents_scale * scale.0,
-            source.height as f64 / contents_scale * scale.1,
-        ))
-        .map(|area| area.intersection(&clip))
-        .filter(|area| !area.is_empty());
+    let source = iosurface::pixels(contents as CFTypeRef)?;
+    let contents_scale = crate::layer::contents_scale_of(layer);
+    let placed = place(
+        gravity,
+        bounds,
+        source.width as f64 / contents_scale * scale.0,
+        source.height as f64 / contents_scale * scale.1,
+    );
+    let mut area = source_area(placed)?.intersection(&clip);
+    if let Some(delta) = delta {
+        if drawn_one_to_one(placed, (source.width, source.height), mirror) {
+            let (left, top) = (placed.0.round() as i64, placed.1.round() as i64);
+            let moved = |rect: Rect, x, y| Rect {
+                x: rect.x + x,
+                y: rect.y + y,
+                ..rect
+            };
+            let shown = delta.iter().fold(Rect::default(), |shown, rect| {
+                shown.union(&moved(*rect, left, top).intersection(&area))
+            });
+            let hiding = [moved(clip, -left, -top)];
+            *delta = delta
+                .iter()
+                .flat_map(|rect| rect.subtract(&hiding))
+                .collect();
+            area = shown;
+        } else if !area.is_empty() {
+            // As a publication: shown in part is shown.
+            delta.clear();
+        }
     }
-    // No IOSurface publication exists for other kinds of contents.
-    None
+    (!area.is_empty()).then_some(area)
 }
 
 /// The exact integer pixel rectangle which draw_contents can sample, for an
@@ -2973,7 +3080,8 @@ fn draw_contents(
     });
     if let Some(held) = held {
         if iosurface::is_surface(held.0 as CFTypeRef) {
-            if contents_damage(held.0, layer, gravity, bounds, scale, clip).is_none() {
+            if contents_damage(held.0, layer, gravity, bounds, scale, clip, mirror, None).is_none()
+            {
                 return;
             }
         } else if contents_stay_in_bounds(gravity) && bounds.intersection(&clip).is_empty() {
@@ -3006,11 +3114,7 @@ fn draw_contents(
         // A pixel-aligned, unscaled BGRA image needs no nearest-neighbour
         // coordinate calculation. Opaque rows can be copied directly.
         if !source.swap
-            && mirror == (false, false)
-            && (x - x.round()).abs() < 1e-9
-            && (y - y.round()).abs() < 1e-9
-            && width == source.width as f64
-            && height == source.height as f64
+            && drawn_one_to_one(placed, (source.width, source.height), mirror)
             && opacity >= 1.0
         {
             composite_identity_bgra(
@@ -6143,6 +6247,8 @@ mod tests {
         send::<Id, ()>(child, "setContents:", image as Id);
         render(view, &mut store, whole, whole, Pass::Sublayers);
         assert_eq!(layer_image(child), [3; 8]);
+        // The scan, not the render, takes the assignment's rectangle, once.
+        assert!(surface_contents_changed(view, whole, whole));
         assert!(!surface_contents_changed(view, whole, whole));
         unsafe { corefoundation::api::CFRelease(image) };
         objc::arc::pool_pop(pool);
@@ -6227,6 +6333,103 @@ mod tests {
         render(view, &mut store, whole, whole, Pass::Sublayers);
         assert!(surface_contents_damage(view, whole, whole).is_empty());
         unsafe { corefoundation::api::CFRelease(image) };
+        objc::arc::pool_pop(pool);
+    }
+
+    fn pixel_rect(x: i64, y: i64, width: i64, height: i64) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn replaced_surface_contents_damage_only_the_pixels_that_differ() {
+        let pool = objc::arc::pool_push();
+        let (view, root) = layered_view(8.0, 8.0);
+        let child = new_layer(rect(3.0, 1.0, 2.0, 1.0));
+        send::<Id, ()>(root, "addSublayer:", child);
+        let (first, second) = (surface(), surface());
+        publish(first, [1; 8]);
+        publish(second, [1, 1, 1, 1, 2, 2, 2, 2]);
+        replace_contents(child, first as Id);
+        replace_contents(child, second as Id);
+        let whole = pixel_rect(0, 0, 8, 8);
+        let second_pixel = pixel_rect(4, 6, 1, 1);
+        assert_eq!(
+            surface_contents_damage(view, whole, whole),
+            vec![second_pixel]
+        );
+        assert!(surface_contents_damage(view, whole, whole).is_empty());
+        unsafe {
+            corefoundation::api::CFRelease(first);
+            corefoundation::api::CFRelease(second);
+        }
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn a_change_the_clip_hides_is_damaged_once_the_clip_shows_it() {
+        let pool = objc::arc::pool_push();
+        let (view, root) = layered_view(8.0, 8.0);
+        let child = new_layer(rect(3.0, 1.0, 2.0, 1.0));
+        send::<Id, ()>(root, "addSublayer:", child);
+        let (first, second) = (surface(), surface());
+        publish(first, [1; 8]);
+        publish(second, [2; 8]);
+        replace_contents(child, first as Id);
+        replace_contents(child, second as Id);
+        let pixel = |x| pixel_rect(x, 6, 1, 1);
+        let whole = pixel_rect(0, 0, 8, 8);
+        assert_eq!(
+            surface_contents_damage(view, whole, pixel(3)),
+            vec![pixel(3)]
+        );
+        assert_eq!(surface_contents_damage(view, whole, whole), vec![pixel(4)]);
+        assert!(surface_contents_damage(view, whole, whole).is_empty());
+        unsafe {
+            corefoundation::api::CFRelease(first);
+            corefoundation::api::CFRelease(second);
+        }
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn a_scaled_sublayers_replaced_contents_damage_every_pixel_they_change() {
+        let pool = objc::arc::pool_push();
+        let (view, root) = layered_view(8.0, 8.0);
+        let child = new_layer(rect(2.0, 2.0, 2.0, 1.0));
+        set_gravity(child, Gravity::TopLeft);
+        // SAFETY: pure geometry.
+        let doubled = unsafe { transform3d::CATransform3DMakeScale(2.0, 2.0, 1.0) };
+        with_node(child, |node| node.transform = doubled);
+        send::<Id, ()>(root, "addSublayer:", child);
+        let (first, second) = (surface(), surface());
+        publish(first, [1; 8]);
+        publish(second, [1, 1, 1, 1, 2, 2, 2, 2]);
+        replace_contents(child, first as Id);
+        let before = render_sublayers(view, 8, 8);
+        replace_contents(child, second as Id);
+        let whole = pixel_rect(0, 0, 8, 8);
+        let damage = surface_contents_damage(view, whole, whole);
+        let after = render_sublayers(view, 8, 8);
+        let changed: Vec<Rect> = (0..64)
+            .filter(|at| before.pixels[at * 4..at * 4 + 4] != after.pixels[at * 4..at * 4 + 4])
+            .map(|at| pixel_rect(at as i64 % 8, at as i64 / 8, 1, 1))
+            .collect();
+        assert!(!changed.is_empty());
+        for pixel in changed {
+            assert!(
+                damage.iter().any(|rect| rect.intersection(&pixel) == pixel),
+                "{pixel:?} changed outside {damage:?}"
+            );
+        }
+        unsafe {
+            corefoundation::api::CFRelease(first);
+            corefoundation::api::CFRelease(second);
+        }
         objc::arc::pool_pop(pool);
     }
 

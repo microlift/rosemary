@@ -924,6 +924,39 @@ impl Snapshot {
             && self.pixel_format == other.pixel_format
             && Arc::ptr_eq(&self.bytes, &other.bytes)
     }
+
+    /// The smallest rectangle holding every pixel that differs from `other`,
+    /// as `(x, y, width, height)` with the top row first and nothing in it
+    /// when none differs. `None` when the two are not the same shape.
+    pub fn changed_rect(&self, other: &Self) -> Option<(usize, usize, usize, usize)> {
+        if (self.width, self.height, self.pixel_format)
+            != (other.width, other.height, other.pixel_format)
+        {
+            return None;
+        }
+        let (mut left, mut top, mut right, mut bottom) = (self.width, self.height, 0, 0);
+        // One buffer shared by both needs no comparing.
+        let rows = if Arc::ptr_eq(&self.bytes, &other.bytes) {
+            0
+        } else {
+            self.height
+        };
+        for y in 0..rows {
+            let row = y * self.width * 4..(y + 1) * self.width * 4;
+            let pixels = self.bytes[row.clone()].as_chunks::<4>().0;
+            let mut differs = pixels.iter().zip(other.bytes[row].as_chunks::<4>().0);
+            let Some(first) = differs.clone().position(|(new, old)| new != old) else {
+                continue;
+            };
+            let last = differs.rposition(|(new, old)| new != old).unwrap_or(first);
+            (left, right) = (left.min(first), right.max(last + 1));
+            (top, bottom) = (top.min(y), y + 1);
+        }
+        Some(match bottom {
+            0 => (0, 0, 0, 0),
+            _ => (left, top, right - left, bottom - top),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

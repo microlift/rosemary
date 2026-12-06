@@ -237,7 +237,8 @@ static METAL_VIEW_DIRTY_WINDOWS: std::sync::LazyLock<
 static METAL_CA_DAMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// CA roots are numerical identities; only the video owner associates them
 /// with live windows after walking the NSView tree.
-static METAL_CA_ROOTS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Each is paired with whether its whole window needs recomposing.
+static METAL_CA_ROOTS: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
 /// DMA-BUF import failures originate on the GPU worker. Only the AppKit
 /// owner can safely ask a still-live NSView to redraw via CPU pixels.
 static NATIVE_CPU_FALLBACKS: std::sync::Mutex<Vec<(usize, usize)>> =
@@ -343,11 +344,21 @@ pub fn metal_scene_pending() -> bool {
 }
 
 pub(crate) fn invalidate_ca_layer(root: usize) {
-    // Never inspect NSView or SDL from the setter thread. A root not in the
-    // published owner table triggers a conservative full-window fallback.
+    queue_ca_root(root, true);
+}
+
+/// As [`invalidate_ca_layer`], for a change whose rectangle the layer holds
+/// for `coreanimation::surface_contents_damage`: the rest of the window stays.
+pub(crate) fn invalidate_ca_layer_contents(root: usize) {
+    queue_ca_root(root, false);
+}
+
+fn queue_ca_root(root: usize, whole: bool) {
+    // Never inspect NSView or SDL from the setter thread.
     let mut roots = METAL_CA_ROOTS.lock().expect("CA dirty roots");
-    if !roots.contains(&root) {
-        roots.push(root);
+    match roots.iter_mut().find(|queued| queued.0 == root) {
+        Some(queued) => queued.1 |= whole,
+        None => roots.push((root, whole)),
     }
     METAL_SCENE_DIRTY.store(true, std::sync::atomic::Ordering::Release);
 }
@@ -514,6 +525,19 @@ fn capture_surface_poll_owners(window: sdl3::Window) {
     drop(old);
 }
 
+/// Whether `view` or a view under it, hidden ones aside, has one of `roots`
+/// as its layer.
+fn shows_ca_root(view: Id, depth: usize, roots: &[usize]) -> bool {
+    depth < 64
+        && is_view(view)
+        && view_of(view).hidden == 0
+        && (roots.contains(&(view_of(view).layer as usize))
+            // SAFETY: a view, checked above.
+            || unsafe { children(view) }
+                .into_iter()
+                .any(|child| shows_ca_root(child, depth + 1, roots)))
+}
+
 /// Animation frames intentionally publish without waiting for new drawables.
 pub(crate) fn flush_metal_scenes() {
     if !sdl3::video::is_video_thread() {
@@ -571,7 +595,8 @@ pub(crate) fn flush_metal_scenes() {
     }
     // Drain only the roots pending at this transaction boundary. A CA setter
     // racing the drain re-sets DIRTY and its root persists to the next turn.
-    let roots = std::mem::take(&mut *METAL_CA_ROOTS.lock().expect("CA dirty roots"));
+    let queued = std::mem::take(&mut *METAL_CA_ROOTS.lock().expect("CA dirty roots"));
+    let roots: Vec<usize> = queued.iter().map(|queued| queued.0).collect();
     let mut all_roots = roots.clone();
     {
         let mut last = METAL_LAST_ANIM_ROOTS
@@ -585,26 +610,41 @@ pub(crate) fn flush_metal_scenes() {
     all_roots.extend(animated_roots);
     let owners = METAL_SCENE_OWNERS.lock().expect("CA owner windows");
     let mut affected = std::collections::HashSet::new();
-    let mut unknown = false;
+    let mut wholly_damaged = std::collections::HashSet::new();
+    let mut unowned = Vec::new();
     for root in all_roots {
         let mut matched = false;
         for (window, layers) in owners.iter() {
             if layers.contains(&root) {
                 affected.insert(*window);
+                if queued.contains(&(root, true)) {
+                    wholly_damaged.insert(*window);
+                }
                 matched = true;
             }
         }
         if !matched && roots.contains(&root) {
-            // A newly mutated CA root without a known window still needs a
-            // conservative recapture. An idle detached animation does not:
-            // it must not redraw unrelated windows every video-thread tick.
-            unknown = true;
+            // An idle detached animation is not looked for: it must not
+            // redraw unrelated windows every video-thread tick.
+            unowned.push(root);
         }
     }
     drop(owners);
+    // The owner table is as old as the last capture, so look in the live
+    // views. A root no shown view has is on no screen.
+    for window in crate::window::all() {
+        let sdl = unsafe { crate::window::sdl_window(window) } as usize;
+        if sdl != 0
+            && !unowned.is_empty()
+            && shows_ca_root(crate::window::content_view_of(window), 0, &unowned)
+        {
+            affected.insert(sdl);
+            wholly_damaged.insert(sdl);
+        }
+    }
     // Known view/overlay/window mutations only affect that live SDL owner.
-    // Unknown lifecycle owners and unscoped CA damage conservatively fan out.
-    let global = damage || view_dirty || unknown;
+    // Unscoped CA damage conservatively fans out.
+    let global = damage || view_dirty;
     affected.extend(targeted);
     affected.extend(replay.iter().copied());
     for window in crate::window::all() {
@@ -617,10 +657,7 @@ pub(crate) fn flush_metal_scenes() {
         }
         let underlay_animating =
             (animating || was_animating) && crate::backing::underlay_animation_tick(sdl, now);
-        if underlay_animating
-            || damage
-            || !roots.is_empty() && (unknown || affected.contains(&(sdl as usize)))
-        {
+        if underlay_animating || damage || wholly_damaged.contains(&(sdl as usize)) {
             #[cfg(test)]
             METAL_SCENE_DAMAGED_WINDOWS
                 .lock()
@@ -3938,6 +3975,24 @@ mod tests {
             origin: NSPoint { x, y },
             size: NSSize { width, height },
         }
+    }
+
+    #[test]
+    fn a_ca_root_is_shown_only_by_a_view_that_is_not_hidden() {
+        let parent = view(rect(0.0, 0.0, 10.0, 10.0));
+        let child = view(rect(0.0, 0.0, 5.0, 5.0));
+        // SAFETY: both are views, and the selectors' own signatures.
+        unsafe {
+            add_subview(parent, objc::sel::get("addSubview:"), child);
+            set_wants_layer(child, objc::sel::get("setWantsLayer:"), 1);
+        }
+        let layer = view_of(child).layer as usize;
+        assert_ne!(layer, 0);
+        assert!(shows_ca_root(parent, 0, &[layer]));
+        assert!(!shows_ca_root(parent, 0, &[layer + 1]));
+        // SAFETY: as above.
+        unsafe { set_hidden(parent, objc::sel::get("setHidden:"), 1) };
+        assert!(!shows_ca_root(parent, 0, &[layer]));
     }
 
     static RESIZED_TO: std::sync::Mutex<Option<NSSize>> = std::sync::Mutex::new(None);
