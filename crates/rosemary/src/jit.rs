@@ -634,12 +634,10 @@ fn callret_frames() -> u32 {
 /// Which guest registers this runtime keeps in **host registers** across a link, or
 /// `None` to resolve links through the host as before.
 ///
-/// **The set is a policy and a guess, and it is deliberately overridable.** There are
-/// five slots to spend on this host (aarch64's tail convention passes six integer
-/// values and the context pointer takes one), and which five are worth it is a property
-/// of the guest program rather than of the mechanism.
-///
-/// - `RSP` - every `call`, `ret`, `push` and `pop` in the profile touches it.
+/// **The set is a policy, and it is deliberately overridable.** By default it is every
+/// integer register the host's pinned convention carries ([`default_pinned_abi`]): all
+/// sixteen on aarch64. XMM registers are not pinned by default: every host call inside
+/// a region would then save and reload all of them, which measured slower on Mono.
 pub fn pinned_link_abi() -> Option<PinnedAbi> {
     #[dynamic]
     static ABI: Option<PinnedAbi> = {
@@ -668,9 +666,8 @@ pub fn pinned_link_abi() -> Option<PinnedAbi> {
 /// Guest registers to pin, most worth pinning first.
 ///
 /// Order matters because the list is cut to fit the host: an x86-64 host passes
-/// eight integer values under the `tail` convention and an aarch64 one thirteen,
-/// both counting the context pointer, so the same default gives a different set
-/// on each and the ones at the front are the ones that survive.
+/// eight integer values under the pinned convention and an aarch64 one twenty-two,
+/// both counting the context pointer, so an x86-64 host keeps only the front seven.
 ///
 /// The front five are the set this ran with when aarch64 could carry no more.
 /// The rest are in the order x86-64 code uses them: the SysV argument registers,
@@ -739,10 +736,7 @@ fn parse_pinned_regs(list: &str) -> Option<PinnedAbi> {
             "r13" => pin::R13,
             "r14" => pin::R14,
             "r15" => pin::R15,
-            // `xmm0`..`xmm15`. Worth naming because the host's *vector* budget
-            // under the tail ABI is eight values and nothing has ever spent any
-            // of it, while the general-purpose budget is six counting the
-            // context pointer and the default already spends all of it.
+            // `xmm0`..`xmm15`: never pinned by default, see `pinned_link_abi`.
             other => match other
                 .strip_prefix("xmm")
                 .and_then(|n| n.parse::<u16>().ok())
