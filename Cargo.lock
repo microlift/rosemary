@@ -2313,7 +2313,7 @@ dependencies = [
 [[package]]
 name = "microlift"
 version = "0.1.0"
-source = "git+https://github.com/microlift/microlift?rev=3d8bb3130d4140f92100f368355dba3f7b2b13b5#3d8bb3130d4140f92100f368355dba3f7b2b13b5"
+source = "git+https://github.com/microlift/microlift?rev=14f5b3e02c95132fb9726e4c109917bbe2068e90#14f5b3e02c95132fb9726e4c109917bbe2068e90"
 dependencies = [
  "capstone",
  "cranelift",

@@ -47,8 +47,12 @@ pub const DIRECT_ENTRIES_SHARED_ENV: &str = "ROSEMARY_DIRECT_ENTRIES_SHARED";
 /// How deep guest calls may nest as host frames.
 pub const HOST_FRAME_DEPTH_ENV: &str = "ROSEMARY_HOST_FRAME_DEPTH";
 /// Replaces the pinned register set: a comma-separated list of x86-64 register
-/// names, e.g. `ROSEMARY_PINNED_REGS=rsp,rax,rdi,rsi,rbp`.
+/// names, e.g. `ROSEMARY_PINNED_REGS=rsp,rax,rdi,rsi,rbp`. `flags` adds the guest
+/// flags, carried as the operation that last wrote them.
 pub const PINNED_REGS_ENV: &str = "ROSEMARY_PINNED_REGS";
+/// Leaves the guest flags out of the default pinned set, so links carry them in
+/// the context. Named for what setting it does, since lazy flags are on by default.
+pub const NO_LAZY_FLAGS_ENV: &str = "ROSEMARY_NO_LAZY_FLAGS";
 /// Turns [`tiered`] compilation off.
 pub const NO_JIT_TIERS_ENV: &str = "ROSEMARY_NO_JIT_TIERS";
 /// Which register allocator Cranelift runs: `backtracking` or `single_pass`.
@@ -636,7 +640,8 @@ fn callret_frames() -> u32 {
 ///
 /// **The set is a policy, and it is deliberately overridable.** By default it is every
 /// integer register the host's pinned convention carries ([`default_pinned_abi`]): all
-/// sixteen on aarch64. XMM registers are not pinned by default: every host call inside
+/// sixteen on aarch64, plus the guest flags as the last flag-writing operation when
+/// the host has room for them too. XMM registers are not pinned by default: every host call inside
 /// a region would then save and reload all of them, which measured slower on Mono.
 pub fn pinned_link_abi() -> Option<PinnedAbi> {
     #[dynamic]
@@ -704,15 +709,22 @@ fn default_pinned_abi() -> PinnedAbi {
         microlift::target_lexicon::Triple::host().architecture,
     ) {
         // The context pointer is a slot too, and it is the one nobody counts.
-        Some(budget) => (budget.gpr as usize)
-            .saturating_sub(1)
-            .min(PIN_PRIORITY.len()),
+        Some(budget) => (budget.gpr as usize).saturating_sub(1),
         None => FALLBACK,
     };
-    PIN_PRIORITY
+    let abi = PIN_PRIORITY
         .iter()
         .take(slots)
-        .fold(PinnedAbi::new(), |abi, &reg| abi.with(reg))
+        .fold(PinnedAbi::new(), |abi, &reg| abi.with(reg));
+    // The flags only take registers nothing in the priority list wanted: a guest
+    // register left in the context costs a load per link, the flags a decode only
+    // where they are read.
+    let flags_fit = slots >= PIN_PRIORITY.len() + pin::LAZY_FLAGS.len();
+    if flags_fit && boolean_env(NO_LAZY_FLAGS_ENV, false, "lazy flags stay on") {
+        abi.with_all(pin::LAZY_FLAGS)
+    } else {
+        abi
+    }
 }
 
 /// Parse a `ROSEMARY_PINNED_REGS` list.
@@ -736,6 +748,8 @@ fn parse_pinned_regs(list: &str) -> Option<PinnedAbi> {
             "r13" => pin::R13,
             "r14" => pin::R14,
             "r15" => pin::R15,
+            // All three slots or none; microlift turns pinning off for a subset.
+            "flags" => pin::LAZY_FLAGS[0],
             // `xmm0`..`xmm15`: never pinned by default, see `pinned_link_abi`.
             other => match other
                 .strip_prefix("xmm")
@@ -755,7 +769,10 @@ fn parse_pinned_regs(list: &str) -> Option<PinnedAbi> {
             eprintln!("rosemary: {PINNED_REGS_ENV} names {name} twice; pinned links are off");
             return None;
         }
-        abi = abi.with(reg);
+        abi = match reg == pin::LAZY_FLAGS[0] {
+            true => abi.with_all(pin::LAZY_FLAGS),
+            false => abi.with(reg),
+        };
     }
     // An XMM slot is one value only under `use_vector_xmm`; in the scalar
     // representation it is two variables and microlift turns pinning off for the
