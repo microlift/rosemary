@@ -149,7 +149,7 @@ impl Native {
         // on x86-64 it would call a bridge with no run loop behind it.
         crate::trampoline::disarm();
 
-        let bytes = std::fs::read(path).map_err(|e| VmError::Load {
+        let bytes = machish::Bytes::map(path).map_err(|e| VmError::Load {
             path: path.to_string(),
             reason: e.to_string(),
         })?;
@@ -221,7 +221,7 @@ impl Native {
         loader.insert_libraries(crate::dyld::inserted_libraries(&bytes, HOST_SPEC));
         let mut report = loader
             .link_with(
-                &bytes,
+                bytes.clone(),
                 path,
                 &mut memory,
                 &mut crate::dyld::GuestSearchPaths(crate::cxxlib::source(cxxlib::HOST)),

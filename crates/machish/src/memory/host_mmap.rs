@@ -305,9 +305,8 @@ impl AddressSpace for MmapSpace {
     fn map_file(&mut self, addr: Word, path: &str, offset: u64, data: &[u8]) -> Result<usize> {
         use std::os::fd::AsRawFd;
 
-        // macOS checks executable file pages against a code signature only
-        // dyld registers, and MAP_JIT memory cannot be file-backed at all.
-        if !self.file_backed || self.jit || cfg!(target_os = "macos") {
+        // MAP_JIT memory cannot be file-backed at all.
+        if !self.file_backed || self.jit {
             return Ok(0);
         }
         // Whole pages only, so a mapping never reaches into a page another
@@ -615,7 +614,6 @@ mod tests {
         (path, data)
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn maps_whole_pages_of_a_matching_file() {
         let page = host_page_size() as usize;

@@ -12,6 +12,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod bytes;
 pub mod error;
 pub mod exports;
 pub mod extensions;
@@ -27,6 +28,7 @@ pub mod report;
 pub mod resolve;
 pub mod spec;
 
+pub use bytes::Bytes;
 pub use error::{Error, Result};
 
 pub mod prelude {

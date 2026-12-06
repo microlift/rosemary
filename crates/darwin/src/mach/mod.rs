@@ -4,6 +4,7 @@ pub mod bootstrap;
 pub mod clock;
 pub mod control;
 pub mod entry;
+pub(crate) mod handoff;
 pub mod info;
 pub mod kern;
 pub mod local;

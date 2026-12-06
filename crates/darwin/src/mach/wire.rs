@@ -167,6 +167,22 @@ pub struct Moved {
     pub complete: bool,
 }
 
+impl Moved {
+    /// Let go of this process's copies once they have been sent.
+    pub fn close(self) {
+        // SAFETY: descriptors this value owns and nothing else refers to.
+        unsafe {
+            libc::close(self.fd);
+            if self.senders >= 0 {
+                libc::close(self.senders);
+            }
+            for claim in self.claims {
+                libc::close(claim);
+            }
+        }
+    }
+}
+
 /// The end of a port that messages arrive at: a receive right.
 pub struct Receiver {
     fd: c_int,
@@ -746,6 +762,11 @@ fn receive_from(fd: c_int) -> std::io::Result<Option<Datagram>> {
     let Some((fds, sender)) = (unsafe { admit(&msg) }) else {
         return Ok(None);
     };
+    // No message is ever empty, so this is a socket shut for reading - which
+    // `poll` reports ready forever.
+    if received == 0 && fds.is_empty() && at_end(fd) {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
 
     #[cfg(target_os = "macos")]
     for &fd in &fds {
@@ -771,6 +792,21 @@ fn receive_from(fd: c_int) -> std::io::Result<Option<Datagram>> {
     )));
     bytes.drain(..STATED_PID);
     Ok(Some(Datagram { bytes, fds, sender }))
+}
+
+/// Whether `fd` reads as at its end: nothing queued, and no waiting either.
+fn at_end(fd: c_int) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: one byte into a live local, without waiting or consuming.
+    let rc = unsafe {
+        libc::recv(
+            fd,
+            (&raw mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    rc == 0
 }
 
 /// The descriptors in a received control block and the sender's host pid, or

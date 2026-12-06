@@ -43,7 +43,7 @@ impl DylibRequest<'_> {
 pub struct FetchedDylib {
     /// The path actually opened, which becomes the image's `@loader_path`.
     pub path: String,
-    pub bytes: Vec<u8>,
+    pub bytes: crate::Bytes,
     /// Install names to load as though this image had listed them as
     /// dependencies. A substitute library's load commands describe the graph
     /// its own build had; a source standing in for a system library can name
@@ -108,7 +108,7 @@ impl DylibSource for FsDylibSource {
             if is_system_path(candidate) {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(candidate) {
+            if let Ok(bytes) = crate::Bytes::map(candidate) {
                 return Ok(Some(FetchedDylib {
                     path: candidate.clone(),
                     bytes,
@@ -124,7 +124,7 @@ impl DylibSource for FsDylibSource {
             .unwrap_or(request.install_name);
         for dir in &self.extra_search_paths {
             let path = join(dir, base);
-            if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(bytes) = crate::Bytes::map(&path) {
                 return Ok(Some(FetchedDylib {
                     path,
                     bytes,

@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+use super::handoff;
 use super::kern::*;
 use super::local;
 use super::ool;
@@ -553,20 +554,9 @@ impl Pending {
             } => {
                 super::space::mach_port_deallocate(space::TASK_SELF, name);
             }
-            Pending::Receive { moved, .. } => {
-                // The kernel holds the in-flight reference until the receiver
-                // takes it, so this end is done with the descriptors.
-                // SAFETY: this process's own copies, already sent.
-                unsafe {
-                    libc::close(moved.fd);
-                    if moved.senders >= 0 {
-                        libc::close(moved.senders);
-                    }
-                    for claim in moved.claims {
-                        libc::close(claim);
-                    }
-                }
-            }
+            // Where the host keeps in-flight descriptors safe, the message's
+            // reference is enough; elsewhere `send` hands these to `handoff`.
+            Pending::Receive { moved, .. } => moved.close(),
             Pending::Deallocate { address, size } => {
                 // SAFETY: memory the sender said it was done with once sent.
                 unsafe { super::vm::vm_deallocate(space::TASK_SELF, address, size) };
@@ -999,6 +989,24 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
         fds.push(object.as_raw_fd());
         (fds.len() - 1, memory_len)
     });
+    // Last, and named by nothing in the envelope, so the receiver closes it
+    // with whatever else it did not take.
+    let moves_receive = pending
+        .iter()
+        .any(|held| matches!(held, Pending::Receive { .. }));
+    let token = match handoff::NEEDED && moves_receive {
+        true => match handoff::Token::new() {
+            Ok(token) => Some(token),
+            Err(_) => return failure(pending, MACH_SEND_NO_BUFFER),
+        },
+        false => None,
+    };
+    if let Some(token) = &token {
+        if fds.len() >= wire::MAX_FDS {
+            return failure(pending, MACH_SEND_TOO_LARGE);
+        }
+        fds.push(token.far());
+    }
     let carried = Carried {
         reply,
         records,
@@ -1012,8 +1020,15 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
 
     match wire::send(destination, &wire_bytes, &fds) {
         Ok(()) => {
+            let mut moved = Vec::new();
             for held in pending {
-                held.commit();
+                match (held, &token) {
+                    (Pending::Receive { moved: right, .. }, Some(_)) => moved.push(right),
+                    (held, _) => held.commit(),
+                }
+            }
+            if let Some(token) = token {
+                handoff::hold(token, moved);
             }
             // A send-once right is spent by the message that used it, and the
             // destination's own right is released when it was moved.
@@ -1054,7 +1069,7 @@ fn next_message(rcv_name: Name, timeout_ms: i32) -> Result<(Datagram, Name), i32
         return match port.receive(timeout_ms) {
             Ok(Some(message)) => Ok((message, rcv_name)),
             Ok(None) => Err(MACH_RCV_TIMED_OUT),
-            Err(_) => Err(MACH_RCV_INVALID_NAME),
+            Err(error) => Err(receive_failure(&error)),
         };
     }
 
@@ -1087,8 +1102,16 @@ fn next_message(rcv_name: Name, timeout_ms: i32) -> Result<(Datagram, Name), i32
             // Another thread receiving on the same set took it first, or it
             // was refused; either way the wait goes on.
             Ok(None) => continue,
-            Err(_) => return Err(MACH_RCV_INVALID_NAME),
+            Err(error) => return Err(receive_failure(&error)),
         }
+    }
+}
+
+/// A port whose socket can no longer receive has, in effect, been destroyed.
+fn receive_failure(error: &std::io::Error) -> i32 {
+    match error.kind() {
+        std::io::ErrorKind::UnexpectedEof => MACH_RCV_PORT_DIED,
+        _ => MACH_RCV_INVALID_NAME,
     }
 }
 
@@ -2633,6 +2656,48 @@ mod tests {
             "the sender's right is still held"
         );
         space::mach_port_deallocate(space::TASK_SELF, held);
+        assert!(take(notify, 2000).is_some(), "and then it is not");
+
+        space::destroy(moved);
+        space::destroy(notify);
+        space::destroy(mailbox);
+    }
+
+    /// Firefox's crash helper waits for exactly this to learn the parent quit.
+    #[test]
+    fn a_send_right_left_behind_by_a_moved_receive_right_counts_as_a_sender() {
+        let port = allocate_receive();
+        let notify = allocate_receive();
+        let mailbox = allocate_receive();
+        assert_eq!(
+            space::mach_port_insert_right(space::TASK_SELF, port, port, MAKE_SEND),
+            0
+        );
+        let mut descriptor = Vec::new();
+        descriptor.extend_from_slice(&1u32.to_le_bytes());
+        descriptor.extend_from_slice(&port.to_le_bytes());
+        descriptor.extend_from_slice(&0u32.to_le_bytes());
+        descriptor.extend_from_slice(&[0, 0, MOVE_RECEIVE as u8, descriptor::PORT]);
+        let mut sent = message(BITS_COMPLEX, mailbox, MACH_PORT_NULL, 11, &descriptor);
+        // SAFETY: a whole message of the size in its header.
+        let rc = unsafe {
+            mach_msg(
+                sent.as_mut_ptr().cast(),
+                SEND_MSG,
+                sent.len() as u32,
+                0,
+                MACH_PORT_NULL,
+                0,
+                MACH_PORT_NULL,
+            )
+        };
+        assert_eq!(rc, MACH_MSG_SUCCESS);
+        let arrived = take(mailbox, 1000).expect("the message");
+        let moved = word(&arrived, HEADER + BODY);
+
+        request_no_senders(moved, notify);
+        assert!(take(notify, 300).is_none(), "the left-behind right is held");
+        space::mach_port_deallocate(space::TASK_SELF, port);
         assert!(take(notify, 2000).is_some(), "and then it is not");
 
         space::destroy(moved);

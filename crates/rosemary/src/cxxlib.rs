@@ -111,30 +111,30 @@ pub fn locate(flavor: Flavor) -> std::result::Result<Source, String> {
 }
 
 impl Flavor {
-    fn read(self, guest: &str) -> Result<Vec<u8>> {
+    fn read(self, guest: &str) -> Result<machish::Bytes> {
         let source = locate(self).map_err(|why| {
             eprintln!("rosemary: {why}");
             Error::Custom("no MiniDarwin base provides the C++ runtime")
         })?;
-        std::fs::read(source.file(guest))
+        machish::Bytes::map(source.file(guest))
             .map_err(|_| Error::Custom("the C++ runtime is unreadable"))
     }
 
-    pub fn libcxx(self) -> Result<Vec<u8>> {
+    pub fn libcxx(self) -> Result<machish::Bytes> {
         self.read(LIBCXX_FILE)
     }
 
-    pub fn libcxxabi(self) -> Result<Vec<u8>> {
+    pub fn libcxxabi(self) -> Result<machish::Bytes> {
         self.read(LIBCXXABI_FILE)
     }
 
-    pub fn libunwind(self) -> Result<Vec<u8>> {
+    pub fn libunwind(self) -> Result<machish::Bytes> {
         self.read(LIBUNWIND_FILE)
     }
 
     /// The base's GNU `libstdc++`, if it has one this flavor can map.
-    fn libstdcxx(self) -> Option<Vec<u8>> {
-        let bytes = std::fs::read(locate(self).ok()?.file(LIBSTDCXX_FILE)).ok()?;
+    fn libstdcxx(self) -> Option<machish::Bytes> {
+        let bytes = machish::Bytes::map(locate(self).ok()?.file(LIBSTDCXX_FILE)).ok()?;
         self.can_load(&bytes).then_some(bytes)
     }
 
@@ -360,7 +360,7 @@ fn rebind_to_runtime<M: machish::memory::Regions>(
     report: &mut machish::report::LinkReport,
     memory: &mut M,
     flavor: Flavor,
-    bytes: impl FnOnce() -> Result<Vec<u8>>,
+    bytes: impl FnOnce() -> Result<machish::Bytes>,
     is_image: &dyn Fn(&str) -> bool,
     wanted: impl Fn(&str) -> bool,
 ) -> Result<usize> {
@@ -484,7 +484,7 @@ mod tests {
     /// A flavor's three images, or `None` on a machine with no such base cached.
     ///
     /// A test that returns here has not run; CI has to provide the bases.
-    fn runtime(flavor: Flavor) -> Option<[Vec<u8>; 3]> {
+    fn runtime(flavor: Flavor) -> Option<[machish::Bytes; 3]> {
         match (flavor.libcxx(), flavor.libcxxabi(), flavor.libunwind()) {
             (Ok(a), Ok(b), Ok(c)) => Some([a, b, c]),
             _ => {

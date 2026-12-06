@@ -66,7 +66,7 @@ pub struct Loader<S: MachSpec> {
 /// An image's bytes plus where they came from, owned for the link's duration.
 struct Collected {
     path: String,
-    bytes: Vec<u8>,
+    bytes: crate::Bytes,
     /// Where `bytes` start in the file at `path`, assuming that is what they
     /// were read from; the address space checks before relying on it.
     file_offset: u64,
@@ -169,7 +169,7 @@ impl<S: MachSpec + 'static> Loader<S> {
     /// executable is ever mapped, and `/usr/lib` is answered natively.
     pub fn link<M: AddressSpace>(
         &self,
-        root: &[u8],
+        root: impl Into<crate::Bytes>,
         root_path: &str,
         mem: &mut M,
         providers: &[&dyn SymbolProvider],
@@ -180,13 +180,13 @@ impl<S: MachSpec + 'static> Loader<S> {
     /// Link `root` and everything it depends on that `source` can supply.
     pub fn link_with<M: AddressSpace, D: DylibSource>(
         &self,
-        root: &[u8],
+        root: impl Into<crate::Bytes>,
         root_path: &str,
         mem: &mut M,
         source: &mut D,
         providers: &[&dyn SymbolProvider],
     ) -> Result<LinkReport> {
-        let collected = self.collect(root, root_path, source, providers)?;
+        let collected = self.collect(root.into(), root_path, source, providers)?;
         let mapped = self.map_all(&collected, mem)?;
         self.bind_all(&collected, &mapped, mem, providers)
     }
@@ -199,20 +199,20 @@ impl<S: MachSpec + 'static> Loader<S> {
     /// not run anyway; see the crate scope notes.
     fn collect<D: DylibSource>(
         &self,
-        root: &[u8],
+        root: crate::Bytes,
         root_path: &str,
         source: &mut D,
         providers: &[&dyn SymbolProvider],
     ) -> Result<Vec<Collected>> {
-        let root_obj = MachObject::parse_any(root, self.spec)?;
+        let root_obj = MachObject::parse_any(&root, self.spec)?;
         root_obj.check_not_encrypted()?;
 
         let mut images = alloc::vec![Collected {
             path: root_path.to_string(),
             // `parse_any` may have narrowed a fat file; store the thin slice so
             // every later phase sees the same bytes at the same offsets.
-            bytes: root_obj.bytes().to_vec(),
-            file_offset: slice_offset(root, root_obj.bytes()),
+            bytes: root.narrow(root_obj.bytes()),
+            file_offset: slice_offset(&root, root_obj.bytes()),
             requested_as: Vec::new(),
             rpaths: root_obj
                 .rpaths()
@@ -314,7 +314,7 @@ impl<S: MachSpec + 'static> Loader<S> {
 
                 images.push(Collected {
                     path: fetched.path,
-                    bytes: obj.bytes().to_vec(),
+                    bytes: fetched.bytes.narrow(obj.bytes()),
                     file_offset: slice_offset(&fetched.bytes, obj.bytes()),
                     requested_as: alloc::vec![install_name],
                     rpaths: inherited,

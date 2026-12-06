@@ -216,14 +216,15 @@ pub fn address_of(name: Name) -> Option<Address> {
 /// the same reason, and moving it anyway would leave this process reading a
 /// socket another process now owns.
 pub fn move_receive(name: Name) -> Result<Receiver, i32> {
-    // The send rights under the same name stay behind, as a plain send right.
+    // The send rights under the same name stay behind, as a plain send right
+    // that now has to claim the port like any other sender's.
     let taken = with(|space| match space.names.remove(&name) {
         Some(Right::Receive { port, send_refs }) => {
             if send_refs > 0 {
                 let left = Right::Send {
                     address: port.address(),
                     refs: send_refs,
-                    claim: None,
+                    claim: super::wire::claim(port.address()),
                 };
                 space.names.insert(name, left);
             }

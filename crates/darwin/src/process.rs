@@ -254,6 +254,7 @@ unsafe extern "C" fn fork() -> libc::pid_t {
     if child == 0 {
         server::client::forked();
         crate::dispatch::forked(threads);
+        crate::mach::handoff::forked();
         crate::mach::control::start();
     }
     child

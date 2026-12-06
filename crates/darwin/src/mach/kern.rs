@@ -38,6 +38,7 @@ pub const MACH_SEND_INVALID_TYPE: i32 = 0x1000_000fu32 as i32;
 pub const MACH_SEND_NO_BUFFER: i32 = 0x1000_0013u32 as i32;
 pub const MACH_SEND_TOO_LARGE: i32 = 0x1000_0014u32 as i32;
 pub const MACH_RCV_INVALID_NAME: i32 = 0x1000_4002u32 as i32;
+pub const MACH_RCV_PORT_DIED: i32 = 0x1000_4009u32 as i32;
 pub const MACH_RCV_TIMED_OUT: i32 = 0x1000_4003u32 as i32;
 pub const MACH_RCV_TOO_LARGE: i32 = 0x1000_4004u32 as i32;
 pub const MACH_RCV_INVALID_DATA: i32 = 0x1000_4008u32 as i32;
@@ -93,6 +94,7 @@ pub fn describe(code: i32) -> Option<&'static str> {
         MACH_SEND_NO_BUFFER => "(ipc/send) no message buffer available",
         MACH_SEND_TOO_LARGE => "(ipc/send) message too large",
         MACH_RCV_INVALID_NAME => "(ipc/rcv) invalid name",
+        MACH_RCV_PORT_DIED => "(ipc/rcv) port died",
         MACH_RCV_TIMED_OUT => "(ipc/rcv) receive timed out",
         MACH_RCV_TOO_LARGE => "(ipc/rcv) message too large",
         MACH_RCV_INVALID_DATA => "(ipc/rcv) invalid data",

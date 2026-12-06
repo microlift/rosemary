@@ -198,9 +198,9 @@ impl LinkedImage {
     fn parsed(&self) -> Option<&LinkedExports> {
         self.parsed
             .get_or_init(|| {
-                let bytes = std::fs::read(&self.path)
+                let bytes = machish::Bytes::map(&self.path)
                     .ok()
-                    .or_else(|| std::fs::read(resolve_path(&self.name)?).ok())?;
+                    .or_else(|| machish::Bytes::map(resolve_path(&self.name)?).ok())?;
                 LinkedExports::parse_for_engine(&bytes)
             })
             .as_ref()
@@ -526,7 +526,7 @@ fn main_exports() -> Option<&'static MainExports> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()?;
-    let bytes = std::fs::read(&path).ok()?;
+    let bytes = machish::Bytes::map(&path).ok()?;
     let linked = LinkedExports::parse_for_engine(&bytes)?;
     let leaked: &'static MainExports = Box::leak(Box::new(MainExports {
         linked,
@@ -1069,16 +1069,16 @@ pub fn open(path: &str) -> std::result::Result<u64, String> {
         return Ok(header);
     }
 
-    let bytes = std::fs::read(&resolved).map_err(|e| format!("{resolved}: {e}"))?;
+    let bytes = machish::Bytes::map(&resolved).map_err(|e| format!("{resolved}: {e}"))?;
     match crate::exec::active().map(|exec| exec.engine()) {
         Some(crate::exec::Engine::Native) => open_with(
             &resolved,
-            &bytes,
+            bytes,
             crate::exec::native::HOST_SPEC,
             crate::cxxlib::HOST,
         ),
         Some(crate::exec::Engine::Emulated) => {
-            let handle = open_with(&resolved, &bytes, X86_64, Flavor::Intel)?;
+            let handle = open_with(&resolved, bytes, X86_64, Flavor::Intel)?;
             crate::aot::profile::note_dlopen(&resolved);
             Ok(handle)
         }
@@ -1116,8 +1116,8 @@ pub fn link_without_running(path: &str) -> std::result::Result<&'static Image, S
     if let Some(image) = find(|i| (i.path == resolved).then_some(i)) {
         return Ok(image);
     }
-    let bytes = std::fs::read(&resolved).map_err(|e| format!("{resolved}: {e}"))?;
-    link(&resolved, &bytes, X86_64, Flavor::Intel)
+    let bytes = machish::Bytes::map(&resolved).map_err(|e| format!("{resolved}: {e}"))?;
+    link(&resolved, bytes, X86_64, Flavor::Intel)
 }
 
 /// Give `darwin::images` this loader's answers, which is how `CFBundle` and the
@@ -1184,7 +1184,7 @@ fn virtual_directory(path: &str) -> bool {
 /// backend that will call it.
 fn open_with<S: MachSpec + 'static>(
     resolved: &str,
-    bytes: &[u8],
+    bytes: machish::Bytes,
     spec: S,
     flavor: Flavor,
 ) -> std::result::Result<u64, String> {
@@ -1229,11 +1229,11 @@ fn open_with<S: MachSpec + 'static>(
 /// Map, bind and publish one image, running none of its code.
 fn link<S: MachSpec + 'static>(
     resolved: &str,
-    bytes: &[u8],
+    bytes: machish::Bytes,
     spec: S,
     flavor: Flavor,
 ) -> std::result::Result<&'static Image, String> {
-    let object = MachObject::parse_any(bytes, spec)
+    let object = MachObject::parse_any(&bytes, spec)
         .map_err(|e| format!("{resolved}: not a loadable Mach-O for this backend: {e}"))?;
 
     // The emulated backend keeps anonymous images, which it recompiles rather
@@ -1275,7 +1275,7 @@ fn link<S: MachSpec + 'static>(
     }
     let mut report = loader
         .link_with(
-            bytes,
+            bytes.clone(),
             resolved,
             &mut memory,
             &mut source,
@@ -1764,7 +1764,7 @@ fn resolve_path(path: &str) -> Option<String> {
 
 /// The `LC_RPATH` entries of the image at `path`, for `@rpath` expansion.
 fn rpaths_of(path: &str) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(bytes) = machish::Bytes::map(path) else {
         return Vec::new();
     };
     match crate::exec::active().map(|exec| exec.engine()) {
