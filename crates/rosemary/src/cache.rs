@@ -794,8 +794,13 @@ impl CodeCache {
         })?;
         let cold = !part.hot;
         let translation = region.translation;
+        // `covered` is in lift-time addresses; the code runs `moved` from there.
         let start = translation.covered.iter().map(|r| r.start).min()?;
         let end = translation.covered.iter().map(|r| r.end).max()?;
+        let (start, end) = (
+            start.wrapping_add(part.moved()),
+            end.wrapping_add(part.moved()),
+        );
         crate::fault::placed(
             translation.entry as usize as u64,
             translation.link_target as usize as u64,

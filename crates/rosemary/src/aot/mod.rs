@@ -239,6 +239,11 @@ impl Cached {
         self.image.code_mapped()
     }
 
+    /// Run-time minus lift-time address of the image's code.
+    pub fn moved(&self) -> u64 {
+        self.moved
+    }
+
     /// Whether the code runs from the file's own pages.
     pub fn in_place(&self) -> bool {
         self.image.in_place()
