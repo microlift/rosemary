@@ -464,6 +464,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             }
             let object = object_for(window);
             if !gained {
+                PRESSED_BUTTONS.store(0, std::sync::atomic::Ordering::Relaxed);
                 crate::screen::forget_recentring();
                 crate::screen::release_relative_pointer(window);
             }
@@ -615,13 +616,13 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             // The first real motion after a warp is the one that reports it.
             let warped = take_warp_delta();
             crate::screen::note_recentring_motion();
-            crate::screen::hold_recentred_cursor();
             // Ending puts the physical cursor where the guest's pointer is,
             // so that is where this motion is reported; while it lasts, SDL's
             // position is a relative-mode one and only the deltas are real.
             let (x, y) = if crate::screen::end_recentring_if_idle((x, y)) {
                 pointer_position()
             } else if crate::screen::recentring() {
+                crate::screen::hold_recentred_cursor(id);
                 let (px, py) = pointer_position();
                 warp_pointer(px + dx, py + dy);
                 (px + dx, py + dy)
@@ -701,6 +702,14 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             x,
             y,
         } => {
+            // Before anything can consume the release, so the cursor is freed
+            // with the drag; the release then lands where the guest's pointer
+            // is, not at SDL's relative-mode position.
+            let buttons = note_button(button, down);
+            let (x, y) = match !down && crate::screen::end_recentring_on_release((x, y), buttons) {
+                true => pointer_position(),
+                false => (x, y),
+            };
             // The point the guest sees: a disassociated pointer's click lands
             // where its cursor froze, not where SDL's integrated position is.
             let (cx, cy) = track_pointer(id, x, y);
@@ -741,9 +750,6 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 window,
                 ..Fields::default()
             });
-            if !down {
-                crate::screen::end_recentring_on_release((x, y));
-            }
         }
         // A wheel event carries no position, so it goes to the view the pointer
         // was last over - which is where the wheel turned.
@@ -1017,6 +1023,20 @@ fn mouse_inside_logical_window(id: u32, x: f32, y: f32) -> bool {
     }
     let object = object_for(id);
     !object.is_null() && window::accepts_surface_point(object, x, y)
+}
+
+/// The SDL button mask as of the button event being handled. SDL's own state
+/// already includes events still queued behind it.
+static PRESSED_BUTTONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Record a press or release, returning the buttons held after it.
+fn note_button(button: u8, down: bool) -> u32 {
+    let mask = sdl3::mouse::mask(button);
+    let order = std::sync::atomic::Ordering::Relaxed;
+    match down {
+        true => PRESSED_BUTTONS.fetch_or(mask, order) | mask,
+        false => PRESSED_BUTTONS.fetch_and(!mask, order) & !mask,
+    }
 }
 
 fn capture_mouse_button(id: u32, button: u8, down: bool, inside: bool) -> bool {
