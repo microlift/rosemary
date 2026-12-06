@@ -169,12 +169,26 @@ static IMPORTED: Mutex<Vec<Imported>> = Mutex::new(Vec::new());
 #[cfg(test)]
 static TEST_IMPORT_ATTEMPTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn import_attempts_for_test() -> usize {
+    TEST_IMPORT_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 static INJECT_IMPORT_FAILURE_ONCE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
 static INJECT_UNSUPPORTED_IMPORT_ONCE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn fail_next_dma_import_for_test() {
+    INJECT_IMPORT_FAILURE_ONCE.store(true, std::sync::atomic::Ordering::Release);
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn fail_next_unsupported_dma_import_for_test() {
+    INJECT_UNSUPPORTED_IMPORT_ONCE.store(true, std::sync::atomic::Ordering::Release);
+}
 
 fn import(
     gpu: &'static Gpu,
@@ -578,6 +592,16 @@ impl Drop for PassLease {
             PASSES.lock().expect("overlay passes").push(pass);
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn available_passes_for_test(gpu: &'static Gpu) -> usize {
+    PASSES
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|pass| std::ptr::eq(pass.gpu, gpu))
+        .count()
 }
 
 fn lease_pass(gpu: &'static Gpu) -> Result<PassLease, String> {

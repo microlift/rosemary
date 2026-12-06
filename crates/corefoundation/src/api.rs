@@ -694,8 +694,8 @@ pub unsafe extern "C" fn CFStringGetCString(
     // SAFETY: the caller says `buffer` covers `buffer_size` bytes, and the copy
     // plus its NUL fits inside that, as just checked.
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer as *mut u8, bytes.len());
-        *(buffer as *mut u8).add(bytes.len()) = 0;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.cast(), bytes.len());
+        *buffer.add(bytes.len()) = 0;
     }
     1
 }

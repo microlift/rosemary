@@ -1167,7 +1167,7 @@ mod tests {
         let literal = Literal {
             isa: objc::class::ptr(string::constant_class()) as usize as u64,
             flags: 0x7c8,
-            str: bytes.as_ptr() as *const u8,
+            str: bytes.as_ptr().cast(),
             length: 14,
         };
         let object = &literal as *const Literal as CFTypeRef;
@@ -1178,8 +1178,8 @@ mod tests {
             assert_eq!(api::CFGetTypeID(object), api::CFStringGetTypeID());
             let ptr = api::CFStringGetCStringPtr(object, string::encoding::UTF8);
             assert_eq!(
-                ptr as *const u8,
-                bytes.as_ptr() as *const u8,
+                ptr.cast::<u8>(),
+                bytes.as_ptr().cast::<u8>(),
                 "not in place"
             );
 

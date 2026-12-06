@@ -356,8 +356,8 @@ unsafe fn fill(dst: *mut c_char, dst_len: usize, value: &[u8]) {
     let copied = value.len().min(dst_len);
     // SAFETY: the caller's obligation; `copied` and the rest are within `dst_len`.
     unsafe {
-        std::ptr::copy_nonoverlapping(value.as_ptr(), dst as *mut u8, copied);
-        std::ptr::write_bytes((dst as *mut u8).add(copied), 0, dst_len - copied);
+        std::ptr::copy_nonoverlapping(value.as_ptr(), dst.cast(), copied);
+        std::ptr::write_bytes(dst.add(copied), 0, dst_len - copied);
     }
 }
 

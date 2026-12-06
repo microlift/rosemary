@@ -115,7 +115,7 @@ fn enhanced_minimal_and_shortcuts() {
 
 #[test]
 fn regerror_converts_names_and_reports_full_length() {
-    let mut text = [0_i8; 64];
+    let mut text: [c_char; 64] = [0; 64];
     let size = unsafe {
         darwin_regerror(
             1 | flags::ITOA,

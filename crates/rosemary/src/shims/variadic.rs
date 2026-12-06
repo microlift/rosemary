@@ -469,6 +469,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_nil_terminated_list_reaches_the_counted_method() {
+        use super::*;
         foundation::bootstrap();
         install();
         let objects: Vec<u64> = ["a", "b", "c", "d", "e"]

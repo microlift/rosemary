@@ -2086,6 +2086,63 @@ static STORE_IMAGES: std::sync::Mutex<Vec<(usize, StoreImage)>> = std::sync::Mut
 static TEST_STORE_UPLOAD_SUBMISSIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(all(test, not(target_os = "macos")))]
+pub(crate) fn backing_upload_submissions_for_test() -> usize {
+    TEST_STORE_UPLOAD_SUBMISSIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn hold_every_blended_source_for_test(
+    window: sdl3::Window,
+) -> Vec<std::sync::Arc<crate::swapchain::BackingImageLease>> {
+    let mut stores = STORE_IMAGES.lock().expect("store images");
+    let entry = &mut stores
+        .iter_mut()
+        .find(|(key, _)| *key == window as usize)
+        .expect("active backing store")
+        .1;
+    let mut retained = Vec::new();
+    loop {
+        retained.push(std::sync::Arc::clone(
+            entry.blended.as_ref().expect("initial blended frame"),
+        ));
+        if !entry.reserve_blended_source().expect("source pool") {
+            break;
+        }
+    }
+    assert_eq!(1 + entry.blended_spare.len(), MAX_IMAGES_PER_STORE_POOL);
+    retained
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn backing_store_blended_for_test(
+    window: sdl3::Window,
+) -> Option<std::sync::Arc<crate::swapchain::BackingImageLease>> {
+    STORE_IMAGES
+        .lock()
+        .expect("store images")
+        .iter()
+        .find(|(key, _)| *key == window as usize)
+        .and_then(|(_, entry)| entry.blended.as_ref().cloned())
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+pub(crate) fn backing_store_image_for_test(
+    window: sdl3::Window,
+) -> Option<(std::sync::Arc<crate::swapchain::BackingImageLease>, usize)> {
+    STORE_IMAGES
+        .lock()
+        .expect("store images")
+        .iter()
+        .find(|(key, _)| *key == window as usize)
+        .map(|(_, entry)| (std::sync::Arc::clone(&entry.image), entry.spare.len()))
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+pub(crate) fn forget_backing_store_for_test(window: sdl3::Window) {
+    forget_window(window);
+}
+
 /// CPU backing-store contents and overlay references owned through completion
 /// of an asynchronous GPU upload. The SDL event thread only copies the bytes.
 /// On the AppKit thread, omit only DMA-BUF overlays that the native-scene
@@ -2345,6 +2402,18 @@ fn forget_window(window: sdl3::Window) {
     // worker retires its image asynchronously, so window destruction never
     // waits for a *different* window holding the GPU-wide upload mutex.
     crate::swapchain::forget_window(window);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn store_upload_completed_outcome_for_test(
+    window: sdl3::Window,
+) -> Option<appkit::backing::PresentOutcome> {
+    let all = STORE_UPLOADS.lock().expect("store workers");
+    let worker = all.get(&(window as usize))?;
+    let state = worker.state.lock().expect("store job");
+    (!state.busy && state.pending.is_none())
+        .then(|| state.completed.as_ref().map(|(_, outcome)| *outcome))
+        .flatten()
 }
 
 #[cfg(test)]
@@ -2853,8 +2922,23 @@ pub(crate) fn present_store_synchronous(
 static TEST_ACCEPTED_DMA_BLENDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn accepted_dma_blends_for_test() -> usize {
+    TEST_ACCEPTED_DMA_BLENDS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[cfg(test)]
 static TEST_BLEND_FAILURE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn inject_blend_failure_for_test(mode: usize) {
+    TEST_BLEND_FAILURE.store(mode, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn blend_failure_pending_for_test() -> usize {
+    TEST_BLEND_FAILURE.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 /// A failed DMA blend cannot publish the underlying CPU image as complete.
 #[derive(Clone, Debug, PartialEq, Eq)]

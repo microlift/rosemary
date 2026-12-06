@@ -779,6 +779,7 @@ fn receive_from(fd: c_int) -> std::io::Result<Option<Datagram>> {
         }
     }
     bytes.truncate(received);
+    #[cfg(not(target_os = "linux"))]
     if bytes.len() < STATED_PID {
         for fd in fds {
             // SAFETY: a descriptor that just arrived and was never handed on.

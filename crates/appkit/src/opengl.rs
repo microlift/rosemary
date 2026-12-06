@@ -1468,11 +1468,8 @@ fn install_debug_output() {
             true => String::new(),
             // SAFETY: the driver's buffer and the length it just gave for it.
             false => unsafe {
-                String::from_utf8_lossy(std::slice::from_raw_parts(
-                    message as *const u8,
-                    length as usize,
-                ))
-                .into_owned()
+                String::from_utf8_lossy(std::slice::from_raw_parts(message.cast(), length as usize))
+                    .into_owned()
             },
         };
         eprintln!("rosemary: gl: [{severity:#x}/{id}] {}", text.trim_end());

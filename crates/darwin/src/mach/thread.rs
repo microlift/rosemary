@@ -925,7 +925,7 @@ unsafe fn pointer_values(
     };
     if !sp.is_null() {
         // SAFETY: the caller's obligation.
-        unsafe { *sp = stack.checked_sub(RED_ZONE).unwrap_or(0) };
+        unsafe { *sp = stack.saturating_sub(RED_ZONE) };
     }
     // Only values above the first page could be pointers, which is libsyscall's
     // filter.

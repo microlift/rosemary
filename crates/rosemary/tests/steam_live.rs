@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 
 mod common;
 
@@ -100,7 +100,7 @@ fn reaches_the_signed_in_user_through_the_real_steam_client() {
     let mut params = params_with(friends, &[0u8; 8]);
     let id = method_id(&header, "ISteamFriends_SteamFriends017_GetPersonaName");
     assert_eq!(call(id, &mut params), 0);
-    let name = u64::from_le_bytes(params[8..16].try_into().unwrap()) as *const i8;
+    let name = u64::from_le_bytes(params[8..16].try_into().unwrap()) as *const c_char;
     assert!(!name.is_null(), "no persona name");
     // SAFETY: the client returns a NUL-terminated string it owns.
     let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();

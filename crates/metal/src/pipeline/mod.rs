@@ -309,6 +309,7 @@ impl From<&DepthStencilState> for DepthStencilKey {
 /// `MTLMathMode`.
 pub(crate) mod math_mode {
     pub const SAFE: u64 = 0;
+    #[cfg(any(target_os = "macos", test))]
     pub const RELAXED: u64 = 1;
     pub const FAST: u64 = 2;
 }

@@ -616,7 +616,7 @@ unsafe fn constant_number(object: CFTypeRef) -> Option<(Number, CFIndex)> {
             let n = &*(object as *const ConstantInteger);
             let encoding = match n.encoding.is_null() {
                 true => b'q',
-                false => *n.encoding as u8,
+                false => *n.encoding.cast::<u8>(),
             };
             return Some((Number::Integer(n.value), integer_encoding_type(encoding)));
         }

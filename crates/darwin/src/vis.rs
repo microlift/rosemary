@@ -25,7 +25,7 @@ const UNVIS_SYNBAD: c_int = -1;
 const MB_LEN_MAX: usize = 6;
 
 unsafe extern "C" {
-    fn mbtowc(pwc: *mut libc::wchar_t, s: *const c_char, n: usize) -> c_int;
+    fn mbtowc(pwc: *mut c_int, s: *const c_char, n: usize) -> c_int;
     fn wctomb(s: *mut c_char, wc: libc::wchar_t) -> c_int;
     fn iswgraph(c: u32) -> c_int;
     fn iswalnum(c: u32) -> c_int;
@@ -172,14 +172,14 @@ fn encode(src: &[u8], len: usize, flags: c_int, extra: &[u8]) -> Vec<u8> {
     let mut remaining = if len == 1 { 2 } else { len } as isize;
     while remaining > 0 && at < src.len() {
         let mut clen: isize = -1;
-        let mut w: libc::wchar_t = 0;
+        let mut w: c_int = 0;
         if !failed {
             let n = MB_LEN_MAX.min(src.len() - at);
             // SAFETY: `n` bytes of `src` from `at`, and a local to write.
             clen = unsafe { mbtowc(&mut w, src.as_ptr().add(at).cast(), n) } as isize;
         }
         if failed || clen < 0 {
-            w = src[at] as libc::wchar_t;
+            w = src[at] as c_int;
             clen = 1;
             failed = true;
         }

@@ -586,6 +586,10 @@ pub fn xattr_is_missing(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ENOATTR)
 }
 
+pub fn enter_total_store_order() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,8 +630,4 @@ mod tests {
         }
         assert!(after > before, "{before} then {after}");
     }
-}
-
-pub fn enter_total_store_order() -> bool {
-    false
 }
