@@ -104,30 +104,23 @@ unsafe extern "C" fn checked_realloc(p: *mut c_void, size: usize, ra: u64) -> *m
 }
 
 #[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".globl rosemary_checked_free",
-    "rosemary_checked_free:",
-    // The return address is still at the top of the stack, so it becomes the
-    // second argument and the tail jump leaves the frame exactly as `free`
-    // would have left it.
-    "mov rsi, [rsp]",
-    "jmp {inner}",
-    inner = sym checked_free,
-);
+#[unsafe(naked)]
+unsafe extern "C" fn rosemary_checked_free() {
+    core::arch::naked_asm!(
+        "mov rsi, [rsp]",
+        "jmp {inner}",
+        inner = sym checked_free,
+    );
+}
 
 #[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".globl rosemary_checked_realloc",
-    "rosemary_checked_realloc:",
-    "mov rdx, [rsp]",
-    "jmp {inner}",
-    inner = sym checked_realloc,
-);
-
-#[cfg(target_arch = "x86_64")]
-unsafe extern "C" {
-    fn rosemary_checked_free();
-    fn rosemary_checked_realloc();
+#[unsafe(naked)]
+unsafe extern "C" fn rosemary_checked_realloc() {
+    core::arch::naked_asm!(
+        "mov rdx, [rsp]",
+        "jmp {inner}",
+        inner = sym checked_realloc,
+    );
 }
 
 /// Where each guest image landed, so a return address can be named without
