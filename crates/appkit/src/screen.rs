@@ -2349,11 +2349,20 @@ pub fn apply_mouse_association() {
                 // Reset both positions on release. The in-window warp supplies
                 // SDL's restore point; the global warp after disabling reaches
                 // the physical cursor even on backends where those differ.
-                let point = crate::event::pointer_position();
+                // The guest's pointer is in the pointer window's coordinates:
+                // every window is released to that one desktop point.
+                let pointer = crate::event::pointer_position();
+                let pointer_origin = crate::event::pointer_window()
+                    .and_then(crate::window::global_position)
+                    .unwrap_or((0, 0));
+                let global = (
+                    pointer.0 + pointer_origin.0 as f32,
+                    pointer.1 + pointer_origin.1 as f32,
+                );
+                let origin = crate::window::global_position(window).unwrap_or((0, 0));
+                let point = local_warp_point(global, origin);
                 sdl3::video::warp_mouse_in_window(window, point.0, point.1);
                 sdl3::video::set_relative_mouse_mode(window, false);
-                let origin = crate::window::global_position(window).unwrap_or((0, 0));
-                let global = (point.0 + origin.0 as f32, point.1 + origin.1 as f32);
                 warp_physical(Some(window), global, point);
             } else {
                 sdl3::video::set_relative_mouse_mode(window, true);
