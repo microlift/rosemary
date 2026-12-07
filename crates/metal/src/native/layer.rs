@@ -462,10 +462,13 @@ fn configure_host(layer: HostId, guest: Id, device: Id) {
             sel(c"setFramebufferOnly:"),
             crate::present::send_bool(guest, "framebufferOnly"),
         );
+        #[static_init::dynamic]
+        static IMMEDIATE: bool =
+            std::env::var("ROSEMARY_METAL_PRESENTATION_MODE").as_deref() == Ok("immediate");
         host_send_void_bool(
             layer,
             sel(c"setDisplaySyncEnabled:"),
-            crate::present::send_bool(guest, "displaySyncEnabled"),
+            !*IMMEDIATE && crate::present::send_bool(guest, "displaySyncEnabled"),
         );
     }
 }
