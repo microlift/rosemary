@@ -3097,7 +3097,9 @@ fn composite_identity_bgra(
             {
                 if src[3] == 255 {
                     *target = *src;
-                } else {
+                // A clear pixel adds nothing; a window-sized layer is mostly these
+                // where it lets a Metal view show through.
+                } else if *src != [0; 4] {
                     let keep = 255 - u32::from(src[3]);
                     for channel in 0..4 {
                         let blended =
@@ -4218,6 +4220,9 @@ mod tests {
                 100,
                 if i % 5 == 0 { 128 } else { 255 },
             ];
+            if i % 7 == 3 {
+                *pixel = [0; 4];
+            }
         }
         let source = Source {
             width: 4,
