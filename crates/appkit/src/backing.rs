@@ -225,7 +225,7 @@ impl Rect {
 
     /// `self` less every rectangle in `cuts`, as rectangles that do not
     /// overlap.
-    fn subtract(&self, cuts: &[Rect]) -> Vec<Rect> {
+    pub(crate) fn subtract(&self, cuts: &[Rect]) -> Vec<Rect> {
         let mut pieces = vec![*self];
         for cut in cuts {
             let mut next = Vec::with_capacity(pieces.len() + 4);
