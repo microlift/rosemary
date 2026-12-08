@@ -943,6 +943,9 @@ impl Snapshot {
         };
         for y in 0..rows {
             let row = y * self.width * 4..(y + 1) * self.width * 4;
+            if self.bytes[row.clone()] == other.bytes[row.clone()] {
+                continue;
+            }
             let pixels = self.bytes[row.clone()].as_chunks::<4>().0;
             let mut differs = pixels.iter().zip(other.bytes[row].as_chunks::<4>().0);
             let Some(first) = differs.clone().position(|(new, old)| new != old) else {

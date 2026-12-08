@@ -3185,32 +3185,42 @@ fn composite_identity_bgra(
             for pixel in target_row.as_chunks_mut::<4>().0 {
                 pixel[3] = u8::MAX;
             }
-        } else if source_row
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|pixel| pixel[3] == 255)
-        {
-            target_row.copy_from_slice(source_row);
         } else {
-            for (target, src) in target_row
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(source_row.as_chunks::<4>().0)
-            {
-                if src[3] == 255 {
-                    *target = *src;
-                // A clear pixel adds nothing; a window-sized layer is mostly these
-                // where it lets a Metal view show through.
-                } else if *src != [0; 4] {
-                    let keep = 255 - u32::from(src[3]);
-                    for channel in 0..4 {
-                        let blended =
-                            u32::from(src[channel]) + u32::from(target[channel]) * keep / 255;
-                        target[channel] = blended.min(255) as u8;
-                    }
-                }
+            source_over(target_row, source_row);
+        }
+    }
+}
+
+/// Pixels [`source_over`] classifies at once: enough for its reductions to
+/// vectorize, few enough that a mixed block costs little.
+const SOURCE_OVER_BLOCK: usize = 16;
+
+/// Blend premultiplied BGRA `source` over `target`. A toolkit's window-sized
+/// layer is mostly opaque or clear, so whole blocks of those are copied or
+/// skipped, and only blocks with partial pixels are blended one by one.
+fn source_over(target: &mut [u8], source: &[u8]) {
+    let target = target.as_chunks_mut::<4>().0;
+    let source = source.as_chunks::<4>().0;
+    for (target, source) in target
+        .chunks_mut(SOURCE_OVER_BLOCK)
+        .zip(source.chunks(SOURCE_OVER_BLOCK))
+    {
+        let (all, any) = source.iter().fold((u32::MAX, 0), |(all, any), pixel| {
+            let pixel = u32::from_le_bytes(*pixel);
+            (all & pixel, any | pixel)
+        });
+        if all >> 24 == u32::from(u8::MAX) {
+            target.copy_from_slice(source);
+            continue;
+        }
+        if any == 0 {
+            continue;
+        }
+        for (target, source) in target.iter_mut().zip(source) {
+            let keep = 255 - u32::from(source[3]);
+            for channel in 0..4 {
+                let blended = u32::from(source[channel]) + u32::from(target[channel]) * keep / 255;
+                target[channel] = blended.min(255) as u8;
             }
         }
     }
@@ -4106,6 +4116,29 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_over_copies_skips_and_blends_by_block() {
+        let (opaque, clear, partial) = ([10, 20, 30, 255], [0; 4], [40, 50, 60, 100]);
+        let under = [1, 200, 100, 255];
+        // An opaque block, a clear one, one with a partial pixel, and a tail.
+        let mut source = [[opaque; SOURCE_OVER_BLOCK], [clear; SOURCE_OVER_BLOCK]].concat();
+        source.extend([opaque; SOURCE_OVER_BLOCK]);
+        source[2 * SOURCE_OVER_BLOCK + 3] = partial;
+        source.extend([partial, opaque, clear]);
+        let expected: Vec<[u8; 4]> = source
+            .iter()
+            .map(|&pixel| match pixel {
+                [.., 255] => pixel,
+                [0, 0, 0, 0] => under,
+                // partial + under * (255 - 100) / 255
+                _ => [40, 171, 120, 255],
+            })
+            .collect();
+        let mut target = vec![under; source.len()].concat();
+        source_over(&mut target, &source.concat());
+        assert_eq!(target, expected.concat());
+    }
 
     thread_local! {
         static SNAPSHOT_PAUSE: std::cell::RefCell<Option<(
