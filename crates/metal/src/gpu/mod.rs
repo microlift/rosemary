@@ -334,11 +334,11 @@ impl ContextBudget {
         }
     }
 
-    /// How many retired command contexts are kept for reuse. A larger budget
-    /// lets more command buffers retire together, and each one past this is
-    /// rebuilt from scratch on the next acquire.
+    /// How many retired command contexts are kept for reuse: every one the
+    /// budget allows, because rebuilding a pool and fence can stall for
+    /// milliseconds while other threads do the same.
     fn recycled_contexts(&self) -> usize {
-        self.limit.div_ceil(2)
+        self.limit
     }
 
     /// How many upload chunks are kept for reuse, in proportion to the

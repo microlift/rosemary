@@ -16,6 +16,13 @@ pub(crate) fn register<T>(name: &CStr) -> &'static Class {
 
 /// Allocate one instance of a declared class and install its body.
 pub(crate) fn make<T>(name: &CStr, body: T) -> Id {
+    make_with(name, move || body)
+}
+
+/// [`make`] with a body built only once its memory exists, so that a large one,
+/// such as an encoder's kilobytes of binding tables, is written straight into the
+/// instance rather than built elsewhere and copied in.
+pub(crate) fn make_with<T>(name: &CStr, body: impl FnOnce() -> T) -> Id {
     let class = objc::class::lookup(name).expect("Metal is bootstrapped");
     // SAFETY: `Object<T>` is the layout `register::<T>` declared for this class.
     let object = unsafe { corefoundation::base::allocate::<Object<T>>(class) };
@@ -25,7 +32,7 @@ pub(crate) fn make<T>(name: &CStr, body: T) -> Id {
     // `allocate` initializes only the Objective-C header, so the body is
     // uninitialized memory: write through it without dropping first.
     // SAFETY: a fresh instance whose body is this call's to establish.
-    unsafe { std::ptr::addr_of_mut!((*object).body).write(body) };
+    unsafe { std::ptr::addr_of_mut!((*object).body).write(body()) };
     object as Id
 }
 
