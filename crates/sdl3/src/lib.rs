@@ -3370,6 +3370,9 @@ pub mod video {
         // worker runs; preserve parent ancestry until physical SDL deletion.
         retired: bool,
         closing: bool,
+        /// The toplevel this one is a dialog of, as far as the compositor is
+        /// told; see [`set_window_transient_for`]. Not part of the family.
+        transient_for: Option<usize>,
     }
 
     static LIVE_WINDOWS: std::sync::LazyLock<
@@ -3387,6 +3390,7 @@ pub mod video {
                     parent: parent.map(|parent| parent as usize),
                     retired: false,
                     closing: false,
+                    transient_for: None,
                 },
             );
         }
@@ -3402,6 +3406,7 @@ pub mod video {
                 parent: None,
                 retired: false,
                 closing: false,
+                transient_for: None,
             },
         );
     }
@@ -3698,6 +3703,7 @@ pub mod video {
                     parent: Some(parent as usize),
                     retired: false,
                     closing: false,
+                    transient_for: None,
                 },
             );
         }
@@ -3734,6 +3740,154 @@ pub mod video {
             return done;
         }
         unsafe { set_modal(window, true) }
+    }
+
+    /// Tell the compositor that `window` is a dialog of `parent`, or of nothing
+    /// when `parent` is null, so that a tiling compositor floats it.
+    ///
+    /// `SDL_SetWindowParent` is how, and it also makes SDL destroy `window`
+    /// with `parent`. A dialog's window belongs to its `NSWindow`, not to the
+    /// window it was opened over, so it is not made part of `parent`'s family:
+    /// [`destroy_window_now`] lets go of it before `parent` goes instead.
+    ///
+    /// Not on macOS, where SDL makes `window` a child window of `parent`, which
+    /// moves with it: a dialog there is a window of its own, as it is to the
+    /// guest.
+    pub fn set_window_transient_for(window: Window, parent: Window) -> bool {
+        if cfg!(target_os = "macos") || crate::desktop::active() {
+            return false;
+        }
+        let Some(api) = api() else {
+            return false;
+        };
+        let (Some(set_parent), Some(get_parent)) =
+            (api.SDL_SetWindowParent, api.SDL_GetWindowParent)
+        else {
+            return false;
+        };
+        link_transient(
+            window,
+            parent,
+            // SAFETY: two windows this crate created, or one and null.
+            |window, parent| unsafe { set_parent(window, parent) },
+            // SAFETY: a live window this crate created.
+            |window| unsafe { get_parent(window) },
+        )
+    }
+
+    /// [`set_window_transient_for`] with SDL's half passed in.
+    fn link_transient(
+        window: Window,
+        parent: Window,
+        set_parent: impl FnOnce(Window, Window) -> bool,
+        get_parent: impl FnOnce(Window) -> Window,
+    ) -> bool {
+        let mut live = LIVE_WINDOWS.lock().expect("live SDL windows");
+        let toplevel = |window: Window| {
+            live.get(&(window as usize))
+                .is_some_and(|state| !state.retired && !state.closing && state.parent.is_none())
+        };
+        if !toplevel(window) || (!parent.is_null() && !toplevel(parent)) {
+            return false;
+        }
+        let want = (!parent.is_null()).then_some(parent as usize);
+        // SDL leaves a parent that is one of the window's own dialogs undefined,
+        // and recurses without end over the cycle.
+        let mut ancestor = want;
+        while let Some(key) = ancestor {
+            if key == window as usize {
+                return false;
+            }
+            ancestor = live.get(&key).and_then(|state| state.transient_for);
+        }
+        let state = live
+            .get_mut(&(window as usize))
+            .expect("checked live window");
+        if state.transient_for == want {
+            return true;
+        }
+        let done = set_parent(window, parent);
+        state.transient_for = match done {
+            true => want,
+            // SDL may have let go of the old parent before failing.
+            false => Some(get_parent(window) as usize).filter(|&parent| parent != 0),
+        };
+        done
+    }
+
+    /// Let go of the dialogs of `window` and of its family before SDL hides
+    /// or destroys them, which it would otherwise do to the dialogs too.
+    pub fn release_transients(window: Window) {
+        let Some(set_parent) = api().and_then(|a| a.SDL_SetWindowParent) else {
+            return;
+        };
+        // Unlocked, so that nothing SDL runs while reparenting can find the
+        // registry held. Only the SDL owner thread destroys a window, so the
+        // dialogs outlive the calls.
+        for dialog in take_transients(window) {
+            // SAFETY: a live window this crate created, and null.
+            unsafe { set_parent(dialog, std::ptr::null_mut()) };
+        }
+    }
+
+    /// Forget, and answer, the dialogs linked to `window` or its family.
+    fn take_transients(window: Window) -> Vec<Window> {
+        let mut live = LIVE_WINDOWS.lock().expect("live SDL windows");
+        let family = family_keys(&live, window as usize);
+        live.iter_mut()
+            .filter(|(_, state)| {
+                state
+                    .transient_for
+                    .is_some_and(|parent| family.contains(&parent))
+            })
+            .map(|(&key, state)| {
+                state.transient_for = None;
+                key as Window
+            })
+            .collect()
+    }
+
+    /// The toplevel `window` was last made a dialog of, if any.
+    pub fn transient_for(window: Window) -> Option<Window> {
+        LIVE_WINDOWS
+            .lock()
+            .expect("live SDL windows")
+            .get(&(window as usize))
+            .and_then(|state| state.transient_for)
+            .map(|parent| parent as Window)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_dialog_link_refuses_a_cycle_and_is_released_with_its_owner() {
+        // Synthetic windows: no headless SDL driver supports window parents.
+        let owner = 0x0d1a_1000 as Window;
+        let dialog = 0x0d1a_2000 as Window;
+        let other = 0x0d1a_3000 as Window;
+        for window in [owner, dialog, other] {
+            test_register_synthetic_window(window);
+        }
+        let linked = |_: Window, _: Window| true;
+        let unlinked = |_: Window| std::ptr::null_mut();
+        assert!(link_transient(dialog, owner, linked, unlinked));
+        assert_eq!(transient_for(dialog), Some(owner));
+        // SDL would recurse without end over a dialog that owns its owner.
+        assert!(!link_transient(owner, dialog, linked, unlinked));
+        assert_eq!(transient_for(owner), None);
+
+        // A failed move to another owner records whichever parent SDL kept.
+        assert!(!link_transient(dialog, other, |_, _| false, |_| owner));
+        assert_eq!(transient_for(dialog), Some(owner));
+        assert!(!link_transient(dialog, other, |_, _| false, unlinked));
+        assert_eq!(transient_for(dialog), None);
+
+        assert!(link_transient(dialog, owner, linked, unlinked));
+        assert_eq!(take_transients(other), Vec::<Window>::new());
+        assert_eq!(take_transients(owner), vec![dialog]);
+        assert_eq!(transient_for(dialog), None);
+        for window in [owner, dialog, other] {
+            test_unregister_synthetic_window(window);
+        }
     }
 
     /// The window a popup is positioned against, or null for a toplevel.
@@ -3869,6 +4023,7 @@ pub mod video {
         let Some(f) = api().and_then(|a| a.SDL_DestroyWindow) else {
             return;
         };
+        release_transients(window);
         forget_native_window_family(window);
         // SAFETY: the SDL owner thread has finished using this window.
         keep_gl_context(|| unsafe { f(window) });
