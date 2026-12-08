@@ -152,6 +152,10 @@ pub struct Gpu {
     pub(crate) lost: AtomicBool,
     memory: vk::PhysicalDeviceMemoryProperties,
     pub limits: vk::PhysicalDeviceLimits,
+    /// Whether the device works in the CPU's memory, as an integrated GPU
+    /// does: Metal's `hasUnifiedMemory`, which decides whether a managed
+    /// buffer needs a copy of its own in device memory.
+    pub(crate) unified_memory: bool,
     pub(crate) max_viewports: u32,
     /// One layout per distinct set of Metal binding indices, so pipelines
     /// sharing a resource shape share a layout.
@@ -383,6 +387,11 @@ pub(crate) static TEST_WITHOUT_PUSH_DESCRIPTORS: AtomicBool = AtomicBool::new(fa
 /// dynamic rendering are tested on one which has it.
 #[cfg(test)]
 pub(crate) static TEST_WITHOUT_DYNAMIC_RENDERING: AtomicBool = AtomicBool::new(false);
+
+/// Makes the next device report memory of its own, so the copies a managed
+/// buffer keeps on a discrete GPU are tested on an integrated one.
+#[cfg(test)]
+pub(crate) static TEST_WITHOUT_UNIFIED_MEMORY: AtomicBool = AtomicBool::new(false);
 
 /// How many occlusion queries one pool holds; a command buffer which needs
 /// more takes another pool.
@@ -930,6 +939,13 @@ impl Gpu {
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let properties = unsafe { instance.get_physical_device_properties(physical) };
         let pipeline_cache = pipeline_cache::PipelineCache::open(&device, &properties);
+        let unified_memory = matches!(
+            properties.device_type,
+            vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
+        );
+        #[cfg(test)]
+        let unified_memory = unified_memory
+            && !TEST_WITHOUT_UNIFIED_MEMORY.load(std::sync::atomic::Ordering::Acquire);
 
         let depth_stencil_resolve = resolve_support.map(|support| DepthStencilResolve {
             renderpass2: depth_stencil_resolve_extension
@@ -989,6 +1005,7 @@ impl Gpu {
             lost: AtomicBool::new(false),
             memory,
             limits: properties.limits,
+            unified_memory,
             layouts: Mutex::new(HashMap::new()),
             render_passes: Mutex::new(Default::default()),
             pipeline_cache,

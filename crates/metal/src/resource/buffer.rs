@@ -1,4 +1,5 @@
 use super::*;
+use crate::constants::{MTL_STORAGE_MODE_PRIVATE, storage_mode};
 
 /// Every `MTLBuffer` made and destroyed, with its
 /// length, its `MTLResourceOptions` and how many are live.
@@ -9,9 +10,6 @@ pub(super) fn tracing_buffers() -> bool {
 
     *ON
 }
-
-/// `MTLStorageModePrivate`, as `MTLResourceOptions` carries it in bits 4-7.
-const STORAGE_MODE_PRIVATE: u64 = 2;
 
 pub(crate) fn new_buffer(gpu: &'static Gpu, length: usize, options: u64, fill: gpu::Fill) -> Id {
     if length == 0 {
@@ -24,7 +22,7 @@ pub(crate) fn new_buffer(gpu: &'static Gpu, length: usize, options: u64, fill: g
             crate::live_buffers(1)
         );
     }
-    let private = (options >> 4) & 0xf == STORAGE_MODE_PRIVATE;
+    let private = storage_mode(options) == MTL_STORAGE_MODE_PRIVATE;
     let host = match private {
         true => None,
         false => gpu.create_host_pages(length as u64),
@@ -62,7 +60,7 @@ pub(crate) fn wrap_buffer(
 ) -> Id {
     let length = inner.length as usize;
     crate::account(length as i64);
-    if (options >> 4) & 0xf != STORAGE_MODE_PRIVATE {
+    if storage_mode(options) != MTL_STORAGE_MODE_PRIVATE {
         crate::add_shared_buffer_bytes(length as u64);
     }
     crate::stats::count(crate::stats::Counter::BuffersCreated);
@@ -114,7 +112,7 @@ pub(super) unsafe extern "C" fn buffer_length(receiver: Id, _sel: Sel) -> usize 
 
 pub(super) unsafe extern "C" fn buffer_storage_mode(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: a buffer of this crate's.
-    (unsafe { object::body::<Buffer>(receiver) }.options >> 4) & 0xf
+    storage_mode(unsafe { object::body::<Buffer>(receiver) }.options)
 }
 
 /// `-[MTLBuffer dealloc]`.

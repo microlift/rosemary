@@ -208,7 +208,7 @@ pub fn bootstrap() {
             "isLowPower" => no, c"B16@0:8";
             "isHeadless" => no, c"B16@0:8";
             "isRemovable" => no, c"B16@0:8";
-            "hasUnifiedMemory" => no, c"B16@0:8";
+            "hasUnifiedMemory" => has_unified_memory, c"B16@0:8";
             "isDepth24Stencil8PixelFormatSupported" => no, c"B16@0:8";
             "recommendedMaxWorkingSetSize" => recommended_working_set, c"Q16@0:8";
             "maxBufferLength" => max_buffer_length, c"Q16@0:8";

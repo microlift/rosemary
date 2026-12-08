@@ -11,6 +11,14 @@ pub(crate) const MTL_TEXTURE_TYPE_TEXTURE_BUFFER: u64 = 9;
 pub(crate) const MTL_STORAGE_MODE_MANAGED: u64 = 1;
 pub(crate) const MTL_STORAGE_MODE_PRIVATE: u64 = 2;
 
+pub(crate) const MTL_RESOURCE_STORAGE_MODE_SHIFT: u64 = 4;
+pub(crate) const MTL_RESOURCE_STORAGE_MODE_MASK: u64 = 0xf << MTL_RESOURCE_STORAGE_MODE_SHIFT;
+
+/// The `MTLStorageMode` an `MTLResourceOptions` carries.
+pub(crate) fn storage_mode(options: u64) -> u64 {
+    (options & MTL_RESOURCE_STORAGE_MODE_MASK) >> MTL_RESOURCE_STORAGE_MODE_SHIFT
+}
+
 pub(crate) const MTL_GPU_FAMILY_MAC_1: u64 = 2001;
 pub(crate) const MTL_GPU_FAMILY_MAC_2: u64 = 2002;
 pub(crate) const MTL_GPU_FAMILY_COMMON_1: u64 = 3001;
