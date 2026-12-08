@@ -1944,6 +1944,10 @@ pub unsafe extern "C" fn CGAssociateMouseAndMouseCursorPosition(connected: u32) 
     // The cursor stops where it is, which is what the guest is told from here.
     if connected == 0 && was {
         crate::event::settle_pointer();
+        DISASSOCIATED_BY_DRAG.store(
+            crate::event::button_is_down(),
+            std::sync::atomic::Ordering::Release,
+        );
     }
     // Reapplied even when unchanged: games reassert every frame, and that is
     // what puts back a window that lost relative mode without a focus event.
@@ -1956,6 +1960,11 @@ pub unsafe extern "C" fn CGAssociateMouseAndMouseCursorPosition(connected: u32) 
 /// Read back rather than merely written: a caller that disassociates and then
 /// asks is entitled to be told what it set.
 static ASSOCIATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the guest disassociated with a button down: a drag that ends with
+/// the button, unlike mouse look, which stays disassociated across clicks.
+static DISASSOCIATED_BY_DRAG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the last [`CGAssociateMouseAndMouseCursorPosition`] asked for the
 /// cursor to follow the pointer.
@@ -2242,6 +2251,37 @@ pub(crate) fn repair_relative_pointer(window_id: u32) {
         return;
     };
     lock_at_frozen_pointer(window);
+}
+
+/// Free the pointer when the last button of a disassociated drag is
+/// released. A guest that associates again on the first motion
+/// after the release needs that motion: SDL's X11 backend takes its confining
+/// grab at the release, under which XWayland holds motion back, and a real X
+/// server's barrier leaves the cursor nothing to report.
+// Mouse look disassociates with no button down and keeps its deltas.
+// FIXME (ACCURACY): a guest that stays disassociated after the release sees
+// its frozen cursor move freely until it next asserts the association.
+pub(crate) fn suspend_relative_pointer() {
+    if mouse_is_associated()
+        || !sdl3::video::is_x11()
+        || !DISASSOCIATED_BY_DRAG.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    let Some(window) = crate::window::sdl_windows().into_iter().find(|window| {
+        sdl3::video::window_flags(*window) & sdl3::video::flags::INPUT_FOCUS != 0
+            && sdl3::video::relative_mouse_mode(*window)
+    }) else {
+        return;
+    };
+    // Leaving relative mode restores SDL's own position, which has wandered.
+    if let Some(frozen) = crate::event::frozen_pointer() {
+        let origin = crate::window::global_position(window).unwrap_or((0, 0));
+        let point = local_warp_point(frozen, origin);
+        sdl3::video::warp_mouse_in_window(window, point.0, point.1);
+    }
+    sdl3::video::set_relative_mouse_mode(window, false);
+    clear_relative_pointer_lock(window);
 }
 
 /// Lock `window` where the disassociated guest's cursor is frozen.
