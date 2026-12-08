@@ -709,6 +709,9 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             // with the drag; the release then lands where the guest's pointer
             // is, not at SDL's relative-mode position.
             let buttons = note_button(button, down);
+            if !down && buttons == 0 {
+                crate::screen::suspend_relative_pointer();
+            }
             let (x, y) = match !down && crate::screen::end_recentring_on_release((x, y), buttons) {
                 true => pointer_position(),
                 false => (x, y),
@@ -1031,6 +1034,11 @@ fn mouse_inside_logical_window(id: u32, x: f32, y: f32) -> bool {
 /// The SDL button mask as of the button event being handled. SDL's own state
 /// already includes events still queued behind it.
 static PRESSED_BUTTONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether any mouse button is down, as of the events delivered so far.
+pub(crate) fn button_is_down() -> bool {
+    PRESSED_BUTTONS.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
 
 /// Record a press or release, returning the buttons held after it.
 fn note_button(button: u8, down: bool) -> u32 {
@@ -1537,6 +1545,15 @@ pub(crate) fn handing_out(event: Id) {
     };
     if fields.kind == kind::KEY_DOWN && !fields.window.is_null() {
         crate::text::begin_key_interpretation(responder_of(fields.window));
+    }
+    if matches!(
+        fields.kind,
+        kind::MOUSE_MOVED
+            | kind::LEFT_MOUSE_DRAGGED
+            | kind::RIGHT_MOUSE_DRAGGED
+            | kind::OTHER_MOUSE_DRAGGED
+    ) {
+        crate::screen::motion_taken();
     }
 }
 
