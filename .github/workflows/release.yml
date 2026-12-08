@@ -55,35 +55,17 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
             access-tokens = github.com=${{ github.token }}
-            # A result symlink only pins an output's runtime closure. These two
-            # keep the build closure -- the Cargo dependency artifacts above
-            # all -- alive behind it, so trimming the store below cannot drop
-            # what the next run wants to restore.
-            keep-outputs = true
-            keep-derivations = true
 
-      # Carry /nix/store between runs. Rosemary's third-party crates build in
-      # their own derivation (crane's cargoArtifacts), which depends on
-      # Cargo.lock, the toolchain and the link-time libraries and nothing
-      # else. The key is therefore those inputs, not the sources: a change to
-      # Rosemary's own crates restores the store, recompiles only the
-      # workspace, and saves nothing. Pull requests restore main's cache but
-      # do not write one.
-      - uses: nix-community/cache-nix-action@v7
+      # Substitutes individual store paths on demand instead of restoring a
+      # whole store snapshot, so a run fetches only what it lacks. Crane's
+      # cargoArtifacts (third-party crates) and the overridden SDL3 are the
+      # paths that matter; anything cache.nixos.org has is never pushed.
+      # Without the token (forks, missing secret) the cache is read-only.
+      - uses: cachix/cachix-action@v16
         with:
-          primary-key: nix-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('flake.lock', 'Cargo.lock', 'nix/**', 'flake.nix') }}
-          restore-prefixes-first-match: nix-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-
-          save: ${{ github.event_name == 'push' }}
-          # Actions' cache is 10 GB for the whole repository. This collects
-          # what went stale when a pin moved, without touching anything a
-          # later run can still use; raise it if a full build outgrows it.
-          gc-max-store-size-linux: 8G
-          purge: true
-          purge-prefixes: nix-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-
-          purge-created: 0
-          purge-primary-key: never
+          name: rosemary
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-      # -o, not --no-link: the symlinks are the roots the trim above reads.
       - name: Build Rosemary Steam tool
         run: nix build --print-build-logs -o result-steam .#rosemary-steam-tool-archive
 
