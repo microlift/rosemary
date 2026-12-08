@@ -1449,9 +1449,7 @@ fn present_impl(
                         if swapchain.corners.is_none() {
                             appkit::decor::presented_opaque(window as sdl3::Window);
                         }
-                        let rate = sdl3::video::cached_window_refresh_rate(window as sdl3::Window)
-                            .unwrap_or(60.0)
-                            .max(30.0);
+                        let rate = window_refresh_rate(window as sdl3::Window);
                         swapchain.compositor_batch_delay =
                             compositor_batch_delay(swapchain.present_mode, rate);
                         registered = true;
@@ -1691,9 +1689,7 @@ fn present_impl(
     if uses_layer_compositor(swapchain.present_mode) {
         // The main event pump refreshes this snapshot when the display or its
         // mode changes. Never call main-thread-only SDL APIs from Metal.
-        let rate = sdl3::video::cached_window_refresh_rate(frame.window)
-            .unwrap_or(60.0)
-            .max(30.0);
+        let rate = window_refresh_rate(frame.window);
         swapchain.compositor_batch_delay = compositor_batch_delay(swapchain.present_mode, rate);
         #[cfg(not(test))]
         ensure_layer_compositor_worker(window, &window_swapchain);
@@ -3493,7 +3489,6 @@ fn committed_native_gpu_revisions(
 
 fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
     let mut prepare_failures = 0u32;
-    let mut acquire_timeouts = 0u32;
     // Do not request a CPU redraw for an identical rejected producer frame on
     // every unrelated CA transaction. New native revisions can request again.
     let mut refused_revisions = std::collections::HashMap::<usize, (u64, u64)>::new();
@@ -4057,26 +4052,22 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
             .take();
         #[cfg(not(test))]
         let injected: Option<vk::Result> = None;
-        // Every mode waits for its image. Polling MAILBOX with a backoff let
-        // the retry miss the image's release, so frames were superseded
-        // before they reached WSI.
-        let wait = acquire_timeouts == 0;
+        // Every mode waits for its image. Polling with a backoff let the
+        // retry miss the image's release, so frames were superseded before
+        // they reached WSI, or waited out the backoff after it came back.
+        let wait = acquire_wait(window_refresh_rate(window as sdl3::Window));
+        let asked = Instant::now();
         let acquired = match injected {
             Some(error) => CompositorAcquire::Terminal(error),
             None => {
                 crate::stats::count(crate::stats::Counter::PresentAcquireCalls);
-                let start = wait.then(crate::stats::timer).flatten();
+                let start = crate::stats::timer();
                 let acquired =
                     crate::stats::timed(crate::stats::Counter::PresentAcquireMicros, || {
                         acquire_compositor_image(gpu, &prepared.request, wait)
                     });
-                if wait {
-                    crate::stats::count(crate::stats::Counter::PresentAcquireWaitCalls);
-                    crate::stats::finish_timer(
-                        crate::stats::Counter::PresentAcquireWaitMicros,
-                        start,
-                    );
-                }
+                crate::stats::count(crate::stats::Counter::PresentAcquireWaitCalls);
+                crate::stats::finish_timer(crate::stats::Counter::PresentAcquireWaitMicros, start);
                 if matches!(acquired, CompositorAcquire::TimedOut) {
                     crate::stats::count(crate::stats::Counter::PresentAcquireTimeouts);
                 }
@@ -4085,15 +4076,17 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
         };
         if matches!(acquired, CompositorAcquire::TimedOut) {
             // Retain the dirty accumulator. Only this window waits; another
-            // window's presenter is completely independent. Wait with the
-            // presentation lock released: a minimized or occluded window can
-            // time out indefinitely, and every producer needs that lock.
-            acquire_timeouts = acquire_timeouts.saturating_add(1);
+            // window's presenter is completely independent. The next wait
+            // starts with the presentation lock released: a minimized or
+            // occluded window can time out indefinitely, and every producer
+            // needs that lock. A driver that answered before the wait was up
+            // has the rest of it slept, so the loop does not spin.
             drop(_presenting);
-            std::thread::park_timeout(compositor_acquire_backoff(acquire_timeouts));
+            if let Some(rest) = wait.checked_sub(asked.elapsed()) {
+                std::thread::park_timeout(rest);
+            }
             continue;
         }
-        acquire_timeouts = 0;
         let ready = match acquired {
             CompositorAcquire::Ready(frame) => frame,
             CompositorAcquire::TimedOut => unreachable!(),
@@ -5778,13 +5771,12 @@ impl Swapchain {
 fn acquire_compositor_image(
     gpu: &'static Gpu,
     request: &AcquireRequest,
-    wait: bool,
+    wait: Duration,
 ) -> CompositorAcquire {
-    const TIMEOUT_NS: u64 = 20_000_000;
     let Some(api) = gpu.swapchain_api() else {
         return CompositorAcquire::Terminal(vk::Result::ERROR_DEVICE_LOST);
     };
-    let timeout = if wait { TIMEOUT_NS } else { 0 };
+    let timeout = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
     // SAFETY: the live window swapchain and its unused acquisition semaphore
     // remain owned by the worker while it holds the presentation mutex.
     let outcome = unsafe {
@@ -5856,10 +5848,17 @@ unsafe fn keep_top_left(
     }
 }
 
-/// How long the compositor worker sleeps, unlocked, after its `timeouts`th
-/// acquisition in a row that found no image.
-fn compositor_acquire_backoff(timeouts: u32) -> Duration {
-    Duration::from_millis(1 << timeouts.saturating_sub(1).min(5))
+/// How long one acquisition waits for an image: a refresh of the display, by
+/// which a presentation engine that scans out at that rate releases one.
+fn acquire_wait(rate: f32) -> Duration {
+    Duration::from_secs_f32(1.0 / rate)
+}
+
+/// The refresh rate of `window`'s display, or a common one until it is known.
+fn window_refresh_rate(window: sdl3::Window) -> f32 {
+    sdl3::video::cached_window_refresh_rate(window)
+        .unwrap_or(60.0)
+        .max(30.0)
 }
 
 fn classify_compositor_acquire(outcome: Result<(u32, bool), vk::Result>) -> CompositorAcquire {
