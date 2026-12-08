@@ -119,8 +119,13 @@ pub(crate) fn is_block(object: u64, mem: &dyn GuestMemory) -> bool {
     if mem.read(object, &mut isa).is_err() {
         return false;
     }
-    let isa = u64::from_le_bytes(isa);
-    isa != 0 && block_classes().contains(&isa)
+    is_block_class(u64::from_le_bytes(isa))
+}
+
+/// Whether `class` is one of the block literal classes, which is what a block's `isa`
+/// holds: [`is_block`] for a caller that already has the object's class.
+pub(crate) fn is_block_class(class: u64) -> bool {
+    class != 0 && block_classes().contains(&class)
 }
 
 fn read_u64(symbol: &str, mem: &mut dyn GuestMemory, at: u64) -> Result<u64> {

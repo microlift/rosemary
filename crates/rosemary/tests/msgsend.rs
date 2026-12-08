@@ -341,3 +341,37 @@ fn an_argument_after_a_memory_aggregate_reaches_the_method() {
     assert_eq!(status, Some(0), "stderr: {stderr}");
     assert_eq!(stdout, "rect 1.5 2.5 30.5 40.5\noptions 1 owner 1\n");
 }
+
+/// A block can be a message's receiver, and the host runtime copying it runs the
+/// block's guest copy helper, so the send must still notice it is one.
+#[test]
+fn a_message_sent_to_a_block_copies_it_with_its_captures() {
+    const SRC: &str = r#"
+#import <Foundation/Foundation.h>
+#include <stdio.h>
+
+int main(void) {
+    __block int counter = 40;
+    NSObject *box = [NSObject new];
+    void (^stack)(void) = ^{ counter += 1; (void)box; };
+    void (^heap)(void) = [stack copy];
+    heap();
+    stack();
+    printf("counter %d\n", counter);
+    void (^again)(void) = [heap retain];
+    again();
+    printf("counter %d same %d\n", counter, again == heap);
+    [again release];
+    [heap release];
+    [box release];
+    return 0;
+}
+"#;
+    let Some(path) = common::build_objc("objc_block_receiver", SRC) else {
+        skip!("cannot build x86_64 Objective-C fixtures")
+    };
+    let Some(out) = agrees(&path, &[]) else {
+        skip!("cannot run x86_64 binaries natively")
+    };
+    assert_eq!(out, "counter 42\ncounter 43 same 1\n");
+}

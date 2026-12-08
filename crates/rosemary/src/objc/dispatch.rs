@@ -1011,6 +1011,7 @@ fn call_runtime(
         objects: &[],
         object_return: false,
         protocols: entry.protocols,
+        receiver_is_block: None,
     };
     let Some((shapes, layout)) = struct_return_shapes(i) else {
         return marshal::call_types(symbol, entry.types, host, ctx, mem, &convert);
@@ -1078,6 +1079,18 @@ struct Classes<'a> {
     object_return: bool,
     /// See [`Runtime::protocols`]. Empty for a message send.
     protocols: &'a [u8],
+    /// Whether the receiver, parameter 0, is a block, when a send already knows its
+    /// class and so needs no read of its `isa`.
+    receiver_is_block: Option<bool>,
+}
+
+impl Classes<'_> {
+    fn is_block(&self, index: usize, raw: u64) -> bool {
+        match (index, self.receiver_is_block) {
+            (0, Some(known)) => known,
+            _ => crate::shims::block::is_block(raw, self.vm.view()),
+        }
+    }
 }
 
 impl Convert for Classes<'_> {
@@ -1103,7 +1116,7 @@ impl Convert for Classes<'_> {
             // A block passed as a plain `id` (`objc_retain`, `objc_storeStrong`,
             // an `@` argument) gets copied by the runtime just as one passed to
             // `objc_retainBlock` does, and the copy runs its helpers.
-            true if crate::shims::block::is_block(raw, self.vm.view()) => {
+            true if self.is_block(index, raw) => {
                 let mut view = self.vm.view();
                 crate::shims::block::substitute_block(symbol, raw, &mut view, self.vm)?;
                 Ok(raw)
@@ -1299,6 +1312,10 @@ fn send(
         objects: &signature.objects,
         object_return: signature.object_return,
         protocols: &[],
+        // A `super` send's `class` is where the search starts, not the receiver's.
+        receiver_is_block: search
+            .is_none()
+            .then(|| crate::shims::block::is_block_class(class as u64)),
     };
     // Named by the *message* when it fails.
     let result = marshal::call_laid_out(symbol, &signature.shapes, layout, imp, ctx, mem, &convert)

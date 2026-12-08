@@ -41,7 +41,7 @@ impl ImportPolicy {
         if crate::trace::watching(&site.symbol) {
             return None;
         }
-        crate::abi::site_promotion(site)
+        site.promotion()
     }
 }
 
@@ -243,10 +243,19 @@ impl ImportSite {
     ///
     /// `is_guest` decides whether `resolved` is guest code.
     pub(crate) fn plan(&self, is_guest: impl FnOnce(u64) -> bool) -> SitePlan {
-        *self.plan.0.get_or_init(|| SitePlan {
+        *self.plan.call.get_or_init(|| SitePlan {
             resolves_to_guest: self.resolved != 0 && is_guest(self.resolved),
             call: crate::abi::plan(&self.symbol, self.tag, self.resolved),
         })
+    }
+
+    /// [`crate::abi::site_promotion`], kept for the same reason as [`ImportSite::plan`]:
+    /// a site that has none is asked again on every call through a register.
+    pub(crate) fn promotion(&self) -> Option<crate::abi::Promotion> {
+        *self
+            .plan
+            .promotion
+            .get_or_init(|| crate::abi::site_promotion(self))
     }
 
     /// What the guest rebound this import to, if its slot no longer holds what
@@ -274,10 +283,13 @@ pub(crate) struct SitePlan {
     pub call: crate::abi::Plan,
 }
 
-/// [`ImportSite::plan`]'s memo. A cache rather than part of the site, so two
-/// sites compare equal whether or not either has been called.
+/// [`ImportSite::plan`]'s and [`ImportSite::promotion`]'s memo. A cache rather than
+/// part of the site, so two sites compare equal whether or not either has been called.
 #[derive(Clone, Default)]
-pub(crate) struct PlanCell(std::sync::OnceLock<SitePlan>);
+pub(crate) struct PlanCell {
+    call: std::sync::OnceLock<SitePlan>,
+    promotion: std::sync::OnceLock<Option<crate::abi::Promotion>>,
+}
 
 impl PartialEq for PlanCell {
     fn eq(&self, _: &Self) -> bool {
@@ -289,7 +301,7 @@ impl Eq for PlanCell {}
 
 impl fmt::Debug for PlanCell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(if self.0.get().is_some() {
+        f.write_str(if self.call.get().is_some() {
             "planned"
         } else {
             "unplanned"

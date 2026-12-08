@@ -310,7 +310,7 @@ fn fast_import(site: &crate::program::ImportSite) -> Option<ImportKind> {
     if vm.program.is_guest_address(site.resolved) {
         return None;
     }
-    let promotion = crate::abi::site_promotion(site)?;
+    let promotion = site.promotion()?;
     Some(ImportKind::Fast(crate::abi::fast_import(site, &promotion)))
 }
 
