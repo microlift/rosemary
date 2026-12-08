@@ -3415,6 +3415,14 @@ fn compose_window(window: Id) {
     };
     let (width, height) = (width.max(1) as u32, height.max(1) as u32);
     let placed = place_tree(window, sdl);
+    let first_metal = placed
+        .iter()
+        .position(|p| crate::layer::is_metal(crate::view::layer_of(p.view)));
+    // Before the damage is gathered: a change after the fingerprint can only
+    // make the underlay newer than its fingerprint, never older.
+    let underlay = first_metal.map_or(UnderlayUpdate::Keep, |first| {
+        underlay_update(window, sdl, &placed, first, (width, height))
+    });
     let surface_damage: Vec<Rect> = placed
         .iter()
         .flat_map(|p| crate::coreanimation::surface_contents_damage(p.view, p.rect, p.clip))
@@ -3430,9 +3438,6 @@ fn compose_window(window: Id) {
         .map(|(view, _)| *view)
         .collect();
     let opaque = opaque_views(&placed);
-    let first_metal = placed
-        .iter()
-        .position(|p| crate::layer::is_metal(crate::view::layer_of(p.view)));
     let mut holes = Vec::new();
     let mut covered = Vec::new();
     for (index, p) in placed.iter().enumerate() {
@@ -3575,15 +3580,17 @@ fn compose_window(window: Id) {
             pixels[right..].fill([0, 0, 0, 255]);
         }
     }
-    let mut underlay = first_metal
-        .and_then(|first| outdated_underlay(window, sdl, &placed, first, (width, height)));
+    let mut patched = None;
     let views = VIEW_STORES.lock().unwrap_or_else(|e| e.into_inner());
     let mut animating = Vec::new();
     for (index, p) in placed.iter().enumerate() {
         if Some(index) == first_metal
-            && let Some((underlay, _)) = underlay.as_mut()
+            && let UnderlayUpdate::Patch { cached, .. } = &underlay
         {
-            copy_underlay_region(underlay, store, region, logical, background);
+            let mut copy = Store::new(cached.width, cached.height);
+            copy.pixels.copy_from_slice(&cached.pixels);
+            copy_underlay_region(&mut copy, store, region, logical, background);
+            patched = Some(copy);
         }
         let clip = p.clip.intersection(&region);
         use crate::coreanimation::{Pass, render};
@@ -3611,19 +3618,7 @@ fn compose_window(window: Id) {
         copy_chrome(store, chrome);
     }
     store.touch();
-    if let Some((mut underlay, fingerprint)) = underlay {
-        if let Some(chrome) = &chrome {
-            copy_chrome(&mut underlay, chrome);
-        }
-        if let Some(cached) = GPU_UNDERLAYS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&(sdl as usize))
-        {
-            cached.fingerprint = fingerprint;
-            cached.pixels = std::sync::Arc::new(underlay);
-        }
-    }
+    finish_underlay(sdl, underlay, patched, chrome.as_ref());
     // Only windows with independent native-over-Metal sources require this
     // additional snapshot when CPU content changes; ordinary AppKit-only
     // windows must not pay the hierarchy walk on every backing repaint.
@@ -3632,36 +3627,105 @@ fn compose_window(window: Id) {
     }
 }
 
-/// A copy of the window's cached underlay to bring up to date as the window
-/// is composited, and the fingerprint it will then have. Only when this
-/// composite redraws all that changed under the first Metal view: the same
-/// views are there, and none has a CPU overlay, which gpu_under_metal draws
-/// between views but compose_window leaves to the presenter.
-fn outdated_underlay(
+/// Apply what [`underlay_update`] decided, now that the composite has drawn:
+/// `patched` is the cached underlay with the composite's region copied in.
+fn finish_underlay(
+    sdl: sdl3::Window,
+    update: UnderlayUpdate,
+    patched: Option<Store>,
+    chrome: Option<&std::sync::Arc<crate::decor::Pixels>>,
+) {
+    let cached = match &update {
+        UnderlayUpdate::Keep => return,
+        UnderlayUpdate::Patch { cached, .. } | UnderlayUpdate::Evict { cached } => cached,
+    };
+    let mut underlays = GPU_UNDERLAYS.lock().unwrap_or_else(|e| e.into_inner());
+    // Only the entry this composite started from: one the presenter has
+    // rebuilt since is already current.
+    let Some(entry) = underlays
+        .get_mut(&(sdl as usize))
+        .filter(|entry| std::sync::Arc::ptr_eq(&entry.pixels, cached))
+    else {
+        return;
+    };
+    match (update, patched) {
+        (UnderlayUpdate::Patch { fingerprint, .. }, Some(mut pixels)) => {
+            if let Some(chrome) = chrome {
+                copy_chrome(&mut pixels, chrome);
+            }
+            entry.fingerprint = fingerprint;
+            entry.pixels = std::sync::Arc::new(pixels);
+        }
+        _ => {
+            underlays.remove(&(sdl as usize));
+        }
+    }
+}
+
+/// What compositing a window does to its cached underlay.
+enum UnderlayUpdate {
+    /// There is none, or nothing under the first Metal view has changed.
+    Keep,
+    /// `cached` plus what this composite redraws is the underlay at
+    /// `fingerprint`.
+    Patch {
+        cached: std::sync::Arc<Store>,
+        fingerprint: u64,
+    },
+    /// `cached` is out of date in ways this composite does not redraw. It goes
+    /// once the composite draws, or a later patch would vouch for it.
+    Evict { cached: std::sync::Arc<Store> },
+}
+
+/// Whether the window's cached underlay can be brought up to date from this
+/// composite: the same views are under the first Metal view, none animating
+/// or with a CPU overlay (which gpu_under_metal draws between views but
+/// compose_window leaves to the presenter), and no layer change is still
+/// waiting for the damage that would make this composite redraw it.
+fn underlay_update(
     window: Id,
     sdl: sdl3::Window,
     placed: &[Placed],
     first: usize,
     size: (u32, u32),
-) -> Option<(Store, u64)> {
+) -> UnderlayUpdate {
+    let cached = GPU_UNDERLAYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(sdl as usize))
+        .map(|cached| {
+            (
+                cached.fingerprint,
+                cached.views.clone(),
+                std::sync::Arc::clone(&cached.pixels),
+            )
+        });
+    // No cache, as for a window whose presenter never asks for one, costs
+    // nothing more here.
+    let Some((cached_fingerprint, cached_views, cached)) = cached else {
+        return UnderlayUpdate::Keep;
+    };
     let (fingerprint, animating, below) = underlay_fingerprint(window, sdl, size, placed, first);
+    if fingerprint == cached_fingerprint {
+        return UnderlayUpdate::Keep;
+    }
     let overlaid = OVERLAYS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .any(|(view, o)| below.contains(view) && matches!(o.picture, Picture::Pixels(_)));
-    if animating || overlaid {
-        return None;
+    if animating
+        || overlaid
+        || crate::view::wholesale_ca_damage_pending()
+        || cached_views != below
+        || (cached.width, cached.height) != size
+    {
+        return UnderlayUpdate::Evict { cached };
     }
-    let underlays = GPU_UNDERLAYS.lock().unwrap_or_else(|e| e.into_inner());
-    let cached = underlays.get(&(sdl as usize)).filter(|cached| {
-        cached.fingerprint != fingerprint
-            && cached.views == below
-            && (cached.pixels.width, cached.pixels.height) == size
-    })?;
-    let mut underlay = Store::new(size.0, size.1);
-    underlay.pixels.copy_from_slice(&cached.pixels.pixels);
-    Some((underlay, fingerprint))
+    UnderlayUpdate::Patch {
+        cached,
+        fingerprint,
+    }
 }
 
 /// Copy `region` of a composite drawn up to its first Metal view into the

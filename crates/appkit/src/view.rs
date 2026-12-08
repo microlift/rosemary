@@ -353,6 +353,17 @@ pub(crate) fn invalidate_ca_layer_contents(root: usize) {
     queue_ca_root(root, false);
 }
 
+/// Whether a layer change that damages whole windows is still queued: its
+/// layer revisions have moved, but no window has been damaged for it yet.
+pub(crate) fn wholesale_ca_damage_pending() -> bool {
+    METAL_CA_DAMAGE.load(std::sync::atomic::Ordering::Acquire)
+        || METAL_CA_ROOTS
+            .lock()
+            .expect("CA dirty roots")
+            .iter()
+            .any(|queued| queued.1)
+}
+
 fn queue_ca_root(root: usize, whole: bool) {
     // Never inspect NSView or SDL from the setter thread.
     let mut roots = METAL_CA_ROOTS.lock().expect("CA dirty roots");
@@ -5450,9 +5461,10 @@ mod tests {
             return;
         }
         let sdl = unsafe { crate::window::sdl_window(window) };
-        let [content, below, metal_view, above] = [
+        let [content, below, beside, metal_view, above] = [
             rect(0.0, 0.0, 160.0, 120.0),
             rect(10.0, 10.0, 40.0, 30.0),
+            rect(100.0, 60.0, 30.0, 20.0),
             rect(0.0, 0.0, 160.0, 120.0),
             rect(25.0, 20.0, 30.0, 22.0),
         ]
@@ -5466,7 +5478,7 @@ mod tests {
             let metal = make(metal_class, objc::sel::get("layer"));
             set(window, objc::sel::get("setContentView:"), content);
             set_layer(metal_view, objc::sel::get("setLayer:"), metal);
-            for subview in [below, metal_view, above] {
+            for subview in [below, beside, metal_view, above] {
                 add_subview(content, objc::sel::get("addSubview:"), subview);
             }
         }
@@ -5476,6 +5488,7 @@ mod tests {
             backing::damage_view(view);
         };
         paint(below, (40, 30), [0, 0, 255, 255]);
+        paint(beside, (30, 20), [255, 0, 255, 255]);
         paint(above, (30, 22), [0, 255, 0, 255]);
         flush_metal_scenes();
         accept_published_native_for_tests(sdl);
@@ -5498,6 +5511,17 @@ mod tests {
         paint(below, (40, 30), [0, 255, 255, 255]);
         underlay();
         assert_eq!(renders(), before + 1);
+        // A composite that cannot patch the cache drops it: a later patch of
+        // another region would otherwise vouch for this change unredrawn.
+        invalidate_ca_layer(content as usize);
+        paint(below, (40, 30), [255, 255, 0, 255]);
+        backing::compose_window_for_tests(window);
+        flush_metal_scenes();
+        paint(beside, (30, 20), [0, 0, 0, 255]);
+        backing::compose_window_for_tests(window);
+        let updated = underlay();
+        let full = backing::gpu_under_metal(sdl, &source).unwrap();
+        assert!(updated.pixels == full.pixels);
         objc::arc::release(window);
     }
 
