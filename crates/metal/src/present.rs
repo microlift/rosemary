@@ -243,7 +243,15 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
         &CACHE,
         cache,
         matches,
-        || crate::swapchain::wait_copied(RECLAIM_POLL),
+        || {
+            // A slot comes back once its frame is presented, and part of that
+            // only the video thread may do; waiting on it there would wait
+            // for this thread itself.
+            if sdl3::video::is_video_thread() {
+                appkit::event::service_presentation_only();
+            }
+            crate::swapchain::wait_copied(RECLAIM_POLL)
+        },
         RECLAIM_POLL,
         deadline,
     ) else {
@@ -1105,7 +1113,7 @@ pub(crate) fn enqueue_swapchain(drawable: Id) -> PresentAttempt {
         complete(drawable);
         return PresentAttempt::Handled;
     }
-    let Some(frame) = layer_frame(described.layer) else {
+    let Some(frame) = drawable_frame(described.layer, &texture.image) else {
         // SDL window metadata is deliberately invalidated between resize,
         // movement, scale changes and the next video-thread publication.
         // A live window must not lose an already-submitted drawable during
@@ -1297,7 +1305,7 @@ fn present_inner(drawable: Id) {
     if appkit::view::is_hidden_or_has_hidden_ancestor(view) {
         return;
     }
-    let frame = layer_frame(described.layer);
+    let frame = drawable_frame(described.layer, &texture.image);
 
     // The layer's own window where it has one, and the first window
     // otherwise - which is a guess, but the only one available for a layer
@@ -1367,6 +1375,16 @@ pub(crate) fn layer_frame(layer: Id) -> Option<appkit::view::Frame> {
     let view = unsafe { appkit::layer::view_of(layer) };
     // SAFETY: null or a view of AppKit's.
     unsafe { appkit::view::presentation_frame(view) }
+}
+
+/// Where a drawable of `image`'s size lands in its layer's window: scaled over
+/// the layer under the default `contentsGravity`, and at its own size where
+/// any other gravity puts it, as Core Animation places any contents.
+fn drawable_frame(layer: Id, image: &gpu::GpuImage) -> Option<appkit::view::Frame> {
+    // SAFETY: a `CAMetalLayer` this runtime made, whose view outlives it.
+    let view = unsafe { appkit::layer::view_of(layer) };
+    // SAFETY: null or a view of AppKit's, and the layer it holds.
+    unsafe { appkit::view::contents_frame(view, layer, (image.width, image.height)) }
 }
 
 /// Write a presented frame to `ROSEMARY_FRAME_OUT` as a binary PPM.
@@ -1470,9 +1488,11 @@ fn blit_to_window(
         return false;
     };
     // A window with room for rounded corners shows its surface's alpha, and
-    // a Mac's content never shows the guest's.
+    // a Mac's content never shows the guest's unless the guest made the
+    // window non-opaque.
     let opaque = sdl3::video::presentation_window(window)
-        .is_some_and(|snapshot| snapshot.flags & sdl3::video::flags::TRANSPARENT != 0);
+        .is_some_and(|snapshot| snapshot.flags & sdl3::video::flags::TRANSPARENT != 0)
+        && !appkit::window::shows_guest_alpha(window);
     sdl3::video::present_window(window, |surface| {
         let clip = appkit::window::presentation_clip(window).unwrap_or(sdl3::Rect {
             x: 0,
@@ -2066,12 +2086,12 @@ static STORE_IMAGES: std::sync::Mutex<Vec<(usize, StoreImage)>> = std::sync::Mut
 static TEST_STORE_UPLOAD_SUBMISSIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 pub(crate) fn backing_upload_submissions_for_test() -> usize {
     TEST_STORE_UPLOAD_SUBMISSIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn hold_every_blended_source_for_test(
     window: sdl3::Window,
 ) -> Vec<std::sync::Arc<crate::swapchain::BackingImageLease>> {
@@ -2094,7 +2114,7 @@ pub(crate) fn hold_every_blended_source_for_test(
     retained
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn backing_store_blended_for_test(
     window: sdl3::Window,
 ) -> Option<std::sync::Arc<crate::swapchain::BackingImageLease>> {
@@ -2106,7 +2126,7 @@ pub(crate) fn backing_store_blended_for_test(
         .and_then(|(_, entry)| entry.blended.as_ref().cloned())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 pub(crate) fn backing_store_image_for_test(
     window: sdl3::Window,
 ) -> Option<(std::sync::Arc<crate::swapchain::BackingImageLease>, usize)> {
@@ -2118,7 +2138,7 @@ pub(crate) fn backing_store_image_for_test(
         .map(|(_, entry)| (std::sync::Arc::clone(&entry.image), entry.spare.len()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 pub(crate) fn forget_backing_store_for_test(window: sdl3::Window) {
     forget_window(window);
 }
@@ -2384,7 +2404,7 @@ fn forget_window(window: sdl3::Window) {
     crate::swapchain::forget_window(window);
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn store_upload_completed_outcome_for_test(
     window: sdl3::Window,
 ) -> Option<appkit::backing::PresentOutcome> {
@@ -2902,7 +2922,7 @@ pub(crate) fn present_store_synchronous(
 static TEST_ACCEPTED_DMA_BLENDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn accepted_dma_blends_for_test() -> usize {
     TEST_ACCEPTED_DMA_BLENDS.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -2910,12 +2930,12 @@ pub(crate) fn accepted_dma_blends_for_test() -> usize {
 #[cfg(test)]
 static TEST_BLEND_FAILURE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn inject_blend_failure_for_test(mode: usize) {
     TEST_BLEND_FAILURE.store(mode, std::sync::atomic::Ordering::SeqCst);
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn blend_failure_pending_for_test() -> usize {
     TEST_BLEND_FAILURE.load(std::sync::atomic::Ordering::SeqCst)
 }

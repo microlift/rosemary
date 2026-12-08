@@ -88,7 +88,7 @@ pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "shm_open" => shm_open,
         "shm_unlink" => shm_unlink,
     }

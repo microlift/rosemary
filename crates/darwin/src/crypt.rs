@@ -267,7 +267,7 @@ pub unsafe extern "C" fn crypt(key: *const c_char, setting: *const c_char) -> *m
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "crypt" => crypt,
     }
 }

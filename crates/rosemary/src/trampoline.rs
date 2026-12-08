@@ -158,7 +158,7 @@ pub fn for_site(site: &ImportSite) -> Option<u64> {
     if crate::trace::watching(&site.symbol) {
         return None;
     }
-    let promotion = crate::abi::site_promotion(site)?;
+    let promotion = site.promotion()?;
 
     let mut guard = STATE.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, so the reservation happens once however many threads

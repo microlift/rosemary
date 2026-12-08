@@ -124,7 +124,7 @@ unsafe extern "C" fn vdprintf(fd: c_int, format: *const c_char, ap: VaList) -> c
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "sprintf" => sprintf,
         "vsprintf" => darwin_vsprintf,
         "snprintf" => snprintf,

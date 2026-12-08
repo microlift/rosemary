@@ -253,6 +253,8 @@ pub struct Gpu {
     /// Whether present operations can carry fences which retire their wait
     /// semaphores and swapchain resources without making the whole queue idle.
     swapchain_maintenance1: bool,
+    /// `VK_EXT_metal_objects`, where the device offers it: Vulkan on Metal.
+    metal_objects: Option<ash::ext::metal_objects::Device>,
     /// Depth/stencil resolve, where the device has it. `None` is a device
     /// which cannot resolve a multisampled depth or stencil attachment at
     /// all, and a pass which asks for one is reported and left unresolved.
@@ -674,6 +676,10 @@ impl Gpu {
         if swapchain_maintenance1 {
             enabled.push(ash::ext::swapchain_maintenance1::NAME.as_ptr());
         }
+        let metal_objects = presents && has(ash::ext::metal_objects::NAME);
+        if metal_objects {
+            enabled.push(ash::ext::metal_objects::NAME.as_ptr());
+        }
         let pushes = has(ash::khr::push_descriptor::NAME);
         if pushes {
             enabled.push(ash::khr::push_descriptor::NAME.as_ptr());
@@ -931,6 +937,8 @@ impl Gpu {
             support,
         });
         let swapchain_api = presents.then(|| ash::khr::swapchain::Device::new(instance, &device));
+        let metal_objects =
+            metal_objects.then(|| ash::ext::metal_objects::Device::new(instance, &device));
         let dmabuf = dmabuf.then(|| DmabufImport {
             memory_fd: ash::khr::external_memory_fd::Device::new(instance, &device),
             foreign,
@@ -1025,6 +1033,7 @@ impl Gpu {
             inline_samplers: Mutex::new(HashMap::new()),
             swapchain_api,
             swapchain_maintenance1,
+            metal_objects,
             depth_stencil_resolve,
             dmabuf,
             host_import,

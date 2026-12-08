@@ -137,6 +137,7 @@ mod thread_ids {
         None
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn get(thread: u64) -> Option<u32> {
         let start = thread as usize % CAPACITY;
         for offset in 0..CAPACITY {
@@ -432,6 +433,37 @@ pub unsafe extern "C" fn kill(thread: u64, signal: u64) -> i32 {
     };
     // SAFETY: `thread` is a handle the host's own `pthread_create` produced.
     err::from_host(unsafe { libc::pthread_kill(thread_of(thread), host) })
+}
+
+/// `int __pthread_kill(mach_port_t, int)`, the system call beneath
+/// `pthread_kill`, which names the thread by its Mach port and so reaches the
+/// threads of another task too. `-1` and `errno` on failure, as a system call.
+///
+/// # Safety
+///
+/// Called only through an import slot this crate defines.
+pub unsafe extern "C" fn __pthread_kill(thread: crate::mach::space::Name, signal: i32) -> i32 {
+    let host = match signal {
+        0 => 0,
+        s => match crate::signal::signal_to_host(s) {
+            Some(host) => host,
+            None => {
+                crate::errno::set(libc::EINVAL);
+                return -1;
+            }
+        },
+    };
+    let Some((pid, tid)) = crate::mach::space::thread_of(thread) else {
+        crate::errno::set(libc::ESRCH);
+        return -1;
+    };
+    match starnix::signal::send_to_thread_of(pid, tid, host) {
+        Ok(()) => 0,
+        Err(e) => {
+            crate::errno::set(e.raw_os_error().unwrap_or(libc::ESRCH));
+            -1
+        }
+    }
 }
 
 /// FIXME (ACCURACY): are we missing cancellation points anywhere?
@@ -1238,7 +1270,7 @@ unsafe extern "C" {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_PTHREAD {
         "pthread_attr_init" => attr::imp::attr_init,
         "pthread_attr_destroy" => attr::imp::attr_destroy,
         "pthread_attr_setdetachstate" => attr::imp::attr_setdetachstate,
@@ -1337,6 +1369,9 @@ exports::exports! {
         "pthread_testcancel" => pthread_testcancel,
         "pthread_getconcurrency" => pthread_getconcurrency,
         "pthread_setconcurrency" => pthread_setconcurrency,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
+        "__pthread_kill" => __pthread_kill,
     }
 }
 

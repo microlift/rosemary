@@ -450,9 +450,28 @@ unsafe extern "C" fn forward_event(receiver: Id, sel: Sel, event: Id) {
     unsafe { forward(receiver, sel, event) }
 }
 
+/// The key `-userActivity` is kept under, as an associated object.
+static USER_ACTIVITY: u8 = 0;
+
+/// `OBJC_ASSOCIATION_RETAIN_NONATOMIC`: the responder holds its activity.
+const RETAIN: usize = 1;
+
+unsafe extern "C" fn user_activity(receiver: Id, _sel: Sel) -> Id {
+    objc::arc::associated(receiver, (&raw const USER_ACTIVITY).cast())
+}
+
+/// `-setUserActivity:`. A Mac also makes the activity current while the
+/// responder's window is key, for Handoff, which no host here has.
+unsafe extern "C" fn set_user_activity(receiver: Id, _sel: Sel, activity: Id) {
+    let key = (&raw const USER_ACTIVITY).cast();
+    objc::arc::set_associated_with_policy(receiver, key, activity, RETAIN);
+}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSResponder").expect("declared before its methods");
     methods!(class, {
+        "userActivity" => user_activity, c"@16@0:8";
+        "setUserActivity:" => set_user_activity, c"v24@0:8@16";
         "menu" => menu, c"@16@0:8";
         "setMenu:" => set_menu, c"v24@0:8@16";
         "nextResponder" => next_responder, c"@16@0:8";
@@ -525,6 +544,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_responder_keeps_the_user_activity_set_on_it() {
+        let view = responder(c"NSView");
+        let activity = responder(c"NSObject");
+        // SAFETY: the accessors on a responder of this crate's.
+        unsafe {
+            assert!(user_activity(view, objc::sel::get("userActivity")).is_null());
+            set_user_activity(view, objc::sel::get("setUserActivity:"), activity);
+            assert_eq!(
+                user_activity(view, objc::sel::get("userActivity")),
+                activity
+            );
+        }
+    }
+
     /// `-mouseUp:` climbs to the first ancestor that overrides it.
     #[test]
     fn mouse_up_reaches_an_overriding_superview() {
@@ -553,6 +587,7 @@ mod tests {
 
     /// Cocoa declares every pointer method on `NSResponder`, so a guest
     /// override may call `super` without reaching message forwarding.
+    /// `NSView` overrides only `-rightMouseDown:`, for its context menu.
     #[test]
     fn pointer_event_methods_are_inherited_from_the_responder() {
         crate::bootstrap();
@@ -561,7 +596,6 @@ mod tests {
         for name in [
             "mouseDown:",
             "mouseUp:",
-            "rightMouseDown:",
             "rightMouseUp:",
             "otherMouseDown:",
             "otherMouseUp:",

@@ -694,8 +694,8 @@ pub unsafe extern "C" fn CFStringGetCString(
     // SAFETY: the caller says `buffer` covers `buffer_size` bytes, and the copy
     // plus its NUL fits inside that, as just checked.
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer as *mut u8, bytes.len());
-        *(buffer as *mut u8).add(bytes.len()) = 0;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.cast(), bytes.len());
+        *buffer.add(bytes.len()) = 0;
     }
     1
 }
@@ -1524,6 +1524,69 @@ pub unsafe extern "C" fn CFStringFindWithOptions(
     1
 }
 
+/// `kCFNotFound`.
+const NOT_FOUND: CFIndex = -1;
+
+/// `CFRange CFStringFind(CFStringRef, CFStringRef, CFStringCompareFlags)`:
+/// the whole string searched, and `{kCFNotFound, 0}` for no match.
+pub unsafe extern "C" fn CFStringFind(
+    searched: CFTypeRef,
+    needle: CFTypeRef,
+    options: u64,
+) -> CFRange {
+    let mut found = CFRange {
+        location: NOT_FOUND,
+        length: 0,
+    };
+    // SAFETY: the caller's strings, and storage for one range.
+    unsafe {
+        let length = CFStringGetLength(searched);
+        CFStringFindWithOptions(searched, needle, 0, length, options, &raw mut found);
+    }
+    found
+}
+
+/// `CFArrayRef CFStringCreateArrayBySeparatingStrings(CFAllocatorRef,
+/// CFStringRef, CFStringRef separator)`: the pieces between non-overlapping
+/// occurrences, or the string alone when the separator never occurs.
+pub unsafe extern "C" fn CFStringCreateArrayBySeparatingStrings(
+    _allocator: CFAllocatorRef,
+    text: CFTypeRef,
+    separator: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: live strings or null.
+    let (Some(text_contents), Some(separator)) = (unsafe { string::as_string(text) }, unsafe {
+        string::as_string(separator)
+    }) else {
+        return std::ptr::null();
+    };
+    let units = text_contents.utf16();
+    let separator = separator.utf16();
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    while !separator.is_empty() && at + separator.len() <= units.len() {
+        if units[at..at + separator.len()] == separator[..] {
+            pieces.push(string::from_utf16(&units[start..at]));
+            at += separator.len();
+            start = at;
+        } else {
+            at += 1;
+        }
+    }
+    let policy = Policy::from_type_callbacks();
+    if pieces.is_empty() {
+        return collections::new_array(&[text], policy, false);
+    }
+    pieces.push(string::from_utf16(&units[start..]));
+    let array = collections::new_array(&pieces, policy, false);
+    for piece in pieces {
+        // SAFETY: each piece was created above and is now held by the array.
+        unsafe { CFRelease(piece) };
+    }
+    array
+}
+
 /// `CFRange` is flattened to its two `CFIndex` fields by both 64-bit ABIs.
 pub unsafe extern "C" fn CFStringCompareWithOptions(
     a: CFTypeRef,
@@ -1752,10 +1815,126 @@ pub unsafe extern "C" fn CFArrayGetValueAtIndex(array: CFTypeRef, index: CFIndex
     }
 }
 
+/// `void CFArrayGetValues(CFArrayRef, CFRange, const void **values)`, with the
+/// range flattened. A range outside the array copies nothing.
+pub unsafe extern "C" fn CFArrayGetValues(
+    array: CFTypeRef,
+    location: CFIndex,
+    length: CFIndex,
+    values: *mut CFTypeRef,
+) {
+    let Some(a) = (unsafe { collections::array(array) }) else {
+        return;
+    };
+    let (Ok(start), Ok(length)) = (usize::try_from(location), usize::try_from(length)) else {
+        return;
+    };
+    let Some(end) = start
+        .checked_add(length)
+        .filter(|end| *end <= a.values.len())
+    else {
+        return;
+    };
+    if values.is_null() {
+        return;
+    }
+    // SAFETY: the caller supplied room for `length` values.
+    unsafe { std::ptr::copy_nonoverlapping(a.values[start..end].as_ptr(), values, length) };
+}
+
 //
 
 pub unsafe extern "C" fn CFSetGetTypeID() -> CFTypeID {
     crate::base::type_id_of(collections::set_class())
+}
+
+/// `CFSetRef CFSetCreate(CFAllocatorRef, const void **values, CFIndex count,
+/// const CFSetCallBacks *)`. `CFSetCallBacks` is laid out as
+/// `CFDictionaryKeyCallBacks` is.
+pub unsafe extern "C" fn CFSetCreate(
+    _allocator: CFAllocatorRef,
+    values: *const CFTypeRef,
+    count: CFIndex,
+    callbacks: *const KeyCallBacks,
+) -> CFTypeRef {
+    if count < 0 || (values.is_null() && count > 0) {
+        return std::ptr::null();
+    }
+    // SAFETY: the caller says `values` covers `count` entries.
+    let slice = match count {
+        0 => &[][..],
+        _ => unsafe { std::slice::from_raw_parts(values, count as usize) },
+    };
+    // SAFETY: null, or a live callbacks structure.
+    collections::new_set(slice, unsafe { Policy::from_key(callbacks) })
+}
+
+/// `CFMutableSetRef CFSetCreateMutable(CFAllocatorRef, CFIndex capacity,
+/// const CFSetCallBacks *)`. The capacity is only a hint.
+pub unsafe extern "C" fn CFSetCreateMutable(
+    _allocator: CFAllocatorRef,
+    _capacity: CFIndex,
+    callbacks: *const KeyCallBacks,
+) -> CFTypeRef {
+    // SAFETY: null, or a live callbacks structure.
+    collections::new_set(&[], unsafe { Policy::from_key(callbacks) })
+}
+
+/// A new set of `set`'s members, with its callbacks.
+unsafe fn copy_set(set: CFTypeRef) -> CFTypeRef {
+    let Some(set) = (unsafe { collections::set(set) }) else {
+        return std::ptr::null();
+    };
+    collections::new_set(set.values(), set.policy)
+}
+
+pub unsafe extern "C" fn CFSetCreateCopy(_allocator: CFAllocatorRef, set: CFTypeRef) -> CFTypeRef {
+    unsafe { copy_set(set) }
+}
+
+pub unsafe extern "C" fn CFSetCreateMutableCopy(
+    _allocator: CFAllocatorRef,
+    _capacity: CFIndex,
+    set: CFTypeRef,
+) -> CFTypeRef {
+    unsafe { copy_set(set) }
+}
+
+pub unsafe extern "C" fn CFSetAddValue(set: CFTypeRef, value: CFTypeRef) {
+    if let Some(set) = unsafe { collections::set(set) } {
+        set.insert(value);
+    }
+}
+
+pub unsafe extern "C" fn CFSetRemoveValue(set: CFTypeRef, value: CFTypeRef) {
+    let Some(set) = (unsafe { collections::set(set) }) else {
+        return;
+    };
+    if let Some(removed) = set.remove(value) {
+        set.policy.release(removed);
+    }
+}
+
+pub unsafe extern "C" fn CFSetRemoveAllValues(set: CFTypeRef) {
+    let Some(set) = (unsafe { collections::set(set) }) else {
+        return;
+    };
+    let policy = set.policy;
+    for removed in set.take_all() {
+        policy.release(removed);
+    }
+}
+
+pub unsafe extern "C" fn CFSetContainsValue(set: CFTypeRef, value: CFTypeRef) -> Boolean {
+    unsafe { collections::set(set) }.is_some_and(|set| set.contains(value)) as Boolean
+}
+
+/// `const void *CFSetGetValue(CFSetRef, const void *candidate)`: the member
+/// equal to `candidate`, or null.
+pub unsafe extern "C" fn CFSetGetValue(set: CFTypeRef, value: CFTypeRef) -> CFTypeRef {
+    unsafe { collections::set(set) }
+        .and_then(|set| set.member(value))
+        .unwrap_or(std::ptr::null())
 }
 
 pub unsafe extern "C" fn CFSetGetCount(set: CFTypeRef) -> CFIndex {
@@ -1882,6 +2061,21 @@ pub unsafe extern "C" fn CFDictionaryAddValue(
         return;
     }
     d.set(key, value);
+}
+
+/// `void CFDictionaryReplaceValue(CFMutableDictionaryRef, const void *key,
+/// const void *value)`: a key not already present is left absent.
+pub unsafe extern "C" fn CFDictionaryReplaceValue(
+    dictionary: CFTypeRef,
+    key: CFTypeRef,
+    value: CFTypeRef,
+) {
+    let Some(d) = (unsafe { collections::dictionary(dictionary) }) else {
+        return;
+    };
+    if d.mutable && d.get(key).is_some() {
+        d.set(key, value);
+    }
 }
 
 pub unsafe extern "C" fn CFDictionaryGetCount(dictionary: CFTypeRef) -> CFIndex {
@@ -2252,6 +2446,57 @@ const NAMED_ENCODINGS: &[(u32, &str, u32)] = &[
     (54936, "gb18030", 0x0632),
 ];
 
+/// The bit an `NSStringEncoding` carries when it is a `CFStringEncoding` with
+/// no Foundation number of its own.
+const NS_ENCODING_MASK: u64 = 1 << 31;
+
+/// `NSStringEncoding` 1 through 15 and the two numbered past them, as
+/// `(NSStringEncoding, CFStringEncoding)`. Foundation's UTF-8 is 4, and the
+/// CoreFoundation side of it is matched as a whole since it shares its low
+/// bits with UTF-16.
+const NS_ENCODINGS: &[(u64, u32)] = &[
+    (1, string::encoding::ASCII),
+    (2, 0x0b01), // NEXTSTEP, kCFStringEncodingNextStepLatin
+    (3, 0x0920), // Japanese EUC
+    (4, string::encoding::UTF8),
+    (5, string::encoding::ISO_LATIN_1),
+    (6, 0x0021), // kCFStringEncodingMacSymbol
+    (7, 0x0bff), // kCFStringEncodingNonLossyASCII
+    (8, 0x0420), // Shift JIS, kCFStringEncodingDOSJapanese
+    (9, 0x0202), // ISO Latin 2
+    (10, string::encoding::UTF16),
+    (11, 0x0502), // Windows Cyrillic
+    (12, string::encoding::WINDOWS_LATIN1),
+    (13, 0x0503), // Windows Greek
+    (14, 0x0504), // Windows Latin 5
+    (15, 0x0501), // Windows Latin 2
+    (21, 0x0820), // ISO-2022-JP
+    (30, string::encoding::MAC_ROMAN),
+];
+
+/// `unsigned long CFStringConvertEncodingToNSStringEncoding(CFStringEncoding)`.
+///
+/// An encoding Foundation does not number is answered with the mask bit set,
+/// which is how `NSUTF16BigEndianStringEncoding` and its kin are spelled.
+pub unsafe extern "C" fn CFStringConvertEncodingToNSStringEncoding(encoding: u32) -> u64 {
+    NS_ENCODINGS
+        .iter()
+        .find(|(_, cf)| *cf == encoding)
+        .map_or(u64::from(encoding) | NS_ENCODING_MASK, |(ns, _)| *ns)
+}
+
+/// `CFStringEncoding CFStringConvertNSStringEncodingToEncoding(unsigned long)`.
+pub unsafe extern "C" fn CFStringConvertNSStringEncodingToEncoding(encoding: u64) -> u32 {
+    if let Some((_, cf)) = NS_ENCODINGS.iter().find(|(ns, _)| *ns == encoding) {
+        return *cf;
+    }
+    if encoding & NS_ENCODING_MASK != 0 {
+        (encoding & !NS_ENCODING_MASK) as u32
+    } else {
+        INVALID_ENCODING
+    }
+}
+
 /// `CFStringEncoding CFStringConvertWindowsCodepageToEncoding(UInt32)`.
 pub unsafe extern "C" fn CFStringConvertWindowsCodepageToEncoding(codepage: u32) -> u32 {
     NAMED_ENCODINGS
@@ -2405,21 +2650,14 @@ pub unsafe extern "C" fn CFURLCreateFromFSRef(
     crate::url::new_file_url(&path, directory)
 }
 
-/// A Carbon File Manager entry point, wherever this process has one.
+/// The Carbon File Manager entry point a guest importing `name` is given.
 ///
 /// An `FSRef` is opaque and only the File Manager that made it can read it, so
-/// these two calls are the seam between a URL and a reference. On a Mac that
-/// File Manager is Apple's and a `dlsym` finds it. Off one it is
-/// `coreservices::files`, which is published to the guest through a synthetic
-/// library and is therefore *not* in this binary's exports - so the runtime's
-/// own lookup is asked, which is the same one the loader answers a guest's
-/// import with. Without that the two would disagree: the guest would get a
-/// working `FSRefMakePath` and a `CFURLCreateFromFSRef` that answered null.
+/// these two calls must reach the same one the guest's `FSFindFolder` did.
+/// That is `coreservices::files`, published through a synthetic library rather
+/// than this binary's exports, so a process-wide `dlsym` would find Apple's
+/// instead - which cannot read this tree's references, and answered null.
 fn carbon(name: &std::ffi::CStr) -> Option<*mut c_void> {
-    #[cfg(target_os = "macos")]
-    if let Some(found) = crate::foreign::entry(name) {
-        return Some(found);
-    }
     let address = darwin::symbol(name.to_str().ok()?)?;
     Some(address as usize as *mut c_void)
 }
@@ -3272,6 +3510,41 @@ pub unsafe extern "C" fn CFRunLoopObserverCreate(
     ))
 }
 
+/// `CFRunLoopObserverRef CFRunLoopObserverCreateWithHandler(CFAllocatorRef,
+/// CFOptionFlags activities, Boolean repeats, CFIndex order,
+/// void (^)(CFRunLoopObserverRef, CFRunLoopActivity))`
+pub unsafe extern "C" fn CFRunLoopObserverCreateWithHandler(
+    _allocator: CFAllocatorRef,
+    activities: u32,
+    repeats: Boolean,
+    order: CFIndex,
+    block: CFTypeRef,
+) -> CFTypeRef {
+    let block = objc::block::copy(block as objc::object::Id) as usize;
+    leak(runloop::new_observer_owning(
+        activities,
+        repeats != 0,
+        order as i32,
+        (block != 0).then_some(observer_handler as runloop::ObserverCallback),
+        block,
+        runloop::OwnedBlock::new(block),
+    ))
+}
+
+/// Run the block a `...WithHandler` observer was made with, which is its `info`.
+unsafe extern "C" fn observer_handler(observer: CFTypeRef, activity: u32, block: *mut c_void) {
+    let block = block as objc::object::Id;
+    // SAFETY: a `void (^)(CFRunLoopObserverRef, CFRunLoopActivity)` the observer
+    // owns, whose `invoke` takes the block and then the block's arguments.
+    unsafe {
+        if let Some(invoke) = objc::block::invoke(block) {
+            let f: unsafe extern "C" fn(objc::object::Id, CFTypeRef, usize) =
+                std::mem::transmute(invoke);
+            f(block, observer, activity as usize);
+        }
+    }
+}
+
 /// `CFRunLoopObserverContext`, of which only `info` is read.
 #[repr(C)]
 pub struct CFRunLoopObserverContext {
@@ -3443,6 +3716,50 @@ pub unsafe extern "C" fn CFRunLoopTimerCreate(
         callback,
         info,
     ))
+}
+
+/// `CFRunLoopTimerRef CFRunLoopTimerCreateWithHandler(CFAllocatorRef,
+/// CFAbsoluteTime fireDate, CFTimeInterval interval, CFOptionFlags, CFIndex order,
+/// void (^)(CFRunLoopTimerRef))`
+pub unsafe extern "C" fn CFRunLoopTimerCreateWithHandler(
+    _allocator: CFAllocatorRef,
+    fire_date: f64,
+    interval: f64,
+    _flags: u32,
+    _order: CFIndex,
+    block: CFTypeRef,
+) -> CFTypeRef {
+    let block = objc::block::copy(block as objc::object::Id) as usize;
+    let repeat = (interval > 0.0).then(|| Duration::from_secs_f64(interval.min(1e9)));
+    leak(runloop::new_timer_owning(
+        delay_until(fire_date),
+        repeat,
+        (block != 0).then_some(timer_handler as runloop::TimerCallback),
+        block,
+        runloop::OwnedBlock::new(block),
+    ))
+}
+
+/// Run the block a `...WithHandler` timer was made with, which is its `info`.
+unsafe extern "C" fn timer_handler(timer: CFTypeRef, block: *mut c_void) {
+    let block = block as objc::object::Id;
+    // SAFETY: a `void (^)(CFRunLoopTimerRef)` the timer owns.
+    unsafe {
+        if let Some(invoke) = objc::block::invoke(block) {
+            let f: unsafe extern "C" fn(objc::object::Id, CFTypeRef) = std::mem::transmute(invoke);
+            f(block, timer);
+        }
+    }
+}
+
+pub unsafe extern "C" fn CFRunLoopTimerGetTolerance(timer: CFTypeRef) -> CFTimeInterval {
+    unsafe { borrow::<Timer>(timer) }.map_or(0.0, |t| t.tolerance())
+}
+
+pub unsafe extern "C" fn CFRunLoopTimerSetTolerance(timer: CFTypeRef, tolerance: CFTimeInterval) {
+    if let Some(t) = unsafe { borrow::<Timer>(timer) } {
+        t.set_tolerance(tolerance);
+    }
 }
 
 pub unsafe extern "C" fn CFRunLoopAddTimer(loop_: CFTypeRef, timer: CFTypeRef, mode: CFTypeRef) {
@@ -4074,6 +4391,90 @@ mod tests {
         assert_eq!(scan_double("-inf"), None);
     }
 
+    fn text(value: &core::ffi::CStr) -> CFTypeRef {
+        // SAFETY: a NUL-terminated literal.
+        unsafe {
+            CFStringCreateWithCString(core::ptr::null(), value.as_ptr(), string::encoding::UTF8)
+        }
+    }
+
+    fn texts(array: CFTypeRef) -> Vec<String> {
+        // SAFETY: an array of strings this test made.
+        unsafe {
+            (0..CFArrayGetCount(array))
+                .map(|i| {
+                    let item = string::as_string(CFArrayGetValueAtIndex(array, i)).unwrap();
+                    String::from_utf8(item.utf8()).unwrap()
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn separating_splits_at_every_separator_and_keeps_empty_pieces() {
+        crate::bootstrap();
+        // SAFETY: live strings.
+        unsafe {
+            let split = CFStringCreateArrayBySeparatingStrings(
+                core::ptr::null(),
+                text(c"a, b, , c"),
+                text(c", "),
+            );
+            assert_eq!(texts(split), ["a", "b", "", "c"]);
+            let whole =
+                CFStringCreateArrayBySeparatingStrings(core::ptr::null(), text(c"abc"), text(c"/"));
+            assert_eq!(texts(whole), ["abc"]);
+        }
+    }
+
+    #[test]
+    fn find_answers_not_found_with_a_zero_length() {
+        crate::bootstrap();
+        // SAFETY: live strings.
+        unsafe {
+            let found = CFStringFind(text(c"hello world"), text(c"WORLD"), 1);
+            assert_eq!((found.location, found.length), (6, 5));
+            let missing = CFStringFind(text(c"hello"), text(c"z"), 0);
+            assert_eq!((missing.location, missing.length), (NOT_FOUND, 0));
+        }
+    }
+
+    #[test]
+    fn replace_value_changes_only_a_present_key() {
+        crate::bootstrap();
+        // SAFETY: a mutable dictionary and strings this test made.
+        unsafe {
+            let dictionary = collections::new_dictionary(
+                &[],
+                Policy::from_key_callbacks(),
+                Policy::from_type_callbacks(),
+                true,
+            );
+            let (key, absent, value) = (text(c"key"), text(c"absent"), text(c"value"));
+            CFDictionarySetValue(dictionary, key, absent);
+            CFDictionaryReplaceValue(dictionary, key, value);
+            CFDictionaryReplaceValue(dictionary, absent, value);
+            assert_eq!(CFDictionaryGetValue(dictionary, key), value);
+            assert!(CFDictionaryGetValue(dictionary, absent).is_null());
+        }
+    }
+
+    #[test]
+    fn get_values_copies_a_range_and_ignores_one_past_the_end() {
+        crate::bootstrap();
+        let items = [1usize, 2, 3].map(|n| n as CFTypeRef);
+        let array = collections::new_array(&items, Policy::NONE, false);
+        let mut out = [core::ptr::null(); 2];
+        // SAFETY: room for two values.
+        unsafe {
+            CFArrayGetValues(array, 1, 2, out.as_mut_ptr());
+            assert_eq!(out, [items[1], items[2]]);
+            out = [core::ptr::null(); 2];
+            CFArrayGetValues(array, 2, 2, out.as_mut_ptr());
+        }
+        assert_eq!(out, [core::ptr::null(); 2]);
+    }
+
     #[test]
     fn get_double_value_returns_zero_without_a_number() {
         // SAFETY: plain calls on live strings built from NUL-terminated literals.
@@ -4221,7 +4622,10 @@ mod no_copy_tests {
             block
         };
         // A reused address was freed as some earlier block, not as this one.
-        FREED.lock().unwrap().retain(|&freed| freed != block as usize);
+        FREED
+            .lock()
+            .unwrap()
+            .retain(|&freed| freed != block as usize);
         block
     }
 

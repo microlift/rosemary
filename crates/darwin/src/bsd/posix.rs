@@ -404,27 +404,39 @@ static MACH_INIT_ROUTINE: usize = 0;
 pub extern "C" fn keymgr_dwarf2_register_sections() {}
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "abort_report_np" => abort_report_np,
-        #[cfg(any(target_os = "linux", all(target_os = "freebsd", target_arch = "x86_64")))]
-        "sigsetjmp" => sigsetjmp,
-        "csops" => csops,
-        "__mac_syscall" => mac_syscall,
-        "_cthread_init" => cthread_init,
-        "__keymgr_dwarf2_register_sections" => keymgr_dwarf2_register_sections,
-        "__atomic_load" => atomic_load,
-        "__atomic_store" => atomic_store,
         "atexit" => atexit,
         "atexit_b" => atexit_b,
         "__cxa_atexit" => cxa_atexit,
         "__cxa_finalize" => cxa_finalize,
         "exit" => exit,
-        "pthread_atfork" => pthread_atfork,
         "__assert_rtn" => assert_rtn,
         "srandomdev" => srandomdev,
         "memset_s" => memset_s,
         "strtonum" => strtonum,
+    }
+    functions in crate::library::SYSTEM_PLATFORM {
+        #[cfg(any(target_os = "linux", all(target_os = "freebsd", target_arch = "x86_64")))]
+        "sigsetjmp" => sigsetjmp,
         "sys_icache_invalidate" => sys_icache_invalidate,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
+        "csops" => csops,
+        "__mac_syscall" => mac_syscall,
+    }
+    functions {
+        "_cthread_init" => cthread_init,
+    }
+    functions in crate::library::KEYMGR {
+        "__keymgr_dwarf2_register_sections" => keymgr_dwarf2_register_sections,
+    }
+    functions in crate::library::COMPILER_RT {
+        "__atomic_load" => atomic_load,
+        "__atomic_store" => atomic_store,
+    }
+    functions in crate::library::SYSTEM_PTHREAD {
+        "pthread_atfork" => pthread_atfork,
     }
     // Data keys keep Mach-O's leading underscore, unlike function keys.
     data {

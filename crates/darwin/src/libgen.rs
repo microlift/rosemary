@@ -56,7 +56,7 @@ pub unsafe extern "C" fn dirname_r(path: *const c_char, dname: *mut c_char) -> *
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "dirname_r" => dirname_r,
     }
 }

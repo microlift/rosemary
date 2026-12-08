@@ -14,13 +14,29 @@ use foundation::geometry::{NSPoint, NSRect, NSSize};
 
 use chrome::fonts::{self, FaceInfo, LoadedFace};
 
+mod collection;
+mod face;
+
+pub use collection::*;
+pub use face::*;
+
 const ATTRIBUTE_GLOBALS: &[(&str, &str)] = &[
-    ("_kCTFontCopyrightNameKey", "CTFontCopyrightNameKey"),
     // The attributed-string keys are shared with AppKit's where both
     // exist, which is how one attributed string serves both frameworks.
     ("_kCTFontAttributeName", "NSFont"),
     ("_kCTFontCascadeListAttribute", "CTFontCascadeListAttribute"),
     ("_kCTFontFamilyNameAttribute", "CTFontFamilyNameAttribute"),
+    ("_kCTFontFormatAttribute", "NSCTFontFormatAttribute"),
+    ("_kCTFontWidthTrait", "NSCTFontProportionTrait"),
+    (
+        "_kCTFontVariationAxesAttribute",
+        "NSCTFontVariationAxesAttribute",
+    ),
+    (
+        "_kCTFontManagerRegisteredFontsChangedNotification",
+        "CTFontManagerFontChangedNotification",
+    ),
+    ("_kCTWritingDirectionAttributeName", "NSWritingDirection"),
     (
         "_kCTFontFeatureSelectorIdentifierKey",
         "CTFeatureSelectorIdentifier",
@@ -35,7 +51,6 @@ const ATTRIBUTE_GLOBALS: &[(&str, &str)] = &[
     ),
     ("_kCTFontLanguagesAttribute", "CTFontLanguagesAttribute"),
     ("_kCTFontNameAttribute", "CTFontNameAttribute"),
-    ("_kCTFontPostScriptNameKey", "CTFontPostScriptNameKey"),
     ("_kCTFontSizeAttribute", "CTFontSizeAttribute"),
     ("_kCTFontSlantTrait", "CTFontSlantTrait"),
     ("_kCTFontStyleNameAttribute", "CTFontStyleNameAttribute"),
@@ -61,7 +76,6 @@ const ATTRIBUTE_GLOBALS: &[(&str, &str)] = &[
     ),
     ("_kCTFontVariationAxisNameKey", VARIATION_AXIS_NAME),
     ("_kCTFontVariationAxisHiddenKey", VARIATION_AXIS_HIDDEN),
-    ("_kCTFontUniqueNameKey", "CTFontUniqueNameKey"),
     ("_kCTFontWeightTrait", "CTFontWeightTrait"),
     ("_kCTForegroundColorAttributeName", "CTForegroundColor"),
     (
@@ -462,6 +476,11 @@ fn copy_string_attribute(font: CFTypeRef, name: &'static str) -> CFTypeRef {
 }
 
 pub unsafe extern "C" fn CTFontCopyName(font: CFTypeRef, name_key: CFTypeRef) -> CFTypeRef {
+    if let Some(name) = face::copy_name(font, name_key) {
+        return name;
+    }
+    // A face without the record, or a font with no face: the names the font
+    // was described with.
     let wanted = [
         ("CTFontFamilyNameKey", "CTFontFamilyNameAttribute"),
         ("CTFontSubFamilyNameKey", "CTFontStyleNameAttribute"),
@@ -1047,7 +1066,7 @@ pub unsafe extern "C" fn CTFontManagerCopyAvailableFontFamilyNames() -> CFTypeRe
     array
 }
 
-fn descriptors_for(faces: &[FaceInfo]) -> CFTypeRef {
+pub(crate) fn descriptors_for(faces: &[FaceInfo]) -> CFTypeRef {
     if faces.is_empty() {
         return std::ptr::null();
     }
@@ -1070,6 +1089,70 @@ pub unsafe extern "C" fn CTFontManagerCreateFontDescriptorsFromURL(url: CFTypeRe
     // and `fonts::load` reads it again later.
     let path = prefix::ns::host_path(&path);
     descriptors_for(&fonts::register_file(&path.to_string_lossy()))
+}
+
+/// `CTFontManagerScope`. Every scope makes the fonts visible to this process,
+/// which is all the face database can express.
+const SCOPE_NONE: u32 = 0;
+
+/// The faces in the file `url` names, now available by family.
+fn register_url(url: CFTypeRef) -> Option<Vec<FaceInfo>> {
+    // SAFETY: null or an object this runtime allocated.
+    let path = unsafe { corefoundation::url::as_url(url) }?.file_path()?;
+    let faces = fonts::register_file(&prefix::ns::host_path(&path).to_string_lossy());
+    (!faces.is_empty()).then_some(faces)
+}
+
+/// `bool CTFontManagerRegisterFontsForURL(CFURLRef, CTFontManagerScope, CFErrorRef *)`
+///
+/// FIXME (ACCURACY): a failure leaves `*error` null, as there is no `CFError` to
+/// report it with.
+pub unsafe extern "C" fn CTFontManagerRegisterFontsForURL(
+    url: CFTypeRef,
+    scope: u32,
+    error: *mut CFTypeRef,
+) -> bool {
+    if !error.is_null() {
+        // SAFETY: the caller's optional out-parameter.
+        unsafe { *error = std::ptr::null() };
+    }
+    scope != SCOPE_NONE && register_url(url).is_some()
+}
+
+/// `void CTFontManagerRegisterFontURLs(CFArrayRef, CTFontManagerScope, bool enabled,
+/// bool (^)(CFArrayRef errors, bool done))`
+///
+/// Registration finishes before returning, so the handler runs once, with
+/// `done` set.
+///
+/// FIXME (ACCURACY): fonts are matchable whether or not `enabled` is set, and
+/// the handler's error array is always empty, as there is no `CFError`.
+pub unsafe extern "C" fn CTFontManagerRegisterFontURLs(
+    urls: CFTypeRef,
+    scope: u32,
+    _enabled: bool,
+    handler: objc::object::Id,
+) {
+    // SAFETY: null or an object this runtime allocated.
+    if scope != SCOPE_NONE
+        && let Some(urls) = unsafe { collections::array(urls) }
+    {
+        for &url in &urls.values {
+            register_url(url);
+        }
+    }
+    // SAFETY: null or a `bool (^)(CFArrayRef, bool)` block literal.
+    let Some(invoke) = (unsafe { objc::block::invoke(handler) }) else {
+        return;
+    };
+    let errors = collections::new_array(&[], type_policy(), false);
+    // SAFETY: `invoke` is the handler's, which takes the block first.
+    unsafe {
+        let f: unsafe extern "C" fn(objc::object::Id, CFTypeRef, bool) -> bool =
+            std::mem::transmute(invoke);
+        darwin::call_as_darwin!(f(handler, errors, true));
+    }
+    release(errors);
 }
 
 /// Write a font held in memory where the face database can read it, named by
@@ -1148,6 +1231,8 @@ exports::exports! {
         "CTFontManagerCopyAvailableFontFamilyNames" => CTFontManagerCopyAvailableFontFamilyNames,
         "CTFontManagerCreateFontDescriptorsFromURL" => CTFontManagerCreateFontDescriptorsFromURL,
         "CTFontManagerCreateFontDescriptorFromData" => CTFontManagerCreateFontDescriptorFromData,
+        "CTFontManagerRegisterFontsForURL" => CTFontManagerRegisterFontsForURL,
+        "CTFontManagerRegisterFontURLs" => CTFontManagerRegisterFontURLs,
         "CTFontDescriptorCreateCopyWithAttributes" => CTFontDescriptorCreateCopyWithAttributes,
         "CTFontDescriptorCreateWithNameAndSize" => CTFontDescriptorCreateWithNameAndSize,
         "CTFontDescriptorCreateMatchingFontDescriptors" => CTFontDescriptorCreateMatchingFontDescriptors,
@@ -1155,11 +1240,25 @@ exports::exports! {
         "CTFontCreateCopyWithSymbolicTraits" => CTFontCreateCopyWithSymbolicTraits,
         "CTFontCreateWithGraphicsFont" => CTFontCreateWithGraphicsFont,
         "CTGetCoreTextVersion" => CTGetCoreTextVersion,
+        "CTFontCopyFullName" => CTFontCopyFullName,
+        "CTFontCopyLocalizedName" => CTFontCopyLocalizedName,
+        "CTFontCopyAvailableTables" => CTFontCopyAvailableTables,
+        "CTFontCopyCharacterSet" => CTFontCopyCharacterSet,
+        "CTFontCopyVariation" => CTFontCopyVariation,
+        "CTFontCreateForString" => CTFontCreateForString,
+        "CTFontCollectionCreateFromAvailableFonts" => CTFontCollectionCreateFromAvailableFonts,
+        "CTFontCollectionCreateMatchingFontDescriptors" => CTFontCollectionCreateMatchingFontDescriptors,
     }
 }
 
 pub fn data_symbols() -> Vec<(String, u64)> {
-    corefoundation::base::string_globals(ATTRIBUTE_GLOBALS)
+    let names: Vec<(&str, &str)> = face::NAME_KEYS
+        .iter()
+        .map(|(symbol, value, _)| (*symbol, *value))
+        .collect();
+    let mut symbols = corefoundation::base::string_globals(ATTRIBUTE_GLOBALS);
+    symbols.extend(corefoundation::base::string_globals(&names));
+    symbols
 }
 
 #[cfg(test)]

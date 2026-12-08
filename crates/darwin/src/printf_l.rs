@@ -57,7 +57,7 @@ crate::va_list! {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "snprintf_l" => snprintf_l,
         "sscanf_l" => crate::stdio::sscanf_l,
         "asprintf_l" => asprintf_l,

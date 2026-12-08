@@ -9,6 +9,8 @@ use microlift::backend::CraneliftBackend;
 use microlift::core::callret::CallRetConfig;
 use microlift::core::hostframe::HostFrameConfig;
 use microlift::core::pin::{PinnedAbi, PinnedReg};
+use microlift::core::sidestack::SideStackConfig;
+use microlift::core::split::SplitConfig;
 use static_init::dynamic;
 
 /// The environment variables this module reads.
@@ -36,11 +38,21 @@ pub const CALLRET_FRAMES_ENV: &str = "ROSEMARY_CALLRET_FRAMES";
 pub const LINK_PUBLISH_ENV: &str = "ROSEMARY_LINK_PUBLISH";
 /// Turns [`host_call_frames`] **on**. Off by default while it is being measured.
 pub const HOST_FRAMES_ENV: &str = "ROSEMARY_HOST_FRAMES";
+/// Turns [`side_stack`] **on**. Off by default while it is being measured.
+pub const SIDE_STACK_ENV: &str = "ROSEMARY_SIDE_STACK";
+/// `0` turns [`direct_entries`] off.
+pub const DIRECT_ENTRIES_ENV: &str = "ROSEMARY_DIRECT_ENTRIES";
+/// How many instructions an entry's function may share with the region's others.
+pub const DIRECT_ENTRIES_SHARED_ENV: &str = "ROSEMARY_DIRECT_ENTRIES_SHARED";
 /// How deep guest calls may nest as host frames.
 pub const HOST_FRAME_DEPTH_ENV: &str = "ROSEMARY_HOST_FRAME_DEPTH";
 /// Replaces the pinned register set: a comma-separated list of x86-64 register
-/// names, e.g. `ROSEMARY_PINNED_REGS=rsp,rax,rdi,rsi,rbp`.
+/// names, e.g. `ROSEMARY_PINNED_REGS=rsp,rax,rdi,rsi,rbp`. `flags` adds the guest
+/// flags, carried as the operation that last wrote them.
 pub const PINNED_REGS_ENV: &str = "ROSEMARY_PINNED_REGS";
+/// Leaves the guest flags out of the default pinned set, so links carry them in
+/// the context. Named for what setting it does, since lazy flags are on by default.
+pub const NO_LAZY_FLAGS_ENV: &str = "ROSEMARY_NO_LAZY_FLAGS";
 /// Turns [`tiered`] compilation off.
 pub const NO_JIT_TIERS_ENV: &str = "ROSEMARY_NO_JIT_TIERS";
 /// Which register allocator Cranelift runs: `backtracking` or `single_pass`.
@@ -165,6 +177,12 @@ impl OptLevel {
         builder
             .set("preserve_frame_pointers", "true")
             .expect("cranelift accepts its own preserve_frame_pointers values");
+        // Regions keep the side stack's top in it.
+        if side_stack().is_some() {
+            builder
+                .set("enable_pinned_reg", "true")
+                .expect("cranelift accepts its own enable_pinned_reg values");
+        }
         if matches!(self, OptLevel::Speed | OptLevel::All) {
             builder
                 .set("enable_alias_analysis", "true")
@@ -338,11 +356,45 @@ pub fn verify() -> bool {
 
 /// Whether guest memory accesses are fenced to keep x86's total store order.
 ///
+/// Only where the guest needs the order and the CPU does not keep it for us. See
+/// [`hardware_total_store_order`].
+pub fn total_store_order() -> bool {
+    guest_needs_total_store_order() && !hardware_total_store_order()
+}
+
+/// Whether every guest thread runs under the CPU's own total store order, which
+/// makes the lifter's fences redundant.
+///
+/// Asked once, by entering the mode on whichever thread asks first; every guest
+/// thread then enters it in [`enter_guest_memory_model`]. Lazy so that a native
+/// run, which lifts nothing, never pays for the stronger ordering.
+pub fn hardware_total_store_order() -> bool {
+    #[dynamic(lazy)]
+    static ON: bool =
+        guest_needs_total_store_order() && starnix::ordering::enter_total_store_order();
+    *ON
+}
+
+/// Put this thread under the memory model lifted code was compiled for.
+///
+/// Code lifted without fences on the strength of [`hardware_total_store_order`]
+/// races on a thread the host left weakly ordered, so failing here is fatal.
+pub fn enter_guest_memory_model() {
+    if hardware_total_store_order() {
+        assert!(
+            starnix::ordering::enter_total_store_order(),
+            "the host granted total store order once and refused it on this thread"
+        );
+    }
+}
+
+/// Whether the guest's memory accesses must keep x86's total store order.
+///
 /// On by default wherever the host is not x86: without it, lock-free guest code that
 /// publishes with plain stores (Unity's job queues, Mono's class setup) races on a
 /// weakly ordered host, which is how a loading screen ends up waiting on a job no
 /// thread holds.
-pub fn total_store_order() -> bool {
+fn guest_needs_total_store_order() -> bool {
     #[dynamic]
     static ON: bool = {
         let default = !cfg!(any(target_arch = "x86", target_arch = "x86_64"));
@@ -416,7 +468,7 @@ pub fn link_cells() -> bool {
 pub fn call_return_stack() -> Option<CallRetConfig> {
     #[dynamic]
     static CONFIG: Option<CallRetConfig> = {
-        if !link_cells() || !opted_in(CALL_RETURN_ENV) {
+        if !link_cells() || !switch(CALL_RETURN_ENV, false) {
             return None;
         }
         Some(CallRetConfig::new(callret_frames()))
@@ -424,20 +476,21 @@ pub fn call_return_stack() -> Option<CallRetConfig> {
     *CONFIG
 }
 
-/// Whether `name` is set to something truthy.
+/// Whether the knob `name` is on: what it is set to, or `unset` if it is not set.
 ///
 /// The inverse of [`boolean_env`], which reads a `NO_`-prefixed variable and is
-/// therefore false when set. A knob that is off by default needs the other sense, and
+/// therefore false when set. A knob named for what it turns on needs the other sense, and
 /// spelling it as `!boolean_env(..)` reads as a double negative at every call site.
-fn opted_in(name: &str) -> bool {
+fn switch(name: &str, unset: bool) -> bool {
     match std::env::var(name) {
-        Err(_) => false,
+        Err(_) => unset,
         Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
             _ => {
-                eprintln!("rosemary: {name}={value:?} is not a boolean; leaving it off");
-                false
+                let state = if unset { "on" } else { "off" };
+                eprintln!("rosemary: {name}={value:?} is not a boolean; leaving it {state}");
+                unset
             }
         },
     }
@@ -476,12 +529,57 @@ pub fn host_call_frames() -> Option<HostFrameConfig> {
     #[dynamic]
     static CONFIG: Option<HostFrameConfig> = {
         // Cells first: the callee's address comes from one.
-        if !link_cells() || !opted_in(HOST_FRAMES_ENV) {
+        if !link_cells() || !switch(HOST_FRAMES_ENV, false) {
             return None;
         }
         Some(HostFrameConfig::new(host_frame_depth()))
     };
     *CONFIG
+}
+
+/// How many calls deep a thread's returns are predicted before the oldest are forgotten.
+/// A power of two. A pair is 16 bytes.
+const SIDE_STACK_PAIRS: u32 = 4096;
+
+/// Predict guest returns with the host's own predictor. Microlift implements it only for
+/// aarch64. Takes the place of [`call_return_stack`] and [`host_call_frames`].
+pub fn side_stack() -> Option<SideStackConfig> {
+    #[dynamic]
+    static CONFIG: Option<SideStackConfig> = (cfg!(target_arch = "aarch64")
+        && link_cells()
+        && switch(SIDE_STACK_ENV, false))
+    .then(|| SideStackConfig::new(SIDE_STACK_PAIRS).counting_returns(crate::stats::enabled()));
+    *CONFIG
+}
+
+/// Compile a region as one function per entry, so a link to an address runs only the
+/// code that address reaches. On unless [`DIRECT_ENTRIES_ENV`] turns it off.
+pub fn direct_entries() -> Option<SplitConfig> {
+    #[dynamic]
+    static CONFIG: Option<SplitConfig> = {
+        switch(DIRECT_ENTRIES_ENV, true).then(|| SplitConfig {
+            max_shared: direct_entries_shared(),
+        })
+    };
+    *CONFIG
+}
+
+/// The most instructions a function made for one entry may share with the others, unless
+/// [`DIRECT_ENTRIES_SHARED_ENV`] says otherwise.
+pub const DIRECT_ENTRIES_SHARED: u32 = 16;
+
+/// The limit this run uses. Zero is meaningful: entries that share nothing still split.
+fn direct_entries_shared() -> u32 {
+    let Ok(value) = std::env::var(DIRECT_ENTRIES_SHARED_ENV) else {
+        return DIRECT_ENTRIES_SHARED;
+    };
+    value.trim().parse().unwrap_or_else(|_| {
+        eprintln!(
+            "rosemary: {DIRECT_ENTRIES_SHARED_ENV}={value:?} is not an instruction count; \
+             using {DIRECT_ENTRIES_SHARED}"
+        );
+        DIRECT_ENTRIES_SHARED
+    })
 }
 
 /// How deep guest calls may nest as host frames.
@@ -540,12 +638,11 @@ fn callret_frames() -> u32 {
 /// Which guest registers this runtime keeps in **host registers** across a link, or
 /// `None` to resolve links through the host as before.
 ///
-/// **The set is a policy and a guess, and it is deliberately overridable.** There are
-/// five slots to spend on this host (aarch64's tail convention passes six integer
-/// values and the context pointer takes one), and which five are worth it is a property
-/// of the guest program rather than of the mechanism.
-///
-/// - `RSP` - every `call`, `ret`, `push` and `pop` in the profile touches it.
+/// **The set is a policy, and it is deliberately overridable.** By default it is every
+/// integer register the host's pinned convention carries ([`default_pinned_abi`]): all
+/// sixteen on aarch64, plus the guest flags as the last flag-writing operation when
+/// the host has room for them too. XMM registers are not pinned by default: every host call inside
+/// a region would then save and reload all of them, which measured slower on Mono.
 pub fn pinned_link_abi() -> Option<PinnedAbi> {
     #[dynamic]
     static ABI: Option<PinnedAbi> = {
@@ -574,9 +671,8 @@ pub fn pinned_link_abi() -> Option<PinnedAbi> {
 /// Guest registers to pin, most worth pinning first.
 ///
 /// Order matters because the list is cut to fit the host: an x86-64 host passes
-/// eight integer values under the `tail` convention and an aarch64 one thirteen,
-/// both counting the context pointer, so the same default gives a different set
-/// on each and the ones at the front are the ones that survive.
+/// eight integer values under the pinned convention and an aarch64 one twenty-two,
+/// both counting the context pointer, so an x86-64 host keeps only the front seven.
 ///
 /// The front five are the set this ran with when aarch64 could carry no more.
 /// The rest are in the order x86-64 code uses them: the SysV argument registers,
@@ -613,15 +709,22 @@ fn default_pinned_abi() -> PinnedAbi {
         microlift::target_lexicon::Triple::host().architecture,
     ) {
         // The context pointer is a slot too, and it is the one nobody counts.
-        Some(budget) => (budget.gpr as usize)
-            .saturating_sub(1)
-            .min(PIN_PRIORITY.len()),
+        Some(budget) => (budget.gpr as usize).saturating_sub(1),
         None => FALLBACK,
     };
-    PIN_PRIORITY
+    let abi = PIN_PRIORITY
         .iter()
         .take(slots)
-        .fold(PinnedAbi::new(), |abi, &reg| abi.with(reg))
+        .fold(PinnedAbi::new(), |abi, &reg| abi.with(reg));
+    // The flags only take registers nothing in the priority list wanted: a guest
+    // register left in the context costs a load per link, the flags a decode only
+    // where they are read.
+    let flags_fit = slots >= PIN_PRIORITY.len() + pin::LAZY_FLAGS.len();
+    if flags_fit && boolean_env(NO_LAZY_FLAGS_ENV, false, "lazy flags stay on") {
+        abi.with_all(pin::LAZY_FLAGS)
+    } else {
+        abi
+    }
 }
 
 /// Parse a `ROSEMARY_PINNED_REGS` list.
@@ -645,10 +748,9 @@ fn parse_pinned_regs(list: &str) -> Option<PinnedAbi> {
             "r13" => pin::R13,
             "r14" => pin::R14,
             "r15" => pin::R15,
-            // `xmm0`..`xmm15`. Worth naming because the host's *vector* budget
-            // under the tail ABI is eight values and nothing has ever spent any
-            // of it, while the general-purpose budget is six counting the
-            // context pointer and the default already spends all of it.
+            // All three slots or none; microlift turns pinning off for a subset.
+            "flags" => pin::LAZY_FLAGS[0],
+            // `xmm0`..`xmm15`: never pinned by default, see `pinned_link_abi`.
             other => match other
                 .strip_prefix("xmm")
                 .and_then(|n| n.parse::<u16>().ok())
@@ -667,15 +769,16 @@ fn parse_pinned_regs(list: &str) -> Option<PinnedAbi> {
             eprintln!("rosemary: {PINNED_REGS_ENV} names {name} twice; pinned links are off");
             return None;
         }
-        abi = abi.with(reg);
+        abi = match reg == pin::LAZY_FLAGS[0] {
+            true => abi.with_all(pin::LAZY_FLAGS),
+            false => abi.with(reg),
+        };
     }
     // An XMM slot is one value only under `use_vector_xmm`; in the scalar
     // representation it is two variables and microlift turns pinning off for the
     // whole lift rather than pin half a register. Refusing here says so, instead
     // of silently producing a run with no pinned links at all.
-    if abi.count(microlift::core::pin::RegClass::Vector) > 0
-        && !crate::program::lifter_config_base().use_vector_xmm
-    {
+    if abi.count(microlift::core::pin::RegClass::Vector) > 0 && !crate::program::use_vector_xmm() {
         eprintln!(
             "rosemary: {PINNED_REGS_ENV} names an XMM register, which needs the vector \
              XMM representation this run is not using; pinned links are off"
@@ -708,7 +811,7 @@ fn boolean_env(name: &str, unset: bool, on_bad_value: &str) -> bool {
 pub fn knobs() -> String {
     format!(
         "opt={} verify={} tso={} dead_flags={} block_link={} inline_probes={} cells={} \
-         call_return={:?} publish={:?} host_frames={:?} pinned={:?} regalloc={}",
+         call_return={:?} publish={:?} host_frames={:?} side_stack={:?} direct_entries={:?} pinned={:?} regalloc={}",
         opt_level().as_str(),
         verify(),
         total_store_order(),
@@ -719,6 +822,8 @@ pub fn knobs() -> String {
         call_return_stack(),
         link_publish(),
         host_call_frames(),
+        side_stack(),
+        direct_entries(),
         pinned_link_abi(),
         opt_level().regalloc().unwrap_or("default"),
     )

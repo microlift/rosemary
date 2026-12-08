@@ -3,6 +3,8 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
+#[cfg(target_os = "macos")]
+mod cocoa;
 pub mod compositor;
 pub mod desktop;
 #[cfg(any(test, feature = "test-support"))]
@@ -21,6 +23,14 @@ pub mod init {
     pub const AUDIO: u32 = 0x0000_0010;
     pub const JOYSTICK: u32 = 0x0000_0200;
     pub const GAMEPAD: u32 = 0x0000_2000;
+}
+
+/// SDL's own function `name`, for C code built against SDL's headers that
+/// cannot go through this crate's wrappers.
+pub fn symbol(name: &CStr) -> Option<*mut c_void> {
+    // SAFETY: a handle from `dlopen` and a NUL-terminated name.
+    let found = unsafe { libc::dlsym(library()?, name.as_ptr()) };
+    (!found.is_null()).then_some(found)
 }
 
 /// Open a URL with the desktop's registered handler.
@@ -250,6 +260,9 @@ struct Api {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     SDL_Metal_GetLayer: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     SDL_CreateWindow: Option<unsafe extern "C" fn(*const c_char, c_int, c_int, u64) -> Window>,
+    SDL_IsMainThread: Option<unsafe extern "C" fn() -> bool>,
+    SDL_RunOnMainThread:
+        Option<unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void), *mut c_void, bool) -> bool>,
     SDL_CreatePopupWindow:
         Option<unsafe extern "C" fn(Window, c_int, c_int, c_int, c_int, u64) -> Window>,
     SDL_GetWindowParent: Option<unsafe extern "C" fn(Window) -> Window>,
@@ -366,6 +379,7 @@ struct Api {
     SDL_GetSystemTheme: Option<unsafe extern "C" fn() -> c_int>,
     SDL_GetCurrentVideoDriver: Option<unsafe extern "C" fn() -> *const c_char>,
     SDL_GetWindowProperties: Option<unsafe extern "C" fn(Window) -> PropertiesId>,
+    SDL_GetGlobalProperties: Option<unsafe extern "C" fn() -> PropertiesId>,
     SDL_GetNumberProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, i64) -> i64>,
     SDL_GetPointerProperty:
         Option<unsafe extern "C" fn(PropertiesId, *const c_char, *mut c_void) -> *mut c_void>,
@@ -553,6 +567,8 @@ fn api() -> Option<&'static Api> {
             SDL_Vulkan_DestroySurface,
             SDL_GL_LoadLibrary,
             SDL_GL_CreateContext,
+            SDL_IsMainThread,
+            SDL_RunOnMainThread,
             SDL_GL_DestroyContext,
             SDL_GL_MakeCurrent,
             SDL_GL_GetCurrentContext,
@@ -608,6 +624,7 @@ fn api() -> Option<&'static Api> {
             SDL_GetSystemTheme,
             SDL_GetCurrentVideoDriver,
             SDL_GetWindowProperties,
+            SDL_GetGlobalProperties,
             SDL_GetNumberProperty,
             SDL_GetPointerProperty,
             SDL_OpenAudioDeviceStream,
@@ -937,18 +954,48 @@ macro_rules! getter {
     };
 }
 
-getter!(/// The USB vendor id, or zero for a device that reports none.
-    vendor, SDL_GetJoystickVendor, u16, 0);
-getter!(/// The USB product id.
-    product, SDL_GetJoystickProduct, u16, 0);
-getter!(/// The device's version, which is the third word of a HID GUID.
-    version, SDL_GetJoystickProductVersion, u16, 0);
-getter!(/// How many axes it has.
-    axes, SDL_GetNumJoystickAxes, c_int, 0);
-getter!(/// How many buttons it has.
-    buttons, SDL_GetNumJoystickButtons, c_int, 0);
-getter!(/// How many hats it has.
-    hats, SDL_GetNumJoystickHats, c_int, 0);
+getter!(
+    /// The USB vendor id, or zero for a device that reports none.
+    vendor,
+    SDL_GetJoystickVendor,
+    u16,
+    0
+);
+getter!(
+    /// The USB product id.
+    product,
+    SDL_GetJoystickProduct,
+    u16,
+    0
+);
+getter!(
+    /// The device's version, which is the third word of a HID GUID.
+    version,
+    SDL_GetJoystickProductVersion,
+    u16,
+    0
+);
+getter!(
+    /// How many axes it has.
+    axes,
+    SDL_GetNumJoystickAxes,
+    c_int,
+    0
+);
+getter!(
+    /// How many buttons it has.
+    buttons,
+    SDL_GetNumJoystickButtons,
+    c_int,
+    0
+);
+getter!(
+    /// How many hats it has.
+    hats,
+    SDL_GetNumJoystickHats,
+    c_int,
+    0
+);
 
 /// One axis, in SDL's own `-32768..32767`.
 ///
@@ -2514,16 +2561,62 @@ pub mod video {
             // SDL inhibits the screensaver while video is up; macOS apps
             // only do so by asserting power assertions themselves.
             set_hint(HINT_ALLOW_SCREENSAVER, c"1");
+            // SDL's Cocoa backend makes the process a Dock app unless told the
+            // guest may stay in the background; the guest's own policy follows.
+            let background = presence() != Presence::Regular;
+            set_hint(
+                HINT_MAC_BACKGROUND_APP,
+                if background { c"1" } else { c"0" },
+            );
             *up = super::init(super::init::VIDEO).is_ok();
             if *up {
                 // This thread now owns the event queue: see [`super::pump`].
                 super::claim_video_thread();
+                apply_presence(presence());
             }
         }
         *up
     }
 
     static VIDEO_UP: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+    /// How the host presents this process, as `NSApplicationActivationPolicy`
+    /// does: in the Dock, as an agent without one, or not at all.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(isize)]
+    pub enum Presence {
+        Regular = 0,
+        Accessory = 1,
+        Prohibited = 2,
+    }
+
+    static PRESENCE: std::sync::atomic::AtomicIsize =
+        std::sync::atomic::AtomicIsize::new(Presence::Regular as isize);
+
+    fn presence() -> Presence {
+        match PRESENCE.load(std::sync::atomic::Ordering::Acquire) {
+            1 => Presence::Accessory,
+            2 => Presence::Prohibited,
+            _ => Presence::Regular,
+        }
+    }
+
+    /// Present the process as `presence` on hosts with a Dock, now if video is
+    /// up and when it comes up otherwise.
+    pub fn set_presence(presence: Presence) {
+        let up = VIDEO_UP.lock().unwrap_or_else(|e| e.into_inner());
+        PRESENCE.store(presence as isize, std::sync::atomic::Ordering::Release);
+        if *up {
+            apply_presence(presence);
+        }
+    }
+
+    fn apply_presence(presence: Presence) {
+        #[cfg(target_os = "macos")]
+        crate::cocoa::set_activation_policy(presence as isize);
+        #[cfg(not(target_os = "macos"))]
+        let _ = presence;
+    }
 
     /// Whether the video subsystem is running.
     pub fn video_up() -> bool {
@@ -3432,6 +3525,85 @@ pub mod video {
             .get_mut(&(window as usize))
         {
             live.readbacks_allowed = false;
+        }
+    }
+
+    /// Whether this is the thread SDL's video belongs to, which on a Mac is
+    /// the only one that may make a window.
+    pub fn is_main_thread() -> bool {
+        // SAFETY: no arguments.
+        api()
+            .and_then(|api| api.SDL_IsMainThread)
+            .is_some_and(|f| unsafe { f() })
+    }
+
+    /// [`create_window`] from any thread: made on the main thread, which has
+    /// to reach its event pump within `wait`. `None` past that, and a window
+    /// made later is destroyed rather than leaked.
+    pub fn create_window_from_any_thread(
+        title: &CStr,
+        width: i32,
+        height: i32,
+        flags: u64,
+        wait: std::time::Duration,
+    ) -> Option<Window> {
+        if is_main_thread() {
+            return create_window(title, width, height, flags);
+        }
+        enum Slot {
+            Pending,
+            Made(Option<usize>),
+            Abandoned,
+        }
+        struct Request {
+            title: CString,
+            size: (i32, i32),
+            flags: u64,
+            slot: std::sync::Mutex<Slot>,
+            done: std::sync::Condvar,
+        }
+        unsafe extern "C" fn make(user: *mut c_void) {
+            // SAFETY: the reference `create_window_from_any_thread` gave up.
+            let request = unsafe { std::sync::Arc::from_raw(user as *const Request) };
+            let (width, height) = request.size;
+            let made = create_window(&request.title, width, height, request.flags);
+            let mut slot = request.slot.lock().unwrap_or_else(|e| e.into_inner());
+            match *slot {
+                Slot::Abandoned => {
+                    drop(slot);
+                    if let Some(window) = made {
+                        destroy_window(window);
+                    }
+                }
+                _ => {
+                    *slot = Slot::Made(made.map(|w| w as usize));
+                    request.done.notify_all();
+                }
+            }
+        }
+        let run = api()?.SDL_RunOnMainThread?;
+        let request = std::sync::Arc::new(Request {
+            title: title.to_owned(),
+            size: (width, height),
+            flags,
+            slot: std::sync::Mutex::new(Slot::Pending),
+            done: std::sync::Condvar::new(),
+        });
+        let user = std::sync::Arc::into_raw(request.clone()) as *mut c_void;
+        // SAFETY: `make` takes back the reference `user` carries.
+        if !unsafe { run(make, user, false) } {
+            // SAFETY: SDL did not take it, so it is still this call's.
+            drop(unsafe { std::sync::Arc::from_raw(user as *const Request) });
+            return None;
+        }
+        let slot = request.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut slot, _) = request
+            .done
+            .wait_timeout_while(slot, wait, |slot| matches!(slot, Slot::Pending))
+            .unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *slot, Slot::Abandoned) {
+            Slot::Made(made) => made.map(|w| w as Window),
+            _ => None,
         }
     }
 
@@ -5304,14 +5476,17 @@ pub mod video {
         hot_x: i32,
         hot_y: i32,
     ) -> Option<Cursor> {
-        if pixels.len() != (width as usize) * (height as usize) * 4 {
+        if width <= 0 || height <= 0 || pixels.len() != (width as usize) * (height as usize) * 4 {
             return None;
         }
         let api = api()?;
         let (create, destroy) = (api.SDL_CreateColorCursor?, api.SDL_DestroySurface?);
         let from = api.SDL_CreateSurfaceFrom?;
-        // Borrowed rather than copied, as in `set_window_icon`.
-        let mut pixels = pixels.to_vec();
+        // Mutter 50 shows no cursor surface past roughly 48 logical pixels on
+        // a fractionally scaled output; programs often pad small cursors far
+        // beyond that, so the padding goes and the visible cursor stays.
+        let (width, height, mut pixels, (hot_x, hot_y)) =
+            crop_cursor(width as usize, height as usize, pixels, (hot_x, hot_y));
         // SAFETY: the buffer is `width * height * 4` bytes, which is what the
         // format and pitch describe, and it outlives the surface.
         let surface = unsafe {
@@ -5335,6 +5510,65 @@ pub mod video {
         }
         crate::desktop::colour_cursor_made(cursor, (width, height), &pixels, (hot_x, hot_y));
         Some(cursor)
+    }
+
+    /// The smallest part of a `width * height` RGBA cursor that holds every
+    /// pixel with any alpha and its point, with the point moved to match. The
+    /// cursor looks and points exactly as before; only its transparent
+    /// margin is gone.
+    fn crop_cursor(
+        width: usize,
+        height: usize,
+        pixels: &[u8],
+        (hot_x, hot_y): (i32, i32),
+    ) -> (i32, i32, Vec<u8>, (i32, i32)) {
+        // SDL clamps the point into the image itself; clamping first keeps it
+        // inside the cropped one.
+        let hot = (
+            hot_x.clamp(0, width as i32 - 1) as usize,
+            hot_y.clamp(0, height as i32 - 1) as usize,
+        );
+        let (mut left, mut top, mut right, mut bottom) = (hot.0, hot.1, hot.0, hot.1);
+        for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            if pixel[3] != 0 {
+                let (x, y) = (index % width, index / width);
+                (left, right) = (left.min(x), right.max(x));
+                (top, bottom) = (top.min(y), bottom.max(y));
+            }
+        }
+        let (cropped_width, cropped_height) = (right - left + 1, bottom - top + 1);
+        let mut cropped = Vec::with_capacity(cropped_width * cropped_height * 4);
+        for y in top..=bottom {
+            let row = (y * width + left) * 4;
+            cropped.extend_from_slice(&pixels[row..row + cropped_width * 4]);
+        }
+        let hot = ((hot.0 - left) as i32, (hot.1 - top) as i32);
+        (cropped_width as i32, cropped_height as i32, cropped, hot)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cursor_crop_keeps_visible_pixels_and_point() {
+        let (width, height) = (8, 6);
+        let mut pixels = vec![0u8; width * height * 4];
+        let mut paint = |x: usize, y: usize, rgba: [u8; 4]| {
+            pixels[(y * width + x) * 4..][..4].copy_from_slice(&rgba)
+        };
+        paint(5, 3, [1, 2, 3, 255]);
+        paint(6, 4, [4, 5, 6, 1]);
+        let (w, h, cropped, hot) = crop_cursor(width, height, &pixels, (4, 2));
+        assert_eq!((w, h, hot), (3, 3, (0, 0)));
+        assert_eq!(&cropped[(3 + 1) * 4..][..4], &[1, 2, 3, 255]);
+        assert_eq!(&cropped[(2 * 3 + 2) * 4..][..4], &[4, 5, 6, 1]);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cursor_crop_of_blank_cursor_is_its_point() {
+        let pixels = vec![0u8; 16 * 16 * 4];
+        let (w, h, cropped, hot) = crop_cursor(16, 16, &pixels, (40, 3));
+        assert_eq!((w, h, hot), (1, 1, (0, 0)));
+        assert_eq!(cropped, [0, 0, 0, 0]);
     }
 
     /// `SDL_SystemCursor`, for [`create_system_cursor`].
@@ -5558,6 +5792,29 @@ pub mod video {
         (!display.is_null() && handle != 0).then_some((display, handle as u64))
     }
 
+    /// The X11 window behind an SDL window, as the window manager names it.
+    pub fn x11_window_id(window: Window) -> Option<u64> {
+        x11_native_window(window).map(|(_, handle)| handle)
+    }
+
+    /// SDL's `wl_display`, once video is up on Wayland.
+    pub fn wayland_display() -> Option<*mut c_void> {
+        if !is_wayland() {
+            return None;
+        }
+        let api = api()?;
+        let (globals, get) = (api.SDL_GetGlobalProperties?, api.SDL_GetPointerProperty?);
+        // SAFETY: takes nothing, and a property name SDL documents.
+        let display = unsafe {
+            get(
+                globals(),
+                c"SDL.video.wayland.wl_display".as_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        (!display.is_null()).then_some(display)
+    }
+
     /// A window's `wl_display` and `wl_surface`, on Wayland.
     pub fn wayland_surface(window: Window) -> Option<(*mut c_void, *mut c_void)> {
         // The surface behind a window on the desktop is never shown.
@@ -5583,6 +5840,39 @@ pub mod video {
             )
         };
         (!display.is_null() && !surface.is_null()).then_some((display, surface))
+    }
+
+    /// A window's `NSWindow`, on macOS.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn cocoa_window(window: Window) -> Option<*mut c_void> {
+        // The window behind a window on the desktop is never shown.
+        if crate::desktop::owns(window) {
+            return None;
+        }
+        let api = api()?;
+        let (props, get) = (api.SDL_GetWindowProperties?, api.SDL_GetPointerProperty?);
+        // SAFETY: a window from SDL, and a property name SDL documents.
+        let ns_window = unsafe {
+            get(
+                props(window),
+                c"SDL.window.cocoa.window".as_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        (!ns_window.is_null()).then_some(ns_window)
+    }
+
+    /// Have the host's window server round `window`'s corners to `radius`
+    /// points, or square them for 0, without its pixels needing alpha. False
+    /// where the host cannot.
+    pub fn round_corners(window: Window, radius: f64) -> bool {
+        #[cfg(target_os = "macos")]
+        return crate::cocoa::round_corners(window, radius);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window, radius);
+            false
+        }
     }
 
     /// `SDL_SystemTheme`.
@@ -5645,6 +5935,9 @@ pub mod video {
         set_hint(HINT_ACTIVATE_WHEN_SHOWN, c"1");
         done
     }
+
+    /// `SDL_HINT_MAC_BACKGROUND_APP`.
+    pub const HINT_MAC_BACKGROUND_APP: &CStr = c"SDL_MAC_BACKGROUND_APP";
 
     /// `SDL_HINT_VIDEO_ALLOW_SCREENSAVER`.
     pub const HINT_ALLOW_SCREENSAVER: &CStr = c"SDL_VIDEO_ALLOW_SCREENSAVER";

@@ -133,7 +133,7 @@ pub unsafe extern "C" fn getopt(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "getopt" => getopt,
     }
     data {

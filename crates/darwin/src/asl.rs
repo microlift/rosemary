@@ -44,7 +44,7 @@ crate::va_list! {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_ASL {
         "asl_log" => asl_log,
         "asl_vlog" => darwin_asl_vlog,
     }

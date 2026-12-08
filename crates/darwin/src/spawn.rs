@@ -1524,17 +1524,19 @@ pub fn wait_child(pid: libc::pid_t, block: bool) -> Result<Option<c_int>, c_int>
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "execl" => execl,
         "execlp" => execlp,
         "execle" => execle,
         "execv" => execv,
         "vfork" => vfork,
-        "execve" => execve,
         "execvp" => execvp,
-        "posix_spawn" => posix_spawn,
         "posix_spawnp" => posix_spawnp,
         "system" => system,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
+        "execve" => execve,
+        "posix_spawn" => posix_spawn,
         "posix_spawn_file_actions_init" => file_actions_init,
         "posix_spawn_file_actions_destroy" => file_actions_destroy,
         "posix_spawn_file_actions_addopen" => file_actions_addopen,

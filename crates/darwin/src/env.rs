@@ -670,7 +670,7 @@ pub unsafe extern "C" fn _copyenv(env: *mut *mut c_char) -> *mut *mut c_char {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "getenv" => getenv,
         "setenv" => setenv,
         "unsetenv" => unsetenv,

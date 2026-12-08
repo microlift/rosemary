@@ -50,6 +50,7 @@ pub(super) fn install() {
         "mipmapLevelCount" => mipmap_level_count, c"Q16@0:8";
         "sampleCount" => sample_count, c"Q16@0:8";
         "arrayLength" => array_length, c"Q16@0:8";
+        "allocatedSize" => allocated_size, c"Q16@0:8";
         "replaceRegion:mipmapLevel:withBytes:bytesPerRow:" => replace_region,
             c"v88@0:8{MTLRegion={MTLOrigin=QQQ}{MTLSize=QQQ}}16Q64^v72Q80";
         "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:" => replace_region_slice,
@@ -115,19 +116,16 @@ pub(super) unsafe extern "C" fn new_texture(receiver: Id, _sel: Sel, descriptor:
         return std::ptr::null_mut();
     }
     for (selector, value) in [
-        (c"setTextureType:".as_ref(), described.texture_type),
-        (c"setPixelFormat:".as_ref(), described.pixel_format),
-        (c"setWidth:".as_ref(), described.width),
-        (c"setHeight:".as_ref(), described.height),
-        (c"setDepth:".as_ref(), described.depth),
-        (
-            c"setMipmapLevelCount:".as_ref(),
-            described.mipmap_level_count,
-        ),
-        (c"setSampleCount:".as_ref(), described.sample_count),
-        (c"setArrayLength:".as_ref(), described.array_length),
-        (c"setStorageMode:".as_ref(), described.storage_mode),
-        (c"setUsage:".as_ref(), described.usage),
+        (c"setTextureType:", described.texture_type),
+        (c"setPixelFormat:", described.pixel_format),
+        (c"setWidth:", described.width),
+        (c"setHeight:", described.height),
+        (c"setDepth:", described.depth),
+        (c"setMipmapLevelCount:", described.mipmap_level_count),
+        (c"setSampleCount:", described.sample_count),
+        (c"setArrayLength:", described.array_length),
+        (c"setStorageMode:", described.storage_mode),
+        (c"setUsage:", described.usage),
     ] {
         unsafe { host_send_void_u64(host_descriptor, sel(selector), value) };
     }
@@ -168,6 +166,7 @@ scalar!(usage, c"usage");
 scalar!(mipmap_level_count, c"mipmapLevelCount");
 scalar!(sample_count, c"sampleCount");
 scalar!(array_length, c"arrayLength");
+scalar!(allocated_size, c"allocatedSize");
 
 pub(super) unsafe extern "C" fn replace_region(
     receiver: Id,

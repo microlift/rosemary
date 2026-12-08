@@ -292,6 +292,7 @@ fn seed_wrap_does_not_reuse_an_old_snapshot() {
     let before = unsafe { snapshot(surface, None).unwrap() };
     state(surface)
         .unwrap()
+        .shared()
         .seed
         .store(u32::MAX, Ordering::Release);
     publish_pixels(surface, 2);
@@ -301,10 +302,9 @@ fn seed_wrap_does_not_reuse_an_old_snapshot() {
     assert_eq!(after.bytes(), &[2; 8]);
     state(surface)
         .unwrap()
-        .cpu_access
-        .lock()
-        .unwrap()
-        .generation = Some(u64::MAX);
+        .shared()
+        .generation
+        .store(EXHAUSTED, Ordering::Release);
     publish_pixels(surface, 3);
     assert_eq!(
         unsafe { snapshot(surface, Some(&after)) }.err(),
@@ -460,4 +460,102 @@ fn the_cached_image_goes_with_its_last_holder() {
     let again = unsafe { snapshot(surface, None).unwrap() };
     assert_eq!(again.bytes()[..4], [8; 4]);
     unsafe { corefoundation::api::CFRelease(surface) };
+}
+
+#[test]
+fn a_surface_without_planes_answers_plane_zero_as_a_whole() {
+    let surface = bgra(64, 32);
+    // SAFETY: a surface this test made.
+    unsafe {
+        assert_eq!(IOSurfaceGetPlaneCount(surface), 0);
+        assert_eq!(IOSurfaceGetWidthOfPlane(surface, 0), 64);
+        assert_eq!(IOSurfaceGetHeightOfPlane(surface, 0), 32);
+        assert_eq!(
+            IOSurfaceGetBytesPerRowOfPlane(surface, 0),
+            IOSurfaceGetBytesPerRow(surface)
+        );
+        assert_eq!(
+            IOSurfaceGetBaseAddressOfPlane(surface, 0),
+            IOSurfaceGetBaseAddress(surface)
+        );
+        assert_eq!(IOSurfaceGetWidthOfPlane(surface, 1), 0);
+        assert!(IOSurfaceGetBaseAddressOfPlane(surface, 1).is_null());
+        corefoundation::api::CFRelease(surface);
+    }
+}
+
+#[test]
+fn a_surface_looked_up_from_its_port_in_its_own_process_is_itself() {
+    let surface = bgra(4, 4);
+    // SAFETY: a surface this test made, and the port made from it.
+    unsafe {
+        let port = IOSurfaceCreateMachPort(surface);
+        assert_ne!(port, MACH_PORT_NULL);
+        let found = IOSurfaceLookupFromMachPort(port);
+        assert_eq!(found, surface);
+        corefoundation::api::CFRelease(found);
+        darwin::mach::space::mach_port_deallocate(darwin::mach::space::TASK_SELF, port);
+        corefoundation::api::CFRelease(surface);
+    }
+}
+
+#[test]
+fn a_surface_from_another_process_shares_its_pixels_and_counts() {
+    let surface = bgra(4, 4);
+    // SAFETY: the surface's mapping, which starts with its header.
+    let origin = unsafe { &raw mut (*state(surface).unwrap().mapping.cast::<Shared>()).origin };
+    // SAFETY: a surface this test made, and the port made from it.
+    unsafe {
+        let port = IOSurfaceCreateMachPort(surface);
+        // As if another process had made it, so no object here is it yet.
+        let mine = origin.read();
+        origin.write(!mine);
+        let arrived = IOSurfaceLookupFromMachPort(port);
+        origin.write(mine);
+        assert!(!arrived.is_null());
+        assert_ne!(arrived, surface);
+        assert_eq!(IOSurfaceGetID(arrived), IOSurfaceGetID(surface));
+        assert_eq!(
+            IOSurfaceGetBytesPerRow(arrived),
+            IOSurfaceGetBytesPerRow(surface)
+        );
+
+        publish_pixels(arrived, 9);
+        assert_eq!(*(IOSurfaceGetBaseAddress(surface) as *const u8), 9);
+        assert_eq!(IOSurfaceGetSeed(surface), 1);
+        IOSurfaceIncrementUseCount(arrived);
+        assert_eq!(IOSurfaceIsInUse(surface), 1);
+        IOSurfaceLock(arrived, 0, std::ptr::null_mut());
+        assert!(cpu_access_active(surface));
+        IOSurfaceUnlock(arrived, 0, std::ptr::null_mut());
+        assert!(!cpu_access_active(surface));
+
+        corefoundation::api::CFRelease(arrived);
+        darwin::mach::space::mach_port_deallocate(darwin::mach::space::TASK_SELF, port);
+        corefoundation::api::CFRelease(surface);
+    }
+}
+
+#[test]
+fn a_memory_entry_that_is_no_surface_looks_up_nothing() {
+    /// `MAP_MEM_NAMED_CREATE`, for a fresh zero-filled entry.
+    const NAMED_CREATE: i32 = 0x02_0000;
+    let mut size = 64 * 1024u64;
+    let mut port = MACH_PORT_NULL;
+    let protection = NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE;
+    // SAFETY: out-parameters this test owns.
+    unsafe {
+        let made = darwin::mach::entry::mach_make_memory_entry_64(
+            darwin::mach::space::TASK_SELF,
+            &mut size,
+            0,
+            protection,
+            &mut port,
+            MACH_PORT_NULL,
+        );
+        assert_eq!(made, 0);
+        assert!(IOSurfaceLookupFromMachPort(port).is_null());
+        assert!(IOSurfaceLookupFromMachPort(MACH_PORT_NULL).is_null());
+        darwin::mach::space::mach_port_deallocate(darwin::mach::space::TASK_SELF, port);
+    }
 }

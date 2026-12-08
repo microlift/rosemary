@@ -192,7 +192,15 @@ unsafe extern "C" fn device_description(receiver: Id, _sel: Sel) -> Id {
             ))
         }
     };
-    let entries: [(&str, corefoundation::base::CFTypeRef); 4] = [
+    let string = |text: &str| {
+        // SAFETY: a fresh string this closure owns a reference to.
+        unsafe { corefoundation::api::CFAutorelease(foundation::string::from_str(text) as _) }
+    };
+    let entries: [(&str, corefoundation::base::CFTypeRef); 6] = [
+        // A string, "YES", on a Mac. Its presence is what marks a screen, and
+        // a caller such as Firefox skips a device without it.
+        ("NSDeviceIsScreen", string("YES")),
+        ("NSDeviceColorSpaceName", string(CALIBRATED_RGB)),
         ("NSScreenNumber", number(display as i64)),
         (
             // Pixels, which on a scaled display is the frame times the scale.
@@ -332,6 +340,17 @@ unsafe extern "C" fn depth(_receiver: Id, _sel: Sel) -> i32 {
 /// `NSWindowDepthTwentyfourBitRGB`. AppKit's own value, because a caller compares
 /// against the constant it imported.
 const WINDOW_DEPTH_24_BIT_RGB: i32 = 0x208;
+const WINDOW_DEPTH_64_BIT_RGB: i32 = 0x210;
+const WINDOW_DEPTH_128_BIT_RGB: i32 = 0x220;
+
+/// An `NSWindowDepth` is bits per sample in its low byte over a color space
+/// number: 1 for white, 2 for RGB.
+const DEPTH_BITS_MASK: i32 = 0xff;
+const DEPTH_SPACE_SHIFT: i32 = 8;
+const DEPTH_SPACE_WHITE: i32 = 1;
+const DEPTH_SPACE_RGB: i32 = 2;
+
+const CALIBRATED_RGB: &str = "NSCalibratedRGBColorSpace";
 
 /// `NSBitsPerSampleFromDepth`, `NSBitsPerPixelFromDepth`,
 /// `NSNumberOfColorComponents` and `NSPlanarFromDepth` for the one depth this
@@ -341,13 +360,23 @@ const WINDOW_DEPTH_24_BIT_RGB: i32 = 0x208;
 /// anything about it through these, and an unbound one leaves it dividing by a
 /// zero it got from nowhere.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn NSBitsPerSampleFromDepth(_depth: i32) -> isize {
-    8
+pub unsafe extern "C" fn NSBitsPerSampleFromDepth(depth: i32) -> isize {
+    (depth & DEPTH_BITS_MASK) as isize
 }
 
+/// Measured on a Mac: packed RGB without alpha at 8 bits a sample, and with
+/// alpha at 16 and 32.
+///
+/// FIXME (ACCURACY): the gray depths, whose answers on a Mac follow no
+/// pattern this could be written from, answer zero.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn NSBitsPerPixelFromDepth(_depth: i32) -> isize {
-    32
+pub unsafe extern "C" fn NSBitsPerPixelFromDepth(depth: i32) -> isize {
+    match depth {
+        WINDOW_DEPTH_24_BIT_RGB => 24,
+        WINDOW_DEPTH_64_BIT_RGB => 64,
+        WINDOW_DEPTH_128_BIT_RGB => 128,
+        _ => 0,
+    }
 }
 
 #[allow(non_snake_case)]
@@ -362,8 +391,13 @@ pub unsafe extern "C" fn NSPlanarFromDepth(_depth: i32) -> u8 {
 
 /// The color-space name associated with the RGB depth this runtime reports.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn NSColorSpaceFromDepth(_depth: i32) -> Id {
-    foundation::notification::name_object("NSCalibratedRGBColorSpace") as Id
+pub unsafe extern "C" fn NSColorSpaceFromDepth(depth: i32) -> Id {
+    let name = match depth >> DEPTH_SPACE_SHIFT {
+        DEPTH_SPACE_WHITE => "NSCalibratedWhiteColorSpace",
+        DEPTH_SPACE_RGB => CALIBRATED_RGB,
+        _ => return std::ptr::null_mut(),
+    };
+    foundation::notification::name_object(name) as Id
 }
 
 /// Choose the sole window depth this backend exposes.
@@ -1123,19 +1157,81 @@ pub unsafe extern "C" fn CGDisplayScreenSize(display: u32) -> foundation::geomet
     }
 }
 
+/// Logical framebuffer units must survive changes in primary-display ordering.
+#[derive(Default)]
+struct DisplayUnits(Vec<u32>);
+
+impl DisplayUnits {
+    fn update(&mut self, displays: &[u32]) {
+        for display in &mut self.0 {
+            if !displays.contains(display) {
+                *display = 0;
+            }
+        }
+        for &display in displays {
+            if display == 0 || self.0.contains(&display) {
+                continue;
+            }
+            if let Some(empty) = self.0.iter_mut().find(|slot| **slot == 0) {
+                *empty = display;
+            } else {
+                self.0.push(display);
+            }
+        }
+    }
+
+    fn unit(&self, display: u32) -> u32 {
+        if display == 0 {
+            return u32::MAX;
+        }
+        self.0
+            .iter()
+            .position(|id| *id == display)
+            .map_or(u32::MAX, |index| index as u32)
+    }
+
+    fn display(&self, mask: u32) -> u32 {
+        self.0
+            .iter()
+            .take(u32::BITS as usize)
+            .enumerate()
+            .find(|(unit, display)| **display != 0 && mask & (1u32 << unit) != 0)
+            .map_or(0, |(_, display)| *display)
+    }
+}
+
+fn with_display_units<R>(read: impl FnOnce(&DisplayUnits) -> R) -> R {
+    static UNITS: std::sync::Mutex<DisplayUnits> = std::sync::Mutex::new(DisplayUnits(Vec::new()));
+    let displays = sdl3::video::displays();
+    let mut units = UNITS.lock().unwrap_or_else(|error| error.into_inner());
+    units.update(&displays);
+    read(&units)
+}
+
+/// `uint32_t CGDisplayUnitNumber(CGDirectDisplayID)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGDisplayUnitNumber(display: u32) -> u32 {
+    // FIXME (ACCURACY): SDL identities stand in for IOKit framebuffer nodes.
+    with_display_units(|units| units.unit(display))
+}
+
 /// `CGOpenGLDisplayMask CGDisplayIDToOpenGLDisplayMask(CGDirectDisplayID)`.
-///
-/// One bit per display, which is what a pixel-format attribute list carries.
-/// The mask is only ever handed back to a CGL call this tree answers, so the
-/// numbering is this tree's own; a display past the thirty-second gets no bit,
-/// as it does on a Mac.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGDisplayIDToOpenGLDisplayMask(display: u32) -> u32 {
-    sdl3::video::displays()
-        .iter()
-        .position(|d| *d == display)
-        .filter(|index| *index < 32)
-        .map_or(0, |index| 1u32 << index)
+    with_display_units(|units| 1u32.checked_shl(units.unit(display)).unwrap_or(0))
+}
+
+/// `CGDirectDisplayID CGOpenGLDisplayMaskToDisplayID(CGOpenGLDisplayMask)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGOpenGLDisplayMaskToDisplayID(mask: u32) -> u32 {
+    with_display_units(|units| units.display(mask))
+}
+
+/// `uint32_t CGDisplayGammaTableCapacity(CGDirectDisplayID)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGDisplayGammaTableCapacity(_display: u32) -> u32 {
+    // SDL exposes no hardware gamma tables; do not advertise the software cache as one.
+    0
 }
 
 /// `io_service_t CGDisplayIOServicePort(CGDirectDisplayID)`.
@@ -1198,6 +1294,64 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_units_and_masks_survive_reordering_and_reject_disconnected_ids() {
+        let mut units = DisplayUnits::default();
+        units.update(&[31, 7]);
+        let first = units.unit(31);
+        let second = units.unit(7);
+        assert_ne!(first, second);
+        assert_eq!(units.display(1 << first), 31);
+        assert_eq!(units.display(1 << second), 7);
+        units.update(&[7, 31]);
+        assert_eq!(units.unit(31), first);
+        assert_eq!(units.unit(7), second);
+        units.update(&[7]);
+        assert_eq!(units.unit(31), u32::MAX);
+        assert_eq!(units.display(1 << first), 0);
+        assert_eq!(units.display((1 << first) | (1 << second)), 7);
+        units.update(&[99, 7]);
+        assert_eq!(units.unit(7), second);
+        assert_eq!(units.display(1 << units.unit(99)), 99);
+        assert_eq!(units.unit(0), u32::MAX);
+        assert_eq!(units.display(0), 0);
+    }
+
+    #[test]
+    fn a_screen_describes_itself_as_a_screen() {
+        crate::bootstrap();
+        let screen = screen_for(0);
+        // SAFETY: a screen this crate made.
+        let description =
+            unsafe { device_description(screen, objc::sel::get("deviceDescription")) };
+        let key =
+            foundation::string::from_str("NSDeviceIsScreen") as corefoundation::base::CFTypeRef;
+        // SAFETY: a dictionary and a string key.
+        let value = unsafe { corefoundation::api::CFDictionaryGetValue(description as _, key) };
+        assert!(!value.is_null());
+    }
+
+    #[test]
+    fn depths_decode_as_appkit_measures_them() {
+        // SAFETY: plain functions of an integer.
+        unsafe {
+            assert_eq!(NSBitsPerPixelFromDepth(WINDOW_DEPTH_24_BIT_RGB), 24);
+            assert_eq!(NSBitsPerPixelFromDepth(WINDOW_DEPTH_64_BIT_RGB), 64);
+            assert_eq!(NSBitsPerSampleFromDepth(WINDOW_DEPTH_64_BIT_RGB), 16);
+            assert_eq!(NSBitsPerSampleFromDepth(WINDOW_DEPTH_128_BIT_RGB), 32);
+            assert!(NSColorSpaceFromDepth(0x308).is_null());
+        }
+    }
+
+    #[test]
+    fn display_masks_are_limited_to_thirty_two_units() {
+        let mut units = DisplayUnits::default();
+        units.update(&(1..=33).collect::<Vec<_>>());
+        assert_eq!(units.unit(33), 32);
+        assert_eq!(1u32.checked_shl(units.unit(33)).unwrap_or(0), 0);
+        assert_eq!(units.display(1 << 31), 32);
+    }
 
     #[test]
     fn fixed_refresh_intervals_are_available_without_a_display_mode() {
@@ -1357,6 +1511,24 @@ mod tests {
         assert_eq!(local_warp_point((420.0, 310.0), (100, 50)), (320.0, 260.0));
     }
 
+    #[test]
+    fn a_release_suspension_ends_only_after_the_guest_took_a_motion() {
+        use std::sync::atomic::Ordering;
+        let _state = MouseState::take(true, None);
+        SUSPENSION.store(suspension::AWAITING_MOTION, Ordering::Release);
+        resume_relative_pointer();
+        assert_eq!(
+            SUSPENSION.load(Ordering::Acquire),
+            suspension::AWAITING_MOTION
+        );
+        motion_taken();
+        assert_eq!(SUSPENSION.load(Ordering::Acquire), suspension::MOTION_TAKEN);
+        resume_relative_pointer();
+        assert_eq!(SUSPENSION.load(Ordering::Acquire), suspension::NONE);
+        motion_taken();
+        assert_eq!(SUSPENSION.load(Ordering::Acquire), suspension::NONE);
+    }
+
     /// Serialises the tests that touch the process-wide pointer state, and
     /// puts it back even when one fails.
     struct MouseState {
@@ -1391,10 +1563,31 @@ mod tests {
         Some(Recentring {
             window: 0,
             target: (420.0, 300.0),
+            local: (420.0, 300.0),
             at,
             moved: true,
             active: true,
+            held: at,
+            roamed: false,
         })
+    }
+
+    #[test]
+    fn releasing_the_last_button_ends_a_recentre() {
+        let _state = MouseState::take(true, camera_recentre(std::time::Instant::now()));
+        assert!(end_recentring_on_release((0.0, 0.0), 0));
+        assert!(!recentring(), "the recentre outlived the last button");
+    }
+
+    #[test]
+    fn releasing_one_of_two_buttons_keeps_a_recentre() {
+        let _state = MouseState::take(true, camera_recentre(std::time::Instant::now()));
+        let still_held = sdl3::mouse::mask(sdl3::mouse::LEFT);
+        assert!(!end_recentring_on_release((0.0, 0.0), still_held));
+        assert!(
+            recentring(),
+            "a release ended the recentre with a button down"
+        );
     }
 
     #[test]
@@ -1571,17 +1764,25 @@ fn forget_relative_warp() {
 struct Recentring {
     window: usize,
     target: (f32, f32),
+    /// `target` against the window's origin, so a hold follows a moved window.
+    local: (f32, f32),
     at: std::time::Instant,
     /// Real motion arrived since the warp to `target`: the next warp there
     /// takes back the user's movement rather than repeating a snap.
     moved: bool,
     active: bool,
+    /// The last physical hold, and whether real motion has come since.
+    held: std::time::Instant,
+    roamed: bool,
 }
 
 static RECENTRING: std::sync::Mutex<Option<Recentring>> = std::sync::Mutex::new(None);
 
 const RECENTRE_WITHIN: std::time::Duration = std::time::Duration::from_millis(250);
 const RECENTRE_IDLE: std::time::Duration = std::time::Duration::from_millis(300);
+/// Each hold is a window-system round trip; one skipped here is caught up by
+/// the guest's next recentring warp.
+const RECENTRE_HOLD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
 
 fn same_point(a: (f32, f32), b: (f32, f32)) -> bool {
     (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5
@@ -1599,7 +1800,11 @@ fn recentre(window: sdl3::Window, point: (f32, f32)) -> bool {
     let same = state.filter(|r| r.window == window as usize);
     match same {
         Some(r) if r.active && same_point(r.target, point) => {
-            *state = Some(Recentring { at: now, ..r });
+            let mut r = Recentring { at: now, ..r };
+            if r.roamed {
+                hold(&mut r, now);
+            }
+            *state = Some(r);
             return true;
         }
         // A warp anywhere else is a real one: the user has to see it.
@@ -1625,14 +1830,47 @@ fn recentre(window: sdl3::Window, point: (f32, f32)) -> bool {
         }
         _ => {}
     }
+    let origin = crate::window::global_position(window).unwrap_or((0, 0));
     *state = Some(Recentring {
         window: window as usize,
         target: point,
+        local: local_warp_point(point, origin),
         at: now,
         moved: false,
         active: false,
+        held: now,
+        roamed: false,
     });
     false
+}
+
+/// Put the physical cursor back on the recentre target after real motion in
+/// `window_id`. SDL's X11 relative mode leaves the pointer free, so without
+/// this the cursor roams during the drag and snaps back when it ends.
+pub(crate) fn hold_recentred_cursor(window_id: u32) {
+    let now = std::time::Instant::now();
+    let mut state = RECENTRING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(r) = state
+        .as_mut()
+        .filter(|r| r.active && sdl3::video::window_id(r.window as sdl3::Window) == window_id)
+    else {
+        return;
+    };
+    r.roamed = true;
+    if now - r.held >= RECENTRE_HOLD_INTERVAL {
+        hold(r, now);
+    }
+}
+
+/// A Wayland lock already holds the cursor still: only X11 needs the warp.
+fn hold(r: &mut Recentring, now: std::time::Instant) {
+    r.held = now;
+    r.roamed = false;
+    if !sdl3::video::is_x11() {
+        return;
+    }
+    let origin = crate::window::global_position(r.window as sdl3::Window).unwrap_or((0, 0));
+    sdl3::video::warp_mouse_global(r.local.0 + origin.0 as f32, r.local.1 + origin.1 as f32);
 }
 
 pub(crate) fn recentring() -> bool {
@@ -1659,10 +1897,22 @@ pub(crate) fn note_recentring_motion() {
 /// the cursor, in the window's coordinates, for the warp's echo to be dropped.
 /// True when it ended, with the pointer now at [`crate::event::pointer_position`].
 pub(crate) fn end_recentring_if_idle(from: (f32, f32)) -> bool {
+    end_recentring(from, RECENTRE_IDLE)
+}
+
+/// End recentring as the last button comes up, `buttons` being the SDL mask
+/// still held after the release: the cursor is held until then, and has to be
+/// free with the drag rather than once the guest's warps have gone idle.
+/// True when it ended, as for [`end_recentring_if_idle`].
+pub(crate) fn end_recentring_on_release(from: (f32, f32), buttons: u32) -> bool {
+    buttons == 0 && end_recentring(from, std::time::Duration::ZERO)
+}
+
+fn end_recentring(from: (f32, f32), idle: std::time::Duration) -> bool {
     let ended = {
         let mut state = RECENTRING.lock().unwrap_or_else(|e| e.into_inner());
         match *state {
-            Some(r) if r.active && r.at.elapsed() > RECENTRE_IDLE => state.take(),
+            Some(r) if r.active && r.at.elapsed() >= idle => state.take(),
             _ => None,
         }
     };
@@ -1712,6 +1962,10 @@ pub unsafe extern "C" fn CGAssociateMouseAndMouseCursorPosition(connected: u32) 
     // The cursor stops where it is, which is what the guest is told from here.
     if connected == 0 && was {
         crate::event::settle_pointer();
+        DISASSOCIATED_BY_DRAG.store(
+            crate::event::button_is_down(),
+            std::sync::atomic::Ordering::Release,
+        );
     }
     // Reapplied even when unchanged: games reassert every frame, and that is
     // what puts back a window that lost relative mode without a focus event.
@@ -1724,6 +1978,11 @@ pub unsafe extern "C" fn CGAssociateMouseAndMouseCursorPosition(connected: u32) 
 /// Read back rather than merely written: a caller that disassociates and then
 /// asks is entitled to be told what it set.
 static ASSOCIATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the guest disassociated with a button down: a drag that ends with
+/// the button, unlike mouse look, which stays disassociated across clicks.
+static DISASSOCIATED_BY_DRAG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the last [`CGAssociateMouseAndMouseCursorPosition`] asked for the
 /// cursor to follow the pointer.
@@ -2012,6 +2271,85 @@ pub(crate) fn repair_relative_pointer(window_id: u32) {
     lock_at_frozen_pointer(window);
 }
 
+/// Where [`suspend_relative_pointer`] stands.
+mod suspension {
+    /// Relative mode follows the association.
+    pub const NONE: u8 = 0;
+    /// Relative mode is off for a drag's release; no motion has reached the guest.
+    pub const AWAITING_MOTION: u8 = 1;
+    /// The guest has taken the first motion after the release.
+    pub const MOTION_TAKEN: u8 = 2;
+}
+
+static SUSPENSION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(suspension::NONE);
+
+/// Free the pointer when the last button of a disassociated drag is
+/// released. A guest that associates again on the first motion
+/// after the release needs that motion: SDL's X11 backend takes its confining
+/// grab at the release, under which XWayland holds motion back, and a real X
+/// server's barrier leaves the cursor nothing to report. Mouse look
+/// disassociates with no button down and keeps its deltas.
+///
+/// Lasts until the guest has taken that motion: see [`resume_relative_pointer`].
+// FIXME (ACCURACY): until then, a guest that stays disassociated sees its
+// frozen cursor move freely.
+pub(crate) fn suspend_relative_pointer() {
+    if mouse_is_associated()
+        || !sdl3::video::is_x11()
+        || !DISASSOCIATED_BY_DRAG.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    let frozen = crate::event::frozen_pointer();
+    let mut suspended = false;
+    for window in crate::window::sdl_windows() {
+        if !sdl3::video::relative_mouse_mode(window) {
+            continue;
+        }
+        // As in apply_mouse_association: the X11 lock goes before SDL leaves
+        // relative mode and restores its own position, which has wandered.
+        clear_relative_pointer_lock(window);
+        if let Some(frozen) = frozen {
+            let origin = crate::window::global_position(window).unwrap_or((0, 0));
+            let point = local_warp_point(frozen, origin);
+            sdl3::video::warp_mouse_in_window(window, point.0, point.1);
+        }
+        sdl3::video::set_relative_mouse_mode(window, false);
+        suspended = true;
+    }
+    if suspended {
+        SUSPENSION.store(
+            suspension::AWAITING_MOTION,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
+/// Note that the guest has dequeued a motion event.
+pub(crate) fn motion_taken() {
+    let _ = SUSPENSION.compare_exchange(
+        suspension::AWAITING_MOTION,
+        suspension::MOTION_TAKEN,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// End a [`suspend_relative_pointer`] once the guest comes back for another
+/// event after taking the first motion since the release. Still disassociated
+/// then, it is mouse look begun with a click rather than a drag, and gets its
+/// relative mode back, as it does for its later releases.
+pub(crate) fn resume_relative_pointer() {
+    if SUSPENSION.load(std::sync::atomic::Ordering::Acquire) != suspension::MOTION_TAKEN {
+        return;
+    }
+    SUSPENSION.store(suspension::NONE, std::sync::atomic::Ordering::Release);
+    if !mouse_is_associated() {
+        DISASSOCIATED_BY_DRAG.store(false, std::sync::atomic::Ordering::Release);
+        apply_mouse_association();
+    }
+}
+
 /// Lock `window` where the disassociated guest's cursor is frozen.
 fn lock_at_frozen_pointer(window: sdl3::Window) {
     let Some(frozen) = crate::event::frozen_pointer() else {
@@ -2079,6 +2417,8 @@ pub(crate) fn release_relative_pointer(window_id: u32) {
 /// Called again when a window takes focus, because SDL leaves the mode when
 /// focus goes and a window made after the guest disassociated never had it.
 pub fn apply_mouse_association() {
+    // Whatever it sets supersedes a release's suspension.
+    SUSPENSION.store(suspension::NONE, std::sync::atomic::Ordering::Release);
     let relative = !mouse_is_associated();
     // While associated, a live recentre or edge hold owns its window's
     // relative mode: Studio reasserts association mid-drag, and dropping the
@@ -2117,11 +2457,20 @@ pub fn apply_mouse_association() {
                 // Reset both positions on release. The in-window warp supplies
                 // SDL's restore point; the global warp after disabling reaches
                 // the physical cursor even on backends where those differ.
-                let point = crate::event::pointer_position();
+                // The guest's pointer is in the pointer window's coordinates:
+                // every window is released to that one desktop point.
+                let pointer = crate::event::pointer_position();
+                let pointer_origin = crate::event::pointer_window()
+                    .and_then(crate::window::global_position)
+                    .unwrap_or((0, 0));
+                let global = (
+                    pointer.0 + pointer_origin.0 as f32,
+                    pointer.1 + pointer_origin.1 as f32,
+                );
+                let origin = crate::window::global_position(window).unwrap_or((0, 0));
+                let point = local_warp_point(global, origin);
                 sdl3::video::warp_mouse_in_window(window, point.0, point.1);
                 sdl3::video::set_relative_mouse_mode(window, false);
-                let origin = crate::window::global_position(window).unwrap_or((0, 0));
-                let global = (point.0 + origin.0 as f32, point.1 + origin.1 as f32);
                 warp_physical(Some(window), global, point);
             } else {
                 sdl3::video::set_relative_mouse_mode(window, true);

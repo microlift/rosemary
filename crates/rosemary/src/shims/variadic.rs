@@ -378,14 +378,14 @@ unsafe extern "C" fn list_service(
     else {
         objc::fail!("an object list was serviced before its counted method was recorded");
     };
-    let mut at = 0;
+    let mut at: usize = 0;
     let mut next = || {
         // SAFETY: the caller passed a nil-terminated list, and this stops
         // reading at the nil.
         let value = unsafe {
-            match at < TAIL_REGISTERS {
-                true => *registers.add(at),
-                false => *stack.add(at - TAIL_REGISTERS),
+            match at.checked_sub(TAIL_REGISTERS) {
+                None => *registers.add(at),
+                Some(slot) => *stack.add(slot),
             }
         };
         at += 1;
@@ -461,8 +461,6 @@ unsafe extern "C" fn list_trampoline() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     /// Five objects put the tail past the three saved registers and onto the
     /// stack, which is the half of the walk a short list never reaches.
     ///
@@ -471,6 +469,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_nil_terminated_list_reaches_the_counted_method() {
+        use super::*;
         foundation::bootstrap();
         install();
         let objects: Vec<u64> = ["a", "b", "c", "d", "e"]

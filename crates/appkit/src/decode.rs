@@ -118,7 +118,7 @@ pub(crate) fn build(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Op
     match class_name {
         "NSWindowTemplate" => window_template(builder, uid),
         "NSCustomView" => custom_view(builder, uid),
-        "NSClassSwapper" => custom_view(builder, uid),
+        "NSClassSwapper" => swapped(builder, uid),
         "NSView" => view(builder, uid, "NSView"),
         "NSMenu" => menu(builder, uid),
         "NSMenuItem" => menu_item(builder, uid),
@@ -133,7 +133,8 @@ pub(crate) fn build(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Op
         "NSSegmentedControl" => segmented_control(builder, uid),
         "NSClipView" => clip_view(builder, uid),
         "NSTextView" => text_view(builder, uid),
-        "NSTableView" => table_view(builder, uid),
+        "NSTableView" => table_view(builder, uid, "NSTableView"),
+        "NSOutlineView" => table_view(builder, uid, "NSOutlineView"),
         "NSTableColumn" => table_column(builder, uid),
         "NSScroller" => scroller(builder, uid),
         "NSTextField" => text_field(builder, uid),
@@ -141,7 +142,78 @@ pub(crate) fn build(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Op
         "NSTabView" => tab_view(builder, uid),
         "NSTabViewItem" => tab_view_item(builder, uid),
         "NSTableHeaderView" => view(builder, uid, "NSTableHeaderView"),
+        "NSTreeController" | "NSArrayController" => controller(builder, uid, class_name),
+        "NSCollectionView" => collection_view(builder, uid),
+        "NSSwitch" => switch(builder, uid),
+        "NSSplitView" => split_view(builder, uid),
+        "NSStackView" => stack_view(builder, uid),
+        "NSVisualEffectView" => visual_effect_view(builder, uid),
+        "NSCollectionViewGridLayout" => grid_layout(builder, uid),
+        "NSLayoutConstraint" => constraint(builder, uid),
+        "NSNib" => builder
+            .archive()
+            .field_object(uid, "NSNibFileData")
+            .and_then(|data| builder.archive().data(data).map(<[u8]>::to_vec))
+            .and_then(|bytes| crate::nib::new_nib(&bytes)),
+        // Every view archives its frame, flags and subviews, whatever else its
+        // class adds.
+        other if is_view_class(other) => view(builder, uid, other),
         _ => None,
+    }
+}
+
+/// Whether [`build`] decodes entries of the class `name`: those it names, and
+/// every implemented subclass of `NSView`.
+pub(crate) fn decodes(name: &str) -> bool {
+    DECODED.contains(&name) || is_view_class(name)
+}
+
+fn is_view_class(name: &str) -> bool {
+    let Some(view) = objc::class::lookup(c"NSView") else {
+        return false;
+    };
+    !crate::classes::is_placeholder(name)
+        && std::ffi::CString::new(name)
+            .ok()
+            .and_then(|n| objc::class::look_up(&n))
+            .is_some_and(|class| class.chain().any(|c| std::ptr::eq(c, view)))
+}
+
+/// The class to make for an entry: the custom class a swapper or custom view
+/// names, or else `default`.
+fn made_as(builder: &dyn Builder, uid: Uid, default: &str) -> String {
+    match builder.archive().class_name(uid) {
+        Some("NSClassSwapper" | "NSCustomView") => text(builder, uid, "NSClassName"),
+        _ => None,
+    }
+    .unwrap_or(default)
+    .to_string()
+}
+
+/// `NSClassSwapper`: the archived class's keys, decoded as that class is, into
+/// an instance of the custom class it names.
+fn swapped(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
+    let original = text(builder, uid, "NSOriginalClassName")
+        .unwrap_or("NSView")
+        .to_string();
+    if !matches!(original.as_str(), "NSClassSwapper" | "NSCustomView") && decodes(&original) {
+        return build(builder, uid, &original);
+    }
+    let wanted = made_as(builder, uid, &original);
+    if is_view_class(&wanted) {
+        return view(builder, uid, &wanted);
+    }
+    // FIXME (ACCURACY): an object of a class this module does not decode, such
+    // as a custom formatter, is made with `-init` rather than `-initWithCoder:`.
+    let object = allocate(&wanted).or_else(|| {
+        builder.note_missing(&wanted);
+        None
+    })?;
+    // SAFETY: `-init` is `id (id, SEL)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        let object = f(object, objc::sel::get("init"));
+        (!object.is_null()).then_some(object)
     }
 }
 
@@ -165,6 +237,7 @@ pub(crate) const DECODED: &[&str] = &[
     "NSClipView",
     "NSTextView",
     "NSTableView",
+    "NSOutlineView",
     "NSTableColumn",
     "NSScroller",
     "NSTextField",
@@ -172,6 +245,16 @@ pub(crate) const DECODED: &[&str] = &[
     "NSTabView",
     "NSTabViewItem",
     "NSTableHeaderView",
+    "NSTreeController",
+    "NSArrayController",
+    "NSCollectionView",
+    "NSCollectionViewGridLayout",
+    "NSSwitch",
+    "NSSplitView",
+    "NSStackView",
+    "NSVisualEffectView",
+    "NSLayoutConstraint",
+    "NSNib",
 ];
 
 /// A boolean field, which an archive writes as a boolean or as an integer.
@@ -376,20 +459,13 @@ fn window_template(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
 }
 
 fn custom_view(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
-    let wanted = text(builder, uid, "NSClassName")
-        .unwrap_or("NSView")
-        .to_string();
-    let view = view(builder, uid, &wanted)?;
-    // A swapper keeps the archived class's own keys; a table's are its rows.
-    if text(builder, uid, "NSOriginalClassName") == Some("NSTableView") {
-        table_details(builder, uid, view);
-    }
-    Some(view)
+    view(builder, uid, "NSView")
 }
 
-/// `NSTableView`: a view, and its rows' height, background and columns.
-fn table_view(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
-    let view = view(builder, uid, "NSTableView")?;
+/// `NSTableView` and `NSOutlineView`: a view, and its rows' height,
+/// background and columns.
+fn table_view(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Option<Id> {
+    let view = view(builder, uid, class_name)?;
     table_details(builder, uid, view);
     Some(view)
 }
@@ -421,6 +497,52 @@ fn table_details(builder: &mut dyn Builder, uid: Uid, view: Id) {
             if let Some(column) = builder.object_at(entry) {
                 // SAFETY: `-addTableColumn:` takes one column.
                 unsafe { send_object(view, "addTableColumn:", column) };
+            }
+        }
+    }
+    if let (Some(width), Some(height)) = (
+        real(builder, uid, "NSIntercellSpacingWidth"),
+        real(builder, uid, "NSIntercellSpacingHeight"),
+    ) {
+        // SAFETY: `-setIntercellSpacing:` takes one `NSSize`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc::msg::entry());
+            f(
+                view,
+                objc::sel::get("setIntercellSpacing:"),
+                NSSize { width, height },
+            );
+        }
+    }
+    if let Some(style) = integer(builder, uid, "NSTableViewSelectionHighlightStyle") {
+        // SAFETY: `-setSelectionHighlightStyle:` takes one `NSInteger`.
+        unsafe { send_integer(view, "setSelectionHighlightStyle:", style as usize) };
+    }
+    if let Some(style) = integer(builder, uid, "NSColumnAutoresizingStyle") {
+        // SAFETY: `-setColumnAutoresizingStyle:` takes one `NSInteger`.
+        unsafe { send_integer(view, "setColumnAutoresizingStyle:", style as usize) };
+    }
+    // A view-based table's cell views, as a nib for each identifier.
+    if let Some(nibs) = builder
+        .archive()
+        .field_object(uid, "NSTableViewArchivedReusableViewsKey")
+    {
+        for (identifier, nib) in builder.archive().dictionary(nibs) {
+            let (Some(identifier), Some(nib)) =
+                (builder.object_at(identifier), builder.object_at(nib))
+            else {
+                continue;
+            };
+            // SAFETY: `-registerNib:forIdentifier:` is `void (id, SEL, NSNib *, NSString *)`.
+            unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, Id, Id) =
+                    std::mem::transmute(objc::msg::entry());
+                f(
+                    view,
+                    objc::sel::get("registerNib:forIdentifier:"),
+                    nib,
+                    identifier,
+                );
             }
         }
     }
@@ -460,6 +582,304 @@ fn table_column(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
         objc::arc::release(title);
     }
     Some(column)
+}
+
+/// `NSStackView`: a view whose subviews its gravity containers arrange, and
+/// how it arranges them.
+fn stack_view(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
+    let view = view(builder, uid, "NSStackView")?;
+    // The orientation first: setting it moves the default alignment with it.
+    for (key, selector) in [
+        ("NSStackViewOrientation", "setOrientation:"),
+        ("NSStackViewAlignment", "setAlignment:"),
+        ("NSStackViewdistribution", "setDistribution:"),
+    ] {
+        if let Some(value) = integer(builder, uid, key) {
+            // SAFETY: each setter takes one `NSInteger`.
+            unsafe { send_integer(view, selector, value as usize) };
+        }
+    }
+    if let Some(spacing) = real(builder, uid, "NSStackViewSpacing") {
+        // SAFETY: `-setSpacing:` takes one `CGFloat`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, f64) = std::mem::transmute(objc::msg::entry());
+            f(view, objc::sel::get("setSpacing:"), spacing);
+        }
+    }
+    let inset = |side: &str| real(builder, uid, &format!("NSStackViewEdgeInsets.{side}"));
+    let insets = crate::controls::NSEdgeInsets {
+        top: inset("top").unwrap_or(0.0),
+        left: inset("left").unwrap_or(0.0),
+        bottom: inset("bottom").unwrap_or(0.0),
+        right: inset("right").unwrap_or(0.0),
+    };
+    // SAFETY: `-setEdgeInsets:` takes one `NSEdgeInsets`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, crate::controls::NSEdgeInsets) =
+            std::mem::transmute(objc::msg::entry());
+        f(view, objc::sel::get("setEdgeInsets:"), insets);
+    }
+    if let Some(detaches) = flag(builder, uid, "NSStackViewDetachesHiddenViews") {
+        // SAFETY: `-setDetachesHiddenViews:` takes one `BOOL`.
+        unsafe { send_flag(view, "setDetachesHiddenViews:", detaches) };
+    }
+    /// `NSStackViewGravity` of each container.
+    const CONTAINERS: [(&str, usize); 3] = [
+        ("NSStackViewBeginningContainer", 1),
+        ("NSStackViewMiddleContainer", 2),
+        ("NSStackViewEndContainer", 3),
+    ];
+    for (key, gravity) in CONTAINERS {
+        let Some(views) = builder
+            .archive()
+            .field_object(uid, key)
+            .and_then(|container| {
+                builder
+                    .archive()
+                    .field_object(container, "NSStackViewContainerNonDroppedViews")
+            })
+        else {
+            continue;
+        };
+        for entry in builder.archive().array(views) {
+            if let Some(arranged) = builder.object_at(entry) {
+                // SAFETY: `-addView:inGravity:` is `void (id, SEL, NSView *, NSStackViewGravity)`.
+                unsafe {
+                    let f: unsafe extern "C" fn(Id, Sel, Id, usize) =
+                        std::mem::transmute(objc::msg::entry());
+                    f(
+                        view,
+                        objc::sel::get("addView:inGravity:"),
+                        arranged,
+                        gravity,
+                    );
+                }
+            }
+        }
+    }
+    Some(view)
+}
+
+/// `NSVisualEffectView`: a view, its material, and how it blends.
+fn visual_effect_view(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
+    let view = view(builder, uid, "NSVisualEffectView")?;
+    for (key, selector) in [
+        ("NSVisualEffectViewMaterial", "setMaterial:"),
+        ("NSVisualEffectViewBlendingMode", "setBlendingMode:"),
+        ("NSVisualEffectViewState", "setState:"),
+    ] {
+        if let Some(value) = integer(builder, uid, key) {
+            // SAFETY: each setter takes one `NSInteger`.
+            unsafe { send_integer(view, selector, value as usize) };
+        }
+    }
+    Some(view)
+}
+
+/// `NSSplitView`: a view, which way it splits, and its dividers' style.
+fn split_view(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
+    let view = view(builder, uid, "NSSplitView")?;
+    if let Some(style) = integer(builder, uid, "NSDividerStyle") {
+        // SAFETY: `-setDividerStyle:` takes one `NSSplitViewDividerStyle`.
+        unsafe { send_integer(view, "setDividerStyle:", style as usize) };
+    }
+    if let Some(name) = text(builder, uid, "NSAutosaveName").filter(|n| !n.is_empty()) {
+        let name = foundation::string::from_str(name);
+        // SAFETY: `-setAutosaveName:` takes one string.
+        unsafe { send_object(view, "setAutosaveName:", name) };
+        objc::arc::release(name);
+    }
+    // Subview index to priority, each a number.
+    if let Some(priorities) = builder.archive().field_object(uid, "NSHoldingPriorities") {
+        for (index, priority) in builder.archive().dictionary(priorities) {
+            let (Some(index), Some(priority)) =
+                (builder.object_at(index), builder.object_at(priority))
+            else {
+                continue;
+            };
+            // SAFETY: two `NSNumber`s, and `void (id, SEL, NSLayoutPriority, NSInteger)`.
+            unsafe {
+                let integer: unsafe extern "C" fn(Id, Sel) -> isize =
+                    std::mem::transmute(objc::msg::entry());
+                let float: unsafe extern "C" fn(Id, Sel) -> f32 =
+                    std::mem::transmute(objc::msg::entry());
+                let set: unsafe extern "C" fn(Id, Sel, f32, isize) =
+                    std::mem::transmute(objc::msg::entry());
+                set(
+                    view,
+                    objc::sel::get("setHoldingPriority:forSubviewAtIndex:"),
+                    float(priority, objc::sel::get("floatValue")),
+                    integer(index, objc::sel::get("integerValue")),
+                );
+            }
+        }
+    }
+    // Last: it lays the panes out, which wants the divider and the
+    // priorities the nib gave.
+    if let Some(vertical) = flag(builder, uid, "NSIsVertical") {
+        // SAFETY: `-setVertical:` takes one `BOOL`.
+        unsafe { send_flag(view, "setVertical:", vertical) };
+    }
+    Some(view)
+}
+
+/// `NSSwitch`: a control, and its state from the control's contents.
+fn switch(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
+    let view = view(builder, uid, "NSSwitch")?;
+    control(builder, uid, None, view);
+    if let Some(state) = builder
+        .archive()
+        .field_object(uid, "NSControlContents")
+        .and_then(|contents| builder.archive().integer(contents))
+    {
+        // SAFETY: `-setState:` takes one `NSInteger`.
+        unsafe { send_integer(view, "setState:", state as usize) };
+    }
+    Some(view)
+}
+
+/// `NSCollectionView`: a view, its selection settings, background colours
+/// and the layout its core archives.
+fn collection_view(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
+    let view = view(builder, uid, "NSCollectionView")?;
+    collection_details(builder, uid, view);
+    Some(view)
+}
+
+fn collection_details(builder: &mut dyn Builder, uid: Uid, view: Id) {
+    for (key, selector) in [
+        ("NSSelectable", "setSelectable:"),
+        ("NSAllowsMultipleSelection", "setAllowsMultipleSelection:"),
+        ("NSAllowsEmptySelection", "setAllowsEmptySelection:"),
+    ] {
+        if let Some(value) = flag(builder, uid, key) {
+            // SAFETY: each setter takes one `BOOL`.
+            unsafe { send_flag(view, selector, value) };
+        }
+    }
+    if let Some(colors) = builder.archive().field_object(uid, "NSBackgroundColors")
+        && let Some(colors) = builder.object_at(colors)
+    {
+        // SAFETY: `-setBackgroundColors:` takes one array.
+        unsafe { send_object(view, "setBackgroundColors:", colors) };
+    }
+    if let Some(layout) = builder
+        .archive()
+        .field_object(uid, "NSCollectionViewCore")
+        .and_then(|core| builder.archive().field_object(core, "UICollectionLayout"))
+    {
+        match builder.object_at(layout) {
+            // SAFETY: `-setCollectionViewLayout:` takes one layout.
+            Some(layout) => unsafe { send_object(view, "setCollectionViewLayout:", layout) },
+            None => {
+                let name = builder
+                    .archive()
+                    .class_name(layout)
+                    .unwrap_or("?")
+                    .to_string();
+                builder.note_missing(&name);
+            }
+        }
+    }
+}
+
+/// `NSCollectionViewGridLayout`: its item sizes and background colours.
+fn grid_layout(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
+    let layout = allocate("NSCollectionViewGridLayout")?;
+    // SAFETY: `-init` is `id (id, SEL)`.
+    let layout = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        f(layout, objc::sel::get("init"))
+    };
+    for (key, selector) in [
+        ("NSMinimumItemSize", "setMinimumItemSize:"),
+        ("NSMaximumItemSize", "setMaximumItemSize:"),
+    ] {
+        if let Some(value) = text(builder, uid, key).and_then(size) {
+            // SAFETY: each setter takes one `NSSize`.
+            unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, NSSize) =
+                    std::mem::transmute(objc::msg::entry());
+                f(layout, objc::sel::get(selector), value);
+            }
+        }
+    }
+    if let Some(colors) = builder.archive().field_object(uid, "NSBackgroundColors")
+        && let Some(colors) = builder.object_at(colors)
+    {
+        // SAFETY: `-setBackgroundColors:` takes one array.
+        unsafe { send_object(layout, "setBackgroundColors:", colors) };
+    }
+    Some(layout)
+}
+
+/// `NSTreeController` and `NSArrayController`: `-init`, then what
+/// Interface Builder set. A flag the archive leaves out is the controller's
+/// default.
+fn controller(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Option<Id> {
+    let controller = allocate(class_name)?;
+    // SAFETY: `-init` is `id (id, SEL)`.
+    let controller = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        f(controller, objc::sel::get("init"))
+    };
+    if let Some(name) = text(builder, uid, "NSObjectClassName").map(str::to_string) {
+        match std::ffi::CString::new(name.as_str())
+            .ok()
+            .and_then(|n| objc::class::lookup(&n))
+        {
+            // SAFETY: `-setObjectClass:` takes one class.
+            Some(class) => unsafe {
+                send_object(controller, "setObjectClass:", objc::class::ptr(class) as Id)
+            },
+            None => builder.note_missing(&name),
+        }
+    }
+    for (key, selector) in [
+        ("NSTreeContentChildrenKey", "setChildrenKeyPath:"),
+        ("NSTreeContentCountKey", "setCountKeyPath:"),
+        ("NSTreeContentLeafKey", "setLeafKeyPath:"),
+    ] {
+        if let Some(path) = text(builder, uid, key) {
+            let path = foundation::string::from_str(path);
+            // SAFETY: each setter takes one string.
+            unsafe { send_object(controller, selector, path) };
+            objc::arc::release(path);
+        }
+    }
+    // Interface Builder archives each of these only when it is set, and the
+    // decoder reads an absent one as NO, whatever `-init` defaults it to.
+    for (key, selector) in [
+        ("NSEditable", "setEditable:"),
+        ("NSAvoidsEmptySelection", "setAvoidsEmptySelection:"),
+        ("NSPreservesSelection", "setPreservesSelection:"),
+        ("NSSelectsInsertedObjects", "setSelectsInsertedObjects:"),
+        (
+            "NSAutomaticallyPreparesContent",
+            "setAutomaticallyPreparesContent:",
+        ),
+        (
+            "NSAutomaticallyRearrangesObjects",
+            "setAutomaticallyRearrangesObjects:",
+        ),
+        (
+            "NSClearsFilterPredicateOnInsertion",
+            "setClearsFilterPredicateOnInsertion:",
+        ),
+        ("NSFilterRestrictsInsertion", "setFilterRestrictsInsertion:"),
+        (
+            "NSAlwaysUsesMultipleValuesMarker",
+            "setAlwaysUsesMultipleValuesMarker:",
+        ),
+    ] {
+        // Some are only an array controller's.
+        if responds(controller, selector) {
+            let value = flag(builder, uid, key).unwrap_or(false);
+            // SAFETY: each setter takes one `BOOL`.
+            unsafe { send_flag(controller, selector, value) };
+        }
+    }
+    Some(controller)
 }
 
 /// An image view, and the image, scaling and alignment its cell holds.
@@ -943,11 +1363,16 @@ fn text_field(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
     let Some(cell) = cell else {
         return Some(view);
     };
-    if let Some(contents) = text(builder, cell, "NSContents") {
-        let value = foundation::string::from_str(contents);
-        // SAFETY: `-setStringValue:` takes one string.
-        unsafe { send_object(view, "setStringValue:", value) };
-        objc::arc::release(value);
+    for (key, selector) in [
+        ("NSContents", "setStringValue:"),
+        ("NSPlaceholderString", "setPlaceholderString:"),
+    ] {
+        if let Some(contents) = text(builder, cell, key) {
+            let value = foundation::string::from_str(contents);
+            // SAFETY: both setters take one string.
+            unsafe { send_object(view, selector, value) };
+            objc::arc::release(value);
+        }
     }
     for (key, selector) in [
         ("NSTextColor", "setTextColor:"),
@@ -1127,10 +1552,11 @@ mod vflags {
 }
 
 fn view(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Option<Id> {
-    let object = match allocate(class_name) {
+    let class_name = made_as(builder, uid, class_name);
+    let object = match allocate(&class_name) {
         Some(object) => object,
         None => {
-            builder.note_missing(class_name);
+            builder.note_missing(&class_name);
             return None;
         }
     };
@@ -1200,6 +1626,40 @@ fn view(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Option<Id> {
         }
     }
 
+    if let Some(identifier) = text(builder, uid, "NSReuseIdentifierKey") {
+        let identifier = foundation::string::from_str(identifier);
+        // SAFETY: `-setIdentifier:` takes one string.
+        unsafe { send_object(view, "setIdentifier:", identifier) };
+        objc::arc::release(identifier);
+    }
+    if flag(builder, uid, "NSDoNotTranslateAutoresizingMask") == Some(true) {
+        // SAFETY: `-setTranslatesAutoresizingMaskIntoConstraints:` takes one `BOOL`.
+        unsafe { send_flag(view, "setTranslatesAutoresizingMaskIntoConstraints:", false) };
+    }
+    // Each is `{horizontal, vertical}`.
+    for (key, selector) in [
+        (
+            "NSHuggingPriority",
+            "setContentHuggingPriority:forOrientation:",
+        ),
+        (
+            "NSAntiCompressionPriority",
+            "setContentCompressionResistancePriority:forOrientation:",
+        ),
+    ] {
+        let Some(priorities) = text(builder, uid, key).and_then(size) else {
+            continue;
+        };
+        for (priority, orientation) in [(priorities.width, 0isize), (priorities.height, 1)] {
+            // SAFETY: `void (id, SEL, NSLayoutPriority, NSLayoutConstraintOrientation)`.
+            unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, f32, isize) =
+                    std::mem::transmute(objc::msg::entry());
+                f(view, objc::sel::get(selector), priority as f32, orientation);
+            }
+        }
+    }
+
     if let Some(subviews) = builder.archive().field_object(uid, "NSSubviews") {
         for entry in builder.archive().array(subviews) {
             if let Some(subview) = builder.object_at(entry) {
@@ -1209,6 +1669,67 @@ fn view(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Option<Id> {
         }
     }
     Some(view)
+}
+
+/// `NSLayoutConstraint`: one item's attribute related to another's, or to a
+/// constant. Its view installs it once the whole nib is built, since a
+/// constraint names the view that is decoding it.
+fn constraint(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
+    let item = |builder: &mut dyn Builder, key: &str| {
+        builder
+            .archive()
+            .field_object(uid, key)
+            .and_then(|item| builder.object_at(item))
+            .unwrap_or(std::ptr::null_mut())
+    };
+    let (first, second) = (item(builder, "NSFirstItem"), item(builder, "NSSecondItem"));
+    if first.is_null() {
+        return None;
+    }
+    let attribute = |builder: &dyn Builder, key: &str| {
+        integer(builder, uid, &format!("{key}V2"))
+            .or_else(|| integer(builder, uid, key))
+            .unwrap_or(0) as isize
+    };
+    let first_attribute = attribute(builder, "NSFirstAttribute");
+    let second_attribute = attribute(builder, "NSSecondAttribute");
+    let constant = match text(builder, uid, "NSSymbolicConstant") {
+        Some("NSSpace") => standard_spacing(first, second),
+        Some(other) => objc::fail!("an NSLayoutConstraint with the symbolic constant {other:?}"),
+        None => real(builder, uid, "NSConstantV2")
+            .or_else(|| real(builder, uid, "NSConstant"))
+            .unwrap_or(0.0),
+    };
+    let constraint = crate::layout::new_constraint(
+        (first, first_attribute),
+        integer(builder, uid, "NSRelation").unwrap_or(0) as isize,
+        (second, second_attribute),
+        real(builder, uid, "NSMultiplier").unwrap_or(1.0),
+        constant,
+    );
+    if let Some(priority) = real(builder, uid, "NSPriority") {
+        crate::layout::set_priority_of(constraint, priority as f32);
+    }
+    Some(objc::arc::retain(constraint))
+}
+
+/// The standard space Interface Builder's `NSSpace` stands for: from a view
+/// to its superview's edge, or between siblings.
+///
+/// FIXME (ACCURACY): AppKit's standard spacing also depends on the kinds of
+/// views on either side; only the superview/sibling distinction is made here.
+fn standard_spacing(first: Id, second: Id) -> f64 {
+    const TO_SUPERVIEW: f64 = 20.0;
+    const BETWEEN_SIBLINGS: f64 = 8.0;
+    // SAFETY: views of this crate's, or nil.
+    let contains = |outer: Id, inner: Id| unsafe { crate::view::superview_of(inner) } == outer;
+    match crate::view::is_view(first)
+        && crate::view::is_view(second)
+        && (contains(first, second) || contains(second, first))
+    {
+        true => TO_SUPERVIEW,
+        false => BETWEEN_SIBLINGS,
+    }
 }
 
 #[cfg(test)]
@@ -1267,8 +1788,11 @@ mod tests {
 </dict>
 </plist>"#;
 
+    /// Builds each entry once, as the nib loader does, so two references to
+    /// one entry are one object.
     struct Test<'a> {
         archive: &'a Archive,
+        built: std::collections::BTreeMap<Uid, Id>,
     }
 
     impl Builder for Test<'_> {
@@ -1276,8 +1800,13 @@ mod tests {
             self.archive
         }
         fn object_at(&mut self, uid: Uid) -> Option<Id> {
+            if let Some(object) = self.built.get(&uid) {
+                return Some(*object);
+            }
             let name = self.archive.class_name(uid)?.to_string();
-            build(self, uid, &name)
+            let object = build(self, uid, &name)?;
+            self.built.insert(uid, object);
+            Some(object)
         }
         fn note_missing(&mut self, name: &str) {
             panic!("nothing implements {name}");
@@ -1288,7 +1817,10 @@ mod tests {
         crate::bootstrap();
         let archive = Archive::parse(archive.as_bytes()).expect("an archive");
         let root = archive.root().expect("a root");
-        let mut builder = Test { archive: &archive };
+        let mut builder = Test {
+            archive: &archive,
+            built: Default::default(),
+        };
         builder.object_at(root).expect("a view")
     }
 
@@ -1314,6 +1846,107 @@ mod tests {
                 std::mem::transmute(method.implementation());
             f(view, sel)
         }
+    }
+
+    /// A class swapper keeps the keys of the class it stands in for, so a
+    /// custom button subclass is decoded as a button rather than a bare view.
+    #[test]
+    fn a_swapped_class_is_decoded_as_the_class_it_replaces() {
+        use crate::fixture::{Field, archive};
+        crate::bootstrap();
+        let button = objc::class::lookup(c"NSButton").expect("NSButton");
+        if objc::class::lookup(c"RosemaryTestSwappedButton").is_none() {
+            corefoundation::base::register(
+                c"RosemaryTestSwappedButton",
+                Some(button),
+                button.instance_size(),
+                false,
+            );
+        }
+        let view = decode(&archive(
+            "root",
+            &[(
+                "NSClassSwapper",
+                vec![
+                    ("NSClassName", Field::Text("RosemaryTestSwappedButton")),
+                    ("NSOriginalClassName", Field::Text("NSButton")),
+                    ("NSFrame", Field::Text("{{1, 2}, {30, 40}}")),
+                    ("NSTag", Field::Int(7)),
+                ],
+            )],
+        ));
+        // SAFETY: a live object.
+        let class = unsafe { objc::object::class_of(view) }.expect("a class");
+        assert_eq!(class.name_str(), "RosemaryTestSwappedButton");
+        assert_eq!(send::<isize>(view, "tag"), 7);
+        assert_eq!(frame_of(view).size.height, 40.0);
+    }
+
+    /// A stack view arranges the views its gravity containers list, in their
+    /// gravities, along the orientation and with the spacing it archived.
+    #[test]
+    fn a_stack_view_arranges_its_containers_views() {
+        use crate::fixture::{Field, archive};
+        let stack = decode(&archive(
+            "root",
+            &[
+                (
+                    "NSStackView",
+                    vec![
+                        ("NSFrame", Field::Text("{{0, 0}, {100, 200}}")),
+                        ("NSSubviews", Field::Ref(1)),
+                        ("NSStackViewOrientation", Field::Int(1)),
+                        ("NSStackViewSpacing", Field::Real(5.0)),
+                        ("NSStackViewBeginningContainer", Field::Ref(4)),
+                        ("NSStackViewEndContainer", Field::Ref(6)),
+                    ],
+                ),
+                (
+                    "NSMutableArray",
+                    vec![("NS.objects", Field::Refs(vec![2, 3]))],
+                ),
+                (
+                    "NSView",
+                    vec![("NSFrame", Field::Text("{{0, 0}, {10, 20}}"))],
+                ),
+                (
+                    "NSView",
+                    vec![("NSFrame", Field::Text("{{0, 0}, {10, 30}}"))],
+                ),
+                (
+                    "NSStackViewContainer",
+                    vec![("NSStackViewContainerNonDroppedViews", Field::Ref(5))],
+                ),
+                ("NSMutableArray", vec![("NS.objects", Field::Refs(vec![2]))]),
+                (
+                    "NSStackViewContainer",
+                    vec![("NSStackViewContainerNonDroppedViews", Field::Ref(7))],
+                ),
+                ("NSMutableArray", vec![("NS.objects", Field::Refs(vec![3]))]),
+            ],
+        ));
+        assert_eq!(send::<isize>(stack, "orientation"), 1);
+        assert_eq!(send::<f64>(stack, "spacing"), 5.0);
+        let arranged: Id = send(stack, "arrangedSubviews");
+        assert_eq!(send::<usize>(arranged, "count"), 2);
+        assert!(crate::controls::has_stacks());
+    }
+
+    /// A controller flag the nib leaves out is off, though `-init` would
+    /// have turned it on: an archive holds only the flags that are set.
+    #[test]
+    fn a_controller_flag_the_nib_leaves_out_is_off() {
+        use crate::fixture::{Field, archive};
+        let controller = decode(&archive(
+            "root",
+            &[(
+                "NSTreeController",
+                vec![("NSPreservesSelection", Field::Bool(true))],
+            )],
+        ));
+        assert_eq!(send::<u8>(controller, "preservesSelection"), 1);
+        assert_eq!(send::<u8>(controller, "avoidsEmptySelection"), 0);
+        assert_eq!(send::<u8>(controller, "selectsInsertedObjects"), 0);
     }
 
     /// A view resizes with its superview because the *nib* said so. Nothing

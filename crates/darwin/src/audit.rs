@@ -154,10 +154,12 @@ pub extern "C" fn audit_submit(_event: i16, _auid: u32, _status: i8, _error: c_i
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "getaudit_addr" => getaudit_addr,
         "getauid" => getauid,
         "setaudit_addr" => setaudit_addr,
+    }
+    functions {
         "audit_submit" => audit_submit,
     }
 }

@@ -96,14 +96,31 @@ unsafe extern "C" fn shared_application(class: Id, _sel: Sel) -> Id {
         return std::ptr::null_mut();
     };
     let app = objc::object::create_instance(class, 0);
+    publish(app);
+    // `[[self alloc] init]`, so a subclass's `-init` runs. `NSApp` is already
+    // set, as Apple sets it inside `-[NSApplication init]`, for an `-init`
+    // that reaches for it.
+    let sel = objc::sel::get("init");
+    // SAFETY: `-init` is `id (id, SEL)`.
+    let initialized = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        f(app, sel)
+    };
+    if !initialized.is_null() && initialized != app {
+        publish(initialized);
+    }
+    register_application_fonts();
+    shared()
+}
+
+/// Make `app` the shared application and `NSApp`.
+fn publish(app: Id) {
     // Retained forever: `NSApp` is a process-lifetime global, and an application
     // a guest can release is one it can make dangle.
     objc::arc::make_immortal(app);
     SHARED.store(app as usize, std::sync::atomic::Ordering::Release);
     // SAFETY: the cell is this crate's own, and the guest reads it as `NSApp`.
     unsafe { *(crate::ns_app_cell() as *mut u64) = app as usize as u64 };
-    register_application_fonts();
-    app
 }
 
 /// The fonts `ATSApplicationFontsPath` names, which a Mac makes available to
@@ -534,6 +551,8 @@ pub(crate) unsafe fn turn(receiver: Id, mode: &str) {
 
 unsafe fn turn_in_pool(receiver: Id, mode: &str) {
     register_common_modes();
+    // The last turn sent its events and ran the loop they may have scheduled.
+    crate::screen::resume_relative_pointer();
     // The window system first, and every turn. A window that is never pumped is
     // one the platform has not been told to show: on macOS SDL's Cocoa backend
     // needs its events drained for the window to appear at all, so this is not
@@ -657,6 +676,8 @@ unsafe extern "C" fn next_event(
     dequeue: u8,
 ) -> Id {
     register_common_modes();
+    // Back for more, so done with the last event it was handed.
+    crate::screen::resume_relative_pointer();
     crate::event::pump(receiver);
     let event = queued_event(mask, dequeue != 0);
     if !event.is_null() {
@@ -864,7 +885,7 @@ static ACTIVATION_POLICY: std::sync::atomic::AtomicIsize =
 const UNSET_POLICY: isize = -1;
 
 /// The policy Launch Services starts a bundle with, from its `Info.plist`.
-fn initial_activation_policy() -> isize {
+pub(crate) fn initial_activation_policy() -> isize {
     use corefoundation::plist::Value;
     let claims = |key: &str| {
         foundation::bundle::main()
@@ -891,13 +912,26 @@ unsafe extern "C" fn activation_policy_of(_receiver: Id, _sel: Sel) -> isize {
     }
 }
 
-/// `-setActivationPolicy:`, kept so it reads back; there is no Dock or menu
-/// bar here for it to change.
-unsafe extern "C" fn set_activation_policy(_receiver: Id, _sel: Sel, policy: isize) -> u8 {
-    if !(activation_policy::REGULAR..=activation_policy::PROHIBITED).contains(&policy) {
-        return 0;
+/// The host's presentation for an activation policy, or `None` for one
+/// AppKit does not define.
+pub(crate) fn presence(policy: isize) -> Option<sdl3::video::Presence> {
+    use sdl3::video::Presence;
+    match policy {
+        activation_policy::REGULAR => Some(Presence::Regular),
+        activation_policy::ACCESSORY => Some(Presence::Accessory),
+        activation_policy::PROHIBITED => Some(Presence::Prohibited),
+        _ => None,
     }
+}
+
+/// `-setActivationPolicy:`, kept so it reads back and passed to the host,
+/// whose Dock is the one it changes.
+unsafe extern "C" fn set_activation_policy(_receiver: Id, _sel: Sel, policy: isize) -> u8 {
+    let Some(presence) = presence(policy) else {
+        return 0;
+    };
     ACTIVATION_POLICY.store(policy, std::sync::atomic::Ordering::Release);
+    sdl3::video::set_presence(presence);
     1
 }
 
@@ -1141,6 +1175,13 @@ unsafe extern "C" fn is_full_keyboard_access_enabled(_receiver: Id, _sel: Sel) -
 }
 
 unsafe extern "C" fn ignored_nullary(_receiver: Id, _sel: Sel) {}
+
+/// `-preventWindowOrdering`: cancels the ordering front that AppKit does
+/// after a mouse-down, which this runtime never does in the first place.
+///
+/// FIXME (ACCURACY): the host window manager raises a clicked window before
+/// the event reaches the program, so a drag source's window still comes forward.
+unsafe extern "C" fn prevent_window_ordering(_receiver: Id, _sel: Sel) {}
 
 /// `-requestUserAttention:`, which bounces the Dock icon.
 ///
@@ -1393,6 +1434,18 @@ unsafe extern "C" fn effective_appearance(receiver: Id, sel: Sel) -> Id {
     crate::appearance::for_program()
 }
 
+/// `NSUserInterfaceLayoutDirectionLeftToRight`.
+const LEFT_TO_RIGHT: isize = 0;
+
+/// `-[NSApplication userInterfaceLayoutDirection]`, and the window title bar's.
+///
+/// FIXME (ACCURACY): Apple answers from the app's localization's script, so
+/// a right-to-left localization would answer right to left; nothing here
+/// lays out right to left.
+pub(crate) unsafe extern "C" fn layout_direction(_receiver: Id, _sel: Sel) -> isize {
+    LEFT_TO_RIGHT
+}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSApplication").expect("declared before its methods");
     class_methods!(class, {
@@ -1411,6 +1464,7 @@ pub(crate) fn install() {
         "isActive" => is_active, c"c16@0:8";
         "isFullKeyboardAccessEnabled" => is_full_keyboard_access_enabled, c"c16@0:8";
         "effectiveAppearance" => effective_appearance, c"@16@0:8";
+        "userInterfaceLayoutDirection" => layout_direction, c"q16@0:8";
         "finishLaunching" => finish_launching, c"v16@0:8";
         "run" => run, c"v16@0:8";
         "stop:" => stop, c"v24@0:8@16";
@@ -1459,6 +1513,7 @@ pub(crate) fn install() {
         "orderFrontStandardAboutPanelWithOptions:" => crate::about::order_front_with_options, c"v24@0:8@16";
         "unhideWithoutActivation" => ignored_nullary, c"v16@0:8";
         "updateWindows" => ignored_nullary, c"v16@0:8";
+        "preventWindowOrdering" => prevent_window_ordering, c"v16@0:8";
         "requestUserAttention:" => request_user_attention, c"q24@0:8q16";
         "cancelUserAttentionRequest:" => cancel_user_attention_request, c"v24@0:8q16";
         "modalWindow" => modal_window, c"@16@0:8";

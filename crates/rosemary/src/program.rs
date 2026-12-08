@@ -41,7 +41,7 @@ impl ImportPolicy {
         if crate::trace::watching(&site.symbol) {
             return None;
         }
-        crate::abi::site_promotion(site)
+        site.promotion()
     }
 }
 
@@ -243,10 +243,19 @@ impl ImportSite {
     ///
     /// `is_guest` decides whether `resolved` is guest code.
     pub(crate) fn plan(&self, is_guest: impl FnOnce(u64) -> bool) -> SitePlan {
-        *self.plan.0.get_or_init(|| SitePlan {
+        *self.plan.call.get_or_init(|| SitePlan {
             resolves_to_guest: self.resolved != 0 && is_guest(self.resolved),
             call: crate::abi::plan(&self.symbol, self.tag, self.resolved),
         })
+    }
+
+    /// [`crate::abi::site_promotion`], kept for the same reason as [`ImportSite::plan`]:
+    /// a site that has none is asked again on every call through a register.
+    pub(crate) fn promotion(&self) -> Option<crate::abi::Promotion> {
+        *self
+            .plan
+            .promotion
+            .get_or_init(|| crate::abi::site_promotion(self))
     }
 
     /// What the guest rebound this import to, if its slot no longer holds what
@@ -274,10 +283,13 @@ pub(crate) struct SitePlan {
     pub call: crate::abi::Plan,
 }
 
-/// [`ImportSite::plan`]'s memo. A cache rather than part of the site, so two
-/// sites compare equal whether or not either has been called.
+/// [`ImportSite::plan`]'s and [`ImportSite::promotion`]'s memo. A cache rather than
+/// part of the site, so two sites compare equal whether or not either has been called.
 #[derive(Clone, Default)]
-pub(crate) struct PlanCell(std::sync::OnceLock<SitePlan>);
+pub(crate) struct PlanCell {
+    call: std::sync::OnceLock<SitePlan>,
+    promotion: std::sync::OnceLock<Option<crate::abi::Promotion>>,
+}
 
 impl PartialEq for PlanCell {
     fn eq(&self, _: &Self) -> bool {
@@ -289,7 +301,7 @@ impl Eq for PlanCell {}
 
 impl fmt::Debug for PlanCell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(if self.0.get().is_some() {
+        f.write_str(if self.call.get().is_some() {
             "planned"
         } else {
             "unplanned"
@@ -628,8 +640,7 @@ pub(crate) struct HostProviders {
     /// OpenGL, on the GL library SDL made the context against rather than on
     /// whichever one the host loader has. See [`crate::gl`].
     opengl: machish::resolve::LazyDylib,
-    /// OpenAL, on this host's own implementation of the specification. See
-    /// [`crate::openal`].
+    /// OpenAL, as MojoAL over SDL3. See [`crate::openal`].
     openal: machish::resolve::LazyDylib,
     eager: machish::resolve::SyntheticDylib,
     native: NativeDylibProvider,
@@ -659,9 +670,10 @@ pub(crate) fn announce_strict() {
 impl HostProviders {
     pub(crate) fn new() -> Self {
         let mut native = NativeDylibProvider::system();
-        // Symbols whose Darwin and host ABIs differ must not become an address by
-        // accident. Empty on macOS; see `darwin::divergent`.
-        darwin::divergent::deny_in(&mut native);
+        // Symbols whose Darwin and host ABIs differ, or that would be handed
+        // one of `darwin`'s own structures, must not become an address by
+        // accident. See `darwin::deny_host_fallback`.
+        darwin::deny_host_fallback(&mut native);
         crate::objc::host::deny_foreign_classes(&mut native);
         crate::frameworks::deny_host_frameworks(&mut native);
         crate::gl::deny_host_gl(&mut native);
@@ -711,17 +723,14 @@ impl HostProviders {
     }
 }
 
-/// Everything a lift is configured with that does not depend on which program is
-/// being lifted: the host's own capabilities, this runtime's knobs, and the two
-/// resumption settings.
+/// Whether XMM registers are lifted as one vector value rather than two halves.
 ///
-/// One definition rather than two, because a tool that dumps translations has to
-/// lift under the same settings a run does - and a copy of this list that drifts on
-/// `address_mode` produces code no run of this runtime executes.
-pub fn lifter_config_base() -> LifterConfig {
-    // Host-specific, so it is the half of the optimisation setting that
-    // belongs to the lift rather than to the lowering - see [`crate::jit`].
-    let use_vector_xmm = crate::jit::opt_level().host_specific() && {
+/// Host-specific, so it is the half of the optimisation setting that belongs to
+/// the lift rather than to the lowering - see [`crate::jit`]. Separate from
+/// [`lifter_config_base`] because the pinned ABI, which that config holds,
+/// depends on it.
+pub fn use_vector_xmm() -> bool {
+    crate::jit::opt_level().host_specific() && {
         #[cfg(target_arch = "aarch64")]
         {
             std::arch::is_aarch64_feature_detected!("neon")
@@ -734,7 +743,18 @@ pub fn lifter_config_base() -> LifterConfig {
         {
             false
         }
-    };
+    }
+}
+
+/// Everything a lift is configured with that does not depend on which program is
+/// being lifted: the host's own capabilities, this runtime's knobs, and the two
+/// resumption settings.
+///
+/// One definition rather than two, because a tool that dumps translations has to
+/// lift under the same settings a run does - and a copy of this list that drifts on
+/// `address_mode` produces code no run of this runtime executes.
+pub fn lifter_config_base() -> LifterConfig {
+    let use_vector_xmm = use_vector_xmm();
     // `CMPXCHG16B`, and the one setting here that is a correctness decision
     // rather than a tuning one.
     let atomic128 = {
@@ -797,6 +817,10 @@ pub fn lifter_config_base() -> LifterConfig {
         // call, so its `RET` is a `ret` the return-address stack predicts. See
         // [`crate::jit::host_call_frames`].
         host_call_frames: crate::jit::host_call_frames(),
+        // Or keep the pairing beside the guest's stack. See [`crate::jit::side_stack`].
+        side_stack: crate::jit::side_stack(),
+        // Or give each entry a function of its own. See [`crate::jit::direct_entries`].
+        direct_entries: crate::jit::direct_entries(),
         optimizations: Optimizations::all(),
         // `exit_trampoline_address` is left at its default `None`, and that
         // is a decision rather than an omission.
@@ -966,30 +990,28 @@ impl<M: Regions> Program<M> {
         let mut config = lifter_config_base();
         // A mapped region is a whole image's reservation, spanning segments of
         // both kinds, so it is cut at the writable segments' edges rather than
-        // handed over whole.
+        // handed over whole. Only the read-only pieces are copied: the lifter
+        // reads nothing from a writable one, treating a load from it as it does
+        // one from outside every segment, and a zero-fill reservation such as
+        // Wine's 8 GiB `WINE_RESERVE` is too large to copy at all.
         let writable = self.writable_ranges();
         let mut segments: Vec<MemorySegment> = Vec::new();
         for (base, bytes) in self.memory.regions() {
             let end = base.wrapping_add(bytes.len() as u64);
-            let mut piece = |from: u64, to: u64, is_writable: bool| {
+            let mut piece = |from: u64, to: u64| {
                 let (lo, hi) = ((from - base) as usize, (to - base) as usize);
-                segments.push(MemorySegment::new(
-                    from,
-                    bytes[lo..hi].to_vec(),
-                    is_writable,
-                ));
+                segments.push(MemorySegment::new(from, bytes[lo..hi].to_vec(), false));
             };
             let mut at = base;
             for range in writable.iter().filter(|r| r.start < end && r.end > base) {
                 let (start, stop) = (range.start.max(base), range.end.min(end));
                 if at < start {
-                    piece(at, start, false);
+                    piece(at, start);
                 }
-                piece(start, stop, true);
                 at = stop;
             }
             if at < end {
-                piece(at, end, false);
+                piece(at, end);
             }
         }
         // Set rather than pushed one by one, because the field is shared.
@@ -1323,13 +1345,14 @@ fn lift_generated(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
     let mut to = va.saturating_add(2 * slack).min(reach);
     let (region, bytes) = loop {
         let window = usize::try_from(to - from).ok()?;
-        // SAFETY: `base` came from a successful `mmap` this runtime made on the
-        // guest's behalf and never unmapped - see [`crate::shims::vmmap`], where
-        // the arena is recorded - so the whole range is mapped and readable. A torn
-        // read produces an instruction stream that fails to decode or a snapshot
-        // that fails the check at publish, not a dangling reference.
-        let bytes: Vec<u8> =
-            unsafe { std::slice::from_raw_parts(from as usize as *const u8, window) }.to_vec();
+        // Refused once the guest unmaps the arena, which it may do on another
+        // thread while this one copies. A torn read produces an instruction
+        // stream that fails to decode or a snapshot that fails the check at
+        // publish.
+        let mut bytes = vec![0u8; window];
+        if !crate::smc::read(from, &mut bytes) {
+            return None;
+        }
         let region = crate::region::region_for(&bytes, from, va, true)?;
         // A branch's reach of room past the end means the window cut neither an
         // instruction nor a target the walk would have followed.

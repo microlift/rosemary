@@ -10,6 +10,8 @@ pub type Address = u64;
 pub struct Datagram {
     pub bytes: Vec<u8>,
     pub fds: Vec<c_int>,
+    /// The sending process's host pid, where the host's kernel vouches for it.
+    pub sender: Option<i32>,
 }
 
 impl Drop for Datagram {
@@ -165,6 +167,22 @@ pub struct Moved {
     pub complete: bool,
 }
 
+impl Moved {
+    /// Let go of this process's copies once they have been sent.
+    pub fn close(self) {
+        // SAFETY: descriptors this value owns and nothing else refers to.
+        unsafe {
+            libc::close(self.fd);
+            if self.senders >= 0 {
+                libc::close(self.senders);
+            }
+            for claim in self.claims {
+                libc::close(claim);
+            }
+        }
+    }
+}
+
 /// The end of a port that messages arrive at: a receive right.
 pub struct Receiver {
     fd: c_int,
@@ -215,38 +233,66 @@ impl Receiver {
         // unlikely - and the failure mode of not retrying is one run receiving
         // another's messages, which no caller could diagnose.
         for _ in 0..8 {
-            let address = fresh_address();
-            let (addr, len) = sockaddr(address)?;
-            let fd = socket()?;
-            #[cfg(target_os = "linux")]
-            if let Err(error) = pass_credentials(fd) {
-                // SAFETY: the descriptor opened above, which nothing else holds.
-                unsafe { libc::close(fd) };
-                return Err(error);
-            }
-            // SAFETY: a socket this call just opened, and an address whose
-            // length is computed from the name written into it.
-            let rc = unsafe { libc::bind(fd, (&raw const addr).cast(), len) };
-            if rc == 0 {
-                let senders = listen_for_senders(address);
-                if senders >= 0 {
-                    super::senders::track(address, senders, true, Vec::new());
-                }
-                return Ok(Receiver {
-                    fd,
-                    senders,
-                    address,
-                    held: Mutex::new(None),
-                });
-            }
-            let taken = std::io::Error::last_os_error();
-            // SAFETY: the descriptor opened above, which nothing else holds.
-            unsafe { libc::close(fd) };
-            if taken.raw_os_error() != Some(libc::EADDRINUSE) {
-                return Err(taken);
+            if let Some(port) = Self::bind_address(fresh_address())? {
+                return Ok(port);
             }
         }
         Err(std::io::Error::other("no free Mach port address"))
+    }
+
+    /// Bind a port at `address`, which only this process may own: one left
+    /// behind by a process that is gone is replaced.
+    pub fn bind_at(address: Address) -> std::io::Result<Self> {
+        if let Some(port) = Self::bind_address(address)? {
+            return Ok(port);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for path in [socket_path(address), senders_path(address)]
+                .into_iter()
+                .flatten()
+            {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Some(port) = Self::bind_address(address)? {
+                return Ok(port);
+            }
+        }
+        Err(std::io::Error::from_raw_os_error(libc::EADDRINUSE))
+    }
+
+    /// `None` when `address` is taken.
+    fn bind_address(address: Address) -> std::io::Result<Option<Self>> {
+        let (addr, len) = sockaddr(address)?;
+        let fd = socket()?;
+        #[cfg(target_os = "linux")]
+        if let Err(error) = pass_credentials(fd) {
+            // SAFETY: the descriptor opened above, which nothing else holds.
+            unsafe { libc::close(fd) };
+            return Err(error);
+        }
+        // SAFETY: a socket this call just opened, and an address whose
+        // length is computed from the name written into it.
+        let rc = unsafe { libc::bind(fd, (&raw const addr).cast(), len) };
+        if rc == 0 {
+            let senders = listen_for_senders(address);
+            if senders >= 0 {
+                super::senders::track(address, senders, true, Vec::new());
+            }
+            return Ok(Some(Receiver {
+                fd,
+                senders,
+                address,
+                held: Mutex::new(None),
+            }));
+        }
+        let taken = std::io::Error::last_os_error();
+        // SAFETY: the descriptor opened above, which nothing else holds.
+        unsafe { libc::close(fd) };
+        match taken.raw_os_error() == Some(libc::EADDRINUSE) {
+            true => Ok(None),
+            false => Err(taken),
+        }
     }
 
     /// Adopt a receive right that arrived in a message: the descriptor is the
@@ -552,9 +598,11 @@ pub fn poll_any(fds: &[c_int], timeout_ms: i32) -> Option<usize> {
 
 /// The largest number of rights one message can carry.
 ///
-/// Mach has no such limit; `SCM_RIGHTS` does, and a fixed control buffer is what
-/// keeps the receive path from allocating on a length the sender chose.
-pub const MAX_RIGHTS: usize = 16;
+/// Mach has no such limit; `SCM_RIGHTS` does. Every right but a send-once one
+/// travels with at least one descriptor, so no message carries more rights than
+/// descriptors, and a fixed bound keeps the receive path from allocating on a
+/// count the sender chose.
+pub const MAX_RIGHTS: usize = MAX_FDS;
 
 /// The most descriptors one message can carry, just under the kernel's limit of
 /// 253 for one `SCM_RIGHTS`. A receive right is the port, its listener and the
@@ -575,6 +623,24 @@ fn receive_control_len() -> usize {
     #[cfg(not(target_os = "linux"))]
     let credentials = 0;
     control_len() + credentials
+}
+
+/// Bytes in front of every datagram for the sender's own host pid, on hosts
+/// whose kernel attaches no credentials to a Unix datagram.
+///
+/// FIXME (ACCURACY): the pid is the sender's word rather than the kernel's,
+/// so a trailer's audit token is only as true as the process that sent it.
+#[cfg(target_os = "linux")]
+const STATED_PID: usize = 0;
+#[cfg(not(target_os = "linux"))]
+const STATED_PID: usize = core::mem::size_of::<i32>();
+
+fn stated_pid() -> [u8; STATED_PID] {
+    #[cfg(target_os = "linux")]
+    return [];
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: no arguments.
+    unsafe { libc::getpid() }.to_ne_bytes()
 }
 
 /// Send `bytes` to `destination`, moving `fds` with it.
@@ -598,18 +664,25 @@ pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Resul
     }
 
     let (addr, addr_len) = sockaddr(destination)?;
-    let mut iov = libc::iovec {
-        iov_base: bytes.as_ptr() as *mut _,
-        iov_len: bytes.len(),
-    };
+    let stated = stated_pid();
+    let mut iov = [
+        libc::iovec {
+            iov_base: stated.as_ptr() as *mut _,
+            iov_len: stated.len(),
+        },
+        libc::iovec {
+            iov_base: bytes.as_ptr() as *mut _,
+            iov_len: bytes.len(),
+        },
+    ];
     let mut control = vec![0u8; control_len()];
     // SAFETY: `msghdr` is a plain C structure; zeroing it is what the header's
     // own examples do before filling in the fields used below.
     let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
     msg.msg_name = (&raw const addr) as *mut _;
     msg.msg_namelen = addr_len;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
+    msg.msg_iov = iov.as_mut_ptr();
+    msg.msg_iovlen = iov.len() as _;
 
     if !fds.is_empty() {
         let payload = fds.len() * core::mem::size_of::<c_int>();
@@ -638,10 +711,14 @@ pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Resul
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EINTR) {
-            continue;
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            // Not this datagram's: XNU connects the shared socket to each
+            // destination for the length of a send, and one closing meanwhile
+            // leaves its reset pending for whichever send comes next.
+            Some(libc::ECONNRESET) => continue,
+            _ => return Err(error),
         }
-        return Err(error);
     }
 }
 
@@ -649,7 +726,7 @@ pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Resul
 ///
 /// `None` when nothing was waiting or the datagram was refused by [`admit`].
 fn receive_from(fd: c_int) -> std::io::Result<Option<Datagram>> {
-    let mut bytes = vec![0u8; MAX_MESSAGE];
+    let mut bytes = vec![0u8; STATED_PID + MAX_MESSAGE];
     let mut control = vec![0u8; receive_control_len()];
     let mut iov = libc::iovec {
         iov_base: bytes.as_mut_ptr().cast(),
@@ -682,9 +759,14 @@ fn receive_from(fd: c_int) -> std::io::Result<Option<Datagram>> {
     };
 
     // SAFETY: `msg` was just filled in by `recvmsg`.
-    let Some(fds) = (unsafe { admit(&msg) }) else {
+    let Some((fds, sender)) = (unsafe { admit(&msg) }) else {
         return Ok(None);
     };
+    // No message is ever empty, so this is a socket shut for reading - which
+    // `poll` reports ready forever.
+    if received == 0 && fds.is_empty() && at_end(fd) {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
 
     #[cfg(target_os = "macos")]
     for &fd in &fds {
@@ -697,20 +779,49 @@ fn receive_from(fd: c_int) -> std::io::Result<Option<Datagram>> {
         }
     }
     bytes.truncate(received);
-    Ok(Some(Datagram { bytes, fds }))
+    #[cfg(not(target_os = "linux"))]
+    if bytes.len() < STATED_PID {
+        for fd in fds {
+            // SAFETY: a descriptor that just arrived and was never handed on.
+            unsafe { libc::close(fd) };
+        }
+        return Ok(None);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let sender = sender.or(Some(i32::from_ne_bytes(
+        bytes[..STATED_PID].try_into().expect("checked length"),
+    )));
+    bytes.drain(..STATED_PID);
+    Ok(Some(Datagram { bytes, fds, sender }))
 }
 
-/// The descriptors in a received control block, or `None` - with every one of
-/// them closed - when the sender may not reach this process's ports.
+/// Whether `fd` reads as at its end: nothing queued, and no waiting either.
+fn at_end(fd: c_int) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: one byte into a live local, without waiting or consuming.
+    let rc = unsafe {
+        libc::recv(
+            fd,
+            (&raw mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    rc == 0
+}
+
+/// The descriptors in a received control block and the sender's host pid, or
+/// `None` - with every descriptor closed - when the sender may not reach this
+/// process's ports.
 ///
 /// # Safety
 ///
 /// `msg`'s control block is a well-formed sequence of `cmsghdr`, as `recvmsg`
 /// leaves it, and any `SCM_RIGHTS` in it are descriptors this process owns.
-unsafe fn admit(msg: &libc::msghdr) -> Option<Vec<c_int>> {
+unsafe fn admit(msg: &libc::msghdr) -> Option<(Vec<c_int>, Option<i32>)> {
     let mut fds = Vec::new();
     #[cfg(target_os = "linux")]
-    let mut sender = None;
+    let mut sender: Option<libc::ucred> = None;
     // SAFETY: the caller's control block.
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(msg);
@@ -729,7 +840,7 @@ unsafe fn admit(msg: &libc::msghdr) -> Option<Vec<c_int>> {
                     if payload >= core::mem::size_of::<libc::ucred>() =>
                 {
                     let credentials = libc::CMSG_DATA(cmsg).cast::<libc::ucred>();
-                    sender = Some(credentials.read_unaligned().uid);
+                    sender = Some(credentials.read_unaligned());
                 }
                 _ => {}
             }
@@ -739,14 +850,17 @@ unsafe fn admit(msg: &libc::msghdr) -> Option<Vec<c_int>> {
     // Missing credentials are refused too: `SO_PASSCRED` is set before the port
     // is bound, so only a truncated control block arrives without them.
     #[cfg(target_os = "linux")]
-    if !sender.is_some_and(same_user) {
+    let Some(sender) = sender.filter(|sender| same_user(sender.uid)) else {
         for fd in fds {
             // SAFETY: a descriptor that just arrived and was never handed on.
             unsafe { libc::close(fd) };
         }
         return None;
-    }
-    Some(fds)
+    };
+    #[cfg(target_os = "linux")]
+    return Some((fds, Some(sender.pid)));
+    #[cfg(not(target_os = "linux"))]
+    Some((fds, None))
 }
 
 #[cfg(test)]
@@ -772,6 +886,42 @@ mod tests {
             error.raw_os_error(),
             Some(libc::ECONNREFUSED | libc::ENOENT)
         ));
+    }
+
+    /// Ports closing while others send must not fail a send to a live one,
+    /// although every send goes through the same socket.
+    #[test]
+    fn a_port_closing_elsewhere_does_not_fail_a_send_to_a_live_one() {
+        const SENDS: usize = 50_000;
+        let live = Receiver::bind().expect("bind");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let churn = fresh_address();
+        let workers: Vec<_> = (0..2)
+            .map(|worker| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        match worker {
+                            0 => drop(Receiver::bind_at(churn)),
+                            _ => drop(send(churn, b"x", &[])),
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut failures = Vec::new();
+        for _ in 0..SENDS {
+            if let Err(error) = send(live.address(), b"x", &[]) {
+                failures.push(error.raw_os_error());
+            }
+            // Keep the live port's queue from filling.
+            while live.receive(0).expect("receive").is_some() {}
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(failures, [], "errnos of failed sends to a live port");
     }
 
     #[test]
@@ -826,7 +976,7 @@ mod tests {
     /// A control block as `recvmsg` would leave it: `uid`'s credentials, when
     /// given, then `fds` as `SCM_RIGHTS`.
     #[cfg(target_os = "linux")]
-    fn admit_crafted(uid: Option<libc::uid_t>, fds: &[c_int]) -> Option<Vec<c_int>> {
+    fn admit_crafted(uid: Option<libc::uid_t>, fds: &[c_int]) -> Option<(Vec<c_int>, Option<i32>)> {
         let mut control = vec![0u8; receive_control_len()];
         // SAFETY: as in [`send`].
         let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
@@ -900,7 +1050,13 @@ mod tests {
         let fd = open_descriptor();
         // SAFETY: `getuid` cannot fail.
         let admitted = admit_crafted(Some(unsafe { libc::getuid() }), &[fd]);
-        assert_eq!(admitted, Some(vec![fd]));
+        // SAFETY: `getpid` cannot fail.
+        let me = unsafe { libc::getpid() };
+        assert_eq!(
+            admitted,
+            Some((vec![fd], Some(me))),
+            "the rights and the sender"
+        );
         // SAFETY: the descriptor opened above, handed back by `admit`.
         unsafe { libc::close(fd) };
     }

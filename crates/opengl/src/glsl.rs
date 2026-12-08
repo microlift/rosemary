@@ -30,7 +30,7 @@ unsafe fn joined(count: i32, strings: *const *const c_char, lengths: *const i32)
             // SAFETY: NUL-terminated, as the negative length declares.
             true => unsafe { CStr::from_ptr(piece) }.to_bytes(),
             // SAFETY: `length` bytes, as the guest just said.
-            false => unsafe { std::slice::from_raw_parts(piece as *const u8, length as usize) },
+            false => unsafe { std::slice::from_raw_parts(piece.cast(), length as usize) },
         };
         source.push_str(&String::from_utf8_lossy(bytes));
     }

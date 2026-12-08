@@ -57,11 +57,39 @@ unsafe extern "C" fn array_by_adding_object(receiver: Id, _sel: Sel, object: Id)
     unsafe { array_adding(receiver, &[object as CFTypeRef]) }
 }
 
+/// The elements of an `NSArray`: its own storage when it is one of this
+/// runtime's, and otherwise what `-count` and `-objectAtIndex:` answer - the
+/// two methods every subclass implements, which is how a bridge's proxy for its
+/// language's lists is read. `None` for anything that is not an array.
+///
+/// # Safety
+///
+/// `array` is null or a live object.
+pub unsafe fn elements_of(array: Id) -> Option<Vec<CFTypeRef>> {
+    // SAFETY: the caller's guarantee.
+    if let Some(own) = unsafe { collections::array(array as CFTypeRef) } {
+        return Some(own.values.clone());
+    }
+    let class = objc::class::lookup(c"NSArray")?;
+    // SAFETY: the caller's guarantee.
+    if array.is_null() || !unsafe { corefoundation::base::is_kind_of(array as _, class) } {
+        return None;
+    }
+    // SAFETY: `-count` is `NSUInteger (id, SEL)` and `-objectAtIndex:` is
+    // `id (id, SEL, NSUInteger)`, on any `NSArray`.
+    unsafe {
+        let count: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc::msg::entry());
+        let at: unsafe extern "C" fn(Id, Sel, usize) -> Id =
+            std::mem::transmute(objc::msg::entry());
+        let n = count(array, objc::sel::get("count"));
+        let sel = objc::sel::get("objectAtIndex:");
+        Some((0..n).map(|i| at(array, sel, i) as CFTypeRef).collect())
+    }
+}
+
 unsafe extern "C" fn array_by_adding_objects(receiver: Id, _sel: Sel, other: Id) -> Id {
     // SAFETY: an array, and an array or nil.
-    let extra = unsafe { collections::array(other as CFTypeRef) }
-        .map(|a| a.values.clone())
-        .unwrap_or_default();
+    let extra = unsafe { elements_of(other) }.unwrap_or_default();
     // SAFETY: an array.
     unsafe { array_adding(receiver, &extra) }
 }
@@ -112,17 +140,28 @@ unsafe extern "C" fn last_object(receiver: Id, sel: Sel) -> Id {
     }
 }
 
-unsafe extern "C" fn sorted_array_using_selector(receiver: Id, _sel: Sel, _compare: Sel) -> Id {
-    // Apps use this with NSString keys and `caseInsensitiveCompare:`. Keep
-    // the ordering deterministic while avoiding guest callbacks during sort.
+/// `values` ordered by sending each pair `compare`, as `-[a compare:b]`,
+/// stably, as Apple's merge sort is.
+fn sort_by_selector(values: &mut [CFTypeRef], compare: Sel) {
+    // SAFETY: `NSComparisonResult (id, SEL, id)`, which a comparison selector is.
+    let call: unsafe extern "C" fn(Id, Sel, Id) -> isize =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    // SAFETY: the guest's method, sent to two of the array's objects.
+    values.sort_by(|a, b| match unsafe { call(*a as Id, compare, *b as Id) } {
+        ..0 => std::cmp::Ordering::Less,
+        0 => std::cmp::Ordering::Equal,
+        _ => std::cmp::Ordering::Greater,
+    });
+}
+
+unsafe extern "C" fn sorted_array_using_selector(receiver: Id, _sel: Sel, compare: Sel) -> Id {
+    // SAFETY: an array.
     let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
         return std::ptr::null_mut();
     };
+    // Sorted out of place: the comparison may read the array it is sorting.
     let mut values = array.values.clone();
-    values.sort_by_cached_key(|value| {
-        // SAFETY: this Foundation entry point is used with NSString arrays.
-        unsafe { crate::string::bytes(*value as Id) }.to_ascii_lowercase()
-    });
+    sort_by_selector(&mut values, compare);
     // SAFETY: a fresh array follows the convenience-constructor rule.
     unsafe {
         api::CFAutorelease(collections::new_array(
@@ -130,6 +169,23 @@ unsafe extern "C" fn sorted_array_using_selector(receiver: Id, _sel: Sel, _compa
             Policy::from_type_callbacks(),
             false,
         )) as Id
+    }
+}
+
+unsafe extern "C" fn sort_using_selector(receiver: Id, _sel: Sel, compare: Sel) {
+    // SAFETY: an array.
+    let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+        return;
+    };
+    if !array.mutable {
+        immutable("NSArray", "sortUsingSelector:");
+    }
+    // Sorted out of place: the comparison may read the array it is sorting.
+    let mut values = array.values.clone();
+    sort_by_selector(&mut values, compare);
+    // SAFETY: the same array; the comparison is done with it.
+    if let Some(array) = unsafe { collections::array(receiver as CFTypeRef) } {
+        array.values = values;
     }
 }
 
@@ -310,6 +366,41 @@ unsafe extern "C" fn enumerator_enumerate(
     batch
 }
 
+/// `for (id x in enumerator)` for any `NSEnumerator`, which Foundation's
+/// abstract class implements on `-nextObject`.
+unsafe extern "C" fn next_object_enumerate(
+    receiver: Id,
+    _sel: Sel,
+    state: *mut FastEnumerationState,
+    buffer: *mut Id,
+    len: usize,
+) -> usize {
+    if state.is_null() || buffer.is_null() || len == 0 {
+        return 0;
+    }
+    // SAFETY: `-nextObject` is `id (id, SEL)`.
+    let next_object: unsafe extern "C" fn(Id, Sel) -> Id =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    let selector = objc::sel::get("nextObject");
+    let mut batch = 0;
+    while batch < len {
+        // SAFETY: an enumerator, sent the message every subclass answers.
+        let object = unsafe { next_object(receiver, selector) };
+        if object.is_null() {
+            break;
+        }
+        // SAFETY: the caller said `buffer` holds `len` items.
+        unsafe { *buffer.add(batch) = object };
+        batch += 1;
+    }
+    // SAFETY: the guest's own state structure.
+    let state = unsafe { &mut *state };
+    state.state = 1;
+    state.items = buffer;
+    state.mutations = &NEVER_MUTATED as *const usize as *mut usize;
+    batch
+}
+
 unsafe extern "C" fn enumerator_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: an enumerator at the end of its lifetime, and the snapshot it owns.
     unsafe { api::CFRelease((*(receiver as *mut ArrayEnumerator)).values) };
@@ -410,8 +501,8 @@ unsafe extern "C" fn add_objects_from_array(receiver: Id, _sel: Sel, other: Id) 
     }
     // Cloned first: an array may be asked to add its own contents.
     // SAFETY: the argument is an array if it is one of ours.
-    let values = match unsafe { collections::array(other as CFTypeRef) } {
-        Some(o) => o.values.clone(),
+    let values = match unsafe { elements_of(other) } {
+        Some(values) => values,
         None => objc::fail!("-[NSMutableArray addObjectsFromArray:]: the argument is not an array"),
     };
     for value in values {
@@ -1164,8 +1255,8 @@ unsafe extern "C" fn set_array(receiver: Id, _sel: Sel, other: Id) {
     let values = match other.is_null() {
         true => Vec::new(),
         // SAFETY: the argument is an array if it is one of ours.
-        false => match unsafe { collections::array(other as CFTypeRef) } {
-            Some(o) => o.values.clone(),
+        false => match unsafe { elements_of(other) } {
+            Some(values) => values,
             None => objc::fail!("-[NSMutableArray setArray:]: the argument is not an array"),
         },
     };
@@ -1248,13 +1339,13 @@ unsafe extern "C" fn new_array(_class: Id, _sel: Sel) -> Id {
     collections::new_array(&[], Policy::from_type_callbacks(), true) as Id
 }
 
-unsafe extern "C" fn array_fn(_class: Id, _sel: Sel) -> Id {
+unsafe extern "C" fn array_fn(class: Id, _sel: Sel) -> Id {
     // SAFETY: a fresh object.
     unsafe {
         api::CFAutorelease(collections::new_array(
             &[],
             Policy::from_type_callbacks(),
-            true,
+            mutable_receiver(class, c"NSMutableArray"),
         )) as Id
     }
 }
@@ -1336,14 +1427,14 @@ unsafe extern "C" fn array_with_object(class: Id, _sel: Sel, object: Id) -> Id {
     }
 }
 
-unsafe extern "C" fn array_with_array(_class: Id, _sel: Sel, other: Id) -> Id {
+unsafe extern "C" fn array_with_array(class: Id, _sel: Sel, other: Id) -> Id {
     let values: Vec<CFTypeRef> = if other.is_null() {
         Vec::new()
     } else {
         // SAFETY: the argument is an array if it is one of ours.
-        match unsafe { collections::array(other as CFTypeRef) } {
-            Some(a) => a.values.clone(),
-            None => objc::fail!("+[NSMutableArray arrayWithArray:]: the argument is not an array"),
+        match unsafe { elements_of(other) } {
+            Some(values) => values,
+            None => objc::fail!("+[NSArray arrayWithArray:]: the argument is not an array"),
         }
     };
     // SAFETY: a fresh object holding live ones.
@@ -1351,7 +1442,7 @@ unsafe extern "C" fn array_with_array(_class: Id, _sel: Sel, other: Id) -> Id {
         api::CFAutorelease(collections::new_array(
             &values,
             Policy::from_type_callbacks(),
-            true,
+            mutable_receiver(class, c"NSMutableArray"),
         )) as Id
     }
 }
@@ -1441,10 +1532,54 @@ fn entries_of(other: Id, what: &str) -> Option<Vec<(CFTypeRef, CFTypeRef)>> {
     if other.is_null() {
         return None;
     }
-    // SAFETY: a dictionary if it is one of ours.
-    match unsafe { collections::dictionary(other as CFTypeRef) } {
-        Some(d) => Some(d.entries().to_vec()),
+    // SAFETY: a live object, by the caller's guarantee.
+    match unsafe { pairs_of(other) } {
+        Some(pairs) => Some(pairs),
         None => objc::fail!("{what}: the argument is not a dictionary"),
+    }
+}
+
+/// The pairs of an `NSDictionary`: its own storage when it is one of this
+/// runtime's, and otherwise what `-keyEnumerator` and `-objectForKey:` answer -
+/// the primitives every subclass implements, which is how a bridge's proxy for
+/// its language's mappings is read. `None` for anything that is not one.
+///
+/// # Safety
+///
+/// `dictionary` is null or a live object.
+pub unsafe fn pairs_of(dictionary: Id) -> Option<Vec<(CFTypeRef, CFTypeRef)>> {
+    // SAFETY: the caller's guarantee.
+    if let Some(own) = unsafe { collections::dictionary(dictionary as CFTypeRef) } {
+        return Some(own.entries().to_vec());
+    }
+    let class = objc::class::lookup(c"NSDictionary")?;
+    // SAFETY: the caller's guarantee.
+    if dictionary.is_null() || !unsafe { corefoundation::base::is_kind_of(dictionary as _, class) }
+    {
+        return None;
+    }
+    // SAFETY: `-keyEnumerator`, `-nextObject` and `-objectForKey:` are
+    // `id (id, SEL)` and `id (id, SEL, id)` on any dictionary and enumerator.
+    unsafe {
+        let send: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        let lookup: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            std::mem::transmute(objc::msg::entry());
+        let keys = send(dictionary, objc::sel::get("keyEnumerator"));
+        let (next, object_for_key) = (
+            objc::sel::get("nextObject"),
+            objc::sel::get("objectForKey:"),
+        );
+        let mut pairs = Vec::new();
+        loop {
+            let key = send(keys, next);
+            if key.is_null() {
+                return Some(pairs);
+            }
+            pairs.push((
+                key as CFTypeRef,
+                lookup(dictionary, object_for_key, key) as CFTypeRef,
+            ));
+        }
     }
 }
 
@@ -1762,14 +1897,30 @@ unsafe extern "C" fn dictionary_mutable_copy_with_zone(
 /// never fills. Apple's clusters substitute here too, which is why `-init` is
 /// documented there as returning "an object other than the receiver".
 ///
+/// Only an instance of the abstract class `cluster` itself is a placeholder. A
+/// subclass's instance is the subclass's own object - its `[super init]`
+/// answers itself, as on a Mac - and the subclass keeps its state in it.
+///
 /// # Safety
 ///
 /// `receiver` is null or an instance of the class this was installed on, and
 /// `concrete` answers a fresh object with one reference.
-unsafe fn cluster_init(receiver: Id, known: bool, concrete: impl FnOnce() -> CFTypeRef) -> Id {
+unsafe fn cluster_init(
+    receiver: Id,
+    known: bool,
+    cluster: &std::ffi::CStr,
+    concrete: impl FnOnce() -> CFTypeRef,
+) -> Id {
     if receiver.is_null() || known {
         // Already concrete: `-init` on one of those is the identity, and
         // replacing it would throw away contents the caller just made.
+        return receiver;
+    }
+    // SAFETY: a live object.
+    let class = unsafe { objc::object::class_of(receiver) };
+    if !class
+        .is_some_and(|class| objc::class::lookup(cluster).is_some_and(|c| std::ptr::eq(c, class)))
+    {
         return receiver;
     }
     let object = concrete() as Id;
@@ -1784,7 +1935,7 @@ unsafe extern "C" fn init_mutable_array(receiver: Id, _sel: Sel) -> Id {
     let known = unsafe { collections::array(receiver as CFTypeRef) }.is_some();
     // SAFETY: as above, with a fresh empty array.
     unsafe {
-        cluster_init(receiver, known, || {
+        cluster_init(receiver, known, c"NSMutableArray", || {
             collections::new_array(&[], Policy::from_type_callbacks(), true)
         })
     }
@@ -1804,7 +1955,7 @@ unsafe extern "C" fn init_mutable_dictionary(receiver: Id, _sel: Sel) -> Id {
     let known = unsafe { collections::dictionary(receiver as CFTypeRef) }.is_some();
     // SAFETY: as above, with a fresh empty dictionary.
     unsafe {
-        cluster_init(receiver, known, || {
+        cluster_init(receiver, known, c"NSMutableDictionary", || {
             collections::new_dictionary(
                 &[],
                 Policy::from_key_callbacks(),
@@ -2559,7 +2710,7 @@ unsafe extern "C" fn init_mutable_set_with_capacity(
     let known = unsafe { collections::set(receiver as CFTypeRef) }.is_some();
     // SAFETY: as above, with a fresh empty set.
     unsafe {
-        cluster_init(receiver, known, || {
+        cluster_init(receiver, known, c"NSMutableSet", || {
             collections::new_set(&[], Policy::from_type_callbacks())
         })
     }
@@ -2567,11 +2718,11 @@ unsafe extern "C" fn init_mutable_set_with_capacity(
 
 unsafe extern "C" fn set_with_array(_class: Id, _sel: Sel, array: Id) -> Id {
     // SAFETY: the argument is an NSArray or nil.
-    let values = unsafe { collections::array(array as CFTypeRef) }
-        .map(|array| array.values.as_slice())
-        .unwrap_or(&[]);
+    let values = unsafe { elements_of(array) }.unwrap_or_default();
     // SAFETY: the new set retains its elements.
-    unsafe { api::CFAutorelease(collections::new_set(values, Policy::from_type_callbacks())) as Id }
+    unsafe {
+        api::CFAutorelease(collections::new_set(&values, Policy::from_type_callbacks())) as Id
+    }
 }
 
 /// `+setWithObjects:count:`, which the nil-terminated `+setWithObjects:` is
@@ -2710,9 +2861,7 @@ unsafe fn members_of(collection: Id) -> Vec<CFTypeRef> {
         if let Some(set) = collections::set(collection as CFTypeRef) {
             return set.values().to_vec();
         }
-        collections::array(collection as CFTypeRef)
-            .map(|array| array.values.clone())
-            .unwrap_or_default()
+        elements_of(collection).unwrap_or_default()
     }
 }
 
@@ -2907,6 +3056,9 @@ pub(crate) fn install() {
     });
 
     let enumerator = corefoundation::base::abstract_class(c"NSEnumerator", None);
+    methods!(enumerator, {
+        "countByEnumeratingWithState:objects:count:" => next_object_enumerate, c"Q40@0:8^{?=Q^@^QQ5}16^@24Q32";
+    });
     let array_enumerator = corefoundation::base::register(
         c"__NSArrayEnumerator",
         Some(enumerator),
@@ -2954,6 +3106,7 @@ pub(crate) fn install() {
     class_methods!(array, {
         "array" => array_fn, c"@16@0:8";
         "arrayWithObject:" => array_with_object, c"@24@0:8@16";
+        "arrayWithArray:" => array_with_array, c"@24@0:8@16";
         "arrayWithObjects:count:" => array_with_objects_count, c"@32@0:8^@16Q24";
         "arrayWithContentsOfFile:" => array_with_contents_of_file, c"@24@0:8@16";
         "arrayWithContentsOfURL:" => array_with_contents_of_url, c"@24@0:8@16";
@@ -2979,6 +3132,7 @@ pub(crate) fn install() {
         "setObject:atIndexedSubscript:" => set_object_at_indexed_subscript, c"v32@0:8@16Q24";
         "sortUsingFunction:context:" => sort_using_function, c"v32@0:8^?16^v24";
         "sortUsingComparator:" => sort_using_comparator, c"v24@0:8@?16";
+        "sortUsingSelector:" => sort_using_selector, c"v24@0:8:16";
         "removeAllObjects" => remove_all_objects, c"v16@0:8";
         "setArray:" => set_array, c"v24@0:8@16";
     });
@@ -3197,6 +3351,30 @@ mod tests {
         unsafe {
             set_add_object(set, objc::sel::get("addObject:"), member);
             assert_eq!(set_count(set, objc::sel::get("count")), 1);
+        }
+    }
+
+    #[test]
+    fn sort_using_selector_orders_by_the_named_comparison() {
+        crate::bootstrap();
+        let strings = ["b", "C", "a"].map(|s| crate::string::from_str(s) as CFTypeRef);
+        let array = collections::new_array(&strings, Policy::from_type_callbacks(), true) as Id;
+        // SAFETY: a mutable array of strings, which answer `-compare:`.
+        unsafe {
+            sort_using_selector(
+                array,
+                objc::sel::get("sortUsingSelector:"),
+                objc::sel::get("compare:"),
+            )
+        };
+        let at = objc::sel::get("objectAtIndex:");
+        // SAFETY: an array of three.
+        let sorted = [0, 1, 2].map(|i| unsafe { object_at_index(array, at, i) } as CFTypeRef);
+        // `-compare:` is literal, so uppercase sorts first.
+        assert_eq!(sorted, [strings[1], strings[2], strings[0]]);
+        objc::arc::release(array);
+        for string in strings {
+            objc::arc::release(string as Id);
         }
     }
 

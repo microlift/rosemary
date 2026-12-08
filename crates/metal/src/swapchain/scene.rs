@@ -905,7 +905,7 @@ impl Swapchain {
         self.scene_repaint_needed = true;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "macos")))]
     pub(super) fn seed_accepted_native_for_budget_test(
         &mut self,
         id: usize,

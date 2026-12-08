@@ -24,7 +24,7 @@ impl<S: DylibSource> DylibSource for BaseLibraries<S> {
             return Ok(lib);
         }
         let path = prefix::ns::host_path(request.install_name);
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(bytes) = machish::Bytes::map(&path) else {
             // A base without it: the providers answer, and an import nothing
             // defines is named at link time like any other.
             return self.inner.fetch(request);

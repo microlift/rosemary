@@ -61,10 +61,12 @@ unsafe extern "C" fn sched_yield() -> i32 {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "usleep" => usleep,
         "sleep" => sleep,
         "nanosleep" => nanosleep,
+    }
+    functions in crate::library::SYSTEM_PTHREAD {
         "sched_yield" => sched_yield,
         "pthread_join" => crate::pthread::join,
     }

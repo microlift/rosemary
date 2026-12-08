@@ -35,8 +35,11 @@ impl<const N: usize> List<N> {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 const NOTE_ON: [u8; 3] = [0x90, 60, 100];
+#[cfg(target_arch = "aarch64")]
 const NOTE_OFF: [u8; 3] = [0x80, 60, 0];
+#[cfg(target_arch = "aarch64")]
 const SYSEX: [u8; 4] = [0xf0, 1, 2, 0xf7];
 
 /// The sequence and offsets an arm64 Mac produces, rounding each packet to a

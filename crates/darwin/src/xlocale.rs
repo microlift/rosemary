@@ -958,7 +958,7 @@ pub unsafe extern "C" fn collate_lookup(
 // `tolower_l` to `__tolower_l`, and a guest compiled against that header imports
 // the underscored one.
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "setlocale" => setlocale,
         "newlocale" => newlocale,
         "duplocale" => duplocale,
@@ -974,7 +974,6 @@ exports::exports! {
         "wcsnrtombs_l" => wcsnrtombs_l,
         "wcwidth_l" => wcwidth_l,
         "localeconv_l" => localeconv_l,
-        "__mb_cur_max_l" | "___mb_cur_max_l" => mb_cur_max_l,
         "___mb_cur_max" => mb_cur_max,
         "__collate_lookup" => collate_lookup,
         "__collate_lookup_l" => collate_lookup_l,
@@ -994,12 +993,15 @@ exports::exports! {
         "__tolower" | "___tolower" => tolower_,
         "__toupper" | "___toupper" => toupper_,
     }
+    functions {
+        "__mb_cur_max_l" | "___mb_cur_max_l" => mb_cur_max_l,
+    }
     data {
         // The Mach-O underscore, put back: the guest imports
         // `__DefaultRuneLocale`.
         "__DefaultRuneLocale" => default_rune_locale(),
     }
-    constants {
+    constants in crate::library::SYSTEM_C {
         "__mb_cur_max" => MB_CUR_MAX.as_ptr() as usize as u64,
     }
 }
@@ -1363,10 +1365,10 @@ mod tests {
     fn the_cached_table_answers_as_maskrune_does() {
         // SAFETY: the leaked object, live for the process.
         let locale = unsafe { &*(default_rune_locale() as usize as *const RuneLocale) };
-        for c in 0..CACHED_RUNES {
+        for (c, &cached) in locale.runetype.iter().enumerate().take(CACHED_RUNES) {
             // SAFETY: touches no memory.
             let called = unsafe { maskrune(c as c_int, u32::MAX as u64) };
-            assert_eq!(locale.runetype[c], called as u32, "runetype[{c}]");
+            assert_eq!(cached, called as u32, "runetype[{c}]");
         }
         assert_ne!(locale.runetype[' ' as usize] & ctype::SPACE, 0);
         assert_ne!(locale.runetype['\t' as usize] & ctype::SPACE, 0);

@@ -4,11 +4,8 @@ use super::*;
 
 /// A surface format to present in.
 ///
-/// `B8G8R8A8_UNORM` first, because that is `MTLPixelFormatBGRA8Unorm` - what
-/// a `CAMetalLayer` defaults to and what a guest almost always renders - so
-/// the blit is a copy rather than a conversion. Anything else the surface
-/// offers still works: `vkCmdBlitImage` converts, which is the whole reason
-/// presentation is a blit and not a copy.
+/// Prefer matching the channel order of default CAMetalLayer drawables and
+/// carrying display-encoded pixels in the surface's sRGB nonlinear color space.
 pub(super) fn choose_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
     let wanted = |format: vk::Format| {
         formats.iter().copied().find(|candidate| {
@@ -224,6 +221,282 @@ pub(super) fn whole_color() -> vk::ImageSubresourceLayers {
         mip_level: 0,
         base_array_layer: 0,
         layer_count: 1,
+    }
+}
+
+fn display_8bit(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::B8G8R8A8_UNORM
+            | vk::Format::B8G8R8A8_SRGB
+            | vk::Format::R8G8B8A8_UNORM
+            | vk::Format::R8G8B8A8_SRGB
+    )
+}
+
+/// Image copies preserve display-encoded texels across sRGB and UNORM twins.
+/// Scaling, flipping and channel swizzles still need a blit.
+pub(super) fn copy_extent(
+    source_format: vk::Format,
+    from: [vk::Offset3D; 2],
+    target_format: vk::Format,
+    to: [vk::Offset3D; 2],
+) -> Option<vk::Extent3D> {
+    let dimensions = |[a, b]: [vk::Offset3D; 2]| {
+        Some((
+            b.x.checked_sub(a.x)?,
+            b.y.checked_sub(a.y)?,
+            b.z.checked_sub(a.z)?,
+        ))
+    };
+    let (width, height, depth) = dimensions(from)?;
+    let same_texel_layout = source_format == target_format
+        || (display_8bit(source_format) && gpu::srgb_twin(source_format) == Some(target_format));
+    if !same_texel_layout
+        || dimensions(to) != Some((width, height, depth))
+        || width <= 0
+        || height <= 0
+        || depth != 1
+    {
+        return None;
+    }
+    Some(vk::Extent3D {
+        width: width as u32,
+        height: height as u32,
+        depth: 1,
+    })
+}
+
+/// # Safety
+///
+/// Recording into `command_buffer`, with both images belonging to `device`
+/// and in the layouts named. The images are distinct single-sample 2D colour
+/// images with transfer source and destination usage, respectively.
+pub(super) unsafe fn copy_or_blit(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    source: (vk::Image, vk::Format),
+    from: [vk::Offset3D; 2],
+    target: (vk::Image, vk::Format),
+    target_layout: vk::ImageLayout,
+    to: [vk::Offset3D; 2],
+) {
+    if let Some(extent) = copy_extent(source.1, from, target.1, to) {
+        let region = vk::ImageCopy::default()
+            .src_subresource(whole_color())
+            .src_offset(from[0])
+            .dst_subresource(whole_color())
+            .dst_offset(to[0])
+            .extent(extent);
+        unsafe {
+            device.cmd_copy_image(
+                command_buffer,
+                source.0,
+                vk::ImageLayout::GENERAL,
+                target.0,
+                target_layout,
+                &[region],
+            );
+        }
+        crate::stats::count(crate::stats::Counter::PresentImageCopies);
+    } else {
+        unsafe {
+            blit(
+                device,
+                command_buffer,
+                source.0,
+                from,
+                target.0,
+                target_layout,
+                to,
+            )
+        };
+    }
+}
+
+/// A source rectangle and the destination rectangle it lands on.
+pub(super) type TransferRects = ([vk::Offset3D; 2], [vk::Offset3D; 2]);
+
+/// The intermediate encoding a display transfer goes through, if any. A
+/// blit decodes sRGB inputs and encodes sRGB outputs, so when only one image
+/// is sRGB and a copy cannot be used, scale or swizzle into the target's
+/// twin first and let the copy carry the encoded texels across.
+pub(super) fn display_scratch_format(
+    source: vk::Format,
+    from: [vk::Offset3D; 2],
+    target: vk::Format,
+    to: [vk::Offset3D; 2],
+) -> Option<vk::Format> {
+    // FIXME (ACCURACY): a surface without an 8-bit format (10-bit, half
+    // float) still gets a plain blit, which decodes an sRGB source to linear
+    // values that are then shown as if display-encoded, darkening midtones.
+    let needed = display_8bit(source)
+        && display_8bit(target)
+        && gpu::is_srgb(source) != gpu::is_srgb(target)
+        && copy_extent(source, from, target, to).is_none();
+    needed.then(|| gpu::srgb_twin(target).expect("8-bit display format has an sRGB twin"))
+}
+
+/// Where each visible part of a layer lands in an image of `extent`, and the
+/// part of `source` that fills it.
+pub(super) fn layer_transfers(
+    source: PresentSource,
+    frame: &appkit::view::Frame,
+    regions: Option<&[Region]>,
+    extent: vk::Extent2D,
+) -> Vec<TransferRects> {
+    let parts: Vec<appkit::view::Frame> = match regions {
+        Some(regions) => regions
+            .iter()
+            .map(|region| appkit::view::Frame {
+                x: region.x,
+                y: region.y,
+                width: region.width.max(0) as u32,
+                height: region.height.max(0) as u32,
+                ..*frame
+            })
+            .collect(),
+        None => vec![*frame],
+    };
+    parts
+        .iter()
+        .filter_map(|part| clamp(part, extent))
+        .map(|into| (source_of(into, frame, (source.width, source.height)), into))
+        .collect()
+}
+
+impl Swapchain {
+    /// # Safety
+    ///
+    /// The distinct images belong to this device and have transfer usage.
+    /// The source is in GENERAL, and the destination offsets describe a
+    /// nonempty, non-inverted rectangle within `self.extent`.
+    pub(super) unsafe fn transfer_for_display(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        source: (vk::Image, vk::Format),
+        from: [vk::Offset3D; 2],
+        target: (vk::Image, vk::Format),
+        target_layout: vk::ImageLayout,
+        to: [vk::Offset3D; 2],
+    ) -> Result<(), String> {
+        let (source, from) = match display_scratch_format(source.1, from, target.1, to) {
+            Some(format) => {
+                let scratch = self.display_blit_scratch(format)?;
+                let device = &self.gpu.device;
+                let layout = vk::ImageLayout::GENERAL;
+                // SAFETY: this queue serializes use of the shared scratch image.
+                unsafe {
+                    barrier(
+                        device,
+                        command_buffer,
+                        scratch,
+                        layout,
+                        layout,
+                        vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    );
+                    blit(device, command_buffer, source.0, from, scratch, layout, to);
+                    barrier(
+                        device,
+                        command_buffer,
+                        scratch,
+                        layout,
+                        layout,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                    );
+                }
+                ((scratch, format), to)
+            }
+            None => (source, from),
+        };
+        // SAFETY: layouts, distinct images and the contained regions are
+        // guaranteed by the caller or the scratch allocation above.
+        unsafe {
+            copy_or_blit(
+                &self.gpu.device,
+                command_buffer,
+                source,
+                from,
+                target,
+                target_layout,
+                to,
+            );
+        }
+        Ok(())
+    }
+
+    /// Allocate the scratch image a later `transfer_for_display` with these
+    /// arguments needs, while a failure can still abandon the frame cheaply.
+    pub(super) fn reserve_display_scratch(
+        &mut self,
+        source: vk::Format,
+        from: [vk::Offset3D; 2],
+        target: vk::Format,
+        to: [vk::Offset3D; 2],
+    ) -> Result<(), String> {
+        if let Some(format) = display_scratch_format(source, from, target, to) {
+            self.display_blit_scratch(format)?;
+        }
+        Ok(())
+    }
+
+    fn display_blit_scratch(&mut self, format: vk::Format) -> Result<vk::Image, String> {
+        if let Some(lease) = self
+            .display_blit_images
+            .iter()
+            .find(|image| image.format == format)
+        {
+            return Ok(lease.image.image);
+        }
+        let lease = BackingImageLease::create_for_window(
+            self.gpu,
+            self.window,
+            &ImageDescription {
+                image_type: vk::ImageType::TYPE_2D,
+                view_type: vk::ImageViewType::TYPE_2D,
+                format,
+                width: self.extent.width,
+                height: self.extent.height,
+                depth: 1,
+                levels: 1,
+                layers: 1,
+                samples: 1,
+                usage: gpu::USAGE_SHADER_READ,
+                cube: false,
+                components: vk::ComponentMapping::default(),
+            },
+        )?;
+        let image = lease.image.image;
+        self.display_blit_images.push(lease);
+        Ok(image)
+    }
+
+    /// # Safety
+    ///
+    /// Both images are distinct transfer images in GENERAL on this GPU.
+    pub(super) unsafe fn record_layer_transfer(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        source: PresentSource,
+        transfers: &[TransferRects],
+        target: (vk::Image, vk::Format),
+    ) -> Result<(), String> {
+        for &(from, into) in transfers {
+            // SAFETY: layer_transfers clamps to the frame and swapchain extent.
+            unsafe {
+                self.transfer_for_display(
+                    command_buffer,
+                    (source.image, source.format),
+                    from,
+                    target,
+                    vk::ImageLayout::GENERAL,
+                    into,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 

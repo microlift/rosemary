@@ -36,6 +36,7 @@ pub mod runtime;
 pub mod stackprobe;
 pub mod stdio;
 pub mod sysvsem;
+pub mod tsd;
 pub mod vmmap;
 pub mod zlib;
 
@@ -267,6 +268,8 @@ pub fn resolve(symbol: &str) -> Option<Resolved> {
         "asprintf" => bind!("asprintf" => printf::asprintf),
         "syslog" => bind!("syslog" => printf::syslog),
         "asl_log" => bind!("asl_log" => printf::asl_log),
+        #[cfg(not(target_os = "macos"))]
+        "_os_log_internal" => bind!("_os_log_internal" => printf::os_log_internal),
         "syslog$DARWIN_EXTSN" => bind!("syslog$DARWIN_EXTSN" => printf::syslog),
         "__vsnprintf_chk" => bind!("__vsnprintf_chk" => printf::vsnprintf_chk),
         // libsystem_malloc's own printer, which the interposing mimalloc uses.
@@ -285,6 +288,7 @@ pub fn resolve(symbol: &str) -> Option<Resolved> {
                 .or_else(|| intdiv::shim_for(name))
                 .or_else(|| process::shim_for(name))
                 .or_else(|| stackprobe::shim_for(name))
+                .or_else(|| tsd::shim_for(name))
                 .or_else(|| stdio::shim_for(name))
                 .or_else(|| sysvsem::shim_for(name))
                 .or_else(|| vmmap::shim_for(name))
@@ -327,6 +331,7 @@ pub fn is_shimmed(symbol: &str) -> bool {
         || intdiv::shim_for(name).is_some()
         || process::shim_for(name).is_some()
         || stackprobe::shim_for(name).is_some()
+        || tsd::shim_for(name).is_some()
         || stdio::shim_for(name).is_some()
         || sysvsem::shim_for(name).is_some()
         || vmmap::shim_for(name).is_some()

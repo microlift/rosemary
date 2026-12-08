@@ -298,17 +298,18 @@ pub fn named_string_globals(names: &[&str]) -> Vec<(String, u64)> {
 /// a different class, and `preferences` wants it deliberately; this is the
 /// ordinary string every other caller was building.
 pub fn interned_name(text: &str) -> u64 {
-    static STRINGS: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+    static STRINGS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
     crate::bootstrap();
     let mut strings = STRINGS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, object)) = strings.iter().find(|(t, _)| t == text) {
+    if let Some(object) = strings.get(text) {
         return *object;
     }
     let object = crate::string::from_bytes(text.as_bytes(), false);
     // Retained forever: a global a guest may release is one it can make dangle.
     objc::arc::make_immortal(object as objc::object::Id);
     let address = object as usize as u64;
-    strings.push((text.to_string(), address));
+    strings.insert(text.to_string(), address);
     address
 }
 

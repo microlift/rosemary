@@ -1015,7 +1015,7 @@ unsafe extern "C" fn crypt(
     status
 }
 exports::exports! {
-    functions {
+    functions in crate::library::COMMONCRYPTO {
         "CC_MD5_Init"=>md5_init,
         "CC_MD5_Update"=>md5_update,
         "CC_MD5_Final"=>md5_final,

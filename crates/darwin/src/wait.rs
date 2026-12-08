@@ -194,10 +194,12 @@ pub unsafe extern "C" fn wait4(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "wait" | "wait$NOCANCEL" => wait,
         "waitpid" | "waitpid$NOCANCEL" => waitpid,
         "wait3" => wait3,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
         "wait4" | "wait4$NOCANCEL" => wait4,
         "waitid" | "waitid$NOCANCEL" => waitid,
     }

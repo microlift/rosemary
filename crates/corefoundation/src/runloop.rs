@@ -1,8 +1,8 @@
 use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::base::CFTypeRef;
@@ -25,6 +25,17 @@ pub struct Source {
     affinity: Option<fn(usize) -> bool>,
     /// Set when the source is invalidated, after which the loop drops it.
     valid: AtomicBool,
+    /// The wakers of the loops it was added to, for [`Source::deliver`].
+    loops: Mutex<Vec<Weak<Waker>>>,
+}
+
+/// What ends a loop's wait: a flag, set before the condition is notified.
+type Waker = (Mutex<bool>, Condvar);
+
+fn wake(waker: &Waker) {
+    let (lock, condition) = waker;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    condition.notify_all();
 }
 
 // SAFETY: the callback is a code address that outlives the process and `info` is
@@ -36,6 +47,17 @@ unsafe impl Sync for Source {}
 impl Source {
     pub fn signal(&self) {
         self.signalled.store(true, Ordering::Release);
+    }
+
+    /// Signal the source and wake every loop it is in, as a message arriving
+    /// on a version-1 source's port does; a version-0 source's signal alone
+    /// leaves waking to its owner.
+    pub fn deliver(&self) {
+        self.signal();
+        let loops = self.loops.lock().unwrap_or_else(|e| e.into_inner());
+        for waker in loops.iter().filter_map(Weak::upgrade) {
+            wake(&waker);
+        }
     }
 
     pub fn invalidate(&self) {
@@ -76,6 +98,28 @@ pub struct Timer {
     callback: Option<TimerCallback>,
     info: usize,
     valid: AtomicBool,
+    /// `CFRunLoopTimerSetTolerance`'s seconds, as `f64` bits. Only a hint:
+    /// firing on time is always within it.
+    tolerance: AtomicU64,
+    /// The block a `...WithHandler` creation copied, released with the timer.
+    _handler: OwnedBlock,
+}
+
+/// A block copied for the life of its owner.
+pub struct OwnedBlock(usize);
+
+impl OwnedBlock {
+    pub const NONE: OwnedBlock = OwnedBlock(0);
+
+    pub fn new(block: usize) -> Self {
+        OwnedBlock(block)
+    }
+}
+
+impl Drop for OwnedBlock {
+    fn drop(&mut self) {
+        objc::block::release(self.0 as objc::object::Id);
+    }
 }
 
 // SAFETY: as [`Source`].
@@ -94,6 +138,16 @@ impl Timer {
     /// The `info` word the timer was created with.
     pub fn info(&self) -> usize {
         self.info
+    }
+
+    pub fn tolerance(&self) -> f64 {
+        f64::from_bits(self.tolerance.load(Ordering::Relaxed))
+    }
+
+    /// A negative tolerance is no tolerance, as Apple's clamps it.
+    pub fn set_tolerance(&self, seconds: f64) {
+        self.tolerance
+            .store(seconds.max(0.0).to_bits(), Ordering::Relaxed);
     }
 
     /// The repeat interval in seconds, or zero for a one-shot - which is how
@@ -174,6 +228,7 @@ pub struct Observer {
     callback: Option<ObserverCallback>,
     info: usize,
     valid: AtomicBool,
+    _handler: OwnedBlock,
 }
 
 // SAFETY: as [`Source`].
@@ -236,7 +291,7 @@ pub struct RunLoop {
     /// Never held while `modes` is locked by the same call.
     common: Mutex<Common>,
     stopped: AtomicBool,
-    waker: (Mutex<bool>, Condvar),
+    waker: Arc<Waker>,
     /// Set while the loop is asleep, for `CFRunLoopIsWaiting`. A caller asks it
     /// from *another* thread to decide whether it needs to wake this one.
     waiting: AtomicBool,
@@ -268,7 +323,7 @@ impl RunLoop {
                 items: Mode::default(),
             }),
             stopped: AtomicBool::new(false),
-            waker: (Mutex::new(false), Condvar::new()),
+            waker: Arc::new((Mutex::new(false), Condvar::new())),
             waiting: AtomicBool::new(false),
             running: Mutex::new(Vec::new()),
             blocks: Mutex::new(Vec::new()),
@@ -361,6 +416,15 @@ impl RunLoop {
                 entry.sources.push(Arc::clone(source));
             }
         }
+        let mut loops = source.loops.lock().unwrap_or_else(|e| e.into_inner());
+        loops.retain(|waker| waker.strong_count() != 0);
+        if !loops
+            .iter()
+            .any(|waker| std::ptr::eq(waker.as_ptr(), &*self.waker))
+        {
+            loops.push(Arc::downgrade(&self.waker));
+        }
+        drop(loops);
         self.wake();
     }
 
@@ -522,9 +586,7 @@ impl RunLoop {
 
     /// Interrupt a loop that is waiting, from any thread.
     pub fn wake(&self) {
-        let (lock, condition) = &self.waker;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        condition.notify_all();
+        wake(&self.waker);
     }
 
     /// Whether `mode` has anything at all to service.
@@ -686,7 +748,7 @@ impl RunLoop {
     }
 
     fn wait_until(&self, deadline: Instant) {
-        let (lock, condition) = &self.waker;
+        let (lock, condition) = &*self.waker;
         let mut woken = lock.lock().unwrap_or_else(|e| e.into_inner());
         if *woken {
             *woken = false;
@@ -708,6 +770,18 @@ pub fn new_observer(
     callback: Option<ObserverCallback>,
     info: usize,
 ) -> Arc<Observer> {
+    new_observer_owning(activities, repeats, order, callback, info, OwnedBlock::NONE)
+}
+
+/// [`new_observer`], keeping `handler` alive for as long as the observer is.
+pub fn new_observer_owning(
+    activities: u32,
+    repeats: bool,
+    order: i32,
+    callback: Option<ObserverCallback>,
+    info: usize,
+    handler: OwnedBlock,
+) -> Arc<Observer> {
     let observer = Arc::new(Observer {
         activities,
         repeats,
@@ -715,6 +789,7 @@ pub fn new_observer(
         callback,
         info,
         valid: AtomicBool::new(true),
+        _handler: handler,
     });
     note(Arc::as_ptr(&observer));
     observer
@@ -748,6 +823,7 @@ fn make_source(
         info,
         affinity,
         valid: AtomicBool::new(true),
+        loops: Mutex::new(Vec::new()),
     });
     note(Arc::as_ptr(&source));
     source
@@ -796,12 +872,25 @@ pub fn new_timer(
     callback: Option<TimerCallback>,
     info: usize,
 ) -> Arc<Timer> {
+    new_timer_owning(after, interval, callback, info, OwnedBlock::NONE)
+}
+
+/// [`new_timer`], keeping `handler` alive for as long as the timer is.
+pub fn new_timer_owning(
+    after: Duration,
+    interval: Option<Duration>,
+    callback: Option<TimerCallback>,
+    info: usize,
+    handler: OwnedBlock,
+) -> Arc<Timer> {
     let timer = Arc::new(Timer {
         next: Mutex::new(Instant::now() + after),
         interval,
         callback,
         info,
         valid: AtomicBool::new(true),
+        tolerance: AtomicU64::new(0),
+        _handler: handler,
     });
     note(Arc::as_ptr(&timer));
     timer

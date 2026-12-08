@@ -17,6 +17,7 @@ mod animation;
 pub mod appearance;
 pub mod application;
 mod aqua;
+mod array_controller;
 pub mod backing;
 mod bezier;
 mod bindings;
@@ -30,6 +31,7 @@ pub mod cgfont;
 pub mod cgpaint;
 pub mod cgpath;
 pub mod classes;
+mod collection;
 pub mod color;
 mod controls;
 mod coreanimation;
@@ -43,7 +45,9 @@ pub mod dialog;
 mod displaylink;
 pub mod dock;
 pub mod event;
+mod focus_ring;
 mod font;
+mod globalmenu;
 pub mod hitheme;
 pub mod launch;
 pub mod launchservices;
@@ -54,8 +58,11 @@ mod view_controller;
 mod visual_effect;
 mod visual_format;
 pub use chrome::fonts;
+#[cfg(test)]
+mod fixture;
 pub mod geometry;
 pub mod graphics;
+mod html;
 mod icc;
 pub mod icon;
 pub mod image;
@@ -71,6 +78,7 @@ pub mod monitor;
 pub mod nib;
 pub mod nsevent;
 pub mod opengl;
+mod outline;
 pub mod panel;
 mod paragraph;
 pub mod pasteboard;
@@ -87,11 +95,15 @@ mod sheet;
 mod slider;
 mod split;
 mod status;
+mod switch;
 mod tab;
 mod table;
 pub mod text;
 pub mod textinput;
+mod transaction;
 mod transform;
+pub mod transform3d;
+mod tree_controller;
 pub mod uchr;
 pub mod view;
 mod view_animation;
@@ -110,6 +122,10 @@ pub fn bootstrap() {
         view_controller::install();
         bindings::install();
         table_views::install();
+        tree_controller::install();
+        array_controller::install();
+        switch::install();
+        collection::install();
         visual_effect::install();
         alert::install();
         panel::install();
@@ -126,6 +142,7 @@ pub fn bootstrap() {
         image::install();
         image::bitmap::install();
         menu::install();
+        globalmenu::install();
         screen::install();
         displaylink::install();
         window::install();
@@ -146,11 +163,14 @@ pub fn bootstrap() {
         matrix::install();
         tab::install();
         table::install();
+        outline::install();
         view_animation::install();
         bezier::install();
         layer::install();
         coreanimation::install();
+        transaction::install();
         text::install();
+        html::install();
         label::install();
         // Last of the controls (text fields and labels included): a cell
         // forwards what its control implements.
@@ -227,6 +247,9 @@ exports::exports! {
         "NSBestDepth" => screen::NSBestDepth,
         "CGGetOnlineDisplayList" | "CGGetActiveDisplayList" => screen::CGGetOnlineDisplayList,
         "CGDisplayIDToOpenGLDisplayMask" => screen::CGDisplayIDToOpenGLDisplayMask,
+        "CGDisplayUnitNumber" => screen::CGDisplayUnitNumber,
+        "CGOpenGLDisplayMaskToDisplayID" => screen::CGOpenGLDisplayMaskToDisplayID,
+        "CGDisplayGammaTableCapacity" => screen::CGDisplayGammaTableCapacity,
         "CGDisplayIOServicePort" => screen::CGDisplayIOServicePort,
         "CGDisplayHideCursor" => cursor::CGDisplayHideCursor,
         "CGDisplayShowCursor" => cursor::CGDisplayShowCursor,
@@ -235,6 +258,8 @@ exports::exports! {
         "CGSetLocalEventsSuppressionInterval" => screen::CGSetLocalEventsSuppressionInterval,
         "CGAssociateMouseAndMouseCursorPosition" => screen::CGAssociateMouseAndMouseCursorPosition,
         "CGEventSourceKeyState" => screen::CGEventSourceKeyState,
+        "CGEventSourceCreate" => cgevent::source::CGEventSourceCreate,
+        "CGEventSourceSetLocalEventsSuppressionInterval" => cgevent::source::CGEventSourceSetLocalEventsSuppressionInterval,
         "CGEventCreate" => cgevent::CGEventCreate,
         "CGEventGetLocation" => cgevent::CGEventGetLocation,
         "CGEventCreateMouseEvent" => cgevent::CGEventCreateMouseEvent,
@@ -261,6 +286,7 @@ exports::exports! {
         "CGColorSpaceGetName" => graphics::CGColorSpaceGetName,
         "CGColorSpaceCopyName" => graphics::CGColorSpaceCopyName,
         "CGColorSpaceCopyPropertyList" => graphics::CGColorSpaceCopyPropertyList,
+        "CGDataProviderCreateWithCFData" => graphics::CGDataProviderCreateWithCFData,
         "CGDataProviderCreateWithData" => graphics::CGDataProviderCreateWithData,
         "CGDataProviderRelease" => graphics::CGDataProviderRelease,
         "CGImageCreate" => graphics::CGImageCreate,
@@ -281,6 +307,16 @@ exports::exports! {
         "CGImageDestinationCreateWithData" => graphics::CGImageDestinationCreateWithData,
         "CGImageDestinationCreateWithDataConsumer" => graphics::CGImageDestinationCreateWithData,
         "CGImageSourceCreateImageAtIndex" => graphics::CGImageSourceCreateImageAtIndex,
+        "CATransform3DIsIdentity" => transform3d::CATransform3DIsIdentity,
+        "CATransform3DEqualToTransform" => transform3d::CATransform3DEqualToTransform,
+        "CATransform3DMakeTranslation" => transform3d::CATransform3DMakeTranslation,
+        "CATransform3DMakeScale" => transform3d::CATransform3DMakeScale,
+        "CATransform3DTranslate" => transform3d::CATransform3DTranslate,
+        "CATransform3DScale" => transform3d::CATransform3DScale,
+        "CATransform3DConcat" => transform3d::CATransform3DConcat,
+        "CATransform3DMakeAffineTransform" => transform3d::CATransform3DMakeAffineTransform,
+        "CATransform3DIsAffine" => transform3d::CATransform3DIsAffine,
+        "CATransform3DGetAffineTransform" => transform3d::CATransform3DGetAffineTransform,
         "CGRectGetWidth" => geometry::CGRectGetWidth,
         "CGRectGetHeight" => geometry::CGRectGetHeight,
         "CGRectGetMinX" => geometry::CGRectGetMinX,
@@ -333,6 +369,7 @@ exports::exports! {
         #[cfg(not(target_os = "macos"))]
         "NSDefaultMallocZone" => darwin::malloc::malloc_default_zone,
         "NSRectFill" => color::NSRectFill,
+        "NSSetFocusRingStyle" => backing::NSSetFocusRingStyle,
         "NSDrawNinePartImage" => image::NSDrawNinePartImage,
         "NSDisableScreenUpdates" => geometry::NSDisableScreenUpdates,
         "NSEnableScreenUpdates" => geometry::NSEnableScreenUpdates,
@@ -387,6 +424,10 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     out.push((
         "_CGAffineTransformIdentity".to_string(),
         CG_AFFINE_TRANSFORM_IDENTITY.as_ptr() as usize as u64,
+    ));
+    out.push((
+        "_CATransform3DIdentity".to_string(),
+        &transform3d::IDENTITY_DATA as *const transform3d::CATransform3D as usize as u64,
     ));
     out.push((
         "_CGRectInfinite".to_string(),
@@ -471,6 +512,8 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     workspace::SCREENS_DID_WAKE,
     view::FRAME_DID_CHANGE,
     view::BOUNDS_DID_CHANGE,
+    popup::WILL_POP_UP,
+    popup::CELL_WILL_POP_UP,
     // Watched by a widget toolkit and posted by nothing here: there is no system
     // colour change to follow, no live resize to bracket, and no colour panel.
     // Published for the reason the note above gives - a name nothing posts is a
@@ -501,17 +544,31 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     "NSWorkspaceDidRenameVolumeNotification",
     "NSOutlineViewItemDidCollapseNotification",
     "NSOutlineViewItemDidExpandNotification",
-    "NSPopUpButtonWillPopUpNotification",
     // Observed by Qt's font database; no font is ever installed while running.
     "NSFontSetChangedNotification",
     // Observed by Qt's Cocoa platform plugin; no menu tracking or other
     // application's activation posts them here.
     "NSMenuDidBeginTrackingNotification",
+    "NSMenuDidEndTrackingNotification",
     "NSWorkspaceDidActivateApplicationNotification",
+    // Observed by Max and CrossOver; nothing hides the application or calls
+    // `-updateWindows` here.
+    "NSApplicationWillUnhideNotification",
+    "NSApplicationDidUnhideNotification",
+    "NSApplicationWillHideNotification",
+    "NSApplicationDidHideNotification",
+    "NSApplicationWillUpdateNotification",
+    "NSApplicationDidUpdateNotification",
     // Keys and option names whose text is their own name.
     "NSApplicationLaunchUserNotificationKey",
     "NSAccessibilityException",
     "NSPrintHeaderAndFooter",
+    "NSPrintAllPages",
+    "NSPrintSaveJob",
+    "NSPrintSpoolJob",
+    "NSMenuDidChangeItemNotification",
+    "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification",
+    "NSTextInputReplacementRangeAttributeName",
 ];
 
 /// The other AppKit string globals a program reads.
@@ -552,6 +609,11 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         workspace::LAUNCH_ARCHITECTURE,
     ),
     ("_NSDeviceIsScreen", "NSDeviceIsScreen"),
+    ("_NSWorkspaceRecycleOperation", "recycle"),
+    ("_NSImageHintInterpolation", "NSImageHintInterpolation"),
+    ("_NSCharacterEncodingDocumentOption", "CharacterEncoding"),
+    ("_NSDraggingImageComponentLabelKey", "label"),
+    ("_NSDraggingImageComponentIconKey", "icon"),
     ("_NSDragPboard", "Apple CFPasteboard drag"),
     ("_NSEventTrackingRunLoopMode", "NSEventTrackingRunLoopMode"),
     ("_NSPrintPanelAccessorySummaryItemNameKey", "name"),
@@ -584,6 +646,10 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_kUTTypeFolder", "public.folder"),
     ("_kUTTypeApplicationBundle", "com.apple.application-bundle"),
     ("_kLSItemDisplayName", "LSItemDisplayName"),
+    (
+        "_kLSSharedFileListSessionLoginItems",
+        launchservices::SESSION_LOGIN_ITEMS,
+    ),
     // Dragged files arrive as this type; the guest compares pasteboard types to it.
     ("_kUTTypeFileURL", "public.file-url"),
     // SDL's clipboard offers text under this type and maps MIME types through
@@ -682,6 +748,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "com.apple.cocoa.pasteboard.multiple-text-selection",
     ),
     ("_NSPasteboardTypePDF", "com.adobe.pdf"),
+    ("_NSPasteboardTypePNG", "public.png"),
     ("_NSPasteboardTypeRTF", "public.rtf"),
     ("_NSPasteboardTypeRTFD", "com.apple.flat-rtfd"),
     (
@@ -752,6 +819,38 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSAccessibilityTitleAttribute", "AXTitle"),
     ("_NSAccessibilityDescriptionAttribute", "AXDescription"),
     ("_NSAccessibilityRoleAttribute", "AXRole"),
+    ("_NSAccessibilityContentListSubrole", "AXContentList"),
+    ("_NSAccessibilityPopoverRole", "AXPopover"),
+    ("_NSAccessibilityScrollAreaRole", "AXScrollArea"),
+    (
+        "_NSAccessibilityMarkedMisspelledTextAttribute",
+        "AXMarkedMisspelled",
+    ),
+    (
+        "_NSAccessibilitySelectedChildrenChangedNotification",
+        "AXSelectedChildrenChanged",
+    ),
+    (
+        "_NSAccessibilityHorizontalOrientationValue",
+        "AXHorizontalOrientation",
+    ),
+    (
+        "_NSAccessibilityVerticalOrientationValue",
+        "AXVerticalOrientation",
+    ),
+    (
+        "_NSAccessibilityUnknownOrientationValue",
+        "AXUnknownOrientation",
+    ),
+    (
+        "_NSMarkedClauseSegmentAttributeName",
+        "NSMarkedClauseSegment",
+    ),
+    ("_NSVerticalGlyphFormAttributeName", "CTVerticalForms"),
+    ("_NSPrintCopies", "NSCopies"),
+    ("_NSPrintFirstPage", "NSFirstPage"),
+    ("_NSPrintLastPage", "NSLastPage"),
+    ("_NSPrintJobSavingURL", "NSJobSavingURL"),
     (
         "_NSAccessibilityRoleDescriptionAttribute",
         "AXRoleDescription",
@@ -887,6 +986,22 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSAccessibilityOutlineRowSubrole", "AXOutlineRow"),
     ("_NSAccessibilitySwitchSubrole", "AXSwitch"),
     ("_NSAccessibilityUnknownSubrole", "AXUnknown"),
+    ("_NSAccessibilityCloseButtonSubrole", "AXCloseButton"),
+    ("_NSAccessibilityMinimizeButtonSubrole", "AXMinimizeButton"),
+    (
+        "_NSAccessibilityFullScreenButtonSubrole",
+        "AXFullScreenButton",
+    ),
+    ("_NSAccessibilityStandardWindowSubrole", "AXStandardWindow"),
+    ("_NSAccessibilityFloatingWindowSubrole", "AXFloatingWindow"),
+    ("_NSAccessibilityTableRowSubrole", "AXTableRow"),
+    ("_NSAccessibilityToggleSubrole", "AXToggle"),
+    ("_NSAccessibilityCreatedNotification", "AXCreated"),
+    (
+        "_NSAccessibilityWindowCreatedNotification",
+        "AXWindowCreated",
+    ),
+    ("_NSAccessibilityUIElementsKey", "AXUIElementsKey"),
     (
         "_NSAccessibilityDisclosureTriangleRole",
         "AXDisclosureTriangle",
@@ -945,6 +1060,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "NSStopProgressFreestandingTemplate",
     ),
     ("_NSImageNameComputer", "NSComputer"),
+    ("_NSImageNameCaution", "NSCaution"),
     ("_NSImageNameMultipleDocuments", "NSMultipleDocuments"),
     ("_NSImageNameStatusAvailable", "NSStatusAvailable"),
     ("_NSImageNameStatusUnavailable", "NSStatusUnavailable"),

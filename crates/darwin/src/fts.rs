@@ -921,7 +921,7 @@ unsafe fn maxarglen(mut argv: *const *const c_char) -> usize {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "fts_open" | "fts_open$INODE64" => fts_open,
         "fts_read" | "fts_read$INODE64" => fts_read,
         "fts_children" | "fts_children$INODE64" => fts_children,

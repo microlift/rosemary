@@ -37,7 +37,8 @@ CPU), since that path is already slow and debug makes it much worse. Use release
 
 Rust 2024 edition, requires Rust 1.99+. Microlift and Microlift-Wasmtime are Git dependencies, so the build
 environment needs network access to fetch them. On Debian-based Linux, install `build-essential pkg-config
-libcurl4-openssl-dev zlib1g-dev libsdl3-dev libglu1-mesa libxkbcommon-dev` first. On macOS, install the Xcode command-line tools.
+libcurl4-openssl-dev zlib1g-dev libsdl3-dev libglu1-mesa libxkbcommon-dev` first. On macOS, install the Xcode command-line tools,
+SDL3 and pkg-config.
 
 Runtime environment variables (`ROSEMARY_OBJC`, `ROSEMARY_BUNDLED`, `ROSEMARY_STRICT_IMPORTS`, etc.) are documented
 in `docs/usage.md` — check there before adding a new one or reasoning about existing runtime toggles.
@@ -89,6 +90,10 @@ There are two Objective-C runtime implementations, selected by `ROSEMARY_OBJC`:
 `rosemary run --objc-debug` turns on expensive fail-fast checks in the `builtin` runtime (allocation tail guards,
 finalized-object quarantine, refcount/weak-slot/autorelease/selector/class-handle validation); it requires
 `ROSEMARY_OBJC=builtin` and is a diagnostic tool, not for normal use.
+
+It is highly recommended that if you are using `ROSEMARY_OBJC=builtin` on macOS that you pair it with a prefix,
+via `ROSEMARY_PREFIX=...`. While code is generally designed to be portable across prefixed and unprefixed modes,
+macOS security restrictions sometimes forbid certain Rosemary functionalities out of prefix.
 
 ### ABI bridging
 

@@ -26,6 +26,7 @@ pub mod accounts;
 #[cfg(not(target_os = "macos"))]
 pub mod acl;
 pub mod appmailbox;
+#[cfg(not(target_os = "macos"))]
 mod asl;
 mod atomics;
 pub mod attrlist;
@@ -84,7 +85,7 @@ pub mod malloc;
 pub mod math;
 pub mod modes;
 pub mod net;
-mod oslog;
+pub mod oslog;
 pub mod pam;
 pub mod passthrough;
 pub mod passwd;
@@ -97,6 +98,7 @@ pub mod random;
 pub mod regex;
 pub mod rlimit;
 pub mod rosemary;
+pub mod sandbox;
 pub mod sched;
 pub mod select;
 pub mod shm;
@@ -137,6 +139,7 @@ pub mod wait;
 mod wait_word;
 pub mod xattr;
 pub mod xlocale;
+pub mod xpc;
 
 /// The environment a guest's `main` receives as `envp`, as `NAME=VALUE`.
 ///
@@ -258,6 +261,17 @@ fn guest_host_symbol(symbol: &str) -> Option<u64> {
     host_symbol(name)
 }
 
+/// Refuse, in a host resolver, every name this crate never lets fall through
+/// to the host: an import and a `dlsym` must refuse the same ones.
+pub fn deny_host_fallback(provider: &mut machish::resolve::NativeDylibProvider) {
+    divergent::deny_in(provider);
+    if libc_backend::using_builtin() {
+        for name in stdio::REFUSED {
+            provider.deny(&format!("_{name}"));
+        }
+    }
+}
+
 /// A stdio name the builtin libc does not implement. The host's would be
 /// handed one of [`stdio`]'s streams, which it cannot read.
 fn stdio_refuses(name: &str) -> bool {
@@ -349,6 +363,7 @@ static DEFAULT_MODULES: &[exports::Module] = &[
     errno::MODULE,
     sysctl::MODULE,
     sysinfo::MODULE,
+    sandbox::MODULE,
     commoncrypto::MODULE,
     math::MODULE,
     spawn::MODULE,
@@ -369,6 +384,7 @@ static SHARED_MODULES: &[exports::Module] = &[
     stat::MODULE,
     fcntl::entry::MODULE,
     stackprobe::MODULE,
+    tls::MODULE,
     atomics::MODULE,
     unfair_lock::MODULE,
     fortify::MODULE,
@@ -399,6 +415,7 @@ static SHARED_MODULES: &[exports::Module] = &[
     printf_l::MODULE,
     sprintf::MODULE,
     strfmt::MODULE,
+    xpc::MODULE,
 ];
 
 /// Builtin modules whose guest exports are not yet ported to macOS.
@@ -424,6 +441,7 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
     oslog::MODULE,
     backtrace::MODULE,
     syslog::MODULE,
+    #[cfg(not(target_os = "macos"))]
     asl::MODULE,
     #[cfg(target_arch = "x86_64")]
     fenv::MODULE,
@@ -487,8 +505,161 @@ fn implemented_variant(symbol: &str, find: fn(&str) -> Option<u64>) -> Option<u6
     }
 }
 
+/// Every bare C name this crate's selected modules implement.
+pub fn implemented_names() -> Vec<&'static str> {
+    modules().flat_map(|module| (module.names)()).collect()
+}
+
+/// The library of libSystem that really exports `symbol`, Mach-O spelling, as
+/// the module implementing it records.
+pub fn library_of(symbol: &str) -> Option<&'static str> {
+    let find = |name: &str| modules().find_map(|module| (module.library)(name));
+    let exact = c_name(symbol);
+    find(exact).or_else(|| find(base_name(symbol)))
+}
+
 pub fn is_implemented(symbol: &str) -> bool {
     implemented(base_name(symbol)).is_some()
+}
+
+/// The libraries libSystem re-exports, and a few they link, by install name:
+/// where a module records each function it answers as really living.
+pub mod library {
+    pub const COMMONCRYPTO: &str = "/usr/lib/system/libcommonCrypto.dylib";
+    pub const COMPILER_RT: &str = "/usr/lib/system/libcompiler_rt.dylib";
+    pub const CORECRYPTO: &str = "/usr/lib/system/libcorecrypto.dylib";
+    pub const DISPATCH: &str = "/usr/lib/system/libdispatch.dylib";
+    pub const DYLD: &str = "/usr/lib/system/libdyld.dylib";
+    pub const KEYMGR: &str = "/usr/lib/system/libkeymgr.dylib";
+    pub const MACHO: &str = "/usr/lib/system/libmacho.dylib";
+    pub const SYSTEM_ASL: &str = "/usr/lib/system/libsystem_asl.dylib";
+    pub const SYSTEM_BLOCKS: &str = "/usr/lib/system/libsystem_blocks.dylib";
+    pub const SYSTEM_C: &str = "/usr/lib/system/libsystem_c.dylib";
+    pub const SYSTEM_COLLECTIONS: &str = "/usr/lib/system/libsystem_collections.dylib";
+    pub const SYSTEM_CORESERVICES: &str = "/usr/lib/system/libsystem_coreservices.dylib";
+    pub const SYSTEM_DARWIN: &str = "/usr/lib/system/libsystem_darwin.dylib";
+    pub const SYSTEM_FEATUREFLAGS: &str = "/usr/lib/system/libsystem_featureflags.dylib";
+    pub const SYSTEM_INFO: &str = "/usr/lib/system/libsystem_info.dylib";
+    pub const SYSTEM_KERNEL: &str = "/usr/lib/system/libsystem_kernel.dylib";
+    pub const SYSTEM_M: &str = "/usr/lib/system/libsystem_m.dylib";
+    pub const SYSTEM_MALLOC: &str = "/usr/lib/system/libsystem_malloc.dylib";
+    pub const SYSTEM_NOTIFY: &str = "/usr/lib/system/libsystem_notify.dylib";
+    pub const SYSTEM_PLATFORM: &str = "/usr/lib/system/libsystem_platform.dylib";
+    pub const SYSTEM_PTHREAD: &str = "/usr/lib/system/libsystem_pthread.dylib";
+    pub const SYSTEM_SANDBOX: &str = "/usr/lib/system/libsystem_sandbox.dylib";
+    pub const SYSTEM_TRACE: &str = "/usr/lib/system/libsystem_trace.dylib";
+    pub const UNWIND: &str = "/usr/lib/system/libunwind.dylib";
+    pub const XPC: &str = "/usr/lib/system/libxpc.dylib";
+    pub const OBJC: &str = "/usr/lib/libobjc.A.dylib";
+    pub const CXXABI: &str = "/usr/lib/libc++abi.dylib";
+    pub const CORE_FOUNDATION: &str =
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
+    pub const XPC_SUPPORT: &str =
+        "/System/Library/PrivateFrameworks/XPCSupport.framework/Versions/A/XPCSupport";
+
+    /// What a sublibrary links, as its load commands name them: a `dlsym` on
+    /// its handle without `RTLD_FIRST` searches these after it.
+    pub fn links(install_name: &str) -> &'static [&'static str] {
+        match install_name {
+            COMPILER_RT => &[
+                UNWIND,
+                SYSTEM_M,
+                SYSTEM_C,
+                SYSTEM_PTHREAD,
+                SYSTEM_KERNEL,
+                SYSTEM_PLATFORM,
+                DYLD,
+            ],
+            DYLD => &[
+                SYSTEM_PLATFORM,
+                SYSTEM_MALLOC,
+                SYSTEM_C,
+                SYSTEM_PTHREAD,
+                XPC,
+                SYSTEM_BLOCKS,
+                SYSTEM_KERNEL,
+                DISPATCH,
+                COMPILER_RT,
+                CXXABI,
+                UNWIND,
+            ],
+            MACHO => &[COMPILER_RT, SYSTEM_MALLOC, DYLD, SYSTEM_C, SYSTEM_KERNEL],
+            SYSTEM_BLOCKS => &[
+                OBJC,
+                SYSTEM_PLATFORM,
+                SYSTEM_MALLOC,
+                SYSTEM_C,
+                DYLD,
+                UNWIND,
+                COMPILER_RT,
+            ],
+            SYSTEM_C => &[
+                COMPILER_RT,
+                DYLD,
+                SYSTEM_KERNEL,
+                SYSTEM_M,
+                SYSTEM_MALLOC,
+                SYSTEM_PLATFORM,
+                SYSTEM_PTHREAD,
+                DISPATCH,
+                MACHO,
+                SYSTEM_ASL,
+                SYSTEM_BLOCKS,
+                SYSTEM_INFO,
+                SYSTEM_NOTIFY,
+                XPC,
+                CORECRYPTO,
+                SYSTEM_TRACE,
+            ],
+            SYSTEM_COLLECTIONS => &[
+                DYLD,
+                COMPILER_RT,
+                SYSTEM_KERNEL,
+                SYSTEM_MALLOC,
+                SYSTEM_C,
+                SYSTEM_BLOCKS,
+            ],
+            SYSTEM_KERNEL => &[],
+            SYSTEM_MALLOC => &[
+                COMPILER_RT,
+                DYLD,
+                SYSTEM_KERNEL,
+                SYSTEM_PLATFORM,
+                SYSTEM_PTHREAD,
+                SYSTEM_FEATUREFLAGS,
+                SYSTEM_C,
+                SYSTEM_BLOCKS,
+                CORECRYPTO,
+            ],
+            SYSTEM_PLATFORM => &[DYLD, SYSTEM_KERNEL],
+            SYSTEM_PTHREAD => &[SYSTEM_KERNEL, SYSTEM_PLATFORM, DYLD, MACHO],
+            XPC => &[
+                DYLD,
+                COMPILER_RT,
+                SYSTEM_KERNEL,
+                SYSTEM_PLATFORM,
+                SYSTEM_PTHREAD,
+                UNWIND,
+                SYSTEM_MALLOC,
+                SYSTEM_C,
+                SYSTEM_BLOCKS,
+                DISPATCH,
+                SYSTEM_SANDBOX,
+                MACHO,
+                SYSTEM_ASL,
+                SYSTEM_COLLECTIONS,
+                SYSTEM_DARWIN,
+                SYSTEM_FEATUREFLAGS,
+                SYSTEM_TRACE,
+                SYSTEM_INFO,
+                SYSTEM_NOTIFY,
+                OBJC,
+                CORE_FOUNDATION,
+                XPC_SUPPORT,
+            ],
+            _ => &[],
+        }
+    }
 }
 
 pub const LIBRARY_NAMES: &[&str] = &[
@@ -508,6 +679,7 @@ pub const LIBRARY_NAMES: &[&str] = &[
     "/usr/lib/libpam.2.dylib",
     "/usr/lib/libpam.dylib",
     "/usr/lib/system/libcompiler_rt.dylib",
+    "/usr/lib/system/libdyld.dylib",
     "/usr/lib/system/libmacho.dylib",
     "/usr/lib/system/libsystem_blocks.dylib",
     "/usr/lib/system/libsystem_c.dylib",
@@ -516,6 +688,7 @@ pub const LIBRARY_NAMES: &[&str] = &[
     "/usr/lib/system/libsystem_malloc.dylib",
     "/usr/lib/system/libsystem_platform.dylib",
     "/usr/lib/system/libsystem_pthread.dylib",
+    "/usr/lib/system/libxpc.dylib",
     // An umbrella over libSystem, which is what a program that loads it as a
     // bundle to look up `free` or `malloc` by name expects to find there.
     "/System/Library/Frameworks/System.framework/Versions/B/System",
@@ -524,12 +697,14 @@ pub const LIBRARY_NAMES: &[&str] = &[
 
 /// Where a MiniDarwin base keeps `libcopyfile`.
 const COPYFILE: &str = "/usr/lib/libcopyfile.dylib";
+/// configd's client library, which libresolv asks for the DNS configuration.
+const SYSTEM_CONFIGURATION: &str = "/usr/lib/system/libsystem_configuration.dylib";
 
-/// The real images [`LIBRARY_NAMES`] re-exports: libSystem's `libcopyfile` is
-/// the base's, Apple's own built against this crate. A native libc has its own.
+/// The real images [`LIBRARY_NAMES`] re-exports: Apple's own, from the base,
+/// built against this crate. A native libc has its own.
 pub fn reexports() -> &'static [&'static str] {
     match libc_backend::using_builtin() {
-        true => &[COPYFILE],
+        true => &[COPYFILE, SYSTEM_CONFIGURATION],
         false => &[],
     }
 }
@@ -597,9 +772,14 @@ mod tests {
         }
         assert_eq!(is_implemented("_kevent"), builtin);
         assert_eq!(published(&lib, "_kevent").is_some(), builtin);
-        // The real libcopyfile, in place of one of this crate's.
+        // The real libcopyfile and libsystem_configuration, in place of any
+        // of this crate's.
         let reexported = lib.reexports("/usr/lib/libSystem.B.dylib");
-        assert_eq!(reexported == [COPYFILE], builtin, "{reexported:?}");
+        assert_eq!(
+            reexported == [COPYFILE, SYSTEM_CONFIGURATION],
+            builtin,
+            "{reexported:?}"
+        );
         assert!(is_implemented("_sysctl"));
         for name in [
             "_clock_gettime",

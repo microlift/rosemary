@@ -275,7 +275,8 @@ pub fn place(
     };
     if !anywhere {
         if flags & VM_FLAGS_OVERWRITE != 0 {
-            return map(address, libc::MAP_FIXED);
+            let replace = || map(address, libc::MAP_FIXED);
+            return crate::vmmap::changing(address, length, Some(prot), replace, Result::is_ok);
         }
         // A fixed request without `OVERWRITE` must not land anywhere else, and
         // a hint is all `mmap` will take without displacing a neighbour.
@@ -353,7 +354,8 @@ pub unsafe fn deallocate(address: u64, size: u64) -> i32 {
         return KERN_INVALID_ADDRESS;
     };
     // SAFETY: the caller's obligation.
-    match unsafe { libc::munmap(start as *mut c_void, len as usize) } {
+    let unmap = || unsafe { libc::munmap(start as *mut c_void, len as usize) };
+    match crate::vmmap::changing(start, len, None, unmap, |&rc| rc == 0) {
         0 => KERN_SUCCESS,
         _ => KERN_INVALID_ADDRESS,
     }

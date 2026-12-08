@@ -1493,16 +1493,11 @@ pub mod entry {
     ]);
 
     exports::exports! {
-        functions {
+        functions in crate::library::SYSTEM_C {
             "signal" => signal_,
             "sigaction" => sigaction_,
-            "sigprocmask" => sigprocmask_,
-            "pthread_sigmask" => pthread_sigmask_,
             "sigaltstack" => sigaltstack_,
-            "sigsuspend" => sigsuspend_,
-            "sigpending" => sigpending_,
             "raise" => raise_,
-            "kill" => kill_,
             "killpg" => killpg_,
             "sigemptyset" => sigemptyset_,
             "sigfillset" => sigfillset_,
@@ -1512,7 +1507,16 @@ pub mod entry {
             "strsignal" => strsignal_,
             "psignal" => psignal_,
         }
-        constants {
+        functions in crate::library::SYSTEM_KERNEL {
+            "sigprocmask" => sigprocmask_,
+            "sigsuspend" => sigsuspend_,
+            "sigpending" => sigpending_,
+            "kill" => kill_,
+        }
+        functions in crate::library::SYSTEM_PTHREAD {
+            "pthread_sigmask" => pthread_sigmask_,
+        }
+        constants in crate::library::SYSTEM_C {
             // Data: the guest indexes the array at this address.
             "sys_signame" => &raw const SYS_SIGNAME as u64,
         }

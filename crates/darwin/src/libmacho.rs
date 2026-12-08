@@ -57,7 +57,7 @@ pub unsafe extern "C" fn swap_fat_arch(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::MACHO {
         "swap_fat_header" => swap_fat_header,
         "swap_fat_arch" => swap_fat_arch,
     }

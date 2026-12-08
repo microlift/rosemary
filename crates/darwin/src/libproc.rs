@@ -594,7 +594,7 @@ pub unsafe extern "C" fn proc_get_wakemon_params(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "kpersona_pidinfo" => kpersona_pidinfo,
         "proc_get_wakemon_params" => proc_get_wakemon_params,
         "proc_pidinfo" => proc_pidinfo,

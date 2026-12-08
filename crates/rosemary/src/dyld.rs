@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, OnceLock};
 
 use crate::cxxlib::Flavor;
+use darwin::library;
 use machish::exports::{ExportTable, ExportValue};
 use machish::image::DependencyKind;
 use machish::image::MachObject;
@@ -197,9 +198,9 @@ impl LinkedImage {
     fn parsed(&self) -> Option<&LinkedExports> {
         self.parsed
             .get_or_init(|| {
-                let bytes = std::fs::read(&self.path)
+                let bytes = machish::Bytes::map(&self.path)
                     .ok()
-                    .or_else(|| std::fs::read(resolve_path(&self.name)?).ok())?;
+                    .or_else(|| machish::Bytes::map(resolve_path(&self.name)?).ok())?;
                 LinkedExports::parse_for_engine(&bytes)
             })
             .as_ref()
@@ -417,6 +418,71 @@ impl LoadedImages {
             (held && !i.unloading.load(Ordering::Acquire)).then_some(i)
         })
     }
+
+    /// `name` in the loaded image of leaf name `named` (any, when `None`), or
+    /// in what that image re-exports.
+    fn resolve_in(
+        &self,
+        named: Option<&str>,
+        name: &str,
+        depth: usize,
+    ) -> Option<machish::resolve::Resolved> {
+        if depth > MAX_REEXPORT_DEPTH {
+            return None;
+        }
+        find(|image| {
+            if image.unloading.load(Ordering::Acquire) {
+                return None;
+            }
+            let is_named = named.is_some_and(|n| n == leaf(&image.path));
+            let own = (named.is_none() || is_named)
+                .then(|| image.exports.get(name))
+                .flatten()
+                // A re-export has no address of its own; see [`MainExports`].
+                .and_then(|export| Some((export.address(image.slide)?, export.kind)))
+                .map(|(addr, kind)| machish::resolve::Resolved {
+                    addr,
+                    kind: match kind {
+                        machish::exports::ExportKind::ThreadLocal => {
+                            machish::resolve::SymbolKind::ThreadLocal
+                        }
+                        _ => machish::resolve::SymbolKind::Function,
+                    },
+                    tag: 0,
+                });
+            // Then what it carried, which unloads with it and so is bound
+            // through it.
+            let found = own
+                .or_else(|| {
+                    image
+                        .linked
+                        .iter()
+                        .filter(|l| named.is_none_or(|n| l.answers_to(n)))
+                        .find_map(|l| l.resolve(&image.linked, name, 0))
+                })
+                // A re-export its own link did not map, because an earlier
+                // `dlopen` already had: dyld binds through it all the same,
+                // whether the re-exporter is this image or one it carried.
+                .or_else(|| {
+                    let named = named?;
+                    let own = is_named.then_some(&image.reexported_dylibs);
+                    let carried = image
+                        .linked
+                        .iter()
+                        .filter(|l| l.answers_to(named))
+                        .filter_map(|l| Some(&l.parsed()?.reexports));
+                    own.into_iter()
+                        .chain(carried)
+                        .flatten()
+                        .find_map(|target| self.resolve_in(Some(leaf(target)), name, depth + 1))
+                })?;
+            let mut bound = self.bound.lock().unwrap_or_else(|e| e.into_inner());
+            if !bound.iter().any(|b| std::ptr::eq(*b, image)) {
+                bound.push(image);
+            }
+            Some(found)
+        })
+    }
 }
 
 impl machish::resolve::SymbolProvider for LoadedImages {
@@ -443,42 +509,7 @@ impl machish::resolve::SymbolProvider for LoadedImages {
         // A two-level reference is a claim about *which* image defines the
         // symbol, and honouring it is the whole reason `machish` carries the
         // library through to here.
-        let named = sym.library.install_name().map(leaf);
-        find(|image| {
-            if image.unloading.load(Ordering::Acquire) {
-                return None;
-            }
-            let own = named
-                .is_none_or(|n| n == leaf(&image.path))
-                .then(|| image.exports.get(sym.name))
-                .flatten()
-                // A re-export has no address of its own; see [`MainExports`].
-                .and_then(|export| Some((export.address(image.slide)?, export.kind)))
-                .map(|(addr, kind)| machish::resolve::Resolved {
-                    addr,
-                    kind: match kind {
-                        machish::exports::ExportKind::ThreadLocal => {
-                            machish::resolve::SymbolKind::ThreadLocal
-                        }
-                        _ => machish::resolve::SymbolKind::Function,
-                    },
-                    tag: 0,
-                });
-            // Then what it carried, which unloads with it and so is bound
-            // through it.
-            let found = own.or_else(|| {
-                image
-                    .linked
-                    .iter()
-                    .filter(|l| named.is_none_or(|n| l.answers_to(n)))
-                    .find_map(|l| l.resolve(&image.linked, sym.name, 0))
-            })?;
-            let mut bound = self.bound.lock().unwrap_or_else(|e| e.into_inner());
-            if !bound.iter().any(|b| std::ptr::eq(*b, image)) {
-                bound.push(image);
-            }
-            Some(found)
-        })
+        self.resolve_in(sym.library.install_name().map(leaf), sym.name, 0)
     }
 }
 
@@ -495,7 +526,7 @@ fn main_exports() -> Option<&'static MainExports> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()?;
-    let bytes = std::fs::read(&path).ok()?;
+    let bytes = machish::Bytes::map(&path).ok()?;
     let linked = LinkedExports::parse_for_engine(&bytes)?;
     let leaked: &'static MainExports = Box::leak(Box::new(MainExports {
         linked,
@@ -610,6 +641,15 @@ mod synthetic {
             .copied()
     }
 
+    /// Whether `path` is, exactly, one of the names a library answers to.
+    pub fn provides_path(path: &str) -> bool {
+        LIBRARIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|l| l.names.iter().any(|n| n == path))
+    }
+
     /// The library a handle names, or `None` for a handle that is not one.
     pub fn by_handle(handle: u64) -> Option<&'static Library> {
         LIBRARIES
@@ -624,26 +664,67 @@ mod synthetic {
 pub use synthetic::Links;
 pub use synthetic::register as register_synthetic;
 
+/// One entry of dyld's image list.
+struct Listed<'a> {
+    header: u64,
+    slide: u64,
+    path: &'a str,
+}
+
+/// Visit dyld's image list in its order, stopping at the first `Some`: the
+/// executable, what it was linked with, then each `dlopen`ed link, its root
+/// before the images it brought in. Every count, index and image notice is a
+/// view of this one list.
+fn find_listed<R>(mut f: impl FnMut(Listed<'_>) -> Option<R>) -> Option<R> {
+    let executable = EXECUTABLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let header = MAIN_HEADER.load(Ordering::Acquire);
+    if let Some((path, slide)) = &executable
+        && header != 0
+        && let Some(found) = f(Listed {
+            header,
+            slide: *slide,
+            path,
+        })
+    {
+        return Some(found);
+    }
+    for image in launch_dependencies() {
+        let listed = Listed {
+            header: image.header,
+            slide: image.slide,
+            path: &image.path,
+        };
+        if let Some(found) = f(listed) {
+            return Some(found);
+        }
+    }
+    find(|image| {
+        image
+            .report
+            .images
+            .iter()
+            .find_map(|i| f(listed_in_link(i)))
+    })
+}
+
+fn listed_in_link(image: &machish::report::ImageReport) -> Listed<'_> {
+    Listed {
+        header: image.base,
+        slide: image.slide,
+        path: &image.path,
+    }
+}
+
 /// Return the guest image at a dyld image-list index.
 fn indexed_image(index: u32) -> Option<(u64, u64, String)> {
-    if index == 0 {
-        let (path, slide) = EXECUTABLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()?;
-        let header = MAIN_HEADER.load(Ordering::Acquire);
-        return (header != 0).then_some((header, slide, path));
-    }
-    // The executable's own link comes next, as dyld lists everything it mapped
-    // at launch before anything `dlopen` adds. Its first image is the executable.
-    let linked = launch_dependencies();
-    let index = index as usize - 1;
-    if let Some(image) = linked.get(index) {
-        return Some((image.header, image.slide, image.path.clone()));
-    }
-    snapshot()
-        .get(index - linked.len())
-        .map(|image| (image.handle, image.slide, image.path.clone()))
+    let mut remaining = index;
+    find_listed(|image| match remaining {
+        0 => Some((image.header, image.slide, image.path.to_string())),
+        _ => {
+            remaining -= 1;
+            None
+        }
+    })
 }
 
 /// The images the executable was linked against at launch, the executable left
@@ -680,9 +761,22 @@ fn is_launch_dependency(handle: u64) -> bool {
 }
 
 fn image_count() -> u32 {
-    u32::from(MAIN_HEADER.load(Ordering::Acquire) != 0)
-        .saturating_add(launch_dependencies().len() as u32)
-        .saturating_add(IMAGE_COUNT.load(Ordering::Acquire) as u32)
+    let mut count = 0u32;
+    find_listed(|_| {
+        count += 1;
+        None::<()>
+    });
+    count
+}
+
+/// `(header, slide)` of every listed image.
+fn listed_headers() -> Vec<(u64, u64)> {
+    let mut headers = Vec::new();
+    find_listed(|image| {
+        headers.push((image.header, image.slide));
+        None::<()>
+    });
+    headers
 }
 
 /// The main executable's `mach_header` as the guest can address it.
@@ -975,16 +1069,16 @@ pub fn open(path: &str) -> std::result::Result<u64, String> {
         return Ok(header);
     }
 
-    let bytes = std::fs::read(&resolved).map_err(|e| format!("{resolved}: {e}"))?;
+    let bytes = machish::Bytes::map(&resolved).map_err(|e| format!("{resolved}: {e}"))?;
     match crate::exec::active().map(|exec| exec.engine()) {
         Some(crate::exec::Engine::Native) => open_with(
             &resolved,
-            &bytes,
+            bytes,
             crate::exec::native::HOST_SPEC,
             crate::cxxlib::HOST,
         ),
         Some(crate::exec::Engine::Emulated) => {
-            let handle = open_with(&resolved, &bytes, X86_64, Flavor::Intel)?;
+            let handle = open_with(&resolved, bytes, X86_64, Flavor::Intel)?;
             crate::aot::profile::note_dlopen(&resolved);
             Ok(handle)
         }
@@ -1022,8 +1116,8 @@ pub fn link_without_running(path: &str) -> std::result::Result<&'static Image, S
     if let Some(image) = find(|i| (i.path == resolved).then_some(i)) {
         return Ok(image);
     }
-    let bytes = std::fs::read(&resolved).map_err(|e| format!("{resolved}: {e}"))?;
-    link(&resolved, &bytes, X86_64, Flavor::Intel)
+    let bytes = machish::Bytes::map(&resolved).map_err(|e| format!("{resolved}: {e}"))?;
+    link(&resolved, bytes, X86_64, Flavor::Intel)
 }
 
 /// Give `darwin::images` this loader's answers, which is how `CFBundle` and the
@@ -1076,19 +1170,21 @@ fn virtual_directory(path: &str) -> bool {
     else {
         return false;
     };
-    let Some(leaf) = bundle.strip_suffix(".framework") else {
+    let Some(leaf) = bundle
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.strip_suffix(".framework"))
+    else {
         return false;
     };
-    !leaf.is_empty()
-        && !leaf.contains('/')
-        && synthetic::find(&format!("{FRAMEWORKS}/{bundle}/{leaf}")).is_some()
+    !leaf.is_empty() && synthetic::find(&format!("{path}/{leaf}")).is_some()
 }
 
 /// Load one image using the architecture and executable-memory policy of the
 /// backend that will call it.
 fn open_with<S: MachSpec + 'static>(
     resolved: &str,
-    bytes: &[u8],
+    bytes: machish::Bytes,
     spec: S,
     flavor: Flavor,
 ) -> std::result::Result<u64, String> {
@@ -1110,7 +1206,10 @@ fn open_with<S: MachSpec + 'static>(
 
     // Every `_dyld_register_func_for_add_image` callback, before this image's
     // own code runs. See [`announce`].
-    announce(leaked.handle, leaked.slide);
+    // dyld lists every image the link mapped, not only its root.
+    for image in &leaked.report.images {
+        announce(image.base, image.slide);
+    }
     // And every `objc_addLoadImageFunc` one, which libobjc calls as it maps an
     // image - before `+load`.
     for image in &leaked.report.images {
@@ -1130,11 +1229,11 @@ fn open_with<S: MachSpec + 'static>(
 /// Map, bind and publish one image, running none of its code.
 fn link<S: MachSpec + 'static>(
     resolved: &str,
-    bytes: &[u8],
+    bytes: machish::Bytes,
     spec: S,
     flavor: Flavor,
 ) -> std::result::Result<&'static Image, String> {
-    let object = MachObject::parse_any(bytes, spec)
+    let object = MachObject::parse_any(&bytes, spec)
         .map_err(|e| format!("{resolved}: not a loadable Mach-O for this backend: {e}"))?;
 
     // The emulated backend keeps anonymous images, which it recompiles rather
@@ -1176,7 +1275,7 @@ fn link<S: MachSpec + 'static>(
     }
     let mut report = loader
         .link_with(
-            bytes,
+            bytes.clone(),
             resolved,
             &mut memory,
             &mut source,
@@ -1195,6 +1294,11 @@ fn link<S: MachSpec + 'static>(
     // image the program was linked with.
     crate::interpose::apply_to_loaded(&mut report, &mut memory)
         .map_err(|e| format!("{resolved}: interpose: {e}"))?;
+    #[cfg(target_os = "macos")]
+    if spec.natively_executable() {
+        crate::gui::native::bind(&mut report, &mut memory)
+            .map_err(|e| format!("{resolved}: overlay: {e}"))?;
+    }
 
     // Say what did not resolve, here, rather than letting the guest find out by
     // calling it. The program's own link says it the same way, and this is the
@@ -1401,7 +1505,9 @@ fn unload(image: &'static Image) {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     for thunk in callbacks {
-        notify(thunk, image.handle, image.slide);
+        for mapped in &image.report.images {
+            notify(thunk, mapped.base, mapped.slide);
+        }
     }
     {
         let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1658,7 +1764,7 @@ fn resolve_path(path: &str) -> Option<String> {
 
 /// The `LC_RPATH` entries of the image at `path`, for `@rpath` expansion.
 fn rpaths_of(path: &str) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(bytes) = machish::Bytes::map(path) else {
         return Vec::new();
     };
     match crate::exec::active().map(|exec| exec.engine()) {
@@ -1772,26 +1878,52 @@ fn global_lookup(name: &str, mangled: &str) -> Option<u64> {
         }
     }
 
-    // Then the libraries this runtime is.
-    if let Some(addr) = crate::frameworks::symbol(name) {
-        return Some(remember_native_symbol(addr, name, None));
-    }
-    // Ahead of the native Objective-C runtime's answer, which is a search of
-    // every host library.
-    if let Some(addr) = crate::gl::host_override(name) {
-        return Some(remember_native_symbol(addr, name, None));
-    }
-    if let Some(addr) = crate::objc::host::symbol(name) {
-        return Some(remember_native_symbol(addr, name, None));
+    // Then whatever an import of `name` binds to, by the same chain: every name
+    // the two lookups once answered apart was a bug.
+    if let Some(addr) = imported_symbol(name, mangled) {
+        return Some(addr);
     }
 
-    // The global fallback, which is a *host* search - and one that has to go
-    // through `darwin`, not straight to `dlsym`. A guest asking `RTLD_DEFAULT`
-    // for `readdir` on Linux would otherwise get glibc's, whose `struct dirent`
-    // is not the one the guest was compiled against; `darwin::symbol` refuses a
-    // divergent name by the same list the loader binds against.
-    let addr = system_symbol(name)?;
+    // What only a `dlsym` reaches: OpenGL's driver half and OpenAL, which are
+    // published lazily rather than enumerated, and the host OpenGL functions
+    // this runtime answers instead.
+    if let Some(addr) = crate::frameworks::symbol(name).or_else(|| crate::gl::host_override(name)) {
+        return Some(remember_native_symbol(addr, name, None));
+    }
+    // And the Objective-C runtime's own families, which no import is bound to
+    // the host for but which the runtime in use answers.
+    let objc = machish::resolve::OBJC_RUNTIME_PREFIXES
+        .iter()
+        .any(|prefix| mangled.starts_with(prefix));
+    let addr = objc.then(|| crate::objc::host::symbol(name)).flatten()?;
     Some(remember_native_symbol(addr, name, None))
+}
+
+/// `mangled` as a flat import binds it, through [`HostProviders::chain`].
+fn imported_symbol(name: &str, mangled: &str) -> Option<u64> {
+    use machish::fixups::{LibraryRef, SymbolRef};
+    use machish::resolve::SymbolKind;
+    thread_local! {
+        // Per thread because the host provider caches behind a `RefCell`, and
+        // built once because building one publishes every framework.
+        static HOSTS: HostProviders = HostProviders::new();
+    }
+    let reference = SymbolRef {
+        name: mangled,
+        library: LibraryRef::Flat,
+        weak_import: false,
+    };
+    let resolve =
+        |hosts: &HostProviders| machish::resolve::resolve_in(&hosts.chain(&[]), &reference);
+    let resolved = HOSTS
+        .try_with(|hosts| resolve(hosts))
+        .unwrap_or_else(|_| resolve(&HostProviders::new()))?;
+    match resolved.kind {
+        SymbolKind::Absent => None,
+        _ if resolved.addr == 0 => None,
+        SymbolKind::Function => Some(remember_native_symbol(resolved.addr, name, None)),
+        SymbolKind::Data | SymbolKind::ThreadLocal => Some(resolved.addr),
+    }
 }
 
 /// `mangled` as `dlsym` on a handle for `root` finds it: the image unless
@@ -2390,21 +2522,6 @@ fn announce_objc(header: u64) {
     }
 }
 
-/// The header of every guest image mapped so far: the program, what it was
-/// linked against, and everything `dlopen` mapped since.
-fn every_header() -> Vec<u64> {
-    let mut headers: Vec<u64> = match MAPPED.get() {
-        Some(images) => images.iter().map(|i| i.header).collect(),
-        None => crate::thunk::current()
-            .map(|vm| vm.program.report.images.iter().map(|i| i.base).collect())
-            .unwrap_or_default(),
-    };
-    for image in snapshot() {
-        headers.extend(image.report.images.iter().map(|i| i.base));
-    }
-    headers
-}
-
 /// Tell one callback about one image.
 ///
 /// The two arguments are dyld's: the image's `mach_header` and its slide.
@@ -2826,6 +2943,31 @@ fn describe(addr: u64) -> Option<Described> {
     }) {
         return Some(found);
     }
+    // The images the launch mapped: under `native` there is no VM to ask, and
+    // an embedded interpreter finds its own home through `dladdr` on itself.
+    if let Some((index, image)) = MAPPED.get().and_then(|images| {
+        images
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.segments.iter().any(|(lo, hi)| addr >= *lo && addr < *hi))
+    }) {
+        let exports = match index {
+            0 => main_exports().map(|m| &m.linked.exports),
+            _ => PROGRAM_IMAGES
+                .get()
+                .and_then(|linked| linked.iter().find(|l| l.path == image.path))
+                .and_then(LinkedImage::exports),
+        };
+        let (sname, saddr) = exports
+            .map(|e| nearest_export(e, image.slide, addr))
+            .unwrap_or((0, 0));
+        return Some(Described {
+            fname: path_cstr(&image.path),
+            fbase: image.header,
+            sname,
+            saddr,
+        });
+    }
     // The main executable, which is a guest image with no `Image` record.
     let vm = crate::thunk::current()?;
     if !vm.program.is_guest_address(addr) {
@@ -2971,6 +3113,37 @@ pub(crate) mod entry {
         false
     }
 
+    /// `bool _dyld_shared_cache_contains_path(const char *path)`
+    ///
+    /// Whether `path` names a library that has no file of its own, which is
+    /// what a program asks before it looks for a system framework on disk.
+    /// The libraries this runtime provides are those; under the host's
+    /// frameworks, the host's cache answers.
+    ///
+    /// # Safety
+    ///
+    /// `path` is null or NUL-terminated.
+    pub unsafe extern "C" fn dyld_shared_cache_contains_path(path: *const c_char) -> bool {
+        if path.is_null() {
+            return false;
+        }
+        // SAFETY: the caller's NUL-terminated string.
+        let text = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+        if text.starts_with('/') && super::synthetic::provides_path(&text) {
+            return true;
+        }
+        if crate::frameworks::using_builtin() {
+            return false;
+        }
+        let Some(host) = crate::host::symbol("_dyld_shared_cache_contains_path") else {
+            return false;
+        };
+        // SAFETY: the host's own function of this signature.
+        let f: unsafe extern "C" fn(*const c_char) -> bool =
+            unsafe { core::mem::transmute(host as usize as *const ()) };
+        unsafe { f(path) }
+    }
+
     /// `const void *_dyld_get_shared_cache_range(size_t *length)`
     ///
     /// # Safety
@@ -3024,15 +3197,7 @@ pub(crate) mod entry {
             .unwrap_or_else(|e| e.into_inner())
             .push(f);
 
-        let mut already: Vec<(u64, u64)> = Vec::new();
-        if let Some((_, slide)) = super::EXECUTABLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            already.push((super::MAIN_HEADER.load(Ordering::Acquire), slide));
-        }
-        already.extend(super::snapshot().iter().map(|i| (i.handle, i.slide)));
+        let already = super::listed_headers();
         for (header, slide) in already {
             super::notify(f, header, slide);
         }
@@ -3052,7 +3217,7 @@ pub(crate) mod entry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(f);
-        for header in super::every_header() {
+        for (header, _) in super::listed_headers() {
             if super::has_objc(header) {
                 super::notify_objc(f, header);
             }
@@ -3586,102 +3751,152 @@ pub(crate) mod entry {
     }
 }
 
-/// Every name [`provider`] defines, and the function it binds to.
-fn entries() -> [(&'static str, *const ()); 33] {
+/// Every name [`provider`] defines, the library that really exports it, and
+/// the function it binds to.
+fn entries() -> [(&'static str, &'static str, *const ()); 34] {
     [
-        ("_NSAddImage", entry::ns_add_image as *const ()),
+        (
+            "_NSAddImage",
+            library::DYLD,
+            entry::ns_add_image as *const (),
+        ),
         (
             "_NSLookupSymbolInImage",
+            library::DYLD,
             entry::ns_lookup_symbol_in_image as *const (),
         ),
         (
             "_NSIsSymbolNameDefined",
+            library::DYLD,
             entry::ns_is_symbol_name_defined as *const (),
         ),
         (
             "_NSLookupAndBindSymbol",
+            library::DYLD,
             entry::ns_lookup_and_bind_symbol as *const (),
         ),
         (
             "_NSAddressOfSymbol",
+            library::DYLD,
             entry::ns_address_of_symbol as *const (),
         ),
-        ("_NSLinkEditError", entry::ns_link_edit_error as *const ()),
-        ("_dlopen", entry::dlopen as *const ()),
-        ("_dlsym", entry::dlsym as *const ()),
-        ("_dlclose", entry::dlclose as *const ()),
-        ("_dlerror", entry::dlerror as *const ()),
-        ("_dladdr", entry::dladdr as *const ()),
-        ("__dyld_image_count", entry::dyld_image_count as *const ()),
+        (
+            "_NSLinkEditError",
+            library::DYLD,
+            entry::ns_link_edit_error as *const (),
+        ),
+        ("_dlopen", library::DYLD, entry::dlopen as *const ()),
+        ("_dlsym", library::DYLD, entry::dlsym as *const ()),
+        ("_dlclose", library::DYLD, entry::dlclose as *const ()),
+        ("_dlerror", library::DYLD, entry::dlerror as *const ()),
+        ("_dladdr", library::DYLD, entry::dladdr as *const ()),
+        (
+            "__dyld_image_count",
+            library::DYLD,
+            entry::dyld_image_count as *const (),
+        ),
         (
             "__dyld_get_image_header",
+            library::DYLD,
             entry::dyld_get_image_header as *const (),
         ),
         (
             "__NSGetMachExecuteHeader",
+            library::SYSTEM_C,
             entry::ns_get_mach_execute_header as *const (),
         ),
         (
             "__dyld_get_image_vmaddr_slide",
+            library::DYLD,
             entry::dyld_get_image_vmaddr_slide as *const (),
         ),
         (
             "__dyld_get_image_name",
+            library::DYLD,
             entry::dyld_get_image_name as *const (),
         ),
         (
             "__dyld_image_containing_address",
+            library::DYLD,
             entry::dyld_image_containing_address as *const (),
         ),
         (
             "_dyld_image_path_containing_address",
+            library::DYLD,
             entry::dyld_image_path_containing_address as *const (),
         ),
         (
             "_dyld_image_header_containing_address",
+            library::DYLD,
             entry::dyld_image_header_containing_address as *const (),
         ),
         (
             "_dyld_shared_cache_some_image_overridden",
+            library::DYLD,
             entry::dyld_shared_cache_some_image_overridden as *const (),
         ),
         (
+            "__dyld_shared_cache_contains_path",
+            library::DYLD,
+            entry::dyld_shared_cache_contains_path as *const (),
+        ),
+        (
             "__dyld_get_shared_cache_range",
+            library::DYLD,
             entry::dyld_get_shared_cache_range as *const (),
         ),
         (
             "__dyld_is_preoptimized_objc_image_loaded",
+            library::DYLD,
             entry::dyld_is_preoptimized_objc_image_loaded as *const (),
         ),
         (
             "__dyld_get_swift_prespecialized_data",
+            library::DYLD,
             entry::dyld_get_swift_prespecialized_data as *const (),
         ),
         (
             "__dyld_find_pointer_hash_table_entry",
+            library::DYLD,
             entry::dyld_find_pointer_hash_table_entry as *const (),
         ),
         (
             "__dyld_register_func_for_add_image",
+            library::DYLD,
             entry::dyld_register_func_for_add_image as *const (),
         ),
         (
             "_objc_addLoadImageFunc",
+            crate::frameworks::LIBOBJC,
             entry::objc_add_load_image_func as *const (),
         ),
         (
             "__dyld_register_func_for_remove_image",
+            library::DYLD,
             entry::dyld_register_func_for_remove_image as *const (),
         ),
-        ("_getsegbyname", entry::getsegbyname as *const ()),
-        ("_getsectbyname", entry::getsectbyname as *const ()),
+        (
+            "_getsegbyname",
+            library::MACHO,
+            entry::getsegbyname as *const (),
+        ),
+        (
+            "_getsectbyname",
+            library::MACHO,
+            entry::getsectbyname as *const (),
+        ),
         (
             "_getsectbynamefromheader_64",
+            library::MACHO,
             entry::getsectbynamefromheader_64 as *const (),
         ),
-        ("_getsectiondata", entry::getsectiondata as *const ()),
-        ("_get_etext", entry::get_etext as *const ()),
-        ("_get_end", entry::get_end as *const ()),
+        (
+            "_getsectiondata",
+            library::MACHO,
+            entry::getsectiondata as *const (),
+        ),
+        ("_get_etext", library::MACHO, entry::get_etext as *const ()),
+        ("_get_end", library::MACHO, entry::get_end as *const ()),
     ]
 }
 
@@ -3693,10 +3908,38 @@ fn entries() -> [(&'static str, *const ()); 33] {
 pub fn provider() -> SyntheticDylib {
     let mut lib = SyntheticDylib::new("<rosemary dyld>");
     lib.flat(true);
-    for (name, f) in entries() {
+    for (name, _, f) in entries() {
         lib.define_fn(name, f);
     }
     lib
+}
+
+/// What [`provider`] binds the C identifier `name` to, so that `dlsym` agrees
+/// with an import. None when the running link leaves the dyld family to the
+/// host's loader, as a native run against the host's frameworks does.
+pub fn provided(name: &str) -> Option<u64> {
+    let native = matches!(
+        crate::exec::active().map(|exec| exec.engine()),
+        Some(crate::exec::Engine::Native)
+    );
+    if native && !crate::frameworks::using_builtin() {
+        return None;
+    }
+    let mangled = format!("_{name}");
+    entries()
+        .into_iter()
+        .find(|(symbol, _, _)| *symbol == mangled)
+        .map(|(_, _, f)| f as u64)
+}
+
+/// The library that really exports the C identifier `name`, for a name
+/// [`provider`] defines.
+pub fn library_of(name: &str) -> Option<&'static str> {
+    let mangled = format!("_{name}");
+    entries()
+        .into_iter()
+        .find(|(symbol, _, _)| *symbol == mangled)
+        .map(|(_, library, _)| library)
 }
 
 #[cfg(test)]
@@ -3773,6 +4016,52 @@ mod tests {
         let by_leaf = synthetic::find("librosemaryprobe.dylib").unwrap();
         assert_eq!(by_leaf.handle, by_path.handle);
         assert!(synthetic::find("librosemaryabsent.dylib").is_none());
+    }
+
+    /// What the loader binds from its own chain is what `dlsym(RTLD_DEFAULT)`
+    /// finds: every name the two answered apart has been a bug.
+    #[test]
+    fn a_global_search_finds_what_an_import_binds() {
+        use machish::fixups::{LibraryRef, SymbolRef};
+        let hosts = HostProviders::new();
+        let chain = hosts.chain(&[]);
+        let mut names = std::collections::BTreeSet::new();
+        for provider in &chain {
+            provider.enumerate(&mut |name, _| {
+                names.insert(name.to_string());
+            });
+        }
+        let mut wrong = Vec::new();
+        for mangled in &names {
+            let Some(name) = mangled.strip_prefix('_') else {
+                continue;
+            };
+            let reference = SymbolRef {
+                name: mangled,
+                library: LibraryRef::Flat,
+                weak_import: false,
+            };
+            let Some(bound) = machish::resolve::resolve_in(&chain, &reference) else {
+                continue;
+            };
+            if bound.addr == 0 {
+                continue;
+            }
+            let found = global_lookup(name, mangled);
+            let called = remember_native_symbol(bound.addr, name, None);
+            if found != Some(bound.addr) && found != Some(called) {
+                wrong.push(format!(
+                    "{mangled}: bound {:#x}, dlsym {found:x?}",
+                    bound.addr
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} names:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 
     #[test]

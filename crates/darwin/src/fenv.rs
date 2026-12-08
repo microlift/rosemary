@@ -145,7 +145,7 @@ pub unsafe extern "C" fn feupdateenv(envp: *const Fenv) -> c_int {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_M {
         "fegetenv" => fegetenv,
         "fesetenv" => fesetenv,
         "feholdexcept" => feholdexcept,

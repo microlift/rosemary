@@ -145,7 +145,7 @@ pub extern "C" fn check_fd_set_overflow(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "select" => select,
         "pselect" => pselect,
         "__darwin_check_fd_set_overflow" => check_fd_set_overflow,

@@ -408,6 +408,14 @@ pub enum Tier {
     Final,
 }
 
+impl Tier {
+    /// Whether code at this tier exits once its replacement is published, so a thread
+    /// that never returns to the run loop still reaches the replacement.
+    pub fn supersedable(self) -> bool {
+        self == Tier::Provisional
+    }
+}
+
 /// How many times a lift of generated code is retried when its bytes change before
 /// it can be published. Past it the translation is published anyway and its pages
 /// queued, so it runs at most until the next drain retires it: a write racing an
@@ -633,8 +641,10 @@ impl CodeCache {
     ///
     /// The replacement takes over every link cell that named the old translation, and
     /// each thread drops the rows it published for it the next time it looks one up, as
-    /// it would for code a write retired. The old code stays mapped, so a thread still
-    /// inside it finishes there.
+    /// it would for code a write retired. A thread that never looks one up, linking from
+    /// region to region, leaves the old code at its next entry to it: the old code is
+    /// [superseded](microlift::runtime::Translation::supersede). It stays mapped, so a
+    /// thread still inside it finishes there.
     pub fn upgrade<M: Regions>(&self, program: &Program<M>, pc: u64) {
         if !self.is_provisional(pc) {
             return;
@@ -773,24 +783,24 @@ impl CodeCache {
         program: &Program<M>,
         pc: u64,
     ) -> Option<Arc<Translation>> {
-        let tiered = self.tiered.load(Ordering::Relaxed);
         let cached = self.cached.read().unwrap_or_else(|e| e.into_inner());
-        let (part, region) = cached
-            .iter()
-            // Provisional code runs only where something will upgrade it.
-            .filter(|part| part.tier == Tier::Final || tiered)
-            .find_map(|part| {
-                // The thread mapping cold parts in the background was not forked.
-                if crate::fork::in_child() && !part.code_mapped() {
-                    let _ = part.map_code();
-                }
-                let index = part.claim(pc)?;
-                Some((part, part.region(&self.config, index)?))
-            })?;
+        let (part, region) = cached.iter().find_map(|part| {
+            // The thread mapping cold parts in the background was not forked.
+            if crate::fork::in_child() && !part.code_mapped() {
+                let _ = part.map_code();
+            }
+            let index = part.claim(pc)?;
+            Some((part, part.region(&self.config, index)?))
+        })?;
         let cold = !part.hot;
         let translation = region.translation;
+        // `covered` is in lift-time addresses; the code runs `moved` from there.
         let start = translation.covered.iter().map(|r| r.start).min()?;
         let end = translation.covered.iter().map(|r| r.end).max()?;
+        let (start, end) = (
+            start.wrapping_add(part.moved()),
+            end.wrapping_add(part.moved()),
+        );
         crate::fault::placed(
             translation.entry as usize as u64,
             translation.link_target as usize as u64,
@@ -816,7 +826,6 @@ impl CodeCache {
         if crate::shims::vmmap::tracing() {
             eprintln!("rosemary: aot: published {pc:#x}");
         }
-        let provisional = part.tier == Tier::Provisional;
         drop(cached);
         if cold {
             // Code that ran is what the next build compiles first and fully; code the
@@ -825,14 +834,12 @@ impl CodeCache {
             crate::aot::profile::note_miss(program, pc);
         }
         let mut published = self.write();
-        let translation = published.cache.insert(translation);
+        let (translation, unreachable) = published.cache.insert_displacing(translation);
         published.retained.push(Arc::clone(&translation));
-        if provisional {
-            published.provisional.insert(pc);
-        }
         self.inserts.fetch_add(1, Ordering::Release);
         self.index
             .publish(&translation.resume_points, Arc::as_ptr(&translation));
+        supersede(&[], &unreachable);
         Some(translation)
     }
 
@@ -982,7 +989,7 @@ impl CodeCache {
         // The one call that matters: as well as making the translation findable, this
         // fills in every link cell whose target is already compiled, and every cell
         // *elsewhere* that has been waiting for one of these resume points.
-        let translation = published.cache.insert(translation);
+        let (translation, unreachable) = published.cache.insert_displacing(translation);
         published.retained.push(Arc::clone(&translation));
         if tier == Tier::Provisional {
             published.provisional.insert(pc);
@@ -991,11 +998,13 @@ impl CodeCache {
         self.inserts.fetch_add(1, Ordering::Release);
         self.index
             .publish(&translation.resume_points, Arc::as_ptr(&translation));
-        if replacing {
-            // After the index answers with the replacement: a thread that caught up
-            // before then would relink the old code and never be told again.
-            crate::smc::retire(&translation.resume_points);
-        }
+        // After the index answers with the replacement: a thread that caught up
+        // before then would relink the old code and never be told again.
+        let replaced: &[u64] = match replacing {
+            true => &translation.resume_points,
+            false => &[],
+        };
+        supersede(replaced, &unreachable);
         if let Some(snapshot) = snapshot {
             let snapshot = Arc::new(snapshot);
             let mut pages: Vec<u64> = snapshot.pages().collect();
@@ -1087,6 +1096,26 @@ impl CodeCache {
     }
 }
 
+/// Retire `replaced` and every address of `unreachable`, which no lookup finds any more,
+/// then make `unreachable` send any thread still linking into it back to the run loop,
+/// which catches up and enters what replaced it.
+///
+/// Called once the index answers with the replacement, so the run loop cannot find
+/// the old code again and exit from it forever.
+fn supersede(replaced: &[u64], unreachable: &[Arc<Translation>]) {
+    let mut retired: Vec<u64> = unreachable
+        .iter()
+        .flat_map(|old| old.resume_points.iter().copied())
+        .chain(replaced.iter().copied())
+        .collect();
+    retired.sort_unstable();
+    retired.dedup();
+    crate::smc::retire(&retired);
+    for old in unreachable {
+        old.supersede();
+    }
+}
+
 /// What a translation of generated code was made from: the bytes of the region it
 /// derives from, as lifted, and any data it read outside them, as they are now.
 fn snapshot_of(translation: &Translation, start: u64, bytes: &[u8]) -> crate::smc::Snapshot {
@@ -1111,14 +1140,12 @@ fn snapshot_of(translation: &Translation, start: u64, bytes: &[u8]) -> crate::sm
         // FIXME (ACCURACY): read after the lift rather than by it, so a store to a
         // jump table between the two is missed. Every arena this has met keeps its
         // tables inside the region.
-        // SAFETY: tracked arena memory, which is never unmapped.
-        let live = unsafe {
-            std::slice::from_raw_parts(
-                dep.start as usize as *const u8,
-                (dep.end - dep.start) as usize,
-            )
-        };
-        ranges.push((dep.start, live.into()));
+        // A table the guest has unmapped since is left out, and the region's own
+        // bytes then decide.
+        let mut live = vec![0u8; (dep.end - dep.start) as usize];
+        if crate::smc::read(dep.start, &mut live) {
+            ranges.push((dep.start, live.into()));
+        }
     }
     crate::smc::Snapshot {
         entry: start,
@@ -1149,6 +1176,7 @@ fn compile_region(
     // A JIT repoints its calls by storing new 64-bit immediates; read them as data
     // so that does not retire the region.
     config.live_immediates = generated;
+    config.supersedable = tier.supersedable();
 
     let lifted = lift_to_code::<X86_64>(bytes, region.range.start, config)?;
     let lift_took = clock.map(|c| c.elapsed());

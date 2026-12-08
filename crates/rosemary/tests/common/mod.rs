@@ -75,6 +75,27 @@ pub fn hello() -> Option<String> {
         .clone()
 }
 
+/// Calls `step` until `shared[0]` is set, counting in `shared[1]`. `argv` is the
+/// host's `shared`, so a test can watch and stop a loop that never leaves linked code.
+pub const SPIN_C: &str = r#"
+long __attribute__((noinline)) step(long a) { return a + 1; }
+
+int main(int argc, char **argv) {
+    volatile long *shared = (volatile long *)argv;
+    while (!shared[0]) {
+        shared[1] = step(shared[1]);
+    }
+    return 0;
+}
+"#;
+
+pub fn spin_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("spin", SPIN_C, &["-O1"]))
+        .clone()
+}
+
 pub const LINK_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>

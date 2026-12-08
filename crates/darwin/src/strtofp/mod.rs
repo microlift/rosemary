@@ -266,7 +266,7 @@ pub(crate) unsafe fn strtold_x87(nptr: *const c_char, endptr: *mut *mut c_char) 
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "atof" => atof,
         "strtod" => strtod,
         "strtod_l" => strtod_l,

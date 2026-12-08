@@ -78,7 +78,7 @@ pub unsafe extern "C" fn qsort_b(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "qsort" => qsort,
         "qsort_b" => qsort_b,
         "bsearch" => bsearch,

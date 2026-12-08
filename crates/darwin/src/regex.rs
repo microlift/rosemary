@@ -583,7 +583,7 @@ pub unsafe extern "C" fn darwin_regerror(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "regcomp" => darwin_regcomp,
         "regncomp" => darwin_regncomp,
         "regexec" => darwin_regexec,

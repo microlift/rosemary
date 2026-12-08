@@ -208,7 +208,7 @@ pub unsafe extern "C" fn OSSpinLockUnlock(lock: *mut c_void) {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_PLATFORM {
         "OSAtomicAdd32" => OSAtomicAdd32,
         "OSAtomicAdd32Barrier" => OSAtomicAdd32Barrier,
         "OSAtomicAdd64" => OSAtomicAdd64,

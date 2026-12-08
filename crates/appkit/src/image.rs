@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::{cell::RefCell, ptr};
 
-use foundation::geometry::{NSRect, NSSize};
+use foundation::geometry::{NSPoint, NSRect, NSSize};
 use objc::object::Id;
 use objc::sel::Sel;
 
@@ -28,6 +28,22 @@ pub struct Image {
     /// run once, when the image's pixels are first wanted.
     handler: Id,
     handler_flipped: usize,
+    /// `-setAlignmentRect:`, meaningful once `alignment_rect_set` is nonzero;
+    /// until then the alignment rect is the whole image.
+    alignment_rect: NSRect,
+    alignment_rect_set: usize,
+    /// `-setCapInsets:`: the edges a stretched image draws unstretched.
+    cap_insets: EdgeInsets,
+}
+
+/// `NSEdgeInsets`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EdgeInsets {
+    pub top: f64,
+    pub left: f64,
+    pub bottom: f64,
+    pub right: f64,
 }
 
 pub const INSTANCE_SIZE: usize = size_of::<Image>();
@@ -555,7 +571,10 @@ unsafe extern "C" fn image_named(_class: Id, _sel: Sel, name: Id) -> Id {
                 .find_map(|extension| bundle.resource(&name, extension))
         })
     });
-    let Some(bytes) = path.and_then(|path| std::fs::read(path).ok()) else {
+    let bytes = path
+        .and_then(|path| std::fs::read(path).ok())
+        .or_else(|| catalog_image(&name));
+    let Some(bytes) = bytes else {
         return std::ptr::null_mut();
     };
     let class = objc::class::lookup(c"NSImage").expect("declared before its methods");
@@ -573,6 +592,25 @@ unsafe extern "C" fn image_named(_class: Id, _sel: Sel, name: Id) -> Id {
     mark_template_by_name(image, &name);
     named.insert(name, image as usize);
     image
+}
+
+/// The image asset `name` in the main bundle's asset catalog, as the data
+/// of a document `-initWithData:` reads; a refused asset is reported once.
+fn catalog_image(name: &str) -> Option<Vec<u8>> {
+    static REPORTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let bundle = foundation::bundle::main()?;
+    let catalog = crate::catalog::of_bundle(&bundle.root)?;
+    match catalog.image(name, crate::appearance::is_dark())? {
+        Ok(document) => Some(document),
+        Err(why) => {
+            let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+            if !reported.iter().any(|r| r == name) {
+                eprintln!("rosemary: appkit: +[NSImage imageNamed:] {name:?}: {why}");
+                reported.push(name.to_string());
+            }
+            None
+        }
+    }
 }
 
 /// AppKit's convention for `+imageNamed:` and `-[NSBundle imageForResource:]`:
@@ -782,6 +820,9 @@ unsafe extern "C" fn copy_with_zone(receiver: Id, _sel: Sel, _zone: *mut c_void)
     to.size = from.size;
     to.template = from.template;
     to.focus_drawn = from.focus_drawn;
+    to.alignment_rect = from.alignment_rect;
+    to.alignment_rect_set = from.alignment_rect_set;
+    to.cap_insets = from.cap_insets;
     let description = crate::props::object(receiver, "accessibilityDescription");
     if !description.is_null() {
         let key = objc::sel::get("accessibilityDescription") as *const c_void;
@@ -804,6 +845,23 @@ unsafe extern "C" fn size(receiver: Id, _sel: Sel) -> NSSize {
 
 unsafe extern "C" fn set_size(receiver: Id, _sel: Sel, size: NSSize) {
     image_of(receiver).size = size;
+}
+
+unsafe extern "C" fn alignment_rect(receiver: Id, _sel: Sel) -> NSRect {
+    let image = image_of(receiver);
+    match image.alignment_rect_set != 0 {
+        true => image.alignment_rect,
+        false => NSRect {
+            origin: NSPoint::default(),
+            size: image.size,
+        },
+    }
+}
+
+unsafe extern "C" fn set_alignment_rect(receiver: Id, _sel: Sel, rect: NSRect) {
+    let image = image_of(receiver);
+    image.alignment_rect = rect;
+    image.alignment_rect_set = 1;
 }
 
 /// `-initWithCGImage:size:`, where a zero size means the image's pixel size.
@@ -869,17 +927,107 @@ fn draw(
     let Some((width, height, pixels)) = crate::graphics::image_bgra(cg_image) else {
         return;
     };
-    crate::backing::draw_image(
-        &pixels,
-        width,
-        height,
-        image.size,
-        destination,
-        from,
-        operation,
-        fraction,
-        respect_flipped,
+    let whole = from.size.width <= 0.0 || from.size.height <= 0.0;
+    let pieces = match whole && image.cap_insets != EdgeInsets::default() {
+        true => nine_parts(image.size, image.cap_insets, destination, respect_flipped),
+        false => vec![(destination, from)],
+    };
+    for (destination, from) in pieces {
+        crate::backing::draw_image(
+            &pixels,
+            width,
+            height,
+            image.size,
+            destination,
+            from,
+            operation,
+            fraction,
+            respect_flipped,
+        );
+    }
+}
+
+/// The image of `size` drawn into `destination` as AppKit draws one with cap
+/// insets: the corners at their own size, the edges stretched along their
+/// length, and the middle stretched both ways. Each part as the destination
+/// and the image rect it takes.
+fn nine_parts(
+    size: NSSize,
+    insets: EdgeInsets,
+    destination: NSRect,
+    respect_flipped: bool,
+) -> Vec<(NSRect, NSRect)> {
+    // Image rects have their origin at the bottom left, so the image's
+    // bottom band starts at 0.
+    let columns = |total: f64, total_out: f64, low: f64, high: f64| {
+        [
+            (0.0, low, 0.0, low),
+            (low, total - high, low, total_out - high),
+            (total - high, total, total_out - high, total_out),
+        ]
+    };
+    let across = columns(
+        size.width,
+        destination.size.width,
+        insets.left,
+        insets.right,
     );
+    let up = columns(
+        size.height,
+        destination.size.height,
+        insets.bottom,
+        insets.top,
+    );
+    // The image's top is at the destination's top as it is seen: its least y
+    // when the context is flipped and the image is drawn upright in it.
+    let upright_in_flipped =
+        respect_flipped && crate::backing::focused_device().is_some_and(|device| device.flipped);
+    let mut parts = Vec::with_capacity(9);
+    for (from_y0, from_y1, to_y0, to_y1) in up {
+        let (to_y0, to_y1) = match upright_in_flipped {
+            true => (
+                destination.size.height - to_y1,
+                destination.size.height - to_y0,
+            ),
+            false => (to_y0, to_y1),
+        };
+        for (from_x0, from_x1, to_x0, to_x1) in across {
+            if from_x1 <= from_x0 || from_y1 <= from_y0 || to_x1 <= to_x0 || to_y1 <= to_y0 {
+                continue;
+            }
+            parts.push((
+                NSRect {
+                    origin: NSPoint {
+                        x: destination.origin.x + to_x0,
+                        y: destination.origin.y + to_y0,
+                    },
+                    size: NSSize {
+                        width: to_x1 - to_x0,
+                        height: to_y1 - to_y0,
+                    },
+                },
+                NSRect {
+                    origin: NSPoint {
+                        x: from_x0,
+                        y: from_y0,
+                    },
+                    size: NSSize {
+                        width: from_x1 - from_x0,
+                        height: from_y1 - from_y0,
+                    },
+                },
+            ));
+        }
+    }
+    parts
+}
+
+unsafe extern "C" fn cap_insets(receiver: Id, _sel: Sel) -> EdgeInsets {
+    image_of(receiver).cap_insets
+}
+
+unsafe extern "C" fn set_cap_insets(receiver: Id, _sel: Sel, insets: EdgeInsets) {
+    image_of(receiver).cap_insets = insets;
 }
 
 /// Whether `-setTemplate:` marked the image, which is what a tint colour applies to.
@@ -1109,6 +1257,10 @@ pub(crate) fn install() {
         "initByReferencingURL:" => init_with_contents_of_url, c"@24@0:8@16";
         "size" => size, c"{CGSize=dd}16@0:8";
         "setSize:" => set_size, c"v32@0:8{CGSize=dd}16";
+        "alignmentRect" => alignment_rect, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
+        "setAlignmentRect:" => set_alignment_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+        "capInsets" => cap_insets, c"{NSEdgeInsets=dddd}16@0:8";
+        "setCapInsets:" => set_cap_insets, c"v48@0:8{NSEdgeInsets=dddd}16";
         "setTemplate:" => set_template, c"v20@0:8c16";
         "isTemplate" => is_template, c"c16@0:8";
         "copyWithZone:" => copy_with_zone, c"@24@0:8^v16";
@@ -1156,6 +1308,67 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+        NSRect {
+            origin: NSPoint { x, y },
+            size: NSSize { width, height },
+        }
+    }
+
+    /// Gecko stretches a 3r-square rounded mask with r-wide cap insets over
+    /// a whole menu: the corners keep their size, the rest stretches.
+    #[test]
+    fn cap_insets_keep_the_corners_at_their_own_size() {
+        let size = NSSize {
+            width: 30.0,
+            height: 30.0,
+        };
+        let insets = EdgeInsets {
+            top: 10.0,
+            left: 10.0,
+            bottom: 10.0,
+            right: 10.0,
+        };
+        let parts = nine_parts(size, insets, rect(5.0, 7.0, 200.0, 100.0), false);
+        assert_eq!(parts.len(), 9);
+        // Bottom left, then the bottom edge, then the middle.
+        assert_eq!(
+            parts[0],
+            (rect(5.0, 7.0, 10.0, 10.0), rect(0.0, 0.0, 10.0, 10.0))
+        );
+        assert_eq!(
+            parts[1],
+            (rect(15.0, 7.0, 180.0, 10.0), rect(10.0, 0.0, 10.0, 10.0))
+        );
+        assert_eq!(
+            parts[4],
+            (rect(15.0, 17.0, 180.0, 80.0), rect(10.0, 10.0, 10.0, 10.0))
+        );
+        // Top right.
+        assert_eq!(
+            parts[8],
+            (rect(195.0, 97.0, 10.0, 10.0), rect(20.0, 20.0, 10.0, 10.0))
+        );
+    }
+
+    /// A destination no bigger than the caps leaves out the parts with no
+    /// room.
+    #[test]
+    fn cap_insets_drop_parts_with_no_room() {
+        let size = NSSize {
+            width: 30.0,
+            height: 30.0,
+        };
+        let insets = EdgeInsets {
+            top: 10.0,
+            left: 10.0,
+            bottom: 10.0,
+            right: 10.0,
+        };
+        let parts = nine_parts(size, insets, rect(0.0, 0.0, 20.0, 20.0), false);
+        assert_eq!(parts.len(), 4, "only the four corners fit");
+    }
 
     /// The alpha of each row of an image's pixels, top row first.
     fn row_alphas(image: Id) -> Vec<u8> {
@@ -1309,9 +1522,19 @@ pub mod bitmap {
         /// rep is half as many points as pixels - and that is exactly what the
         /// setter is for.
         declared: NSSize,
+        /// `NSBitmapFormat`, as the initialiser was given it.
+        format: usize,
     }
 
     pub const INSTANCE_SIZE: usize = size_of::<BitmapRep>();
+
+    /// `NSBitmapFormat` bits a Quartz bitmap context here cannot draw into.
+    const ALPHA_FIRST: usize = 1 << 0;
+    const ALPHA_NONPREMULTIPLIED: usize = 1 << 1;
+    const FLOATING_POINT: usize = 1 << 2;
+    /// `kCGImageAlphaPremultipliedLast` and `kCGImageAlphaNoneSkipLast`.
+    const PREMULTIPLIED_LAST: u32 = 1;
+    const NONE_SKIP_LAST: u32 = 5;
 
     fn rep_of<'a>(receiver: Id) -> &'a mut BitmapRep {
         // SAFETY: a bitmap rep of this crate's.
@@ -1406,7 +1629,7 @@ pub mod bitmap {
         has_alpha: u8,
         is_planar: u8,
         _colour_space: Id,
-        _format: usize,
+        format: usize,
         bytes_per_row: isize,
         bits_per_pixel: isize,
     ) -> Id {
@@ -1429,6 +1652,7 @@ pub mod bitmap {
         rep.samples = samples as usize;
         rep.bits_per_sample = 8;
         rep.has_alpha = (has_alpha != 0) as usize;
+        rep.format = format;
         rep.bits_per_pixel = match bits_per_pixel > 0 {
             true => bits_per_pixel as usize,
             false => samples as usize * 8,
@@ -1494,15 +1718,7 @@ pub mod bitmap {
     /// `None` rather than reinterpreted, because the bytes would be read as a
     /// format they are not.
     pub fn pixels_of(object: Id) -> Option<crate::raster::Bitmap> {
-        if object.is_null() {
-            return None;
-        }
-        // SAFETY: null or an object this runtime allocated.
-        let is_rep = unsafe { objc::object::class_of(object) }.is_some_and(|c| {
-            objc::class::lookup(c"NSBitmapImageRep")
-                .is_some_and(|k| c.chain().any(|x| std::ptr::eq(x, k)))
-        });
-        if !is_rep {
+        if !is_rep(object) {
             return None;
         }
         let rep = rep_of(object);
@@ -1526,6 +1742,54 @@ pub mod bitmap {
             height: rep.height as u32,
             pixels,
         })
+    }
+
+    fn is_rep(object: Id) -> bool {
+        // SAFETY: null or an object this runtime allocated.
+        !object.is_null()
+            && unsafe { objc::object::class_of(object) }.is_some_and(|c| {
+                objc::class::lookup(c"NSBitmapImageRep")
+                    .is_some_and(|k| c.chain().any(|x| std::ptr::eq(x, k)))
+            })
+    }
+
+    /// A Quartz bitmap context drawing into the rep's pixels, for
+    /// `+[NSGraphicsContext graphicsContextWithBitmapImageRep:]`, or `None`
+    /// for a layout Quartz cannot draw into: eight-bit RGB in four bytes a
+    /// pixel, alpha last and premultiplied or skipped.
+    pub(crate) fn drawing_context(object: Id) -> Option<corefoundation::base::CFTypeRef> {
+        if !is_rep(object) {
+            return None;
+        }
+        let rep = rep_of(object);
+        let unsupported = ALPHA_FIRST | ALPHA_NONPREMULTIPLIED | FLOATING_POINT;
+        if rep.bits_per_sample != 8 || rep.bits_per_pixel != 32 || rep.format & unsupported != 0 {
+            return None;
+        }
+        let info = match (rep.samples, rep.has_alpha != 0) {
+            (4, true) => PREMULTIPLIED_LAST,
+            (3, false) => NONE_SKIP_LAST,
+            _ => return None,
+        };
+        // SAFETY: `-bitmapData` is `void * (id, SEL)` and this module's own.
+        let data = unsafe { bitmap_data(object, objc::sel::get("bitmapData")) };
+        if data.is_null() {
+            return None;
+        }
+        // SAFETY: the rep's buffer, `bytes_per_row * height` bytes, which
+        // lives as long as the rep.
+        let context = unsafe {
+            crate::cgcontext::CGBitmapContextCreate(
+                data.cast(),
+                rep.width,
+                rep.height,
+                8,
+                rep.bytes_per_row,
+                std::ptr::null(),
+                info,
+            )
+        };
+        (!context.is_null()).then_some(context)
     }
 
     unsafe extern "C" fn bitmap_data(receiver: Id, _sel: Sel) -> *mut u8 {

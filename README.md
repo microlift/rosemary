@@ -93,12 +93,16 @@ cargo test --release
 
 ### Platform setup
 
-On macOS, install the Xcode command-line tools before building.
+On macOS, install the Xcode command-line tools and SDL3 before building:
+
+```sh
+brew install sdl3 pkgconf
+```
 
 On Alpine Linux, install the following dependencies first:
 
 ```sh
-sudo apk add sdl3-dev zlib-dev curl-dev glu-dev webkit2gtk-6.0 mesa rust cargo
+sudo apk add pkgconf sdl3-dev zlib-dev curl-dev glu-dev webkit2gtk-6.0 mesa rust cargo
 ```
 
 musl support is experimental, and not all applications may run underneath it,
@@ -120,7 +124,7 @@ SDL 3.4.0 minimum.
 On FreeBSD, install the native build and runtime dependencies first:
 
 ```sh
-sudo pkg install curl sdl3 mesa-libs
+sudo pkg install curl sdl3 pkgconf mesa-libs
 cargo build --release --bin rosemary
 ```
 

@@ -3,17 +3,17 @@
 //! turns readable when its event happens; the queue's backend watches that
 //! descriptor to end a wait, and [`Source::collect`] reads what it has to say
 //! into the pending event. What the descriptor is depends on the host: see
-//! `linux` and `freebsd`. This module holds what Darwin means by each filter.
+//! `linux` and `bsd`. This module holds what Darwin means by each filter.
 
 use std::ffi::c_int;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use super::{EV_CLEAR, EV_EOF, EV_ONESHOT, EVFILT_PROC, EVFILT_TIMER, EVFILT_VNODE, Kevent};
 
-#[cfg(target_os = "freebsd")]
-mod freebsd;
-#[cfg(target_os = "freebsd")]
-use freebsd as host;
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+mod bsd;
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+use bsd as host;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -137,8 +137,8 @@ struct Schedule {
     period: u64,
     absolute: bool,
     /// What `mach_absolute_time` or `mach_continuous_time` count here. A
-    /// FreeBSD host times a registration on its own uptime clock instead.
-    #[cfg_attr(target_os = "freebsd", allow(dead_code))]
+    /// BSD host times a registration on its own uptime clock instead.
+    #[cfg_attr(any(target_os = "freebsd", target_os = "macos"), allow(dead_code))]
     clock: libc::clockid_t,
 }
 

@@ -219,7 +219,7 @@ fn write_all(fd: c_int, mut bytes: &[u8]) {
 
 #[cfg(not(target_os = "macos"))]
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "backtrace" => backtrace,
         "backtrace_symbols" => backtrace_symbols,
         "backtrace_symbols_fd" => backtrace_symbols_fd,

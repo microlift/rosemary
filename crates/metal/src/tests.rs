@@ -293,6 +293,68 @@ fn texture_descriptor_copies_preserve_settings_and_are_independent() {
     }
 }
 
+/// ANGLE sets the math options macOS 15 introduced, and `fastMathEnabled` is
+/// the same setting seen as Fast or Safe mode.
+#[test]
+fn compile_options_keep_the_math_mode_and_functions() {
+    use crate::pipeline::{math_functions, math_mode};
+    isolate_metal_fixture!();
+    bootstrap();
+    let class = objc::class::lookup(c"MTLCompileOptions").expect("registered");
+    // SAFETY: an object this test owns, sent its registered selectors.
+    unsafe {
+        let options = send(send(objc::class::ptr(class) as Id, "alloc"), "init");
+        let (fast_math, sel) =
+            method::<unsafe extern "C" fn(Id, Sel) -> bool>(options, "fastMathEnabled");
+        assert_eq!(send_number_result(options, "mathMode"), math_mode::FAST);
+        assert_eq!(
+            send_number_result(options, "mathFloatingPointFunctions"),
+            math_functions::FAST
+        );
+        assert!(fast_math(options, sel));
+
+        send_number(options, "setMathMode:", math_mode::RELAXED);
+        send_number(
+            options,
+            "setMathFloatingPointFunctions:",
+            math_functions::PRECISE,
+        );
+        assert_eq!(send_number_result(options, "mathMode"), math_mode::RELAXED);
+        assert_eq!(
+            send_number_result(options, "mathFloatingPointFunctions"),
+            math_functions::PRECISE
+        );
+        assert!(!fast_math(options, sel));
+
+        let (set_fast_math, set) =
+            method::<unsafe extern "C" fn(Id, Sel, bool)>(options, "setFastMathEnabled:");
+        set_fast_math(options, set, false);
+        assert_eq!(send_number_result(options, "mathMode"), math_mode::SAFE);
+        set_fast_math(options, set, true);
+        assert_eq!(send_number_result(options, "mathMode"), math_mode::FAST);
+        objc::arc::release(options);
+    }
+}
+
+/// ANGLE starts from the default version and keeps it unless it needs more,
+/// so the default is what the translator takes rather than zero.
+#[test]
+fn compile_options_default_to_the_translated_language_version() {
+    /// `MTLLanguageVersion2_2`, which `__METAL_VERSION__` 220 is.
+    const VERSION_2_2: u64 = 2 << 16 | 2;
+    isolate_metal_fixture!();
+    bootstrap();
+    let class = objc::class::lookup(c"MTLCompileOptions").expect("registered");
+    // SAFETY: an object this test owns, sent its registered selectors.
+    unsafe {
+        let options = send(send(objc::class::ptr(class) as Id, "alloc"), "init");
+        assert_eq!(send_number_result(options, "languageVersion"), VERSION_2_2);
+        send_number(options, "setLanguageVersion:", 3 << 16);
+        assert_eq!(send_number_result(options, "languageVersion"), 3 << 16);
+        objc::arc::release(options);
+    }
+}
+
 static TEXTURE_COPY_INIT_CALLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -715,6 +777,39 @@ fn rebinding_between_dispatches_reaches_each_buffer() {
             let contents = object::body::<resource::Buffer>(buffer).inner.contents;
             assert_eq!(std::ptr::read(contents as *const u32), 42);
         }
+    }
+}
+
+/// `-device` on a resource is the device that made it, which is how a caller
+/// holding only a drawable's texture finds where to build its own resources.
+#[test]
+fn a_resource_answers_the_device_that_made_it() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    let texture = resource::new_texture(
+        gpu,
+        resource::TextureDescriptor {
+            texture_type: 2,
+            pixel_format: 70, // RGBA8Unorm
+            width: 4,
+            height: 4,
+            depth: 1,
+            mipmap_level_count: 1,
+            sample_count: 1,
+            array_length: 1,
+            storage_mode: 0,
+            usage: gpu::USAGE_SHADER_READ,
+        },
+    );
+    assert!(!texture.is_null());
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let buffer = new_buffer(device, std::ptr::null(), 16, 0);
+        assert_eq!(send(buffer, "device"), device);
+        assert_eq!(send(texture, "device"), device);
     }
 }
 

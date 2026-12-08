@@ -2,10 +2,11 @@
 
 pub mod signal;
 
-/// No call reaches this process's memory through the kernel more directly
-/// than a pipe does.
+/// Reads are `mach_vm_read_overwrite` on this task: one call, where the pipe
+/// takes two a page. Writes still go through the pipe, since `mach_vm_write`
+/// wants page-aligned source buffers.
 pub mod memory {
-    pub use crate::memory::piped::{read, write};
+    pub use crate::memory::piped::write;
 
     pub use crate::memory::named::object;
 
@@ -23,6 +24,54 @@ pub mod memory {
             0 => Ok(()),
             _ => Err(std::io::Error::last_os_error()),
         }
+    }
+
+    unsafe extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+        fn mach_vm_read_overwrite(
+            task: libc::mach_port_t,
+            address: u64,
+            size: u64,
+            data: u64,
+            out_size: *mut u64,
+        ) -> libc::c_int;
+    }
+
+    /// `KERN_SUCCESS`.
+    const KERN_SUCCESS: libc::c_int = 0;
+
+    /// Copy all of `out` from `address`, or fail without saying where.
+    fn copy(address: usize, out: &mut [u8]) -> bool {
+        let mut copied = 0;
+        // SAFETY: the kernel checks the source; `out` is ours to fill.
+        // `mach_task_self_` is this task's own send right.
+        let rc = unsafe {
+            mach_vm_read_overwrite(
+                mach_task_self_,
+                address as u64,
+                out.len() as u64,
+                out.as_mut_ptr() as u64,
+                &mut copied,
+            )
+        };
+        rc == KERN_SUCCESS && copied == out.len() as u64
+    }
+
+    pub fn read(address: usize, out: &mut [u8]) -> usize {
+        if out.is_empty() || copy(address, out) {
+            return out.len();
+        }
+        // The whole copy fails at the first bad page; find which, a page at
+        // a time, so a short copy names it.
+        let mut done = 0;
+        while done < out.len() {
+            let n = crate::memory::piped::step(address + done, out.len() - done);
+            if !copy(address + done, &mut out[done..done + n]) {
+                break;
+            }
+            done += n;
+        }
+        done
     }
 }
 
@@ -626,6 +675,11 @@ pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
     fd_path(fd)
 }
 
+pub fn folds_case(directory: &CStr) -> bool {
+    // SAFETY: a NUL-terminated path; `pathconf` reads nothing else.
+    unsafe { libc::pathconf(directory.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
+}
+
 pub fn errno_location() -> *mut libc::c_int {
     // SAFETY: takes no argument and returns this thread's own slot.
     unsafe { libc::__error() }
@@ -700,4 +754,8 @@ pub fn xattr_remove_path(path: &CStr, name: &CStr, follow: bool) -> io::Result<(
 
 pub fn xattr_is_missing(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ENOATTR)
+}
+
+pub fn enter_total_store_order() -> bool {
+    false
 }

@@ -9,7 +9,6 @@
 , sdl3
 , libglvnd
 , vulkan-loader
-, openal
 , webkitgtk_6_0
 , libxkbcommon
 , wayland
@@ -27,7 +26,6 @@ let
     ++ lib.optionals stdenv.hostPlatform.isLinux [
       libglvnd
       vulkan-loader
-      openal
       webkitgtk_6_0
       libxkbcommon
       wayland
@@ -39,8 +37,8 @@ let
   gstPlugins = with gst_all_1; [ gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav ];
 
   # What the crates link or pkg-config against while building. Kept apart from
-  # runtimeLibs so that a different SDL3 or OpenAL (nix/bundle.nix wants them
-  # built to dlopen their backends) does not rebuild every dependency.
+  # runtimeLibs so that a different SDL3 (nix/bundle.nix wants it
+  # built to dlopen its backends) does not rebuild every dependency.
   buildLibs = [ curl zlib ]
     ++ lib.optionals stdenv.hostPlatform.isLinux [ libxkbcommon wayland ];
 
@@ -109,6 +107,9 @@ let
 in
 craneLib.buildPackage (common // {
   inherit cargoArtifacts;
+
+  # Headers only, for MojoAL; the crates above never see them.
+  buildInputs = common.buildInputs ++ [ sdl3 ];
 
   nativeBuildInputs = common.nativeBuildInputs
     ++ [ makeBinaryWrapper ]

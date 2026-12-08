@@ -21,6 +21,20 @@ mod server_cli;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+/// Keeps every mapping inside the address range a Mac uses, which aarch64
+/// Linux exceeds. A preinit entry runs before any library's initializer, so
+/// before the first `malloc` (mimalloc overrides it) reserves an arena.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[used]
+#[unsafe(link_section = ".preinit_array")]
+static CONFINE: extern "C" fn() = confine;
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+extern "C" fn confine() {
+    darwin::commpage::reserve();
+    starnix::memory::confine_below(darwin::vmmap::USER_ADDRESS_END as usize);
+}
+
 /// Load and execute, with `argv[0]` the path as the guest will see it.
 ///
 /// `path` is this host's - it is what gets opened - and `guest` is the spelling
@@ -394,6 +408,9 @@ struct AotOptions {
     /// runs have since compiled enough uncached code; leave the rest alone
     #[arg(long)]
     refresh: bool,
+    /// Do not draw the live status panel on a terminal
+    #[arg(long)]
+    no_progress: bool,
 }
 
 fn main() -> ExitCode {
@@ -638,6 +655,14 @@ fn aot(options: AotOptions) -> ExitCode {
     rosemary::shims::runtime::set_executable_path(std::path::Path::new(path));
     rosemary::frameworks::set_main_bundle(std::path::Path::new(path));
 
+    use rosemary::aot::progress::{Board, Phase};
+    let panel = !options.detach && !options.no_progress && rosemary::aot::tui::available();
+    let board = std::sync::Arc::new(Board::new(path, panel));
+    board.set_phase(Phase::Loading, path);
+    let display = panel
+        .then(|| rosemary::aot::tui::start(board.clone()))
+        .flatten();
+
     let argv = [OsString::from(guest_spelling(path))];
     let vm = match Program::load_executable(path, &[])
         .map_err(|e| e.to_string())
@@ -647,6 +672,8 @@ fn aot(options: AotOptions) -> ExitCode {
         }) {
         Ok(vm) => vm,
         Err(e) => {
+            // The panel is redrawn in place, so it must be gone before anything prints.
+            drop(display);
             eprintln!("rosemary: {path}: {e}");
             return ExitCode::FAILURE;
         }
@@ -666,8 +693,14 @@ fn aot(options: AotOptions) -> ExitCode {
         hot_only: options.hot_only,
         refresh: options.refresh,
     };
+    board.set_deadline(build.deadline);
+    let outcomes = rosemary::aot::build::build(vm, layout, &build, &board);
+    board.set_phase(Phase::Done, "");
+    if let Some(display) = display {
+        display.finish();
+    }
     let mut failed = false;
-    for (image, outcome) in rosemary::aot::build::build(vm, layout, &build) {
+    for (image, outcome) in outcomes {
         use rosemary::aot::build::Outcome;
         match outcome {
             Outcome::Written {

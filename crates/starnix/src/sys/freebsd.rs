@@ -446,6 +446,10 @@ pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
     fd_path(fd)
 }
 
+pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
+    false
+}
+
 pub fn errno_location() -> *mut libc::c_int {
     // SAFETY: takes no argument and returns this thread's own slot.
     unsafe { libc::__error() }
@@ -580,6 +584,10 @@ pub fn xattr_remove_path(path: &CStr, name: &CStr, follow: bool) -> io::Result<(
 
 pub fn xattr_is_missing(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ENOATTR)
+}
+
+pub fn enter_total_store_order() -> bool {
+    false
 }
 
 #[cfg(test)]

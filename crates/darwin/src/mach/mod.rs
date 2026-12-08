@@ -2,11 +2,14 @@ use std::ffi::c_void;
 
 pub mod bootstrap;
 pub mod clock;
+pub mod control;
 pub mod entry;
+pub(crate) mod handoff;
 pub mod info;
 pub mod kern;
 pub mod local;
 pub mod msg;
+mod ool;
 pub mod remote;
 pub mod senders;
 pub mod service;
@@ -102,16 +105,14 @@ unsafe extern "C" fn current_media_time() -> f64 {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "mach_absolute_time" => absolute_time,
         "mach_continuous_time" => continuous_time,
         "mach_timebase_info" => timebase_info,
         "mach_wait_until" => wait_until,
-        "CACurrentMediaTime" => current_media_time,
 
         "mach_error" => kern::mach_error,
         "mach_error_string" => kern::mach_error_string,
-        "bootstrap_strerror" => kern::bootstrap_strerror,
 
         "mach_task_self" => task::mach_task_self,
         "mach_host_self" => task::mach_host_self,
@@ -143,6 +144,7 @@ exports::exports! {
         "thread_suspend" => thread::thread_suspend,
         "thread_resume" => thread::thread_resume,
         "thread_get_state" => thread::thread_get_state,
+        "thread_get_register_pointer_values" => thread::thread_get_register_pointer_values,
         "thread_set_state" => thread::thread_set_state,
         "thread_abort" | "thread_abort_safely" => thread::thread_abort,
         "thread_policy_set" => thread::thread_policy_set,
@@ -194,17 +196,13 @@ exports::exports! {
         "vm_copy" | "mach_vm_copy" => vm::vm_copy,
 
         "mach_msg" => msg::mach_msg,
+        "mach_msg_send" => msg::mach_msg_send,
+        "mach_msg_receive" => msg::mach_msg_receive,
         "mach_msg_overwrite" => msg::mach_msg_overwrite,
         "mach_msg_destroy" => msg::mach_msg_destroy,
         "mig_get_reply_port" => msg::mig_get_reply_port,
         "mig_put_reply_port" => msg::mig_put_reply_port,
         "mig_dealloc_reply_port" => msg::mig_dealloc_reply_port,
-
-        "bootstrap_check_in" => bootstrap::bootstrap_check_in,
-        "bootstrap_look_up" => bootstrap::bootstrap_look_up,
-        "bootstrap_look_up2" => bootstrap::bootstrap_look_up2,
-        "bootstrap_register" => bootstrap::bootstrap_register,
-        "bootstrap_parent" => bootstrap::bootstrap_parent,
 
         "semaphore_create" => sync::semaphore_create,
         "semaphore_destroy" => sync::semaphore_destroy,
@@ -213,6 +211,19 @@ exports::exports! {
         "semaphore_signal_thread" => sync::semaphore_signal_thread,
         "semaphore_wait" => sync::semaphore_wait,
         "semaphore_timedwait" => sync::semaphore_timedwait,
+    }
+    functions {
+        "CACurrentMediaTime" => current_media_time,
+    }
+    functions in crate::library::XPC {
+        "bootstrap_strerror" => kern::bootstrap_strerror,
+
+        "bootstrap_check_in" => bootstrap::bootstrap_check_in,
+        "bootstrap_look_up" => bootstrap::bootstrap_look_up,
+        "bootstrap_look_up2" => bootstrap::bootstrap_look_up2,
+        "bootstrap_register" => bootstrap::bootstrap_register,
+        "bootstrap_register2" => bootstrap::bootstrap_register2,
+        "bootstrap_parent" => bootstrap::bootstrap_parent,
     }
     // Unlike a function, an unbound data import is not refused at the call - it
     // binds to zero and the guest's next instruction dereferences it, which is a

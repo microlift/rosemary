@@ -75,11 +75,34 @@ extern "C" fn ns_get_environ() -> *mut *mut *mut c_char {
     darwin::env::guest_environ_slot()
 }
 
-/// Environment symbols must agree for imports and libSystem `dlsym` calls.
+/// What [`provider`] binds the C identifier `name` to, so that `dlsym` agrees
+/// with an import.
 pub fn host_substitute(name: &str) -> Option<u64> {
+    let mangled = format!("_{name}");
+    let mut found = None;
+    machish::resolve::SymbolProvider::enumerate(&provider(), &mut |symbol, resolved| {
+        if symbol == mangled {
+            found = Some(resolved.addr);
+        }
+    });
+    found
+}
+
+/// The library that really exports the C identifier `name`, for a name
+/// [`provider`] defines.
+pub fn library_of(name: &str) -> Option<&'static str> {
+    use darwin::library::{DYLD, SYSTEM_C, SYSTEM_KERNEL};
     match name {
-        "environ" => guest_environ(),
-        "_NSGetEnviron" => Some(ns_get_environ as *const () as usize as u64),
+        "__stack_chk_guard" | "exit" | "_NSGetArgc" | "_NSGetArgv" | "_NSGetEnviron" => {
+            Some(SYSTEM_C)
+        }
+        "_tlv_bootstrap"
+        | "_tlv_atexit"
+        | "_NSGetExecutablePath"
+        | "_dyld_find_unwind_sections"
+        | "environ" => Some(DYLD),
+        "mach_task_self_" | "mach_host_self" => Some(SYSTEM_KERNEL),
+        "open" | "openat" | "sem_open" | "shm_open" | "fcntl" => Some(SYSTEM_KERNEL),
         _ => None,
     }
 }

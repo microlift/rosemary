@@ -801,6 +801,8 @@ static SHAPES: &[&str] = &[
     "dragLinkCursor",
     "dragCopyCursor",
     "contextualMenuCursor",
+    "columnResizeCursor",
+    "rowResizeCursor",
 ];
 
 fn cursor_for(shape: usize) -> Id {
@@ -920,10 +922,10 @@ fn system_cursor(name: &str) -> Option<std::ffi::c_int> {
         "crosshairCursor" => CROSSHAIR,
         "resizeLeftCursor" => W_RESIZE,
         "resizeRightCursor" => E_RESIZE,
-        "resizeLeftRightCursor" => EW_RESIZE,
+        "resizeLeftRightCursor" | "columnResizeCursor" => EW_RESIZE,
         "resizeUpCursor" => N_RESIZE,
         "resizeDownCursor" => S_RESIZE,
-        "resizeUpDownCursor" => NS_RESIZE,
+        "resizeUpDownCursor" | "rowResizeCursor" => NS_RESIZE,
         "operationNotAllowedCursor" => NOT_ALLOWED,
         _ => return None,
     })

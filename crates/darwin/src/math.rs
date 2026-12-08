@@ -217,11 +217,9 @@ pub const PLAIN: &[&str] = &[
 ];
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_M {
         "__sincosf_stret" => sincosf_stret_abi,
         "__sincos_stret" => sincos_stret_abi,
-        "__divdc3" => divdc3_abi,
-        "__mulsc3" => mulsc3_abi,
         "__exp10" => exp10_abi,
         "__exp10f" => exp10f_abi,
         "__isnanf" => classify::isnanf,
@@ -236,6 +234,10 @@ exports::exports! {
         "__signbitd" => classify::signbitd,
         "__fpclassifyf" => classify::fpclassifyf,
         "__fpclassifyd" => classify::fpclassifyd,
+    }
+    functions in crate::library::COMPILER_RT {
+        "__divdc3" => divdc3_abi,
+        "__mulsc3" => mulsc3_abi,
     }
 }
 

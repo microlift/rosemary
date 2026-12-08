@@ -28,7 +28,8 @@ use crate::system::{CpuTicks, Memory, Swap};
 
 fn exists(pid: i32) -> bool {
     // SAFETY: signal zero only checks that the pid can be signalled.
-    unsafe { libc::kill(pid, 0) == 0 } || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    unsafe { libc::kill(pid, 0) == 0 }
+    || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn unsupported() -> io::Error {
@@ -146,6 +147,10 @@ pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
     fd_path(fd)
 }
 
+pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
+    false
+}
+
 pub fn errno_location() -> *mut libc::c_int {
     // SAFETY: takes no argument and returns this thread's own slot.
     unsafe { libc::__error() }
@@ -186,4 +191,8 @@ pub fn xattr_is_missing(_: &io::Error) -> bool {
 
 pub fn link_medium(_name: &std::ffi::CStr) -> Option<crate::net::Link> {
     None
+}
+
+pub fn enter_total_store_order() -> bool {
+    false
 }

@@ -8,7 +8,7 @@ pub use lazy::LazyDylib;
 pub use synthetic::SyntheticDylib;
 
 #[cfg(feature = "std")]
-pub use native::NativeDylibProvider;
+pub use native::{NativeDylibProvider, OBJC_RUNTIME_PREFIXES};
 
 use alloc::string::String;
 use alloc::vec::Vec;

@@ -112,7 +112,7 @@ pub unsafe extern "C" fn setrlimit(darwin: c_int, value: *const Rlimit) -> c_int
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "getrlimit" => getrlimit,
         "setrlimit" => setrlimit,
     }

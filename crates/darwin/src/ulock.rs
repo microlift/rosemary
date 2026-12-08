@@ -238,13 +238,13 @@ fn monotonic_nanoseconds() -> u64 {
         .saturating_add(now.tv_nsec as u64)
 }
 
-/// Empty on macOS, where the host's own kernel answers these.
+// Empty on macOS, where the host's own kernel answers these.
 #[cfg(target_os = "macos")]
 exports::exports! {}
 
 #[cfg(not(target_os = "macos"))]
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         // One underscore from C mangling on top of the two in the identifier.
         "__ulock_wait" => wait,
         "__ulock_wait2" => wait2,

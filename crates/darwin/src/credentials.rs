@@ -269,7 +269,7 @@ pub extern "C" fn pthread_getugid_np(_uid: *mut u32, _gid: *mut u32) -> c_int {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "getuid" => getuid,
         "geteuid" => geteuid,
         "getgid" => getgid,
@@ -277,16 +277,20 @@ exports::exports! {
         "setuid" => setuid,
         "seteuid" => seteuid,
         "setreuid" => setreuid,
-        "setruid" => setruid,
         "setgid" => setgid,
         "setegid" => setegid,
         "setregid" => setregid,
-        "setrgid" => setrgid,
         "getgroups" => getgroups,
         "setgroups" => setgroups,
-        "initgroups" => initgroups,
         "issetugid" => issetugid,
         "pthread_getugid_np" => pthread_getugid_np,
+    }
+    functions in crate::library::SYSTEM_C {
+        "setruid" => setruid,
+        "setrgid" => setrgid,
+    }
+    functions in crate::library::SYSTEM_INFO {
+        "initgroups" => initgroups,
     }
 }
 

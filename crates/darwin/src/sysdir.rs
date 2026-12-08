@@ -152,7 +152,7 @@ pub unsafe extern "C" fn get_next_search_path_enumeration(state: u32, path: *mut
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_CORESERVICES {
         "sysdir_start_search_path_enumeration" => start_search_path_enumeration,
         "sysdir_get_next_search_path_enumeration" => get_next_search_path_enumeration,
     }

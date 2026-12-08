@@ -6,6 +6,7 @@ use super::*;
 mod blit;
 mod callback;
 mod compute;
+pub(crate) use compute::default_language_version;
 mod depth;
 mod layer;
 mod render;
@@ -631,16 +632,6 @@ unsafe extern "C" fn device_headless(receiver: Id, _sel: Sel) -> bool {
     }
 }
 
-unsafe extern "C" fn currentAllocatedSize(receiver: Id, _sel: Sel) -> u64 {
-    let _pool = HostPool::new();
-    unsafe {
-        host_send_u64(
-            object::body::<NativeDevice>(receiver).host,
-            sel(c"currentAllocatedSize"),
-        )
-    }
-}
-
 /// The deprecated MTLFeatureSet check is still used by older Metal clients
 /// such as Roblox. Ask the host driver directly; it may report a different
 /// capability set on each supported device generation.
@@ -1242,6 +1233,8 @@ mod tests {
             unsafe { std::mem::transmute(objc::msg::entry()) };
         assert_eq!(unsafe { getter(texture, objc::sel::get("width")) }, 2);
         assert_eq!(unsafe { getter(texture, objc::sel::get("height")) }, 2);
+        let allocated = unsafe { getter(texture, objc::sel::get("allocatedSize")) };
+        assert!(allocated >= pixels.len() as u64);
         objc::arc::pool_pop(pool);
         objc::arc::release(texture);
         objc::arc::release(descriptor);
@@ -2725,7 +2718,8 @@ mod tests {
             c"MTLCompileOptions",
             pipeline::CompileOptions {
                 macros: vec![("WANT_SECOND".into(), "1".into())],
-                fast_math: Some(false),
+                math_mode: Some(pipeline::math_mode::SAFE),
+                math_functions: None,
                 preserve_invariance: Some(false),
                 language_version: None,
             },
@@ -3885,8 +3879,10 @@ mod tests {
             (MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER_COLOR, true),
             (MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER_COLOR + 1, false),
         ] {
-            let mut values = resource::SamplerDescriptor::default();
-            values.address = [mode; 3];
+            let values = resource::SamplerDescriptor {
+                address: [mode; 3],
+                ..Default::default()
+            };
             let descriptor = object::make(c"MTLSamplerDescriptor", values);
             let state = unsafe { sampler::new_sampler(device, std::ptr::null(), descriptor) };
             assert_eq!(!state.is_null(), accepted, "address mode {mode}");

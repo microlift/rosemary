@@ -235,6 +235,26 @@ fn a_pinned_abi_turns_entries_into_chains() {
     );
 }
 
+/// A call or return that one side of the runtime forgot to record would put every outer
+/// return out of step, which still runs correctly.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn returns_match_the_side_stack() {
+    let Some(path) = polylink_fixture() else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let env = [("ROSEMARY_STATS", "1"), ("ROSEMARY_SIDE_STACK", "1")];
+    let (status, _, err) = run_guest_env(&env, &path, &[]);
+    assert_eq!(status, Some(0), "stderr: {err}");
+    // `rosemary: stats  N return(s) popped the side stack, P% matching, ...`
+    let matching: f64 = err
+        .split_once(" popped the side stack, ")
+        .and_then(|(_, rest)| rest.split_once('%'))
+        .and_then(|(percent, _)| percent.parse().ok())
+        .unwrap_or_else(|| panic!("no returns were counted; {err}"));
+    assert!(matching > 99.0, "only {matching}% of returns matched");
+}
+
 #[test]
 fn a_static_edge_is_taken_through_a_cell_of_its_own() {
     let Some(path) = polylink_fixture() else {

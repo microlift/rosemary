@@ -4,8 +4,11 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 
 const NOFOLLOW: i32 = 0x0001;
+#[cfg(any(not(target_os = "macos"), test))]
 const CREATE: i32 = 0x0002;
+#[cfg(not(target_os = "macos"))]
 const REPLACE: i32 = 0x0004;
+#[cfg(target_os = "linux")]
 const ENOATTR: i32 = 93;
 
 /// Whether this host's `errno` means the attribute named is not on the file.
@@ -923,7 +926,7 @@ unsafe fn host_file(path: *const c_char) -> Option<CString> {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "getxattr" => getxattr,
         "setxattr" => setxattr,
         "removexattr" => removexattr,
