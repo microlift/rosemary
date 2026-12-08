@@ -13,6 +13,8 @@ pub mod memory {
     /// Unknown here, and only a hint, so not asked for.
     pub const NORESERVE: libc::c_int = 0;
 
+    pub const HUGE_2MB: Option<crate::memory::HugePages> = None;
+
     pub fn exclude_from_fork(_address: usize, _len: usize) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }

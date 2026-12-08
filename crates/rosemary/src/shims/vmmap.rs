@@ -202,6 +202,9 @@ fn mmap(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) ->
     };
     // Only a fixed mapping can replace an arena the code cache reads.
     let p = match flags & darwin::vmmap::darwin::MAP_FIXED {
+        _ if darwin::vmmap::wants_superpages(flags, fd) => {
+            darwin::vmmap::map_superpages(addr as *mut libc::c_void, len, want_prot, flags, fd)
+        }
         0 => map(),
         _ => darwin::vmmap::changing(addr as u64, len as u64, Some(want_prot), map, |&p| {
             p != libc::MAP_FAILED

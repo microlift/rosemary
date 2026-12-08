@@ -35,6 +35,16 @@ pub const VM_FLAGS_OVERWRITE: i32 = 0x4000;
 /// statistics and has nothing to attach to on this host.
 const VM_FLAGS_ALIAS_MASK: i32 = 0xff00_0000u32 as i32;
 
+/// `VM_FLAGS_SUPERPAGE_MASK`: a `SUPERPAGE_SIZE_*` shifted up by
+/// `VM_FLAGS_SUPERPAGE_SHIFT`, asking for anonymous memory in superpages.
+pub const VM_FLAGS_SUPERPAGE_MASK: i32 = 0x7_0000;
+const VM_FLAGS_SUPERPAGE_SHIFT: i32 = 16;
+/// `SUPERPAGE_SIZE_ANY`: the one size there is, the length rounded up to it.
+const SUPERPAGE_SIZE_ANY: i32 = 1;
+const SUPERPAGE_SIZE_2MB: i32 = 2;
+/// `SUPERPAGE_SIZE`: xnu's only superpage size, and on x86-64 alone.
+const SUPERPAGE_SIZE: u64 = 2 << 20;
+
 /// Changes the protection of `[address, address + len)` to host `PROT_*`
 /// bits, answering 0 or an `errno`. The runtime replaces the plain `mprotect`
 /// under emulation, where the code cache has a say in what is executable.
@@ -203,11 +213,35 @@ pub fn protect(address: u64, size: u64, set_maximum: bool, protection: i32) -> i
     }
 }
 
-/// The `VM_FLAGS_*` [`place`] answers. Purgeable, superpage, 4GB-chunk and the
-/// rest change what the memory is, and pretending to honour them would hand
-/// back something else.
-const PLACEMENT_FLAGS: i32 =
-    VM_FLAGS_ANYWHERE | VM_FLAGS_RANDOM_ADDR | VM_FLAGS_OVERWRITE | VM_FLAGS_ALIAS_MASK;
+/// The `VM_FLAGS_*` [`place`] answers. Purgeable, 4GB-chunk and the rest
+/// change what the memory is, and pretending to honour them would hand back
+/// something else.
+const PLACEMENT_FLAGS: i32 = VM_FLAGS_ANYWHERE
+    | VM_FLAGS_RANDOM_ADDR
+    | VM_FLAGS_OVERWRITE
+    | VM_FLAGS_ALIAS_MASK
+    | VM_FLAGS_SUPERPAGE_MASK;
+
+/// The length `vm_map_enter` maps a page-rounded `length` as under `flags`:
+/// rounded up to a superpage for `SUPERPAGE_SIZE_ANY`, and refused unless a
+/// multiple of one for `SUPERPAGE_SIZE_2MB`. Any superpage is refused to an
+/// arm64 task, as xnu has none there.
+pub fn superpage_length(flags: i32, length: u64) -> Result<u64, i32> {
+    let size = (flags & VM_FLAGS_SUPERPAGE_MASK) >> VM_FLAGS_SUPERPAGE_SHIFT;
+    if size == 0 {
+        return Ok(length);
+    }
+    if crate::sysctl::guest_arch() != crate::sysctl::GuestArch::X86_64 {
+        return Err(KERN_INVALID_ARGUMENT);
+    }
+    match size {
+        SUPERPAGE_SIZE_ANY => length
+            .checked_next_multiple_of(SUPERPAGE_SIZE)
+            .ok_or(KERN_INVALID_ARGUMENT),
+        SUPERPAGE_SIZE_2MB if length.is_multiple_of(SUPERPAGE_SIZE) => Ok(length),
+        _ => Err(KERN_INVALID_ARGUMENT),
+    }
+}
 
 /// What a mapping [`place`] makes is backed by.
 #[derive(Clone, Copy)]
@@ -220,9 +254,14 @@ pub enum Backing {
     Object { fd: libc::c_int, offset: u64 },
 }
 
-/// Map `length` bytes (a page multiple) of `backing` with host protection
-/// `prot`, where `flags` and `mask` say: anywhere aligned to `mask`, or at
-/// `address`, replacing what is there only with `VM_FLAGS_OVERWRITE`.
+/// Map `length` bytes (a page multiple, and a [`superpage_length`]) of
+/// `backing` with host protection `prot`, where `flags` and `mask` say:
+/// anywhere aligned to `mask`, or at `address`, replacing what is there only
+/// with `VM_FLAGS_OVERWRITE`.
+///
+/// Superpages are zero-filled memory the host reserves as 2 MiB pages, aligned
+/// to their size whatever `mask` says and left out of a child on `fork`, as
+/// xnu's are.
 pub fn place(
     address: u64,
     length: u64,
@@ -234,6 +273,19 @@ pub fn place(
     if flags & !PLACEMENT_FLAGS != 0 {
         return Err(KERN_INVALID_ARGUMENT);
     }
+    let superpages = match flags & VM_FLAGS_SUPERPAGE_MASK {
+        0 => None,
+        _ if !length.is_multiple_of(SUPERPAGE_SIZE) => return Err(KERN_INVALID_ARGUMENT),
+        _ => match backing {
+            Backing::Object { .. } => return Err(KERN_INVALID_ARGUMENT),
+            // A Mac out of contiguous memory refuses the same way.
+            _ => Some(starnix::memory::HUGE_2MB.ok_or(KERN_RESOURCE_SHORTAGE)?),
+        },
+    };
+    let mask = match superpages {
+        Some(_) => SUPERPAGE_SIZE - 1,
+        None => mask,
+    };
     // Mach rounds the start up under the mask until it is clear, which is an
     // alignment only when the mask is contiguous low bits.
     let align_mask = mask | (page() - 1);
@@ -247,10 +299,12 @@ pub fn place(
     if !anywhere && address & mask != 0 {
         return Err(KERN_NO_SPACE);
     }
-    let (sharing, fd, offset) = match backing {
-        Backing::Private => (libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0),
-        Backing::Shared => (libc::MAP_SHARED | libc::MAP_ANON, -1, 0),
-        Backing::Object { fd, offset } => (libc::MAP_SHARED, fd, offset),
+    let (sharing, fd, offset) = match (superpages, backing) {
+        // Never inherited, so never shared with anything.
+        (Some(huge), _) => (libc::MAP_PRIVATE | libc::MAP_ANON | huge.flags, huge.fd, 0),
+        (None, Backing::Private) => (libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0),
+        (None, Backing::Shared) => (libc::MAP_SHARED | libc::MAP_ANON, -1, 0),
+        (None, Backing::Object { fd, offset }) => (libc::MAP_SHARED, fd, offset),
     };
     let Ok(offset) = libc::off_t::try_from(offset) else {
         return Err(KERN_INVALID_ARGUMENT);
@@ -269,10 +323,39 @@ pub fn place(
             )
         };
         match mapped {
+            libc::MAP_FAILED if superpages.is_some() => Err(KERN_RESOURCE_SHORTAGE),
             libc::MAP_FAILED => Err(KERN_NO_SPACE),
             mapped => Ok(mapped as u64),
         }
     };
+    let placed = map_placed(address, length, mask, flags, prot, map)?;
+    match superpages {
+        Some(_) => exclude_from_fork(placed, length),
+        None => Ok(placed),
+    }
+}
+
+/// `placed`, left out of a child on `fork`; unmapped if it cannot be.
+fn exclude_from_fork(placed: u64, length: u64) -> Result<u64, i32> {
+    if starnix::memory::exclude_from_fork(placed as usize, length as usize).is_ok() {
+        return Ok(placed);
+    }
+    // SAFETY: the mapping just made, which nothing else has been told of.
+    unsafe { libc::munmap(placed as *mut c_void, length as usize) };
+    Err(KERN_FAILURE)
+}
+
+/// The placement half of [`place`]: `map(at, fixed)` makes the mapping.
+fn map_placed(
+    address: u64,
+    length: u64,
+    mask: u64,
+    flags: i32,
+    prot: i32,
+    map: impl Fn(u64, i32) -> Result<u64, i32>,
+) -> Result<u64, i32> {
+    let align_mask = mask | (page() - 1);
+    let anywhere = flags & VM_FLAGS_ANYWHERE != 0;
     if !anywhere {
         if flags & VM_FLAGS_OVERWRITE != 0 {
             let replace = || map(address, libc::MAP_FIXED);
@@ -331,6 +414,7 @@ pub fn allocate(address: u64, size: u64, flags: i32) -> Result<u64, i32> {
     let Some(length) = size.checked_next_multiple_of(page) else {
         return Err(KERN_INVALID_ARGUMENT);
     };
+    let length = superpage_length(flags, length)?;
     let address = match flags & VM_FLAGS_ANYWHERE {
         0 => address & !(page - 1),
         _ => 0,
@@ -400,5 +484,54 @@ mod tests {
     #[test]
     fn protection_bits_mach_does_not_have_are_refused() {
         assert_eq!(protect(0, 4096, false, 0x40), KERN_INVALID_ARGUMENT);
+    }
+
+    const ANY: i32 = SUPERPAGE_SIZE_ANY << VM_FLAGS_SUPERPAGE_SHIFT;
+    const TWO_MB: i32 = SUPERPAGE_SIZE_2MB << VM_FLAGS_SUPERPAGE_SHIFT;
+
+    #[test]
+    fn superpage_lengths_follow_vm_map_enter() {
+        use crate::sysctl::{GuestArch, lock_guest_arch, set_guest_arch};
+        let _held = lock_guest_arch(GuestArch::X86_64);
+        assert_eq!(superpage_length(0, 4096), Ok(4096));
+        assert_eq!(superpage_length(ANY, 4096), Ok(SUPERPAGE_SIZE));
+        assert_eq!(superpage_length(TWO_MB, 4096), Err(KERN_INVALID_ARGUMENT));
+        assert_eq!(
+            superpage_length(TWO_MB, 2 * SUPERPAGE_SIZE),
+            Ok(2 * SUPERPAGE_SIZE)
+        );
+        assert_eq!(
+            superpage_length(3 << VM_FLAGS_SUPERPAGE_SHIFT, SUPERPAGE_SIZE),
+            Err(KERN_INVALID_ARGUMENT)
+        );
+        set_guest_arch(GuestArch::Arm64);
+        assert_eq!(
+            superpage_length(ANY, SUPERPAGE_SIZE),
+            Err(KERN_INVALID_ARGUMENT)
+        );
+        set_guest_arch(GuestArch::X86_64);
+    }
+
+    #[test]
+    fn superpages_of_a_memory_object_are_refused() {
+        let backing = Backing::Object { fd: -1, offset: 0 };
+        let flags = VM_FLAGS_ANYWHERE | TWO_MB;
+        let placed = place(0, SUPERPAGE_SIZE, 0, flags, backing, libc::PROT_READ);
+        assert_eq!(placed, Err(KERN_INVALID_ARGUMENT));
+    }
+
+    /// Whether the host has 2 MiB pages to spare is the machine's business, as
+    /// contiguous memory is on a Mac; what it hands out must be superpages.
+    #[test]
+    fn superpages_are_aligned_or_refused_for_want_of_memory() {
+        use crate::sysctl::{GuestArch, lock_guest_arch};
+        let _held = lock_guest_arch(GuestArch::X86_64);
+        match allocate(0, 4096, VM_FLAGS_ANYWHERE | ANY) {
+            Ok(placed) => {
+                assert!(placed.is_multiple_of(SUPERPAGE_SIZE));
+                assert_eq!(unsafe { deallocate(placed, SUPERPAGE_SIZE) }, KERN_SUCCESS);
+            }
+            Err(code) => assert_eq!(code, KERN_RESOURCE_SHORTAGE),
+        }
     }
 }

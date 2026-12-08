@@ -12,6 +12,19 @@ pub mod memory {
 
     pub const NORESERVE: libc::c_int = libc::MAP_NORESERVE;
 
+    /// An anonymous `mmap` takes `VM_FLAGS_*` in `fd`. xnu has superpages on
+    /// x86-64 alone.
+    #[cfg(target_arch = "x86_64")]
+    pub const HUGE_2MB: Option<crate::memory::HugePages> = {
+        const VM_FLAGS_SUPERPAGE_SIZE_2MB: libc::c_int = 2 << 16;
+        Some(crate::memory::HugePages {
+            flags: 0,
+            fd: VM_FLAGS_SUPERPAGE_SIZE_2MB,
+        })
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    pub const HUGE_2MB: Option<crate::memory::HugePages> = None;
+
     pub fn exclude_from_fork(address: usize, len: usize) -> std::io::Result<()> {
         unsafe extern "C" {
             fn minherit(address: *mut core::ffi::c_void, len: usize, flags: u32) -> i32;

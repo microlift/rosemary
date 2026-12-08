@@ -91,6 +91,18 @@ pub fn exclude_from_fork(address: usize, len: usize) -> io::Result<()> {
 /// until it is touched, or `0` on a host that never charges up front.
 pub const NORESERVE: c_int = sys::memory::NORESERVE;
 
+/// How this host's `mmap` is asked for anonymous memory made of 2 MiB pages:
+/// `flags` added to the request, and `fd` in place of `-1`. The host reserves
+/// the pages when it maps them, or refuses the mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HugePages {
+    pub flags: c_int,
+    pub fd: c_int,
+}
+
+/// `None` on a host that can only promote pages transparently, if at all.
+pub const HUGE_2MB: Option<HugePages> = sys::memory::HUGE_2MB;
+
 /// `len` bytes of private, zero-filled memory at an address the kernel picks,
 /// committed only as it is touched. `PROT_NONE` reserves address space alone.
 pub fn anonymous(len: usize, prot: c_int) -> io::Result<NonNull<u8>> {

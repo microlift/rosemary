@@ -10,6 +10,11 @@ use crate::memory::piped;
 
 pub const NORESERVE: libc::c_int = libc::MAP_NORESERVE;
 
+pub const HUGE_2MB: Option<crate::memory::HugePages> = Some(crate::memory::HugePages {
+    flags: libc::MAP_HUGETLB | libc::MAP_HUGE_2MB,
+    fd: -1,
+});
+
 /// Whether the calls were refused once, so the rest go straight to the pipe.
 static REFUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 

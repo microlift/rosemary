@@ -125,6 +125,56 @@ pub fn map_flags(flags: i32) -> i32 {
     }
 }
 
+/// Whether an anonymous mapping's `fd` asks for superpages, which xnu's `mmap`
+/// hands to `vm_map_enter` along with the tag, and which [`map_superpages`]
+/// answers in place of the host's `mmap`.
+/// `-1`, the usual anonymous `fd`, asks for nothing.
+pub fn wants_superpages(flags: i32, fd: i32) -> bool {
+    is_anonymous(flags) && fd != -1 && fd & crate::mach::local::VM_FLAGS_SUPERPAGE_MASK != 0
+}
+
+/// An anonymous `mmap` that [`wants_superpages`], with host protection `prot`.
+/// Answers the mapping, or `MAP_FAILED` with `errno` set as xnu's `mmap` sets
+/// it from `vm_map_enter`'s answer.
+pub fn map_superpages(
+    addr: *mut c_void,
+    len: usize,
+    prot: i32,
+    flags: i32,
+    fd: i32,
+) -> *mut c_void {
+    use crate::mach::kern::*;
+    use crate::mach::local::{self, Backing, VM_FLAGS_ANYWHERE, VM_FLAGS_OVERWRITE};
+
+    let page = crate::mach::info::page_size();
+    let fixed = flags & darwin::MAP_FIXED != 0;
+    let errno = match (len as u64).checked_next_multiple_of(page) {
+        _ if fixed && addr as u64 & (page - 1) != 0 => libc::EINVAL,
+        None | Some(0) => libc::EINVAL,
+        Some(length) => {
+            let (address, placement) = match fixed {
+                true => (addr as u64, VM_FLAGS_OVERWRITE),
+                false => (0, VM_FLAGS_ANYWHERE),
+            };
+            let backing = match flags & darwin::MAP_SHARED {
+                0 => Backing::Private,
+                _ => Backing::Shared,
+            };
+            let flags = placement | (fd & local::VM_FLAGS_SUPERPAGE_MASK);
+            let placed = local::superpage_length(flags, length)
+                .and_then(|length| local::place(address, length, 0, flags, backing, prot));
+            match placed {
+                Ok(placed) => return placed as *mut c_void,
+                Err(KERN_INVALID_ADDRESS | KERN_NO_SPACE) => libc::ENOMEM,
+                Err(KERN_PROTECTION_FAILURE) => libc::EACCES,
+                Err(_) => libc::EINVAL,
+            }
+        }
+    };
+    starnix::errno::set(errno);
+    libc::MAP_FAILED
+}
+
 /// Told that `[address, address + len)` is about to stop being readable -
 /// unmapped, or mapped or protected without `PROT_READ` - so the runtime can stop
 /// reading it first, as it may on another thread.
@@ -286,6 +336,9 @@ pub unsafe extern "C" fn mmap(
     fd: i32,
     off: i64,
 ) -> *mut c_void {
+    if wants_superpages(flags, fd) {
+        return map_superpages(addr, len, prot_flags(prot), flags, fd);
+    }
     // SAFETY: the caller's own arguments, with the protection and flags
     // rewritten into this host's spelling of the same request.
     let map = || unsafe {
@@ -536,5 +589,23 @@ mod tests {
             assert_eq!(p.cast::<u8>().read(), 0xa5);
             libc::munmap(p, len);
         }
+    }
+
+    #[test]
+    fn a_misaligned_fixed_superpage_mapping_is_einval() {
+        let flags = darwin::MAP_PRIVATE | darwin::MAP_ANON | darwin::MAP_FIXED;
+        // `VM_FLAGS_SUPERPAGE_SIZE_2MB`.
+        let fd = 2 << 16;
+        assert!(wants_superpages(flags, fd));
+        assert!(!wants_superpages(flags, -1));
+        let p = map_superpages(
+            std::ptr::dangling_mut::<c_void>(),
+            2 << 20,
+            libc::PROT_READ,
+            flags,
+            fd,
+        );
+        assert_eq!(p, libc::MAP_FAILED);
+        assert_eq!(starnix::errno::get(), libc::EINVAL);
     }
 }

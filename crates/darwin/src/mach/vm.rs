@@ -525,6 +525,15 @@ pub unsafe extern "C" fn mach_vm_map(
     let Some((start, length)) = placement else {
         return KERN_INVALID_ARGUMENT;
     };
+    // Superpages are anonymous memory only.
+    if object != MACH_PORT_NULL && flags & local::VM_FLAGS_SUPERPAGE_MASK != 0 {
+        unsupported_flags("mach_vm_map", flags);
+        return KERN_INVALID_ARGUMENT;
+    }
+    let length = match local::superpage_length(flags, length) {
+        Ok(length) => length,
+        Err(code) => return code,
+    };
     let mut protection = cur_protection & VM_PROT_ALL;
     let source = match object {
         MACH_PORT_NULL => None,

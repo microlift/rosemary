@@ -10,6 +10,9 @@ pub mod memory {
     /// Removed in FreeBSD 11, which always overcommits anonymous memory.
     pub const NORESERVE: libc::c_int = 0;
 
+    /// `MAP_ALIGNED_SUPER` only makes promotion possible; it promises nothing.
+    pub const HUGE_2MB: Option<crate::memory::HugePages> = None;
+
     pub fn object() -> std::io::Result<std::os::fd::OwnedFd> {
         use std::os::fd::FromRawFd;
         // SAFETY: a NUL-terminated name, which only labels the object.
