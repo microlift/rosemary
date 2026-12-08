@@ -5434,6 +5434,74 @@ mod tests {
     }
 
     #[test]
+    fn a_composited_change_updates_the_cached_underlay_in_place() {
+        use crate::backing;
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        if !sdl3::may_pump() {
+            return;
+        }
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        if !unsafe {
+            crate::window::init_with_content_rect_for_tests(window, rect(0.0, 0.0, 160.0, 120.0))
+        } {
+            return;
+        }
+        let sdl = unsafe { crate::window::sdl_window(window) };
+        let [content, below, metal_view, above] = [
+            rect(0.0, 0.0, 160.0, 120.0),
+            rect(10.0, 10.0, 40.0, 30.0),
+            rect(0.0, 0.0, 160.0, 120.0),
+            rect(25.0, 20.0, 30.0, 22.0),
+        ]
+        .map(view);
+        let make: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let set: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let metal_class = objc::class::lookup(c"CAMetalLayer").unwrap() as *const _ as Id;
+        unsafe {
+            let metal = make(metal_class, objc::sel::get("layer"));
+            set(window, objc::sel::get("setContentView:"), content);
+            set_layer(metal_view, objc::sel::get("setLayer:"), metal);
+            for subview in [below, metal_view, above] {
+                add_subview(content, objc::sel::get("addSubview:"), subview);
+            }
+        }
+        let paint = |view: Id, (width, height): (usize, usize), pixel: [u8; 4]| {
+            let pixels = pixel.repeat(width * height);
+            backing::set_native_view_pixels_for_tests(view, width as u32, height as u32, pixels);
+            backing::damage_view(view);
+        };
+        paint(below, (40, 30), [0, 0, 255, 255]);
+        paint(above, (30, 22), [0, 255, 0, 255]);
+        flush_metal_scenes();
+        accept_published_native_for_tests(sdl);
+        backing::compose_window_for_tests(window);
+        // Sized like the window's composite, which includes the chrome.
+        let (width, height) = sdl3::video::window_size_in_pixels(sdl).unwrap();
+        let source = backing::Store::new(width as u32, height as u32);
+        let underlay = || backing::gpu_under_metal_cached(sdl, &source).unwrap();
+        let renders = backing::gpu_underlay_render_count_for_tests;
+        underlay();
+        let before = renders();
+        paint(below, (40, 30), [255, 0, 0, 255]);
+        backing::compose_window_for_tests(window);
+        let updated = underlay();
+        assert_eq!(renders(), before);
+        let full = backing::gpu_under_metal(sdl, &source).unwrap();
+        assert!(updated.pixels == full.pixels);
+        // Nothing composited this change, so the cache cannot vouch for it.
+        let before = renders();
+        paint(below, (40, 30), [0, 255, 255, 255]);
+        underlay();
+        assert_eq!(renders(), before + 1);
+        objc::arc::release(window);
+    }
+
+    #[test]
     fn transparent_ca_sibling_is_neutral_to_admitted_native_foreground() {
         if !sdl3::isolated::run_here() {
             return;

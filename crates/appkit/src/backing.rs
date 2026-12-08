@@ -3062,10 +3062,10 @@ fn admitted_native_in_published_scene(
 struct GpuUnderlayCache {
     fingerprint: u64,
     pixels: std::sync::Arc<Store>,
-    // Only NSViews contributing below the first Metal layer affect this Arc.
-    // Keep identities through detach until the cache is rebuilt, so a later
-    // pointer reuse cannot resurrect an old view's pixels.
-    views: std::collections::HashSet<usize>,
+    // Only NSViews contributing below the first Metal layer affect this Arc,
+    // back to front. Keep identities through detach until the cache is
+    // rebuilt, so a later pointer reuse cannot resurrect an old view's pixels.
+    views: Vec<usize>,
 }
 static GPU_UNDERLAYS: std::sync::LazyLock<Mutex<HashMap<usize, GpuUnderlayCache>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -3079,25 +3079,18 @@ pub(crate) fn gpu_underlay_render_count_for_tests() -> usize {
     GPU_UNDERLAY_RENDERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The flattened backing changes for independent foregrounds as well, but
-/// only underlying view generations, placement and CA *contents* matter here.
-pub fn gpu_under_metal_cached(sdl: sdl3::Window, source: &Store) -> Option<std::sync::Arc<Store>> {
+/// A hash of everything the underlay of `sdl`'s window is drawn from; whether
+/// any of it is animating; and the views it reads.
+fn underlay_fingerprint(
+    window: Id,
+    sdl: sdl3::Window,
+    size: (u32, u32),
+    placed: &[Placed],
+    first: usize,
+) -> (u64, bool, Vec<usize>) {
     use std::hash::{Hash, Hasher};
-    let window = crate::window::window_for(sdl);
-    if window.is_null() {
-        return None;
-    }
-    let placed = place_tree(window, sdl);
-    let first = placed
-        .iter()
-        .position(|p| crate::layer::is_metal(crate::view::layer_of(p.view)))?;
-    if !can_separate_native(sdl, &placed, first) {
-        // A temporarily unadmitted foreground must use flattened pixels,
-        // but it does not invalidate the independently cached lower content.
-        return None;
-    }
     let mut key = std::collections::hash_map::DefaultHasher::new();
-    (source.width, source.height, first).hash(&mut key);
+    (size.0, size.1, first).hash(&mut key);
     crate::window::background_pixel(window).hash(&mut key);
     crate::window::presentation_clip(sdl)
         .map(|rect| (rect.x, rect.y, rect.w, rect.h))
@@ -3109,7 +3102,7 @@ pub fn gpu_under_metal_cached(sdl: sdl3::Window, source: &Store) -> Option<std::
     let views = VIEW_STORES.lock().unwrap_or_else(|e| e.into_inner());
     let overlays = OVERLAY_REVISIONS.lock().unwrap_or_else(|e| e.into_inner());
     let mut animating = false;
-    let deps: std::collections::HashSet<usize> = placed[..first]
+    let deps: Vec<usize> = placed[..first]
         .iter()
         .map(|placed| placed.view as usize)
         .collect();
@@ -3131,7 +3124,27 @@ pub fn gpu_under_metal_cached(sdl: sdl3::Window, source: &Store) -> Option<std::
     }
     drop(overlays);
     drop(views);
-    let fingerprint = key.finish();
+    (key.finish(), animating, deps)
+}
+
+/// The flattened backing changes for independent foregrounds as well, but
+/// only underlying view generations, placement and CA *contents* matter here.
+pub fn gpu_under_metal_cached(sdl: sdl3::Window, source: &Store) -> Option<std::sync::Arc<Store>> {
+    let window = crate::window::window_for(sdl);
+    if window.is_null() {
+        return None;
+    }
+    let placed = place_tree(window, sdl);
+    let first = placed
+        .iter()
+        .position(|p| crate::layer::is_metal(crate::view::layer_of(p.view)))?;
+    if !can_separate_native(sdl, &placed, first) {
+        // A temporarily unadmitted foreground must use flattened pixels,
+        // but it does not invalidate the independently cached lower content.
+        return None;
+    }
+    let (fingerprint, animating, deps) =
+        underlay_fingerprint(window, sdl, (source.width, source.height), &placed, first);
     if animating {
         // The same static model revision can describe arbitrarily many
         // presentation-opacity frames. Do not resurrect pre-animation pixels
@@ -3417,6 +3430,9 @@ fn compose_window(window: Id) {
         .map(|(view, _)| *view)
         .collect();
     let opaque = opaque_views(&placed);
+    let first_metal = placed
+        .iter()
+        .position(|p| crate::layer::is_metal(crate::view::layer_of(p.view)));
     let mut holes = Vec::new();
     let mut covered = Vec::new();
     for (index, p) in placed.iter().enumerate() {
@@ -3559,9 +3575,16 @@ fn compose_window(window: Id) {
             pixels[right..].fill([0, 0, 0, 255]);
         }
     }
+    let mut underlay = first_metal
+        .and_then(|first| outdated_underlay(window, sdl, &placed, first, (width, height)));
     let views = VIEW_STORES.lock().unwrap_or_else(|e| e.into_inner());
     let mut animating = Vec::new();
-    for p in &placed {
+    for (index, p) in placed.iter().enumerate() {
+        if Some(index) == first_metal
+            && let Some((underlay, _)) = underlay.as_mut()
+        {
+            copy_underlay_region(underlay, store, region, logical, background);
+        }
         let clip = p.clip.intersection(&region);
         use crate::coreanimation::{Pass, render};
         render(p.view, store, p.rect, clip, Pass::Background);
@@ -3588,11 +3611,83 @@ fn compose_window(window: Id) {
         copy_chrome(store, chrome);
     }
     store.touch();
+    if let Some((mut underlay, fingerprint)) = underlay {
+        if let Some(chrome) = &chrome {
+            copy_chrome(&mut underlay, chrome);
+        }
+        if let Some(cached) = GPU_UNDERLAYS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&(sdl as usize))
+        {
+            cached.fingerprint = fingerprint;
+            cached.pixels = std::sync::Arc::new(underlay);
+        }
+    }
     // Only windows with independent native-over-Metal sources require this
     // additional snapshot when CPU content changes; ordinary AppKit-only
     // windows must not pay the hierarchy walk on every backing repaint.
     if crate::view::native_metal_scene_active(sdl) {
         crate::view::invalidate_metal_scene_for_window(sdl);
+    }
+}
+
+/// A copy of the window's cached underlay to bring up to date as the window
+/// is composited, and the fingerprint it will then have. Only when this
+/// composite redraws all that changed under the first Metal view: the same
+/// views are there, and none has a CPU overlay, which gpu_under_metal draws
+/// between views but compose_window leaves to the presenter.
+fn outdated_underlay(
+    window: Id,
+    sdl: sdl3::Window,
+    placed: &[Placed],
+    first: usize,
+    size: (u32, u32),
+) -> Option<(Store, u64)> {
+    let (fingerprint, animating, below) = underlay_fingerprint(window, sdl, size, placed, first);
+    let overlaid = OVERLAYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(view, o)| below.contains(view) && matches!(o.picture, Picture::Pixels(_)));
+    if animating || overlaid {
+        return None;
+    }
+    let underlays = GPU_UNDERLAYS.lock().unwrap_or_else(|e| e.into_inner());
+    let cached = underlays.get(&(sdl as usize)).filter(|cached| {
+        cached.fingerprint != fingerprint
+            && cached.views == below
+            && (cached.pixels.width, cached.pixels.height) == size
+    })?;
+    let mut underlay = Store::new(size.0, size.1);
+    underlay.pixels.copy_from_slice(&cached.pixels.pixels);
+    Some((underlay, fingerprint))
+}
+
+/// Copy `region` of a composite drawn up to its first Metal view into the
+/// underlay, which shows the window's background where the composite shows
+/// the black outside the logical window.
+fn copy_underlay_region(
+    underlay: &mut Store,
+    composite: &Store,
+    region: Rect,
+    logical: Rect,
+    background: [u8; 4],
+) {
+    let width = composite.width as usize;
+    for row in region.y..region.y + region.height {
+        let start = (row as usize * width + region.x as usize) * 4;
+        let end = start + region.width as usize * 4;
+        underlay.pixels[start..end].copy_from_slice(&composite.pixels[start..end]);
+    }
+    for outside in region.subtract(&[logical]) {
+        for row in outside.y..outside.y + outside.height {
+            let start = (row as usize * width + outside.x as usize) * 4;
+            underlay.pixels[start..start + outside.width as usize * 4]
+                .as_chunks_mut::<4>()
+                .0
+                .fill(background);
+        }
     }
 }
 
