@@ -551,6 +551,8 @@ pub(crate) unsafe fn turn(receiver: Id, mode: &str) {
 
 unsafe fn turn_in_pool(receiver: Id, mode: &str) {
     register_common_modes();
+    // The last turn sent its events and ran the loop they may have scheduled.
+    crate::screen::resume_relative_pointer();
     // The window system first, and every turn. A window that is never pumped is
     // one the platform has not been told to show: on macOS SDL's Cocoa backend
     // needs its events drained for the window to appear at all, so this is not
@@ -674,6 +676,8 @@ unsafe extern "C" fn next_event(
     dequeue: u8,
 ) -> Id {
     register_common_modes();
+    // Back for more, so done with the last event it was handed.
+    crate::screen::resume_relative_pointer();
     crate::event::pump(receiver);
     let event = queued_event(mask, dequeue != 0);
     if !event.is_null() {

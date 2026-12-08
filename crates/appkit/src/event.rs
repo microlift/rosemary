@@ -1546,6 +1546,15 @@ pub(crate) fn handing_out(event: Id) {
     if fields.kind == kind::KEY_DOWN && !fields.window.is_null() {
         crate::text::begin_key_interpretation(responder_of(fields.window));
     }
+    if matches!(
+        fields.kind,
+        kind::MOUSE_MOVED
+            | kind::LEFT_MOUSE_DRAGGED
+            | kind::RIGHT_MOUSE_DRAGGED
+            | kind::OTHER_MOUSE_DRAGGED
+    ) {
+        crate::screen::motion_taken();
+    }
 }
 
 /// The responder method an event type is delivered through.
