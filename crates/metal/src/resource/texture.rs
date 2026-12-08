@@ -484,7 +484,7 @@ pub(super) unsafe extern "C" fn set_descriptor_resource_options(
     options: u64,
 ) {
     // SAFETY: a texture descriptor of this crate's.
-    unsafe { object::body::<TextureDescriptor>(receiver) }.storage_mode = (options >> 4) & 0xf;
+    unsafe { object::body::<TextureDescriptor>(receiver) }.storage_mode = storage_mode(options);
 }
 
 /// `-[MTLTexture replaceRegion:mipmapLevel:withBytes:bytesPerRow:]`: the
@@ -1097,7 +1097,7 @@ pub(super) unsafe extern "C" fn texture_buffer_descriptor(
         usage,
         ..TextureDescriptor::fresh()
     };
-    descriptor.storage_mode = (resource_options >> 4) & 0xf;
+    descriptor.storage_mode = storage_mode(resource_options);
     autoreleased_descriptor(descriptor)
 }
 

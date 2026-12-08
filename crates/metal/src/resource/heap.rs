@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::*;
+use crate::constants::{MTL_STORAGE_MODE_PRIVATE, storage_mode};
 
-const MTL_STORAGE_MODE_PRIVATE: u64 = 2;
 const MTL_HEAP_TYPE_PLACEMENT: u64 = 1;
 const MTL_PURGEABLE_STATE_NON_VOLATILE: u64 = 2;
 
@@ -42,7 +42,7 @@ impl HeapDescriptor {
 
     fn set_resource_options(&mut self, options: u64) {
         self.cpu_cache_mode = options & 0xf;
-        self.storage_mode = (options >> 4) & 0xf;
+        self.storage_mode = storage_mode(options);
         self.hazard_tracking_mode = (options >> 8) & 0x3;
     }
 }

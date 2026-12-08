@@ -1,4 +1,6 @@
 use super::*;
+use crate::constants::{MTL_STORAGE_MODE_MANAGED, MTL_STORAGE_MODE_PRIVATE, storage_mode};
+use std::sync::Mutex;
 
 /// Every `MTLBuffer` made and destroyed, with its
 /// length, its `MTLResourceOptions` and how many are live.
@@ -10,8 +12,68 @@ pub(super) fn tracing_buffers() -> bool {
     *ON
 }
 
-/// `MTLStorageModePrivate`, as `MTLResourceOptions` carries it in bits 4-7.
-const STORAGE_MODE_PRIVATE: u64 = 2;
+/// The device's own copy of a managed buffer. On a device without unified
+/// memory Metal keeps a managed buffer twice: the CPU writes one and
+/// `-didModifyRange:` says what to carry to the other, which the device reads
+/// from its own memory rather than across the bus on every use.
+pub(crate) struct Mirror {
+    buffer: GpuBuffer,
+    /// What of `buffer` is older than the CPU's copy, as `start..end`.
+    stale: Mutex<Option<(u64, u64)>>,
+}
+
+/// Managed buffers with a stale range, keyed by their device, each retained
+/// until a commit carries the range over.
+static MODIFIED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Mark `start..end` of a managed buffer as written by the CPU.
+fn mark_modified(receiver: Id, start: u64, end: u64) {
+    // SAFETY: a buffer of this crate's.
+    let body = unsafe { object::body::<Buffer>(receiver) };
+    let Some(mirror) = &body.mirror else {
+        return;
+    };
+    let end = end.min(body.inner.length);
+    if start >= end {
+        return;
+    }
+    let mut stale = mirror.stale.lock().unwrap_or_else(|e| e.into_inner());
+    match stale.as_mut() {
+        Some(range) => *range = (range.0.min(start), range.1.max(end)),
+        None => {
+            *stale = Some((start, end));
+            MODIFIED.lock().unwrap_or_else(|e| e.into_inner()).push((
+                std::ptr::from_ref(body.gpu) as usize,
+                objc::arc::retain(receiver) as usize,
+            ));
+        }
+    }
+}
+
+/// The managed buffers of `gpu` with a stale range, each carrying the
+/// reference taken when it was marked, which the caller now owns.
+pub(crate) fn take_modified(gpu: &Gpu) -> Vec<Id> {
+    let key = std::ptr::from_ref(gpu) as usize;
+    let mut modified = MODIFIED.lock().unwrap_or_else(|e| e.into_inner());
+    let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *modified)
+        .into_iter()
+        .partition(|(owner, _)| *owner == key);
+    *modified = others;
+    mine.into_iter().map(|(_, buffer)| buffer as Id).collect()
+}
+
+/// `-[MTLBuffer didModifyRange:]`.
+pub(super) unsafe extern "C" fn buffer_did_modify_range(
+    receiver: Id,
+    _sel: Sel,
+    range: crate::encoder::NsRange,
+) {
+    mark_modified(
+        receiver,
+        range.location,
+        range.location.saturating_add(range.length),
+    );
+}
 
 pub(crate) fn new_buffer(gpu: &'static Gpu, length: usize, options: u64, fill: gpu::Fill) -> Id {
     if length == 0 {
@@ -24,7 +86,7 @@ pub(crate) fn new_buffer(gpu: &'static Gpu, length: usize, options: u64, fill: g
             crate::live_buffers(1)
         );
     }
-    let private = (options >> 4) & 0xf == STORAGE_MODE_PRIVATE;
+    let private = storage_mode(options) == MTL_STORAGE_MODE_PRIVATE;
     let host = match private {
         true => None,
         false => gpu.create_host_pages(length as u64),
@@ -50,7 +112,24 @@ pub(crate) fn new_buffer(gpu: &'static Gpu, length: usize, options: u64, fill: g
             }
         },
     };
-    wrap_buffer(gpu, inner, options, host)
+    let buffer = wrap_buffer(gpu, inner, options, host);
+    if !buffer.is_null() && !gpu.unified_memory && storage_mode(options) == MTL_STORAGE_MODE_MANAGED
+    {
+        match gpu.create_private_buffer(length as u64, gpu::Fill::Overwritten) {
+            Ok(copy) => {
+                // SAFETY: a buffer this call just made.
+                unsafe { object::body::<Buffer>(buffer) }.mirror = Some(Mirror {
+                    buffer: copy,
+                    stale: Mutex::new(None),
+                });
+                // The device's copy starts out as the CPU's, which the
+                // guest may still fill before it first commits.
+                mark_modified(buffer, 0, length as u64);
+            }
+            Err(reason) => gpu::trace(format!("managed buffer device copy failed: {reason}")),
+        }
+    }
+    buffer
 }
 
 /// The `MTLBuffer` over a Vulkan buffer this crate made.
@@ -62,7 +141,7 @@ pub(crate) fn wrap_buffer(
 ) -> Id {
     let length = inner.length as usize;
     crate::account(length as i64);
-    if (options >> 4) & 0xf != STORAGE_MODE_PRIVATE {
+    if storage_mode(options) != MTL_STORAGE_MODE_PRIVATE {
         crate::add_shared_buffer_bytes(length as u64);
     }
     crate::stats::count(crate::stats::Counter::BuffersCreated);
@@ -74,6 +153,7 @@ pub(crate) fn wrap_buffer(
             inner,
             options,
             host,
+            mirror: None,
         },
     )
 }
@@ -86,6 +166,9 @@ impl Buffer {
     /// The buffer the device sees all of this one through, for a use whose
     /// extent no call states.
     pub(crate) fn device_buffer(&self) -> vk::Buffer {
+        if let Some(mirror) = &self.mirror {
+            return mirror.buffer.buffer;
+        }
         match &self.host {
             Some(pages) => self.gpu.host_buffer(pages),
             None => self.inner.buffer,
@@ -95,10 +178,38 @@ impl Buffer {
     /// The buffer and offset the device sees `offset..offset + size` of this
     /// one through, for a copy. The caller has checked the range is inside.
     pub(crate) fn device_range(&self, offset: u64, size: u64) -> (vk::Buffer, u64) {
+        if let Some(mirror) = &self.mirror {
+            return (mirror.buffer.buffer, offset);
+        }
+        self.host_range(offset, size)
+    }
+
+    /// The buffer and offset the device reaches the CPU's copy of
+    /// `offset..offset + size` through.
+    pub(crate) fn host_range(&self, offset: u64, size: u64) -> (vk::Buffer, u64) {
         match &self.host {
             Some(pages) => self.gpu.host_range(pages, offset, size),
             None => (self.inner.buffer, offset),
         }
+    }
+
+    /// A managed buffer's device copy and its length.
+    pub(crate) fn device_copy(&self) -> Option<(vk::Buffer, u64)> {
+        self.mirror
+            .as_ref()
+            .map(|mirror| (mirror.buffer.buffer, self.inner.length))
+    }
+
+    /// A managed buffer's device copy and its stale range, which is cleared:
+    /// the caller carries it over.
+    pub(crate) fn take_stale(&self) -> Option<(vk::Buffer, u64, u64)> {
+        let mirror = self.mirror.as_ref()?;
+        let (start, end) = mirror
+            .stale
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        Some((mirror.buffer.buffer, start, end))
     }
 }
 
@@ -114,7 +225,7 @@ pub(super) unsafe extern "C" fn buffer_length(receiver: Id, _sel: Sel) -> usize 
 
 pub(super) unsafe extern "C" fn buffer_storage_mode(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: a buffer of this crate's.
-    (unsafe { object::body::<Buffer>(receiver) }.options >> 4) & 0xf
+    storage_mode(unsafe { object::body::<Buffer>(receiver) }.options)
 }
 
 /// `-[MTLBuffer dealloc]`.
@@ -153,7 +264,11 @@ pub(super) unsafe extern "C" fn buffer_dealloc(receiver: Id, _sel: Sel) {
     }
     heap::leave(receiver);
     let inner = std::mem::replace(&mut buffer.inner, GpuBuffer::none());
+    let mirror = buffer.mirror.take();
     if !leaking() {
+        if let Some(mirror) = mirror {
+            buffer.gpu.destroy_buffer(mirror.buffer);
+        }
         match buffer.host.take() {
             Some(pages) => buffer.gpu.destroy_host_pages(pages),
             None => buffer.gpu.destroy_buffer(inner),

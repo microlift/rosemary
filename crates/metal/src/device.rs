@@ -233,6 +233,10 @@ pub(super) unsafe extern "C" fn recommended_working_set(receiver: Id, _sel: Sel)
     unsafe { object::body::<Device>(receiver) }.recommended_working_set
 }
 
+pub(super) unsafe extern "C" fn has_unified_memory(receiver: Id, _sel: Sel) -> bool {
+    gpu_of(receiver).is_some_and(|gpu| gpu.unified_memory)
+}
+
 pub(super) unsafe extern "C" fn max_buffer_length(receiver: Id, _sel: Sel) -> u64 {
     gpu_of(receiver).map_or(256 << 20, |gpu| {
         u64::from(gpu.limits.max_storage_buffer_range)
