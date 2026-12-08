@@ -242,6 +242,8 @@ pub unsafe fn allocate<T>(class: &'static Class) -> *mut T {
 /// handles live for as long as the subsystem.
 static OPAQUE: std::sync::Mutex<std::collections::BTreeMap<usize, CFTypeID>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// CFRetain, CFRelease, CFEqual and CFHash ask of every object.
+static OPAQUE_FILTER: objc::address::AddressFilter = objc::address::AddressFilter::new();
 
 /// Record a handle before it is handed to a guest.
 pub fn note_opaque(handle: *const c_void) {
@@ -258,6 +260,7 @@ pub fn note_typed_opaque(handle: *const c_void, type_id: CFTypeID) {
     if handle.is_null() {
         return;
     }
+    OPAQUE_FILTER.insert(handle as usize);
     OPAQUE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -275,6 +278,7 @@ pub fn forget_opaque(handle: *const c_void) {
 /// Whether `handle` is one of them.
 pub fn is_opaque(handle: CFTypeRef) -> bool {
     !handle.is_null()
+        && OPAQUE_FILTER.may_contain(handle as usize)
         && OPAQUE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -284,7 +288,7 @@ pub fn is_opaque(handle: CFTypeRef) -> bool {
 /// The registered type of an opaque handle, including `Some(0)` for an
 /// untyped one.
 pub fn opaque_type_id(handle: CFTypeRef) -> Option<CFTypeID> {
-    (!handle.is_null())
+    (!handle.is_null() && OPAQUE_FILTER.may_contain(handle as usize))
         .then(|| {
             OPAQUE
                 .lock()
