@@ -2639,7 +2639,23 @@ fn stage_surface_native_source(
         return Ok(None);
     }
     let gpu = state.gpu;
-    let buffer = crate::overlay::surface_buffer(gpu, memory).map_err(|failure| failure.reason)?;
+    let buffer = match crate::overlay::surface_buffer(gpu, memory) {
+        Ok(buffer) => buffer,
+        Err(failure) if failure.kind == crate::overlay::ImportFailureKind::UnsupportedProducer => {
+            gpu::trace(format!(
+                "surface import refused, layer {}: {}",
+                layer.id, failure.reason
+            ));
+            // Refused, the layer goes the way any refused producer does.
+            appkit::backing::refuse_dmabuf_producer(
+                layer.frame.window as sdl3::Window,
+                layer.id,
+                picture,
+            );
+            return stage_native_scene_source_effective(state, layer);
+        }
+        Err(failure) => return Err(failure.reason),
+    };
     let lease = BackingImageLease::create_for_window(
         gpu,
         layer.frame.window,
@@ -2905,27 +2921,23 @@ fn stage_native_scene_source_effective(
         .unsupported_native_dma
         .retain(|item| item.producer.strong_count() > 0);
     if let Some(picture) = &native.dmabuf
-        && state.unsupported_native_dma.iter().any(|item| {
+        && (state.unsupported_native_dma.iter().any(|item| {
             item.id == layer.id
                 && item.revision == native.revision
                 && item.producer.ptr_eq(&Arc::downgrade(picture))
-        })
-    {
-        // Cache only the unsupported GPU representation. Placement and
-        // opacity changes still require recompositing exact CPU pixels.
-        if let Some(cpu) = linear_dmabuf_cpu_fallback(layer) {
-            return stage_native_scene_source_effective(state, &cpu);
-        }
-        return Err("native-dmabuf-import-refused".into());
-    }
-    if let Some(picture) = &native.dmabuf
-        && appkit::backing::dmabuf_producer_refused(
+        }) || appkit::backing::dmabuf_producer_refused(
             layer.frame.window as sdl3::Window,
             layer.id,
             picture,
-        )
+        ))
     {
-        if let Some(cpu) = linear_dmabuf_cpu_fallback(layer) {
+        // Cache only the unsupported GPU representation. Placement and
+        // opacity changes still require recompositing exact CPU pixels.
+        let cpu = match surface_read(layer) {
+            None => return Ok(None),
+            Some(_read) => linear_dmabuf_cpu_fallback(layer),
+        };
+        if let Some(cpu) = cpu {
             return stage_native_scene_source_effective(state, &cpu);
         }
         return Err("native-dmabuf-import-refused".into());

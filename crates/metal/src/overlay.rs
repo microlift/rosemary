@@ -289,6 +289,12 @@ pub(crate) fn surface_buffer(
     gpu: &'static Gpu,
     surface: &Arc<iosurface::GpuMemory>,
 ) -> Result<vk::Buffer, ImportMakeError> {
+    #[cfg(test)]
+    if INJECT_UNSUPPORTED_IMPORT_ONCE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return Err(ImportMakeError::unsupported(
+            "injected unsupported DMA producer",
+        ));
+    }
     let mut buffers = SURFACE_BUFFERS.lock().expect("surface buffers");
     release_gone(&mut buffers);
     if let Some(found) = buffers.iter().find(|entry| {
@@ -387,7 +393,7 @@ fn import_memory(
 }
 
 pub(crate) struct ImportMakeError {
-    kind: ImportFailureKind,
+    pub(crate) kind: ImportFailureKind,
     pub(crate) reason: String,
 }
 

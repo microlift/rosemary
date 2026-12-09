@@ -18687,13 +18687,19 @@ impl SurfaceScene {
     /// leave the surface out, until the window's image stops changing as the
     /// store's upload catches up; answers the GPU's whole window, and the store.
     fn settle(&mut self) -> (Vec<u8>, Vec<u8>) {
+        self.settle_as(host_shares_surface_memory())
+    }
+
+    fn settle_as(&mut self, dmabuf: bool) -> (Vec<u8>, Vec<u8>) {
         let surface_id = self.surface_view as usize | appkit::backing::NATIVE_SOURCE_BIT;
         let mut last: Option<Vec<u8>> = None;
         let mut steady = 0;
         loop {
             appkit::event::pump(std::ptr::null_mut());
             let published = appkit::view::metal_scene(self.sdl).unwrap_or_default();
-            let item = published.iter().find(|item| item.layer == surface_id);
+            let item = published
+                .iter()
+                .find(|item| item.layer == surface_id && item.native_dmabuf.is_some() == dmabuf);
             let store = TEST_STORES.lock().unwrap().1.clone().unwrap();
             // Left by the store: the blue view below shows at the surface's
             // opaque top-left pixel.
@@ -18713,11 +18719,7 @@ impl SurfaceScene {
                     && state.composite.is_some()
                     && !state.scene_restore_pending
                 {
-                    // Copied straight out of the surface, where the host can
-                    // hand its memory to the GPU.
-                    let item = item.unwrap();
-                    assert!(item.is_surface());
-                    assert_eq!(item.native_dmabuf.is_some(), host_shares_surface_memory());
+                    assert!(item.unwrap().is_surface());
                     let shown = self.composite(&mut state);
                     steady = if last.as_ref() == Some(&shown) {
                         steady + 1
@@ -18913,6 +18915,19 @@ surface_tests! {
         // The surface's translucent column, its alpha now ignored.
         assert_eq!(SurfaceScene::pixel(&shown, 40, 65), [0, 5, 60, 255]);
         assert_eq!(crate::overlay::memory_imports_for_test(), imports);
+        scene.finish();
+    }
+
+    refused_surface_import_shows_a_cpu_copy_of_the_surface(true) {
+        // Before the swapchain stages the surface for the first time.
+        crate::overlay::fail_next_unsupported_dma_import_for_test();
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        // The surface's memory is no longer offered; the CPU's copy of it is.
+        let (shown, _) = scene.settle_as(false);
+        assert_eq!(
+            SurfaceScene::pixel(&shown, 21, 40),
+            SurfaceScene::pixel(&scene.cpu, 21, 40)
+        );
         scene.finish();
     }
 

@@ -2043,7 +2043,7 @@ pub(crate) fn forget(view: Id) {
     REFUSED_DMABUF_PRODUCERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|entry| entry.view != key);
+        .retain(|entry| entry.view & !NATIVE_SOURCE_BIT != key);
     // An address may be recycled with generation zero. Evict only underlays
     // which actually read this NSView while it was alive; unrelated windows
     // retain their immutable backing images and cached upload identities.
@@ -2657,7 +2657,12 @@ fn gpu_surface(sdl: sdl3::Window, p: &Placed) -> Option<GpuSurface> {
         return None;
     }
     let mut contents = crate::coreanimation::gpu_contents(p.view, p.rect)?;
-    if !shows_dmabufs(sdl) {
+    if !shows_dmabufs(sdl)
+        || contents
+            .picture
+            .as_ref()
+            .is_some_and(|picture| dmabuf_producer_refused(sdl, view | NATIVE_SOURCE_BIT, picture))
+    {
         contents.picture = None;
     }
     // Without `picture` only a snapshot can be shown.
