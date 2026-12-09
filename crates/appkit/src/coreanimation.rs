@@ -1488,6 +1488,9 @@ pub(crate) struct GpuContents {
     pub(crate) area: Rect,
     /// The layer ignores the contents' alpha.
     pub(crate) opaque: bool,
+    /// Drawn at another size than its own, which only a GPU copy of
+    /// `picture` scales as draw_contents does.
+    pub(crate) scaled: bool,
     /// The surface's own memory, where the GPU can copy its pixels out
     /// without a copy on the CPU.
     pub(crate) picture: Option<std::sync::Arc<crate::backing::Dmabuf>>,
@@ -1558,10 +1561,8 @@ pub(crate) fn gpu_contents(view: Id, rect: Rect) -> Option<GpuContents> {
         width as f64 / contents_scale * mapping.scale_x,
         height as f64 / contents_scale * mapping.scale_y,
     );
-    if !drawn_one_to_one(placed, (width, height), (false, false)) {
-        return None;
-    }
     let area = source_area(placed)?;
+    let scaled = (area.width, area.height) != (width as i64, height as i64);
     let picture = crate::backing::surface_dmabuf(surface, opaque);
     let generation = match current {
         true => generation,
@@ -1571,6 +1572,7 @@ pub(crate) fn gpu_contents(view: Id, rect: Rect) -> Option<GpuContents> {
         background,
         area,
         opaque,
+        scaled,
         picture,
         snapshot,
         generation,
