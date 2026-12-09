@@ -26,4 +26,5 @@ mod syscall;
 mod thread;
 pub mod vcpu;
 mod vectors;
+mod workloop;
 pub mod workq;

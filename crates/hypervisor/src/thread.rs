@@ -46,6 +46,9 @@ const PTHREAD_FEATURE_SUPPORTED: u64 = PTHREAD_FEATURE_DISPATCHFUNC
     | PTHREAD_FEATURE_COOPERATIVE_WORKQ;
 
 /// `bsdthread_create` flags.
+/// `bsdthread_ctl` commands.
+const BSDTHREAD_CTL_QOS_MAX_PARALLELISM: u64 = 0x800;
+
 const PTHREAD_START_CUSTOM: u64 = 0x0100_0000;
 const PTHREAD_START_SETSCHED: u64 = 0x0200_0000;
 const PTHREAD_START_QOSCLASS: u64 = 0x0800_0000;
@@ -233,4 +236,20 @@ pub fn terminate(k: &mut Kernel, a: &Args) -> Stop {
         unsafe { mach_port_deallocate(mach_task_self_, kport) };
     }
     Stop::ThreadExited
+}
+
+/// `bsdthread_ctl(cmd, arg1, arg2, arg3)`.
+pub(crate) fn ctl(a: &Args) -> SysResult {
+    match a.x[0] {
+        // (cmd, qos, flags, 0): a query on the host's CPUs, all scalars.
+        // SAFETY: no argument is a pointer.
+        BSDTHREAD_CTL_QOS_MAX_PARALLELISM => {
+            unsafe { crate::sync::host_syscall(crate::numbers::bsd::SYS_bsdthread_ctl, &a.x) }
+                .map(|n| (n, 0))
+        }
+        cmd => {
+            eprintln!("[hv] unimplemented bsdthread_ctl command {cmd:#x}");
+            Err(libc::ENOTSUP)
+        }
+    }
 }

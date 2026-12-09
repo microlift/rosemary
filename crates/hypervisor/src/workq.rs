@@ -38,6 +38,7 @@ const WQ_FLAG_THREAD_NEWSPI: u64 = 0x0004_0000;
 const WQ_FLAG_THREAD_KEVENT: u64 = 0x0008_0000;
 const WQ_FLAG_THREAD_EVENT_MANAGER: u64 = 0x0010_0000;
 const WQ_FLAG_THREAD_TSD_BASE_SET: u64 = 0x0020_0000;
+const WQ_FLAG_THREAD_WORKLOOP: u64 = 0x0040_0000;
 
 /// `pthread_priority_t`: QoS is one bit, `1 << (thread_qos - 1)`, at bit 8.
 const PTHREAD_PRIORITY_QOS_CLASS_SHIFT: u32 = 8;
@@ -70,13 +71,23 @@ const PTHREAD_T_OFFSET: u64 = 12 * 1024;
 const GUEST_PAGE_SIZE: u64 = 0x4000;
 const STACK_ALIGN: u64 = 16;
 
+/// What a workqueue thread is asked to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Service {
+    /// Run libdispatch's root queues.
+    Item,
+    /// Service this workqueue kqueue bucket's events.
+    Kevent(usize),
+    /// Service this workloop.
+    Workloop(u64),
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Request {
     /// `thread_qos_t`.
     qos: u64,
     overcommit: bool,
-    /// Service this workqueue kqueue bucket's events.
-    kevent: Option<usize>,
+    service: Service,
 }
 
 impl Request {
@@ -90,13 +101,13 @@ impl Request {
         Request {
             qos,
             overcommit: pp & PTHREAD_PRIORITY_OVERCOMMIT_FLAG != 0,
-            kevent: None,
+            service: Service::Item,
         }
     }
 
     /// Whether it counts against the constrained concurrency limit.
     fn constrained(&self) -> bool {
-        !self.overcommit && self.kevent.is_none()
+        !self.overcommit && self.service == Service::Item
     }
 }
 
@@ -202,11 +213,28 @@ impl Workqueue {
 /// run outside the constrained limit, as xnu makes them overcommit, and
 /// jump ahead of queued work.
 pub(crate) fn request_kevent_thread(process: &Arc<Process>, bucket: usize) {
-    let request = Request {
-        qos: bucket as u64,
-        overcommit: bucket != MANAGER_BUCKET,
-        kevent: Some(bucket),
-    };
+    request_service(
+        process,
+        Request {
+            qos: bucket as u64,
+            overcommit: bucket != MANAGER_BUCKET,
+            service: Service::Kevent(bucket),
+        },
+    );
+}
+
+/// Ask for a thread to service workloop `id` at priority `pp`.
+pub(crate) fn request_workloop_thread(process: &Arc<Process>, id: u64, pp: u64) {
+    request_service(
+        process,
+        Request {
+            service: Service::Workloop(id),
+            ..Request::from_priority(pp)
+        },
+    );
+}
+
+fn request_service(process: &Arc<Process>, request: Request) {
     let spawn = {
         let mut state = process.workq.lock();
         state.pending.push_front(request);
@@ -282,8 +310,17 @@ fn start_item(k: &mut Kernel, request: Request, first_use: bool) -> bool {
     let mut thread = k.workq.expect("a workqueue thread");
     let mut flags = WQ_FLAG_THREAD_NEWSPI;
     let (mut kevent_list, mut nkevents, mut stack_top) = (0, 0, thread.pthread);
-    if let Some(bucket) = request.kevent {
-        let list = thread.pthread - (WQ_KEVENT_LIST_LEN * KEVENT_QOS_SIZE) as u64;
+    let list = thread.pthread - (WQ_KEVENT_LIST_LEN * KEVENT_QOS_SIZE) as u64;
+    if let Service::Workloop(id) = request.service {
+        let Some(delivery) = crate::workloop::deliver(k, id, list, thread.kport) else {
+            return false;
+        };
+        kevent_list = delivery.kevent_list;
+        nkevents = delivery.count as u64;
+        stack_top = delivery.data_top;
+        flags |= WQ_FLAG_THREAD_KEVENT | WQ_FLAG_THREAD_WORKLOOP;
+        flags |= WQ_FLAG_THREAD_PRIO_QOS | request.qos;
+    } else if let Service::Kevent(bucket) = request.service {
         let Some(delivery) = crate::kevent::deliver(k, bucket, list) else {
             return false;
         };
@@ -367,10 +404,8 @@ pub(crate) fn kernreturn(k: &mut Kernel, a: &Args) -> Option<SysResult> {
         WQOPS_THREAD_RETURN => return thread_return(k),
         // (op, changelist, nchanges, 0)
         WQOPS_THREAD_KEVENT_RETURN => return kevent_return(k, arg2, arg3),
-        WQOPS_THREAD_WORKLOOP_RETURN => {
-            eprintln!("[hv] unimplemented workq_kernreturn op {op:#x}");
-            Err(libc::ENOTSUP)
-        }
+        // (op, changelist, nchanges, 0)
+        WQOPS_THREAD_WORKLOOP_RETURN => return workloop_return(k, arg2, arg3),
         _ => Err(libc::EINVAL),
     };
     Some(result)
@@ -443,7 +478,7 @@ fn kevent_return(k: &mut Kernel, changelist: u64, count: i32) -> Option<SysResul
     let Some(item) = k.workq.and_then(|t| t.item) else {
         return Some(Err(libc::EINVAL));
     };
-    if item.kevent.is_none() {
+    if !matches!(item.service, Service::Kevent(_)) {
         return Some(Err(libc::EINVAL));
     }
     let count = usize::try_from(count).unwrap_or(0);
@@ -457,12 +492,39 @@ fn kevent_return(k: &mut Kernel, changelist: u64, count: i32) -> Option<SysResul
     None
 }
 
+/// A workloop thread is done with its events: apply its changes, then hand
+/// it their errors or the workloop's next events, or let it go.
+fn workloop_return(k: &mut Kernel, changelist: u64, count: i32) -> Option<SysResult> {
+    let Some(item) = k.workq.and_then(|t| t.item) else {
+        return Some(Err(libc::EINVAL));
+    };
+    let Service::Workloop(id) = item.service else {
+        return Some(Err(libc::EINVAL));
+    };
+    let thread = k.workq.expect("a workqueue thread").kport;
+    crate::workloop::apply_return(
+        k,
+        id,
+        changelist,
+        usize::try_from(count).unwrap_or(0),
+        thread,
+    );
+    if !start_item(k, item, false) {
+        k.workq.as_mut().unwrap().item = None;
+        park_and_run(k);
+    }
+    None
+}
+
 fn finish_item(k: &Kernel, item: Request) {
-    if let Some(bucket) = item.kevent {
+    match item.service {
         // Leaving without its events delivered would strand them.
-        crate::kevent::release_bucket(&k.process, bucket);
-    } else if item.constrained() {
-        k.process.workq.lock().constrained_running -= 1;
+        Service::Kevent(bucket) => crate::kevent::release_bucket(&k.process, bucket),
+        Service::Workloop(id) => {
+            crate::workloop::release(&k.process, id, k.workq.expect("a workqueue thread").kport)
+        }
+        Service::Item if item.constrained() => k.process.workq.lock().constrained_running -= 1,
+        Service::Item => {}
     }
 }
 

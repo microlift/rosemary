@@ -34,24 +34,33 @@ const fn address_args(number: u32) -> &'static [usize] {
     }
 }
 
+/// Waits that take only scalars and port names, which forward unchanged.
+const fn scalar_wait(number: u32) -> bool {
+    matches!(
+        number,
+        bsd::SYS___semwait_signal | bsd::SYS___semwait_signal_nocancel
+    )
+}
+
 /// Whether `number` waits, as opposed to waking or dropping a lock.
 pub fn waits(number: u32) -> bool {
-    !matches!(
-        number,
-        bsd::SYS_ulock_wake
-            | bsd::SYS_psynch_mutexdrop
-            | bsd::SYS_psynch_cvbroad
-            | bsd::SYS_psynch_cvsignal
-            | bsd::SYS_psynch_cvclrprepost
-            | bsd::SYS_psynch_rw_unlock
-            | bsd::SYS_psynch_rw_unlock2
-    ) && !address_args(number).is_empty()
+    scalar_wait(number)
+        || !matches!(
+            number,
+            bsd::SYS_ulock_wake
+                | bsd::SYS_psynch_mutexdrop
+                | bsd::SYS_psynch_cvbroad
+                | bsd::SYS_psynch_cvsignal
+                | bsd::SYS_psynch_cvclrprepost
+                | bsd::SYS_psynch_rw_unlock
+                | bsd::SYS_psynch_rw_unlock2
+        ) && !address_args(number).is_empty()
 }
 
 /// Forward a wait or wake call, or `None` if `number` is not one.
 pub fn forward(k: &Kernel, number: u32, a: &Args) -> Option<SysResult> {
     let addresses = address_args(number);
-    if addresses.is_empty() {
+    if addresses.is_empty() && !scalar_wait(number) {
         return None;
     }
     let mut args = a.x;
@@ -145,7 +154,7 @@ pub(crate) fn host_address(k: &Kernel, va: u64) -> Result<u64, Fault> {
 ///
 /// # Safety
 /// Pointer arguments must be valid for what the call does with them.
-unsafe fn host_syscall(number: u32, args: &[u64; 8]) -> Result<u64, i32> {
+pub(crate) unsafe fn host_syscall(number: u32, args: &[u64; 8]) -> Result<u64, i32> {
     let (x0, carry): (u64, u64);
     // SAFETY: `svc #0x80` with x16 is the Darwin syscall ABI; the caller vouches
     // for the arguments. Everything the C ABI may clobber is declared so.

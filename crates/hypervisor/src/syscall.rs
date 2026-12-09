@@ -144,8 +144,10 @@ pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
     let result = match number {
         bsd::SYS_bsdthread_register => crate::thread::register(k, &a),
         bsd::SYS_bsdthread_create => crate::thread::create(k, &a),
+        bsd::SYS_bsdthread_ctl => crate::thread::ctl(&a),
         bsd::SYS_workq_open => crate::workq::open(k),
         bsd::SYS_kevent_qos => crate::kevent::kevent_qos_call(k, &a),
+        bsd::SYS_kevent_id => crate::workloop::kevent_id(k, &a),
         // `None`: the thread was handed new work and its registers are already set.
         bsd::SYS_workq_kernreturn => crate::workq::kernreturn(k, &a)?,
         _ if crate::sync::waits(number) => {

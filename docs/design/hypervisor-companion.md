@@ -4,8 +4,8 @@ Status: experiment. `crates/hypervisor` (`rosemary-hv`) launches ordinary dynami
 through the host's `/usr/lib/dyld` and the shared cache. libSystem and libobjc initialize, `printf`, `malloc`
 and `mach_absolute_time` work, and the program exits with its own status. This works with and without `--tso`. pthreads work: creation,
 joins, detached threads, mutexes and condition variables. libdispatch runs on global queues, with groups,
-semaphores, timers and file descriptor sources. Serial queues and `dispatch_sync` need workloops, which are not
-implemented yet.
+semaphores, timers and file descriptor sources, and on workloops: serial queues, contended `dispatch_sync`,
+`dispatch_workloop_t`, and fd and Mach receive sources targeting serial queues.
 
 ## Goal
 
@@ -149,7 +149,37 @@ path, into the top of the thread's 32 KiB data buffer. The thread's stack starts
 `WQOPS_THREAD_KEVENT_RETURN` applies the thread's changes and then hands it more events from its bucket, or parks
 it.
 
-The pthread_priority_t layout came from the host's own `_pthread_qos_class_encode`. The QoS is one bit,
+The pthread_priority_t layout came from the host's own `_pthread_qos_class_encode`.
+
+### Workloops
+
+`kevent_id` with `KEVENT_FLAG_WORKLOOP` (`0x400`) and `WQOPS_THREAD_WORKLOOP_RETURN` follow xnu's `kqworkloop` and
+`filt_wl*` (`workloop.rs`). The ABI was taken from tracing the real libdispatch natively under LLDB, not from
+headers, which the SDK does not ship:
+
+* A workloop is named by its queue's address. `ext[]` of an `EVFILT_WORKLOOP` change is `[lane, addr, mask, value]`:
+  the kernel reads the 64-bit state word at `addr` and fails the change with `ESTALE` unless
+  `(word & mask) == (value & mask)`, writing the word it found back into `ext[3]`.
+* The thread request knote (ident = the workloop, `NOTE_WL_THREAD_REQUEST`) gets `EV_CLEAR`: delivery consumes it
+  and only a touch renews it. Sync waiter knotes are named by the waiter's thread port, without
+  `EV_UDATA_SPECIFIC`, and are always `EV_DISABLE`d. `NOTE_WL_SYNC_WAIT` parks the caller until a `SYNC_WAKE`
+  touch or a drop.
+* `NOTE_WL_DISCOVER_OWNER` makes the thread whose port is in the low word of the state (low 2 bits put back, as
+  `ipc_entry_name_mask` does) the owner. `NOTE_WL_END_OWNERSHIP` only ends the caller's own ownership: a sync owner
+  that hands the queue to the next waiter and then deletes its own knote must not clear the new owner. Getting
+  this wrong let a servicer start on a queue a waiter held, and libdispatch crashed with "Invalid wlh state".
+* A workloop is serviced by one thread at a time, and by none while it has an owner. The upcall sets
+  `WQ_FLAG_THREAD_WORKLOOP` (`0x400000`). The event list sits below `pthread_t` as for kevent threads, with the
+  workloop id in the 8 bytes below it, and the stack starts below the id.
+* libpthread never expects `WQOPS_THREAD_WORKLOOP_RETURN` to return. Errors from its change list (an `ESTALE`
+  delete of the thread request because the queue was enqueued again) are handed back as the thread's next upcall,
+  with `EV_ERROR` set and `EV_ADD` cleared, as xnu's parking path does.
+
+Knotes of other filters on a workloop (fd and Mach sources whose target is a serial queue) live on one host kqueue
+shared by all workloops. Each is registered `EV_UDATA_SPECIFIC` under a token of its own, and a watcher thread
+routes fired events back to the workloop, where they need a servicer like a thread request does. Deleting a knote
+drops its queued events. `EVFILT_MACHPORT` with `MACH_RCV_MSG` on a workloop (Mach channels, XPC) is refused, and
+the bound servicer cannot itself become a sync waiter yet. The QoS is one bit,
 `1 << (qos - 1)`, at bit 8, and bits 25 (event manager) and 29 (scheduler priority) erase it.
 
 ## Next steps
@@ -157,7 +187,7 @@ The pthread_priority_t layout came from the host's own `_pthread_qos_class_encod
 1. Remaining forwarded calls seen at startup: `getattrlist`, `ioctl`, `socket`, `shm_open`, `__mac_syscall`,
    and the `mach_msg2` vector form.
 2. Slide info v3 for older caches, and v5 chained fixups for `Backing::File` regions that cross a 16K slide page.
-3. Workloops (`kevent_id`, `EVFILT_WORKLOOP`, `WQOPS_THREAD_WORKLOOP_RETURN`) for serial queues and `dispatch_sync`,
-   then signal delivery into the guest.
+3. `EVFILT_MACHPORT` receive-on-delivery on workloops and `NOTE_WL_SYNC_IPC` (Mach channels, XPC), then signal
+   delivery into the guest.
 4. Release copied file pages and host regions on unmap. Both currently leak (`FIXME (ACCURACY)`).
 5. Run Rosemary under dyld, then a 32-bit-addressed guest in the low 4 GiB.

@@ -22,33 +22,38 @@ use crate::syscall::{Args, SysResult, copy_in, copy_out};
 
 /// `sizeof(struct kevent_qos_s)` and its fields.
 pub const KEVENT_QOS_SIZE: usize = 72;
-const KEV_IDENT: usize = 0;
-const KEV_FILTER: usize = 8;
-const KEV_FLAGS: usize = 10;
-const KEV_QOS: usize = 12;
-const KEV_UDATA: usize = 16;
-const KEV_FFLAGS: usize = 24;
-const KEV_DATA: usize = 32;
-const KEV_EXT: usize = 40;
+pub(crate) const KEV_IDENT: usize = 0;
+pub(crate) const KEV_FILTER: usize = 8;
+pub(crate) const KEV_FLAGS: usize = 10;
+pub(crate) const KEV_QOS: usize = 12;
+pub(crate) const KEV_UDATA: usize = 16;
+pub(crate) const KEV_FFLAGS: usize = 24;
+pub(crate) const KEV_DATA: usize = 32;
+pub(crate) const KEV_EXT: usize = 40;
 
-const KEVENT_FLAG_IMMEDIATE: u32 = 0x1;
-const KEVENT_FLAG_ERROR_EVENTS: u32 = 0x2;
+pub(crate) const KEVENT_FLAG_IMMEDIATE: u32 = 0x1;
+pub(crate) const KEVENT_FLAG_ERROR_EVENTS: u32 = 0x2;
 const KEVENT_FLAG_STACK_EVENTS: u32 = 0x4;
 const KEVENT_FLAG_STACK_DATA: u32 = 0x8;
 const KEVENT_FLAG_WORKQ: u32 = 0x20;
 /// The flags whose meaning does not depend on the kqueue or on a data buffer.
 const KEVENT_FLAGS_FORWARDED: u32 = KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS;
 
-const EV_DELETE: u16 = 0x0002;
-const EV_ONESHOT: u16 = 0x0010;
-const EV_UDATA_SPECIFIC: u16 = 0x0100;
-const EV_DISPATCH2: u16 = 0x0180;
+pub(crate) const EV_ADD: u16 = 0x0001;
+pub(crate) const EV_DELETE: u16 = 0x0002;
+pub(crate) const EV_ENABLE: u16 = 0x0004;
+pub(crate) const EV_DISABLE: u16 = 0x0008;
+pub(crate) const EV_ONESHOT: u16 = 0x0010;
+pub(crate) const EV_CLEAR: u16 = 0x0020;
+pub(crate) const EV_UDATA_SPECIFIC: u16 = 0x0100;
+pub(crate) const EV_ERROR: u16 = 0x4000;
+pub(crate) const EV_DISPATCH2: u16 = 0x0180;
 
-const EVFILT_MACHPORT: i16 = -8;
-const EVFILT_WORKLOOP: i16 = -17;
+pub(crate) const EVFILT_MACHPORT: i16 = -8;
+pub(crate) const EVFILT_WORKLOOP: i16 = -17;
 /// `MACH_RCV_MSG` in an `EVFILT_MACHPORT` registration: receive the message
 /// when the event is delivered.
-const MACH_RCV_MSG: u32 = 0x2;
+pub(crate) const MACH_RCV_MSG: u32 = 0x2;
 
 /// `pthread_priority_t` QoS bits (see `workq`), and the manager bucket.
 const PTHREAD_PRIORITY_QOS_CLASS_SHIFT: u32 = 8;
@@ -62,7 +67,7 @@ pub const WQ_KEVENT_LIST_LEN: usize = 16;
 /// `WQ_KEVENT_DATA_SIZE`: the data buffer just below the event list.
 pub const WQ_KEVENT_DATA_SIZE: u64 = 32 * 1024;
 /// Cap on one call's bounce buffer.
-const MAX_EVENTS: usize = 1024;
+pub(crate) const MAX_EVENTS: usize = 1024;
 /// Received messages are placed 8-byte aligned, as mach_msg buffers are.
 const MESSAGE_ALIGN: u64 = 8;
 /// `mach_msg_trailer_t.msgh_trailer_size` follows the message.
@@ -81,18 +86,18 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-type Event = [u8; KEVENT_QOS_SIZE];
+pub(crate) type Event = [u8; KEVENT_QOS_SIZE];
 
-fn u16_at(e: &[u8], o: usize) -> u16 {
+pub(crate) fn u16_at(e: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([e[o], e[o + 1]])
 }
-fn u32_at(e: &[u8], o: usize) -> u32 {
+pub(crate) fn u32_at(e: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(e[o..o + 4].try_into().unwrap())
 }
-fn u64_at(e: &[u8], o: usize) -> u64 {
+pub(crate) fn u64_at(e: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(e[o..o + 8].try_into().unwrap())
 }
-fn put(e: &mut [u8], o: usize, bytes: &[u8]) {
+pub(crate) fn put(e: &mut [u8], o: usize, bytes: &[u8]) {
     e[o..o + bytes.len()].copy_from_slice(bytes);
 }
 
@@ -147,7 +152,12 @@ struct KqState {
 }
 
 /// Make a kevent_qos call on a host kqueue with host buffers.
-fn host_kevent(kq: i32, changes: &[u8], events: &mut [u8], flags: u32) -> Result<usize, i32> {
+pub(crate) fn host_kevent(
+    kq: i32,
+    changes: &[u8],
+    events: &mut [u8],
+    flags: u32,
+) -> Result<usize, i32> {
     // SAFETY: both buffers are whole kevent_qos_s arrays of the counts passed,
     // and no data buffer is offered.
     let n = unsafe {

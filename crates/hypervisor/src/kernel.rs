@@ -108,6 +108,7 @@ pub struct Process {
     pub workq: crate::workq::Workqueue,
     /// The host kqueue standing in for the workqueue kqueue, once used.
     pub workq_kqueue: Mutex<Option<Arc<crate::kevent::WorkqKqueue>>>,
+    pub workloops: crate::workloop::Workloops,
     timebase_offset: u64,
 }
 
@@ -160,6 +161,7 @@ impl Kernel {
             pthread: Mutex::new(PthreadLayout::default()),
             workq: crate::workq::Workqueue::default(),
             workq_kqueue: Mutex::new(None),
+            workloops: Default::default(),
             timebase_offset,
         });
         let mut main = Self::new_thread(process)?;
@@ -314,7 +316,50 @@ impl Kernel {
                 s.push('\n');
             }
         }
+        for (name, va) in [
+            ("pc", self.vcpu.sys(sys::ELR_EL1)),
+            ("lr", self.vcpu.reg(30)),
+        ] {
+            if let Some(symbol) = self.shared_cache_symbol(va) {
+                s += &format!("\n  {name} is {symbol}");
+            }
+        }
         s
+    }
+
+    /// Name the shared cache function containing guest address `va`, from
+    /// the host's copy of the same cache.
+    fn shared_cache_symbol(&self, va: u64) -> Option<String> {
+        unsafe extern "C" {
+            fn _dyld_get_shared_cache_range(length: *mut usize) -> *const u8;
+        }
+        let guest_base = (*self.process.shared_region.lock().unwrap())?;
+        let mut length = 0;
+        // SAFETY: valid out-pointer; returns the host's mapped cache.
+        let host_base = unsafe { _dyld_get_shared_cache_range(&mut length) } as u64;
+        let offset = va.checked_sub(guest_base)?;
+        if host_base == 0 || offset >= length as u64 {
+            return None;
+        }
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        // SAFETY: dladdr only reads the host's loaded image list.
+        if unsafe { libc::dladdr((host_base + offset) as *const _, &mut info) } == 0
+            || info.dli_sname.is_null()
+        {
+            return None;
+        }
+        // SAFETY: dladdr returned NUL-terminated names.
+        let (symbol, image) = unsafe {
+            (
+                std::ffi::CStr::from_ptr(info.dli_sname).to_string_lossy(),
+                std::ffi::CStr::from_ptr(info.dli_fname).to_string_lossy(),
+            )
+        };
+        let image = image.rsplit('/').next().unwrap_or_default().to_owned();
+        Some(format!(
+            "{image}`{symbol}+{:#x}",
+            host_base + offset - info.dli_saddr as u64
+        ))
     }
 
     /// Set the syscall result registers and xnu's carry-flag error convention.
