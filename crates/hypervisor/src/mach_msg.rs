@@ -276,7 +276,7 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
 /// Copy an out-of-line region the host kernel mapped at `host` into a new
 /// guest mapping, and release the host's.
 fn receive_region(k: &mut Kernel, host: u64, size: u64) -> Option<u64> {
-    let mapped = size.next_multiple_of(PAGE_SIZE);
+    let mapped = size.next_multiple_of(crate::arm::USER_PAGE_SIZE);
     let guest = k.space().find_free(mapped, PAGE_SIZE, ANYWHERE_MIN)?;
     k.space().insert(guest, mapped, Prot::RW, Backing::Anon);
     // SAFETY: the host kernel mapped `size` readable bytes at `host` for this message.

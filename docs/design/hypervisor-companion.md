@@ -7,6 +7,10 @@ joins, detached threads, mutexes and condition variables. libdispatch runs on gl
 semaphores, timers and file descriptor sources, and on workloops: serial queues, contended `dispatch_sync`,
 `dispatch_workloop_t`, and fd and Mach receive sources targeting serial queues.
 
+Rosemary itself runs under it: `rosemary-hv target/release/rosemary run --emulated <x86-64 program>` lifts and
+runs x86-64 C++ programs (libc++ streams, containers, exceptions, `std::thread`) with every guest thread in
+hardware TSO, and Rosemary compiles them without its TSO fences (see "Hardware TSO for Rosemary").
+
 ## Goal
 
 Run Rosemary itself, and the host's arm64 libraries it bridges to, inside a VM whose address space a thin
@@ -15,8 +19,9 @@ XNU-like kernel owns. That gives three things the host process cannot:
 * **The low 4 GiB.** The kernel's page tables decide what is mapped, so 32-bit guests get `[0, 4 GiB)` with no
   address offsetting and no pointer translation in bridged libraries. This replaces the "relocate the low
   4 GiB" plan in `low-address-space.md`, which needed every host call's pointers converted.
-* **Hardware TSO.** `HV_SYS_REG_ACTLR_EL1` exposes ACTLR_EL1.EnTSO (macOS 15+). `rosemary-hv --tso` sets it
-  and reads it back. No kext and no Rosetta process are needed.
+* **Hardware TSO.** `HV_SYS_REG_ACTLR_EL1` exposes ACTLR_EL1.EnTSO (macOS 15+). A guest thread asks for it
+  through the `rosemary.hv.tso` sysctl; `rosemary-hv --tso` starts every thread in it. No kext and no Rosetta
+  process are needed.
 * **4 KiB pages.** Stage 1 uses a 4 KiB granule whatever the host uses, so x86-64 images get their native
   protection granularity.
 
@@ -182,12 +187,47 @@ drops its queued events. `EVFILT_MACHPORT` with `MACH_RCV_MSG` on a workloop (Ma
 the bound servicer cannot itself become a sync waiter yet. The QoS is one bit,
 `1 << (qos - 1)`, at bit 8, and bits 25 (event manager) and 29 (scheduler priority) erase it.
 
+### Hardware TSO for Rosemary
+
+`rosemary.hv.tso` is an `int` sysctl that exists only under the companion; a real kernel answers `ENOENT`.
+Reading it gives the calling thread's ACTLR_EL1.EnTSO, and writing 1 or 0 sets or clears it on that thread's
+vCPU, as Linux's `PR_SET_MEM_MODEL` does per thread. A refused write fails with `ENOTSUP`.
+
+libc's `sysctlbyname` looks the name up through `sysctl {0, 3}` (name2oid) and then calls `sysctl` with the
+OID, rather than making the `sysctlbyname` syscall, so the kernel answers both. Its OID is
+`{0x100, 1, 1}`: the top level is past xnu's `CTL_MAXID`, so it cannot shadow a host sysctl.
+
+On the Rosemary side, `starnix::ordering::enter_total_store_order` on macOS writes 1 and reads the value back.
+The JIT asks once and then puts every guest thread in the mode (`jit::enter_guest_memory_model`), so
+`jit::total_store_order` is false and the lifter emits no fences. The AOT cache key carries the same flag, so
+unfenced code is never loaded into a run that needs fences. `ROSEMARY_STATS` names the memory model in use.
+
+The fixture `crates/hypervisor/tests/fixtures/tso_litmus.cpp` checks it end to end: a message-passing test that
+TSO forbids from reordering, plus libc++ and threads. On an M-series host it saw ~30k reorderings in 1M rounds
+with fences off on the bare host, and none under the companion with fences off and TSO in hardware. With a
+warm AOT cache, its memory loop took ~640 ms with fences on the host and ~400-430 ms under the companion,
+about what unfenced code takes on the host. Hardware TSO itself costs nothing measurable there.
+
+### Page size seen by user space
+
+Stage 1 uses a 4 KiB granule, but user space is told the host's 16 KiB (`hw.pagesize`, the commpage), and
+code such as Cranelift's JIT rounds its own ranges down to it. So every placement the kernel chooses (`mmap`
+without `MAP_FIXED`, `mach_vm_allocate`/`mach_vm_map` anywhere, out-of-line message regions, workqueue
+stacks) is aligned and sized in 16 KiB units (`arm::USER_PAGE_SIZE`). Before this, a 4 KiB-aligned anonymous
+mapping made Cranelift `mprotect` a range starting in a hole. `MAP_FIXED` keeps 4 KiB granularity, which is
+what x86-64 images will want.
+
 ## Next steps
 
-1. Remaining forwarded calls seen at startup: `getattrlist`, `ioctl`, `socket`, `shm_open`, `__mac_syscall`,
-   and the `mach_msg2` vector form.
+1. Remaining calls seen at startup, Rosemary's included: `getattrlist`, `ioctl`, `socket`, `shm_open`,
+   `__mac_syscall`, `csrctl`, `crossarch_trap`, `__disable_threadsignal`, `gettid`, `fcntl(F_ADDSIGS)`,
+   `proc_info` call 5 (`PROC_INFO_CALL_SETCONTROL`), `thread_get_special_reply_port`,
+   `host_create_mach_voucher_trap`, and the `mach_msg2` vector form. `posix_spawn` is missing, so Rosemary
+   cannot start its background AOT build or a process server.
 2. Slide info v3 for older caches, and v5 chained fixups for `Backing::File` regions that cross a 16K slide page.
 3. `EVFILT_MACHPORT` receive-on-delivery on workloops and `NOTE_WL_SYNC_IPC` (Mach channels, XPC), then signal
    delivery into the guest.
 4. Release copied file pages and host regions on unmap. Both currently leak (`FIXME (ACCURACY)`).
-5. Run Rosemary under dyld, then a 32-bit-addressed guest in the low 4 GiB.
+5. ~~Run Rosemary under dyld~~ (done, with hardware TSO). Next: a 32-bit-addressed guest in the low 4 GiB.
+6. Let x86-64 images use 4 KiB protection granularity: tell an emulated guest 4 KiB pages while Rosemary's
+   own code keeps 16 KiB placements.

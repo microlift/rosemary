@@ -772,5 +772,34 @@ pub fn xattr_is_missing(error: &io::Error) -> bool {
 }
 
 pub fn enter_total_store_order() -> bool {
-    false
+    const TSO: libc::c_int = 1;
+    let name = crate::ordering::HV_TSO_SYSCTL;
+    let mut value: libc::c_int = TSO;
+    // SAFETY: `name` is NUL-terminated and the new value is a live `int`.
+    let set = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            (&raw mut value).cast(),
+            size_of::<libc::c_int>(),
+        )
+    };
+    if set != 0 {
+        return false;
+    }
+    // Read back, as on Linux: only the kernel's own answer says the mode is in effect.
+    let mut len = size_of::<libc::c_int>();
+    value = 0;
+    // SAFETY: `value` and `len` are live and sized as passed.
+    let get = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut value).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    get == 0 && value == TSO
 }

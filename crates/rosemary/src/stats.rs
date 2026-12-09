@@ -412,6 +412,16 @@ pub fn report() {
         BYTES.load(Relaxed),
         instructions as f64 / regions as f64,
     );
+    eprintln!(
+        "rosemary: stats  memory model {}",
+        if crate::jit::hardware_total_store_order() {
+            "total store order in hardware, no fences"
+        } else if crate::jit::total_store_order() {
+            "total store order by fences"
+        } else {
+            "host order, no fences"
+        }
+    );
     let mib = |c: &AtomicU64| c.load(Relaxed) as f64 / (1024.0 * 1024.0);
     eprintln!(
         "rosemary: stats  code {:.1} MiB compiled, {} region(s) and {:.1} MiB from the code cache",

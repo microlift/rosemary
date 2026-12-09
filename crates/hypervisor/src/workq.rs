@@ -67,8 +67,7 @@ const WORKQ_DISPATCH_SUPPORTED_FLAGS: u32 = 0;
 /// page, the stack, then `pthread_t` 12 KiB above the stack's top.
 const PTH_DEFAULT_STACKSIZE: u64 = 512 * 1024;
 const PTHREAD_T_OFFSET: u64 = 12 * 1024;
-/// The page size the guest is told it has (`hw.pagesize`).
-const GUEST_PAGE_SIZE: u64 = 0x4000;
+use crate::arm::USER_PAGE_SIZE as GUEST_PAGE_SIZE;
 const STACK_ALIGN: u64 = 16;
 
 /// What a workqueue thread is asked to do.

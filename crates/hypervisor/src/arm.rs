@@ -3,6 +3,10 @@
 /// 4 KiB translation granule: the guest's page size, independent of the host's 16 KiB.
 pub const PAGE_SIZE: u64 = 0x1000;
 pub const PAGE_SHIFT: u32 = 12;
+/// The page size user space is told it has (`hw.pagesize`, the commpage), the host's.
+/// Code rounds its own ranges to it, so whatever the kernel places for user space
+/// must be aligned and sized in these units, or a rounded range reaches a hole.
+pub const USER_PAGE_SIZE: u64 = 0x4000;
 /// Entries per translation table at a 4 KiB granule.
 pub const TABLE_ENTRIES: usize = 512;
 /// Virtual address bits for each of TTBR0 and TTBR1.

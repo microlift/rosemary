@@ -8,7 +8,7 @@ use std::sync::Arc;
 use machish::memory::{AddressSpace, Placement, Prot};
 use machish::raw::Word;
 
-use crate::arm::{PAGE_SIZE, TABLE_ENTRIES, pte};
+use crate::arm::{PAGE_SIZE, TABLE_ENTRIES, USER_PAGE_SIZE, pte};
 use crate::hvf::HvIpa;
 use crate::phys::{PhysError, PhysMemory};
 use crate::slide::SlideInfo;
@@ -200,6 +200,18 @@ impl GuestSpace {
         (va < vma.end).then(|| (start, vma.clone()))
     }
 
+    /// Whether VMAs cover every byte of `[start, end)`, with no gap.
+    pub fn covers(&self, start: u64, end: u64) -> bool {
+        let mut at = start;
+        while at < end {
+            match self.vma_at(at) {
+                Some((_, vma)) => at = vma.end,
+                None => return false,
+            }
+        }
+        true
+    }
+
     fn overlaps(&self, start: u64, end: u64) -> bool {
         if let Some((_, v)) = self.vmas.range(..start).next_back()
             && v.end > start
@@ -209,9 +221,10 @@ impl GuestSpace {
         self.vmas.range(start..end).next().is_some()
     }
 
-    /// The lowest free range of `size` bytes at or above `min`, aligned to `align`.
+    /// The lowest free range of `size` bytes at or above `min`, aligned to `align`
+    /// and at least to [`USER_PAGE_SIZE`].
     pub fn find_free(&self, size: u64, align: u64, min: u64) -> Option<u64> {
-        let align = align.max(PAGE_SIZE);
+        let align = align.max(USER_PAGE_SIZE);
         let mut cand = min.next_multiple_of(align);
         for (&start, vma) in self.vmas.range(..) {
             if vma.end <= cand {

@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 libc.workspace = true
 machish = { workspace = true, features = ["std", "arch-arm64"] }
+starnix.workspace = true
 
 [lints]
 workspace = true

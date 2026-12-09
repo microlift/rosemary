@@ -265,6 +265,11 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
                 let p = path(k, a.x[0])?;
                 host(i64::from(libc::access(p.as_ptr(), a.int(1))))
             }
+            bsd::SYS_mkdir => {
+                let p = path(k, a.x[0])?;
+                host(i64::from(libc::mkdir(p.as_ptr(), a.x[1] as libc::mode_t)))
+            }
+            bsd::SYS_lseek => host(libc::lseek(a.int(0), a.x[1] as i64, a.int(2))),
             bsd::SYS_faccessat => {
                 let p = path(k, a.x[1])?;
                 host(i64::from(libc::faccessat(
@@ -367,6 +372,20 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
                 Ok((0, 0))
             }
             bsd::SYS_madvise => Ok((0, 0)),
+            // No mapping writes back to a file (writable MAP_SHARED is refused), so
+            // there is nothing to flush; what is left is xnu's ENOMEM for a hole.
+            bsd::SYS_msync | bsd::SYS_msync_nocancel => {
+                let (start, len) = (a.x[0], a.x[1]);
+                if start % crate::arm::PAGE_SIZE != 0 {
+                    return Err(libc::EINVAL);
+                }
+                let end = start.checked_add(len).ok_or(libc::EINVAL)?;
+                if k.space().covers(start, end) {
+                    Ok((0, 0))
+                } else {
+                    Err(libc::ENOMEM)
+                }
+            }
             // FIXME (ACCURACY): signal state is accepted and discarded until
             // the kernel delivers signals into the guest.
             bsd::SYS_sigprocmask | bsd::SYS_sigaction | bsd::SYS_sigaltstack => Ok((0, 0)),
@@ -495,6 +514,18 @@ fn sysctl(k: &mut Kernel, a: &Args) -> SysResult {
         .chunks(4)
         .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
         .collect();
+    if name == HV_TSO_OID {
+        return tso_sysctl(k, a.x[2], a.x[3], a.x[4], a.x[5]);
+    }
+    if name == SYSCTL_NAME2OID && a.x[4] != 0 {
+        let wanted = copy_in(k, a.x[4], a.x[5] as usize)?;
+        if wanted.strip_suffix(&[0]).unwrap_or(&wanted)
+            == starnix::ordering::HV_TSO_SYSCTL.to_bytes()
+        {
+            let oid: Vec<u8> = HV_TSO_OID.iter().flat_map(|c| c.to_le_bytes()).collect();
+            return copy_old(k, a.x[2], a.x[3], &oid);
+        }
+    }
     if name.first() == Some(&libc::CTL_KERN) && name.get(1) == Some(&libc::KERN_USRSTACK64) {
         eprintln!("[hv] FIXME: kern.usrstack64 reports the host's stack");
     }
@@ -506,11 +537,62 @@ fn sysctl(k: &mut Kernel, a: &Args) -> SysResult {
 
 fn sysctlbyname(k: &mut Kernel, a: &Args) -> SysResult {
     let name = copy_in(k, a.x[0], a.x[1] as usize)?;
+    if name == starnix::ordering::HV_TSO_SYSCTL.to_bytes() {
+        return tso_sysctl(k, a.x[2], a.x[3], a.x[4], a.x[5]);
+    }
     let name = CString::new(name).map_err(|_| libc::EINVAL)?;
     // SAFETY: all pointers are bounce buffers sized as passed.
     sysctl_common(k, a.x[2], a.x[3], a.x[4], a.x[5], |o, ol, n, nl| unsafe {
         libc::sysctlbyname(name.as_ptr(), o, ol, n, nl)
     })
+}
+
+/// `sysctl.name2oid`, through which libc's `sysctlbyname` looks a name up.
+const SYSCTL_NAME2OID: [libc::c_int; 2] = [0, 3];
+/// A top-level number past xnu's `CTL_MAXID`, so no host sysctl can share it.
+const CTL_ROSEMARY: libc::c_int = 0x100;
+const ROSEMARY_HV: libc::c_int = 1;
+const ROSEMARY_HV_TSO: libc::c_int = 1;
+const HV_TSO_OID: [libc::c_int; 3] = [CTL_ROSEMARY, ROSEMARY_HV, ROSEMARY_HV_TSO];
+
+/// Answer a read-only sysctl with `value`, as xnu's `SYSCTL_OUT` does.
+fn copy_old(k: &mut Kernel, oldp: u64, oldlenp: u64, value: &[u8]) -> SysResult {
+    if oldlenp == 0 {
+        return Ok((0, 0));
+    }
+    let oldlen = k.space().read_u64(oldlenp).map_err(|_| libc::EFAULT)? as usize;
+    copy_out(k, oldlenp, &(value.len() as u64).to_le_bytes())?;
+    if oldp != 0 {
+        if oldlen < value.len() {
+            return Err(libc::ENOMEM);
+        }
+        copy_out(k, oldp, value)?;
+    }
+    Ok((0, 0))
+}
+
+/// `rosemary.hv.tso`: this thread's memory model, as `ACTLR_EL1.EnTSO` of its vCPU.
+/// Every guest thread has its own vCPU, so this is per thread, as on Linux.
+fn tso_sysctl(k: &mut Kernel, oldp: u64, oldlenp: u64, newp: u64, newlen: u64) -> SysResult {
+    const INT: usize = size_of::<i32>();
+    let actlr = k.vcpu.sys(sys::ACTLR_EL1);
+    let current = i32::from(actlr & crate::arm::ACTLR_ENTSO != 0);
+    copy_old(k, oldp, oldlenp, &current.to_le_bytes())?;
+    if newp != 0 {
+        if newlen as usize != INT {
+            return Err(libc::EINVAL);
+        }
+        let new = i32::from_le_bytes(copy_in(k, newp, INT)?.try_into().unwrap());
+        let actlr = match new {
+            0 => actlr & !crate::arm::ACTLR_ENTSO,
+            1 => actlr | crate::arm::ACTLR_ENTSO,
+            _ => return Err(libc::EINVAL),
+        };
+        k.vcpu
+            .try_set_sys(sys::ACTLR_EL1, actlr)
+            .map_err(|_| libc::ENOTSUP)?;
+    }
+    Ok((0, 0))
 }
 
 unsafe extern "C" {
@@ -599,20 +681,24 @@ fn proc_info(k: &mut Kernel, a: &Args) -> SysResult {
 
 /// Choose where a new mapping of `size` bytes goes. The caller inserts it
 /// under the same lock, so no other thread can take the range in between.
-fn place(space: &mut GuestSpace, hint: u64, size: u64, fixed: bool) -> Result<u64, i32> {
+/// Where a new mapping of `size` bytes goes, and its size there. A fixed one keeps
+/// the translation granule; one the kernel places is in user space's pages.
+fn place(space: &mut GuestSpace, hint: u64, size: u64, fixed: bool) -> Result<(u64, u64), i32> {
     if fixed {
         if !hint.is_multiple_of(crate::arm::PAGE_SIZE) {
             return Err(libc::EINVAL);
         }
         space.unmap(hint, size);
-        return Ok(hint);
+        return Ok((hint, size));
     }
-    if hint != 0 && space.is_free(hint, size) {
-        return Ok(hint);
+    let size = size.next_multiple_of(crate::arm::USER_PAGE_SIZE);
+    if hint != 0 && hint.is_multiple_of(crate::arm::USER_PAGE_SIZE) && space.is_free(hint, size) {
+        return Ok((hint, size));
     }
-    space
-        .find_free(size, crate::arm::PAGE_SIZE, ANYWHERE_MIN)
-        .ok_or(libc::ENOMEM)
+    let at = space
+        .find_free(size, crate::arm::USER_PAGE_SIZE, ANYWHERE_MIN)
+        .ok_or(libc::ENOMEM)?;
+    Ok((at, size))
 }
 
 fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
@@ -625,7 +711,7 @@ fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
     let prot = prot_from_bits(prot_bits);
     if flags & libc::MAP_ANON != 0 {
         let mut space = k.space();
-        let at = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0)?;
+        let (at, size) = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0)?;
         space.insert(at, size, prot, Backing::Anon);
         return Ok((at, 0));
     }
@@ -639,7 +725,7 @@ fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
     // changes to the file, since its pages are copied on first touch.
     let file = dup_file(fd)?;
     let mut space = k.space();
-    let at = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0)?;
+    let (at, size) = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0)?;
     space.insert(
         at,
         size,
@@ -795,9 +881,14 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
                 if a.x[0] != task_self {
                     return KERN_INVALID_ARGUMENT;
                 }
-                let size = a.x[2].next_multiple_of(crate::arm::PAGE_SIZE);
+                let anywhere = a.x[3] & VM_FLAGS_ANYWHERE != 0;
+                let size = a.x[2].next_multiple_of(if anywhere {
+                    crate::arm::USER_PAGE_SIZE
+                } else {
+                    crate::arm::PAGE_SIZE
+                });
                 let mut space = k.space();
-                let at = if a.x[3] & VM_FLAGS_ANYWHERE != 0 {
+                let at = if anywhere {
                     match space.find_free(size, crate::arm::PAGE_SIZE, ANYWHERE_MIN) {
                         Some(at) => at,
                         None => return KERN_NO_SPACE,
@@ -839,8 +930,12 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
                 if a.x[0] != task_self {
                     return KERN_INVALID_ARGUMENT;
                 }
-                let size = a.x[2].next_multiple_of(crate::arm::PAGE_SIZE);
                 let (mask, flags) = (a.x[3], a.x[4]);
+                let size = a.x[2].next_multiple_of(if flags & VM_FLAGS_ANYWHERE != 0 {
+                    crate::arm::USER_PAGE_SIZE
+                } else {
+                    crate::arm::PAGE_SIZE
+                });
                 let mut space = k.space();
                 let at = if flags & VM_FLAGS_ANYWHERE != 0 {
                     let align = (mask + 1).max(crate::arm::PAGE_SIZE);
