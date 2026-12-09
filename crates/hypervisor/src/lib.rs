@@ -13,6 +13,7 @@ pub mod arm;
 pub mod exec;
 pub mod hvf;
 pub mod kernel;
+mod kevent;
 mod mach_msg;
 #[allow(dead_code)]
 #[path = "../../darwin/src/syscall/numbers.rs"]
@@ -25,3 +26,4 @@ mod syscall;
 mod thread;
 pub mod vcpu;
 mod vectors;
+pub mod workq;

@@ -113,7 +113,10 @@ pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
     let signed = number as i32;
     if signed < 0 {
         let trap = signed.unsigned_abs();
-        let kr = mach_trap(k, trap, &a);
+        let kr = match crate::sync::forward_mach(k, trap, &a) {
+            Some(kr) => kr,
+            None => mach_trap(k, trap, &a),
+        };
         if k.options().trace_syscalls {
             eprintln!("[hv] mach {} -> {kr:#x}", names::mach(trap));
         }
@@ -141,6 +144,13 @@ pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
     let result = match number {
         bsd::SYS_bsdthread_register => crate::thread::register(k, &a),
         bsd::SYS_bsdthread_create => crate::thread::create(k, &a),
+        bsd::SYS_workq_open => crate::workq::open(k),
+        bsd::SYS_kevent_qos => crate::kevent::kevent_qos_call(k, &a),
+        // `None`: the thread was handed new work and its registers are already set.
+        bsd::SYS_workq_kernreturn => crate::workq::kernreturn(k, &a)?,
+        _ if crate::sync::waits(number) => {
+            crate::workq::blocking(k, |k| crate::sync::forward(k, number, &a).unwrap())
+        }
         _ => match crate::sync::forward(k, number, &a) {
             Some(result) => result,
             None => bsd_call(k, number, &a),
@@ -221,6 +231,12 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
             }
             bsd::SYS_close | bsd::SYS_close_nocancel => host(i64::from(libc::close(a.int(0)))),
             bsd::SYS_dup => host(i64::from(libc::dup(a.int(0)))),
+            bsd::SYS_pipe => {
+                // Both descriptors come back in registers, x0 and x1.
+                let mut fds = [0; 2];
+                host(i64::from(libc::pipe(fds.as_mut_ptr())))?;
+                Ok((fds[0] as u64, fds[1] as u64))
+            }
             bsd::SYS_shared_region_check_np => match { *k.process.shared_region.lock().unwrap() } {
                 Some(base) => {
                     copy_out(k, a.x[0], &base.to_le_bytes())?;
@@ -863,7 +879,7 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
                 }
             }
             mach::_kernelrpc_mach_port_construct_trap => port_construct(k, a),
-            mach::mach_msg2_trap => crate::mach_msg::trap(k, &a.x),
+            mach::mach_msg2_trap => crate::workq::blocking(k, |k| crate::mach_msg::trap(k, &a.x)),
             mach::_kernelrpc_mach_port_destruct_trap => {
                 u64::from(
                     mach_port_destruct(a.x[0] as u32, a.x[1] as u32, a.x[2] as i32, a.x[3]) as u32,

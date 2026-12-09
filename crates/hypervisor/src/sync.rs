@@ -7,7 +7,7 @@
 //! ports) apply unchanged.
 
 use crate::kernel::Kernel;
-use crate::numbers::bsd;
+use crate::numbers::{bsd, mach};
 use crate::space::{Access, Fault};
 use crate::syscall::{Args, SysResult};
 
@@ -34,6 +34,20 @@ const fn address_args(number: u32) -> &'static [usize] {
     }
 }
 
+/// Whether `number` waits, as opposed to waking or dropping a lock.
+pub fn waits(number: u32) -> bool {
+    !matches!(
+        number,
+        bsd::SYS_ulock_wake
+            | bsd::SYS_psynch_mutexdrop
+            | bsd::SYS_psynch_cvbroad
+            | bsd::SYS_psynch_cvsignal
+            | bsd::SYS_psynch_cvclrprepost
+            | bsd::SYS_psynch_rw_unlock
+            | bsd::SYS_psynch_rw_unlock2
+    ) && !address_args(number).is_empty()
+}
+
 /// Forward a wait or wake call, or `None` if `number` is not one.
 pub fn forward(k: &Kernel, number: u32, a: &Args) -> Option<SysResult> {
     let addresses = address_args(number);
@@ -57,6 +71,64 @@ pub fn forward(k: &Kernel, number: u32, a: &Args) -> Option<SysResult> {
     // SAFETY: every address argument now points at live host memory backing
     // the guest's word; the rest are scalars.
     Some(unsafe { host_syscall(number, &args) }.map(|x0| (x0, 0)))
+}
+
+/// Mach traps that take only scalars and port names, which the guest
+/// shares with the host process, so they forward unchanged. The flag says
+/// whether the trap can block.
+fn scalar_mach_trap(trap: u32) -> Option<bool> {
+    match trap {
+        mach::semaphore_signal_trap
+        | mach::semaphore_signal_all_trap
+        | mach::semaphore_signal_thread_trap
+        | mach::swtch_pri
+        | mach::swtch => Some(false),
+        mach::semaphore_wait_trap
+        | mach::semaphore_wait_signal_trap
+        | mach::semaphore_timedwait_trap
+        | mach::semaphore_timedwait_signal_trap
+        | mach::thread_switch
+        | mach::mach_wait_until_trap => Some(true),
+        _ => None,
+    }
+}
+
+/// Forward a scalar Mach trap, or `None` if `trap` is not one.
+pub fn forward_mach(k: &mut Kernel, trap: u32, a: &Args) -> Option<u64> {
+    let blocks = scalar_mach_trap(trap)?;
+    // SAFETY: the trap's arguments are scalars and port names only.
+    let call = |_: &mut Kernel| unsafe { host_mach_trap(trap, &a.x) };
+    Some(if blocks {
+        crate::workq::blocking(k, call)
+    } else {
+        call(k)
+    })
+}
+
+/// Make Mach trap `trap` on the host, returning its `kern_return_t`.
+///
+/// # Safety
+/// Pointer arguments must be valid for what the trap does with them.
+unsafe fn host_mach_trap(trap: u32, args: &[u64; 8]) -> u64 {
+    let x0: u64;
+    // SAFETY: Mach traps are `svc #0x80` with a negative x16; the caller
+    // vouches for the arguments.
+    unsafe {
+        core::arch::asm!(
+            "svc #0x80",
+            inlateout("x0") args[0] => x0,
+            in("x1") args[1],
+            in("x2") args[2],
+            in("x3") args[3],
+            in("x4") args[4],
+            in("x5") args[5],
+            in("x6") args[6],
+            in("x7") args[7],
+            in("x16") -i64::from(trap),
+            clobber_abi("C"),
+        );
+    }
+    x0
 }
 
 /// The host address of guest `va`, populating its page if needed.

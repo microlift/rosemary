@@ -89,6 +89,8 @@ pub fn register(k: &mut Kernel, a: &Args) -> SysResult {
     }
     *k.process.pthread.lock().unwrap() = PthreadLayout {
         thread_start: a.x[0],
+        wq_thread: a.x[1],
+        pthread_size: a.x[2] as u32,
         tsd_offset: u32::from_le_bytes(field(&data, REG_TSD_OFFSET)),
         mach_thread_self_offset: u32::from_le_bytes(field(&data, REG_MACH_THREAD_SELF_OFFSET)),
     };

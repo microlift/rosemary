@@ -3,7 +3,9 @@
 Status: experiment. `crates/hypervisor` (`rosemary-hv`) launches ordinary dynamically linked arm64 programs
 through the host's `/usr/lib/dyld` and the shared cache. libSystem and libobjc initialize, `printf`, `malloc`
 and `mach_absolute_time` work, and the program exits with its own status. This works with and without `--tso`. pthreads work: creation,
-joins, detached threads, mutexes and condition variables.
+joins, detached threads, mutexes and condition variables. libdispatch runs on global queues, with groups,
+semaphores, timers and file descriptor sources. Serial queues and `dispatch_sync` need workloops, which are not
+implemented yet.
 
 ## Goal
 
@@ -129,11 +131,33 @@ the host on the host address of the guest word. Guest pages are host memory, so 
 key, and the host kernel supplies queueing, timeouts and priority inheritance. They go through a raw `svc`, which
 keeps `ULF_NO_ERRNO`'s negative returns apart from carry-flag errors.
 
+### Workqueues
+
+`workq_open`/`workq_kernreturn` follow xnu's `pthread_workqueue.c` and libpthread's `kern_support.c`. Each workqueue
+thread is a host thread with its own vCPU. Its stack, `pthread_t` and kevent area are laid out as
+`workq_create_threadstack` lays them out. A thread that returns from an item parks on the host and later re-enters
+`start_wqthread` with `WQ_FLAG_THREAD_REUSE`. Constrained items are limited to one per CPU. A constrained thread
+that blocks in a forwarded wait (`ulock`, `psynch`, `mach_msg`, semaphores) stops counting against the limit, as xnu's
+scheduler callback arranges. `FIXME (ACCURACY)`: requests are served FIFO, not by QoS.
+
+The workqueue kqueue (`kevent_qos` with `KEVENT_FLAG_WORKQ`) is a private host kqueue. Forwarding the flag would
+reach the host process's own workqueue. A watcher thread sorts fired events into per-QoS buckets, as `kqworkq` does:
+no QoS or the manager flag means the event manager. It then requests one overcommit kevent thread per non-empty
+bucket. That thread gets up to 16 events below its `pthread_t`. An `EVFILT_MACHPORT` knote with `MACH_RCV_MSG` is
+registered on the host as a plain notification, and its message is received at delivery, through the `mach_msg2`
+path, into the top of the thread's 32 KiB data buffer. The thread's stack starts below what was used.
+`WQOPS_THREAD_KEVENT_RETURN` applies the thread's changes and then hands it more events from its bucket, or parks
+it.
+
+The pthread_priority_t layout came from the host's own `_pthread_qos_class_encode`. The QoS is one bit,
+`1 << (qos - 1)`, at bit 8, and bits 25 (event manager) and 29 (scheduler priority) erase it.
+
 ## Next steps
 
 1. Remaining forwarded calls seen at startup: `getattrlist`, `ioctl`, `socket`, `shm_open`, `__mac_syscall`,
    and the `mach_msg2` vector form.
 2. Slide info v3 for older caches, and v5 chained fixups for `Backing::File` regions that cross a 16K slide page.
-3. Workqueues (`workq_open`, `workq_kernreturn`, `kevent_id`) for libdispatch, and signal delivery into the guest.
+3. Workloops (`kevent_id`, `EVFILT_WORKLOOP`, `WQOPS_THREAD_WORKLOOP_RETURN`) for serial queues and `dispatch_sync`,
+   then signal delivery into the guest.
 4. Release copied file pages and host regions on unmap. Both currently leak (`FIXME (ACCURACY)`).
 5. Run Rosemary under dyld, then a 32-bit-addressed guest in the low 4 GiB.

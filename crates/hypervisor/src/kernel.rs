@@ -88,6 +88,10 @@ impl From<Fault> for BootError {
 pub struct PthreadLayout {
     /// `thread_start`, where every `bsdthread_create` thread begins.
     pub thread_start: u64,
+    /// `start_wqthread`, where every workqueue thread begins.
+    pub wq_thread: u64,
+    /// `sizeof(struct pthread_s)`, which the kernel reserves for workqueue threads.
+    pub pthread_size: u32,
     /// Offset of the TSD slots within a `pthread_t`.
     pub tsd_offset: u32,
     /// Offset within the TSD of the slot that holds the thread's port.
@@ -101,6 +105,9 @@ pub struct Process {
     /// Base of the mapped shared cache, once dyld has mapped it.
     pub shared_region: Mutex<Option<u64>>,
     pub pthread: Mutex<PthreadLayout>,
+    pub workq: crate::workq::Workqueue,
+    /// The host kqueue standing in for the workqueue kqueue, once used.
+    pub workq_kqueue: Mutex<Option<Arc<crate::kevent::WorkqKqueue>>>,
     timebase_offset: u64,
 }
 
@@ -119,6 +126,8 @@ pub struct Kernel {
     tlb_generation: u64,
     /// Whether this is the thread exec started, whose stack the kernel made.
     pub is_main: bool,
+    /// Set for a workqueue thread.
+    pub workq: Option<crate::workq::WorkqThread>,
 }
 
 impl Kernel {
@@ -149,6 +158,8 @@ impl Kernel {
             options,
             shared_region: Mutex::new(None),
             pthread: Mutex::new(PthreadLayout::default()),
+            workq: crate::workq::Workqueue::default(),
+            workq_kqueue: Mutex::new(None),
             timebase_offset,
         });
         let mut main = Self::new_thread(process)?;
@@ -170,6 +181,7 @@ impl Kernel {
             vcpu,
             tlb_generation: 0,
             is_main: false,
+            workq: None,
         })
     }
 

@@ -18,6 +18,9 @@ use crate::space::{ANYWHERE_MIN, Access, Backing};
 const MACH64_MSG_VECTOR: u64 = 1 << 32;
 const MACH_SEND_MSG: u64 = 0x1;
 const MACH_RCV_MSG: u64 = 0x2;
+pub const MACH_RCV_LARGE: u64 = 0x4;
+pub const MACH_RCV_TIMEOUT: u64 = 0x100;
+pub const MACH_RCV_TOO_LARGE: u32 = 0x1000_4004;
 
 const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
 const HEADER_SIZE: usize = 24;
@@ -222,6 +225,16 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
         for (addr, size) in release {
             k.space().unmap(addr, size);
         }
+    }
+    if receiving && kr == MACH_RCV_TOO_LARGE && options & MACH_RCV_LARGE != 0 {
+        // The message stays queued; the header tells the caller its size.
+        if k.space()
+            .copy_out(data, &buf[..HEADER_SIZE], Access::Write)
+            .is_err()
+        {
+            return u64::from(MACH_RCV_INVALID_DATA);
+        }
+        return u64::from(kr);
     }
     if !receiving || kr != MACH_MSG_SUCCESS {
         return u64::from(kr);
