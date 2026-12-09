@@ -34,7 +34,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if kernel.options.tso {
+    if kernel.options().tso {
         eprintln!(
             "rosemary-hv: TSO {}",
             if hypervisor::kernel::tso_enabled(&kernel) {
@@ -45,22 +45,26 @@ fn main() {
         );
     }
     let envp: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
-    let image = match hypervisor::exec::exec(&mut kernel.space, &path, &argv, &envp) {
+    let image = match hypervisor::exec::exec(&mut kernel.space(), &path, &argv, &envp) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("rosemary-hv: exec failed: {e}");
             std::process::exit(1);
         }
     };
-    if kernel.options.trace_syscalls {
+    if kernel.options().trace_syscalls {
         eprintln!(
             "[hv] exec {path}: header {:#x}, dyld {:x?}, pc {:#x}, sp {:#x}",
             image.main_header, image.dyld, image.pc, image.sp
         );
     }
-    kernel.enter_user(image.pc, image.sp);
+    kernel.enter_user(image.pc, image.sp, &[]);
     match kernel.run() {
         Stop::Exited(code) => std::process::exit(code),
+        // Other guest threads may still be running, as after pthread_exit in main.
+        Stop::ThreadExited => loop {
+            std::thread::park();
+        },
         Stop::Crashed(why) => {
             eprintln!("rosemary-hv: {why}");
             std::process::exit(134);

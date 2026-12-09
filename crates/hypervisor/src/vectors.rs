@@ -8,10 +8,14 @@
 
 /// Offset of `eret` within the vector page.
 pub const RETURN_OFFSET: u64 = 0x800;
-/// Offset of a TLB flush followed by `eret`.
+/// Offset of a TLB flush, broadcast to every vCPU, followed by `eret`.
 pub const RETURN_FLUSH_OFFSET: u64 = 0x880;
 /// `hvc` immediate for a synchronous exception from lower-EL AArch64 code.
 pub const VECTOR_LOWER_SYNC: u16 = 8;
+/// Offset of a broadcast TLB flush that reports completion with
+/// `hvc #FLUSHED`, for a vCPU that will not return to EL0.
+pub const FLUSH_OFFSET: u64 = 0x900;
+pub const FLUSHED: u16 = 16;
 
 core::arch::global_asm!(
     ".section __TEXT,__text,regular,pure_instructions",
@@ -26,10 +30,16 @@ core::arch::global_asm!(
     ".p2align 7",
     "eret",
     ".p2align 7",
-    "tlbi vmalle1",
+    "tlbi vmalle1is",
     "dsb ish",
     "isb",
     "eret",
+    ".p2align 7",
+    "tlbi vmalle1is",
+    "dsb ish",
+    "isb",
+    "hvc #16",
+    "b .",
     ".globl _rosemary_hv_vectors_end",
     "_rosemary_hv_vectors_end:",
 );
@@ -63,5 +73,7 @@ mod tests {
         assert_eq!(word(RETURN_OFFSET), ERET);
         assert_eq!(word(RETURN_FLUSH_OFFSET + 12), ERET);
         assert_eq!(word(u64::from(VECTOR_LOWER_SYNC) * 0x80), HVC_8);
+        const HVC_FLUSHED: u32 = 0xd400_0002 | ((FLUSHED as u32) << 5);
+        assert_eq!(word(FLUSH_OFFSET + 12), HVC_FLUSHED);
     }
 }

@@ -2,7 +2,8 @@
 
 Status: experiment. `crates/hypervisor` (`rosemary-hv`) launches ordinary dynamically linked arm64 programs
 through the host's `/usr/lib/dyld` and the shared cache. libSystem and libobjc initialize, `printf`, `malloc`
-and `mach_absolute_time` work, and the program exits with its own status. This works with and without `--tso`.
+and `mach_absolute_time` work, and the program exits with its own status. This works with and without `--tso`. pthreads work: creation,
+joins, detached threads, mutexes and condition variables.
 
 ## Goal
 
@@ -110,11 +111,29 @@ guest cannot share with the host process are answered by the kernel. For now tha
 `task_restartable_ranges_*` routines, which are accepted and not enforced (`FIXME (ACCURACY)`, correct only
 while there is one vCPU).
 
+### Threads
+
+Each guest thread is a host thread running its own vCPU. Hypervisor.framework binds a vCPU to the thread that
+created it, and this also makes the guest thread's port the host thread's port, so Mach calls on it reach the
+thread that really runs it. `bsdthread_register`, `bsdthread_create` and `bsdthread_terminate` follow
+libpthread's `kern/kern_support.c`. The address space sits behind a lock shared by all vCPUs. A placement and its
+insert happen under one lock, so two threads cannot claim the same range.
+
+TLB maintenance is broadcast (`tlbi vmalle1is`). Every change to a live translation bumps a generation, and a
+vCPU flushes on its way back to EL0 if the generation moved since it last flushed. A terminating thread never
+returns to EL0, so it runs a flush stub that ends in `hvc` instead. `FIXME (ACCURACY)`: `unmap` frees a page
+before the other vCPUs flush.
+
+`ulock` and `psynch` (the host's `kern.pthread_mutex_default_policy` keeps mutexes on `psynch`) are forwarded to
+the host on the host address of the guest word. Guest pages are host memory, so all guest threads reach the same
+key, and the host kernel supplies queueing, timeouts and priority inheritance. They go through a raw `svc`, which
+keeps `ULF_NO_ERRNO`'s negative returns apart from carry-flag errors.
+
 ## Next steps
 
 1. Remaining forwarded calls seen at startup: `getattrlist`, `ioctl`, `socket`, `shm_open`, `__mac_syscall`,
    and the `mach_msg2` vector form.
 2. Slide info v3 for older caches, and v5 chained fixups for `Backing::File` regions that cross a 16K slide page.
-3. `bsdthread_create` with one vCPU per host thread, and signal delivery into the guest.
+3. Workqueues (`workq_open`, `workq_kernreturn`, `kevent_id`) for libdispatch, and signal delivery into the guest.
 4. Release copied file pages and host regions on unmap. Both currently leak (`FIXME (ACCURACY)`).
 5. Run Rosemary under dyld, then a 32-bit-addressed guest in the low 4 GiB.

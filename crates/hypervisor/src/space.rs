@@ -77,8 +77,9 @@ pub struct GuestSpace {
     ttbr0: HvIpa,
     ttbr1: HvIpa,
     vmas: BTreeMap<u64, Vma>,
-    /// A live translation was changed or removed since the last TLB flush.
-    tlb_dirty: bool,
+    /// Bumped whenever a live translation is changed or removed; a vCPU
+    /// that last flushed at an older generation must flush before resuming.
+    tlb_generation: u64,
 }
 
 fn page_down(v: u64) -> u64 {
@@ -98,7 +99,7 @@ impl GuestSpace {
             ttbr0,
             ttbr1,
             vmas: BTreeMap::new(),
-            tlb_dirty: false,
+            tlb_generation: 0,
         })
     }
 
@@ -110,9 +111,8 @@ impl GuestSpace {
         self.ttbr1
     }
 
-    /// Whether the guest TLB must be flushed before resuming, clearing the flag.
-    pub fn take_tlb_dirty(&mut self) -> bool {
-        core::mem::take(&mut self.tlb_dirty)
+    pub fn tlb_generation(&self) -> u64 {
+        self.tlb_generation
     }
 
     /// Map one EL1-only page of kernel text at `va` in the kernel half.
@@ -295,12 +295,16 @@ impl GuestSpace {
                     // SAFETY: live level-3 slot.
                     let entry = unsafe { slot.read() };
                     if entry & pte::VALID != 0 {
+                        // FIXME (ACCURACY): the page is reusable before other
+                        // vCPUs flush, so a thread still touching the old
+                        // address through a stale TLB entry can see its reuse.
+                        // xnu frees only after the shootdown completes.
                         if !matches!(vma.backing, Backing::Host { .. }) {
                             self.phys.free_page(entry & pte::ADDR_MASK);
                         }
                         // SAFETY: as above.
                         unsafe { slot.write(0) };
-                        self.tlb_dirty = true;
+                        self.tlb_generation += 1;
                     }
                 }
                 va += PAGE_SIZE;
@@ -335,7 +339,7 @@ impl GuestSpace {
                         if new != entry {
                             // SAFETY: as above.
                             unsafe { slot.write(new) };
-                            self.tlb_dirty = true;
+                            self.tlb_generation += 1;
                         }
                     }
                 }

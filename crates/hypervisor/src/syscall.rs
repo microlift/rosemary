@@ -9,7 +9,7 @@ use machish::memory::Prot;
 use crate::hvf::sys;
 use crate::kernel::{Kernel, Stop};
 use crate::numbers::{bsd, mach};
-use crate::space::{ANYWHERE_MIN, Access, Backing};
+use crate::space::{ANYWHERE_MIN, Access, Backing, GuestSpace};
 
 /// arm64 xnu's platform syscall: `x16` holds this and `x3` the call.
 const PLATFORM_SYSCALL: u64 = 0x8000_0000;
@@ -33,14 +33,14 @@ const MACH_SEND_INVALID_DEST: u64 = 0x1000_0003;
 const VM_FLAGS_ANYWHERE: u64 = 0x1;
 const VM_FLAGS_OVERWRITE: u64 = 0x4000;
 
-type SysResult = Result<(u64, u64), i32>;
+pub(crate) type SysResult = Result<(u64, u64), i32>;
 
-struct Args {
-    x: [u64; 8],
+pub(crate) struct Args {
+    pub x: [u64; 8],
 }
 
 impl Args {
-    fn int(&self, i: usize) -> i32 {
+    pub fn int(&self, i: usize) -> i32 {
         self.x[i] as i32
     }
 }
@@ -60,24 +60,24 @@ fn host(ret: i64) -> SysResult {
     }
 }
 
-fn copy_in(k: &mut Kernel, ptr: u64, len: usize) -> Result<Vec<u8>, i32> {
+pub(crate) fn copy_in(k: &mut Kernel, ptr: u64, len: usize) -> Result<Vec<u8>, i32> {
     if len > MAX_BOUNCE {
         return Err(libc::E2BIG);
     }
     let mut buf = vec![0; len];
-    k.space.copy_in(ptr, &mut buf).map_err(|_| libc::EFAULT)?;
+    k.space().copy_in(ptr, &mut buf).map_err(|_| libc::EFAULT)?;
     Ok(buf)
 }
 
-fn copy_out(k: &mut Kernel, ptr: u64, data: &[u8]) -> Result<(), i32> {
-    k.space
+pub(crate) fn copy_out(k: &mut Kernel, ptr: u64, data: &[u8]) -> Result<(), i32> {
+    k.space()
         .copy_out(ptr, data, Access::Write)
         .map_err(|_| libc::EFAULT)
 }
 
 fn path(k: &mut Kernel, ptr: u64) -> Result<CString, i32> {
     let bytes = k
-        .space
+        .space()
         .read_cstr(ptr, MAXPATHLEN)
         .map_err(|_| libc::EFAULT)?;
     CString::new(bytes).map_err(|_| libc::EINVAL)
@@ -114,7 +114,7 @@ pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
     if signed < 0 {
         let trap = signed.unsigned_abs();
         let kr = mach_trap(k, trap, &a);
-        if k.options.trace_syscalls {
+        if k.options().trace_syscalls {
             eprintln!("[hv] mach {} -> {kr:#x}", names::mach(trap));
         }
         // Mach traps return a kern_return_t in x0 and no error flag.
@@ -135,8 +135,18 @@ pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
     ) {
         return Some(Stop::Crashed(abort_reason(k, number, &a)));
     }
-    let result = bsd_call(k, number, &a);
-    if k.options.trace_syscalls {
+    if number == bsd::SYS_bsdthread_terminate {
+        return Some(crate::thread::terminate(k, &a));
+    }
+    let result = match number {
+        bsd::SYS_bsdthread_register => crate::thread::register(k, &a),
+        bsd::SYS_bsdthread_create => crate::thread::create(k, &a),
+        _ => match crate::sync::forward(k, number, &a) {
+            Some(result) => result,
+            None => bsd_call(k, number, &a),
+        },
+    };
+    if k.options().trace_syscalls {
         eprintln!(
             "[hv] {}({:#x}, {:#x}, {:#x}, {:#x}) -> {result:x?}",
             names::bsd(number),
@@ -211,7 +221,7 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
             }
             bsd::SYS_close | bsd::SYS_close_nocancel => host(i64::from(libc::close(a.int(0)))),
             bsd::SYS_dup => host(i64::from(libc::dup(a.int(0)))),
-            bsd::SYS_shared_region_check_np => match k.shared_region {
+            bsd::SYS_shared_region_check_np => match { *k.process.shared_region.lock().unwrap() } {
                 Some(base) => {
                     copy_out(k, a.x[0], &base.to_le_bytes())?;
                     Ok((0, 0))
@@ -329,11 +339,11 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
             bsd::SYS_proc_info => proc_info(k, a),
             bsd::SYS_mmap => mmap(k, a),
             bsd::SYS_munmap => {
-                k.space.unmap(a.x[0], a.x[1]);
+                k.space().unmap(a.x[0], a.x[1]);
                 Ok((0, 0))
             }
             bsd::SYS_mprotect => {
-                k.space
+                k.space()
                     .protect(a.x[0], a.x[1], prot_from_bits(a.int(2)))
                     .map_err(|_| libc::ENOMEM)?;
                 Ok((0, 0))
@@ -414,7 +424,7 @@ fn sysctl_common(
     call: impl FnOnce(*mut libc::c_void, *mut usize, *mut libc::c_void, usize) -> i32,
 ) -> SysResult {
     let mut oldlen = if oldlenp != 0 {
-        k.space.read_u64(oldlenp).map_err(|_| libc::EFAULT)? as usize
+        k.space().read_u64(oldlenp).map_err(|_| libc::EFAULT)? as usize
     } else {
         0
     };
@@ -569,19 +579,20 @@ fn proc_info(k: &mut Kernel, a: &Args) -> SysResult {
     Ok((n as u64, 0))
 }
 
-/// Choose where a new mapping of `size` bytes goes.
-fn place(k: &mut Kernel, hint: u64, size: u64, fixed: bool) -> Result<u64, i32> {
+/// Choose where a new mapping of `size` bytes goes. The caller inserts it
+/// under the same lock, so no other thread can take the range in between.
+fn place(space: &mut GuestSpace, hint: u64, size: u64, fixed: bool) -> Result<u64, i32> {
     if fixed {
         if !hint.is_multiple_of(crate::arm::PAGE_SIZE) {
             return Err(libc::EINVAL);
         }
-        k.space.unmap(hint, size);
+        space.unmap(hint, size);
         return Ok(hint);
     }
-    if hint != 0 && k.space.is_free(hint, size) {
+    if hint != 0 && space.is_free(hint, size) {
         return Ok(hint);
     }
-    k.space
+    space
         .find_free(size, crate::arm::PAGE_SIZE, ANYWHERE_MIN)
         .ok_or(libc::ENOMEM)
 }
@@ -595,8 +606,9 @@ fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
     let size = len.next_multiple_of(crate::arm::PAGE_SIZE);
     let prot = prot_from_bits(prot_bits);
     if flags & libc::MAP_ANON != 0 {
-        let at = place(k, addr, size, flags & libc::MAP_FIXED != 0)?;
-        k.space.insert(at, size, prot, Backing::Anon);
+        let mut space = k.space();
+        let at = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0)?;
+        space.insert(at, size, prot, Backing::Anon);
         return Ok((at, 0));
     }
 
@@ -608,8 +620,9 @@ fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
     // FIXME (ACCURACY): a read-only MAP_SHARED mapping does not see later
     // changes to the file, since its pages are copied on first touch.
     let file = dup_file(fd)?;
-    let at = place(k, addr, size, flags & libc::MAP_FIXED != 0)?;
-    k.space.insert(
+    let mut space = k.space();
+    let at = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0)?;
+    space.insert(
         at,
         size,
         prot,
@@ -630,7 +643,10 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
     /// `struct shared_file_mapping_slide_np`.
     const MAPPING_SIZE: usize = 48;
     const PROT_MASK: i32 = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
-    if k.shared_region.is_some() {
+    // Held throughout, so a second caller sees the region mapped or not at all.
+    let shared_region = k.process.clone();
+    let mut shared_region = shared_region.shared_region.lock().unwrap();
+    if shared_region.is_some() {
         return Err(libc::EEXIST);
     }
     let (files_count, mappings_count) = (a.x[0] as usize, a.x[2] as usize);
@@ -660,9 +676,9 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
                 let data = copy_in(k, source, size as usize)?;
                 let at = address + slide;
                 base.get_or_insert(at);
-                k.space.unmap(at, size);
-                k.space.insert(at, size, prot, Backing::Anon);
-                k.space
+                k.space().unmap(at, size);
+                k.space().insert(at, size, prot, Backing::Anon);
+                k.space()
                     .copy_out(at, &data, Access::Load)
                     .map_err(|_| libc::ENOMEM)?;
             }
@@ -676,8 +692,8 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
             let prot = prot_from_bits(half(m, 44) as i32 & PROT_MASK);
             let at = address + slide;
             base.get_or_insert(at);
-            k.space.unmap(at, size);
-            k.space.insert(
+            k.space().unmap(at, size);
+            k.space().insert(
                 at,
                 size,
                 prot,
@@ -715,8 +731,8 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
             eprintln!("[hv] shared cache slide info rejected: {e:?}");
             libc::EINVAL
         })?;
-        k.space.unmap(at, size);
-        k.space.insert(
+        k.space().unmap(at, size);
+        k.space().insert(
             at,
             size,
             prot,
@@ -727,10 +743,10 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
             },
         );
     }
-    if k.options.trace_syscalls {
+    if k.options().trace_syscalls {
         eprintln!("[hv] shared cache mapped, base {base:x?}");
     }
-    k.shared_region = base;
+    *shared_region = base;
     Ok((0, 0))
 }
 
@@ -762,21 +778,23 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
                     return KERN_INVALID_ARGUMENT;
                 }
                 let size = a.x[2].next_multiple_of(crate::arm::PAGE_SIZE);
+                let mut space = k.space();
                 let at = if a.x[3] & VM_FLAGS_ANYWHERE != 0 {
-                    match k.space.find_free(size, crate::arm::PAGE_SIZE, ANYWHERE_MIN) {
+                    match space.find_free(size, crate::arm::PAGE_SIZE, ANYWHERE_MIN) {
                         Some(at) => at,
                         None => return KERN_NO_SPACE,
                     }
                 } else {
-                    let Ok(at) = k.space.read_u64(a.x[1]) else {
+                    let Ok(at) = space.read_u64(a.x[1]) else {
                         return KERN_INVALID_ADDRESS;
                     };
-                    if !k.space.is_free(at, size) {
+                    if !space.is_free(at, size) {
                         return KERN_NO_SPACE;
                     }
                     at
                 };
-                k.space.insert(at, size, Prot::RW, Backing::Anon);
+                space.insert(at, size, Prot::RW, Backing::Anon);
+                drop(space);
                 if copy_out(k, a.x[1], &at.to_le_bytes()).is_err() {
                     return KERN_INVALID_ADDRESS;
                 }
@@ -786,7 +804,7 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
                 if a.x[0] != task_self {
                     return KERN_INVALID_ARGUMENT;
                 }
-                k.space.unmap(a.x[1], a.x[2]);
+                k.space().unmap(a.x[1], a.x[2]);
                 KERN_SUCCESS
             }
             mach::_kernelrpc_mach_port_deallocate_trap => {
@@ -805,25 +823,26 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
                 }
                 let size = a.x[2].next_multiple_of(crate::arm::PAGE_SIZE);
                 let (mask, flags) = (a.x[3], a.x[4]);
+                let mut space = k.space();
                 let at = if flags & VM_FLAGS_ANYWHERE != 0 {
                     let align = (mask + 1).max(crate::arm::PAGE_SIZE);
-                    match k.space.find_free(size, align, ANYWHERE_MIN) {
+                    match space.find_free(size, align, ANYWHERE_MIN) {
                         Some(at) => at,
                         None => return KERN_NO_SPACE,
                     }
                 } else {
-                    let Ok(at) = k.space.read_u64(a.x[1]) else {
+                    let Ok(at) = space.read_u64(a.x[1]) else {
                         return KERN_INVALID_ADDRESS;
                     };
                     if flags & VM_FLAGS_OVERWRITE != 0 {
-                        k.space.unmap(at, size);
-                    } else if !k.space.is_free(at, size) {
+                        space.unmap(at, size);
+                    } else if !space.is_free(at, size) {
                         return KERN_NO_SPACE;
                     }
                     at
                 };
-                k.space
-                    .insert(at, size, prot_from_bits(a.int(5)), Backing::Anon);
+                space.insert(at, size, prot_from_bits(a.int(5)), Backing::Anon);
+                drop(space);
                 if copy_out(k, a.x[1], &at.to_le_bytes()).is_err() {
                     return KERN_INVALID_ADDRESS;
                 }
@@ -838,7 +857,7 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
                 if a.x[3] != 0 {
                     return KERN_SUCCESS;
                 }
-                match k.space.protect(a.x[1], a.x[2], prot_from_bits(a.int(4))) {
+                match k.space().protect(a.x[1], a.x[2], prot_from_bits(a.int(4))) {
                     Ok(()) => KERN_SUCCESS,
                     Err(_) => KERN_INVALID_ADDRESS,
                 }
@@ -937,7 +956,7 @@ fn abort_reason(k: &mut Kernel, number: u32, a: &Args) -> String {
     };
     let (namespace, code, message) = (a.x[base], a.x[base + 1], a.x[base + 4]);
     let text = k
-        .space
+        .space()
         .read_cstr(message, 4096)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();

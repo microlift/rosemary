@@ -137,7 +137,7 @@ fn kernel_routine(k: &mut Kernel, x: &[u64; 8]) -> Option<u64> {
     reply.extend(0u32.to_le_bytes());
     reply.extend(MIN_TRAILER);
     if (x[6] as u32 as usize) < reply.len()
-        || k.space.copy_out(x[0], &reply, Access::Write).is_err()
+        || k.space().copy_out(x[0], &reply, Access::Write).is_err()
     {
         return Some(u64::from(MACH_RCV_INVALID_DATA));
     }
@@ -168,7 +168,7 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
     let mut outgoing: Vec<Vec<u8>> = Vec::new();
     let mut release = Vec::new();
     if sending {
-        if k.space
+        if k.space()
             .copy_in(data, &mut buf[..send_size as usize])
             .is_err()
         {
@@ -188,7 +188,7 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
                         let (addr, count) =
                             (u64_at(&buf, at), u64::from(u32_at(&buf, at + OOL_SIZE)));
                         let mut copy = vec![0u8; (count * unit) as usize];
-                        if k.space.copy_in(addr, &mut copy).is_err() {
+                        if k.space().copy_in(addr, &mut copy).is_err() {
                             return u64::from(MACH_SEND_INVALID_MEMORY);
                         }
                         if buf[at + OOL_DEALLOCATE] != 0 {
@@ -220,7 +220,7 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
     drop(outgoing);
     if sending && kr == MACH_MSG_SUCCESS {
         for (addr, size) in release {
-            k.space.unmap(addr, size);
+            k.space().unmap(addr, size);
         }
     }
     if !receiving || kr != MACH_MSG_SUCCESS {
@@ -251,7 +251,7 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
         .get(msgh_size + TRAILER_SIZE_FIELD..msgh_size + TRAILER_SIZE_FIELD + 4)
         .map_or(0, |t| u32_at(t, 0) as usize);
     let total = (msgh_size + trailer).min(rcv_size as usize).min(buf.len());
-    if k.space
+    if k.space()
         .copy_out(data, &buf[..total], Access::Write)
         .is_err()
     {
@@ -264,11 +264,11 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
 /// guest mapping, and release the host's.
 fn receive_region(k: &mut Kernel, host: u64, size: u64) -> Option<u64> {
     let mapped = size.next_multiple_of(PAGE_SIZE);
-    let guest = k.space.find_free(mapped, PAGE_SIZE, ANYWHERE_MIN)?;
-    k.space.insert(guest, mapped, Prot::RW, Backing::Anon);
+    let guest = k.space().find_free(mapped, PAGE_SIZE, ANYWHERE_MIN)?;
+    k.space().insert(guest, mapped, Prot::RW, Backing::Anon);
     // SAFETY: the host kernel mapped `size` readable bytes at `host` for this message.
     let bytes = unsafe { core::slice::from_raw_parts(host as *const u8, size as usize) };
-    let ok = k.space.copy_out(guest, bytes, Access::Load).is_ok();
+    let ok = k.space().copy_out(guest, bytes, Access::Load).is_ok();
     // SAFETY: the region was handed to this process by the message and is ours to free.
     unsafe { mach_vm_deallocate(mach_task_self_, host, size) };
     ok.then_some(guest)

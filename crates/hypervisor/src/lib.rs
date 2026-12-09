@@ -20,6 +20,8 @@ mod numbers;
 pub mod phys;
 mod slide;
 pub mod space;
+mod sync;
 mod syscall;
+mod thread;
 pub mod vcpu;
 mod vectors;

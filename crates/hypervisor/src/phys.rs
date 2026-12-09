@@ -19,6 +19,10 @@ struct Region {
     size: u64,
 }
 
+// SAFETY: the pool and regions are host mappings this value owns outright;
+// nothing about them is tied to the thread that created them.
+unsafe impl Send for PhysMemory {}
+
 pub struct PhysMemory {
     pool: Region,
     /// Bump pointer into the pool, in bytes from its start.

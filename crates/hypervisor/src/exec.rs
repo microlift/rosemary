@@ -12,7 +12,7 @@ use crate::space::{Backing, GuestSpace};
 type Spec = NativelyExecutable<Arm64>;
 
 /// Top of the main thread's stack, where xnu puts it for arm64 processes.
-const USER_STACK_TOP: u64 = 0x1_6fe0_0000;
+pub const USER_STACK_TOP: u64 = 0x1_6fe0_0000;
 const USER_STACK_SIZE: u64 = 8 << 20;
 /// An unmapped page below the stack so overflow faults.
 const STACK_GUARD: u64 = 0x4000;

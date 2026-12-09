@@ -1,6 +1,8 @@
 //! The thin kernel: owns the VM, runs the guest at EL0 and services every
 //! exception it takes.
 
+use std::sync::{Arc, Mutex, MutexGuard};
+
 use machish::memory::Prot;
 
 use crate::arm::{self, ISS_WNR, ec, esr_class, esr_iss, spsr};
@@ -39,7 +41,10 @@ pub struct Options {
 
 #[derive(Debug)]
 pub enum Stop {
+    /// The process exited.
     Exited(i32),
+    /// Only the calling guest thread ended.
+    ThreadExited,
     Crashed(String),
 }
 
@@ -78,16 +83,46 @@ impl From<Fault> for BootError {
     }
 }
 
-pub struct Kernel {
-    pub space: GuestSpace,
-    pub vcpu: Vcpu,
+/// What libpthread told `bsdthread_register` about its thread layout.
+#[derive(Clone, Copy, Default)]
+pub struct PthreadLayout {
+    /// `thread_start`, where every `bsdthread_create` thread begins.
+    pub thread_start: u64,
+    /// Offset of the TSD slots within a `pthread_t`.
+    pub tsd_offset: u32,
+    /// Offset within the TSD of the slot that holds the thread's port.
+    pub mach_thread_self_offset: u32,
+}
+
+/// State every guest thread shares: one per VM.
+pub struct Process {
+    space: Mutex<GuestSpace>,
     pub options: Options,
     /// Base of the mapped shared cache, once dyld has mapped it.
-    pub shared_region: Option<u64>,
+    pub shared_region: Mutex<Option<u64>>,
+    pub pthread: Mutex<PthreadLayout>,
+    timebase_offset: u64,
+}
+
+impl Process {
+    pub fn space(&self) -> MutexGuard<'_, GuestSpace> {
+        // A thread that panicked holding the lock has already ended the process.
+        self.space.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// One guest thread: a vCPU, run by the host thread that created it.
+pub struct Kernel {
+    pub process: Arc<Process>,
+    pub vcpu: Vcpu,
+    /// The space's TLB generation when this vCPU last flushed.
+    tlb_generation: u64,
+    /// Whether this is the thread exec started, whose stack the kernel made.
+    pub is_main: bool,
 }
 
 impl Kernel {
-    /// Create the VM. Only one may exist per process.
+    /// Create the VM and its first thread. Only one VM may exist per process.
     pub fn boot(options: Options) -> Result<Self, BootError> {
         let config = hvf::VmConfig::new();
         let mut max_ipa = 0;
@@ -109,37 +144,85 @@ impl Kernel {
         let mut space = GuestSpace::new(PhysMemory::new(POOL_SIZE)?)?;
         space.map_kernel_text(KERNEL_BASE, vectors::code())?;
         let timebase_offset = map_commpage(&mut space)?;
-        let vcpu = Vcpu::new()?;
-        vcpu.configure(&space, timebase_offset, options.tso)?;
-        Ok(Kernel {
-            space,
-            vcpu,
+        let process = Arc::new(Process {
+            space: Mutex::new(space),
             options,
-            shared_region: None,
+            shared_region: Mutex::new(None),
+            pthread: Mutex::new(PthreadLayout::default()),
+            timebase_offset,
+        });
+        let mut main = Self::new_thread(process)?;
+        main.is_main = true;
+        Ok(main)
+    }
+
+    /// Create a vCPU for another guest thread. Hypervisor.framework binds a
+    /// vCPU to its creating thread, so call this on the host thread that will run it.
+    pub fn new_thread(process: Arc<Process>) -> Result<Self, HvError> {
+        let vcpu = Vcpu::new()?;
+        vcpu.configure(
+            &process.space(),
+            process.timebase_offset,
+            process.options.tso,
+        )?;
+        Ok(Kernel {
+            process,
+            vcpu,
+            tlb_generation: 0,
+            is_main: false,
         })
     }
 
-    /// Set up the first return to EL0 at `pc` with stack `sp`.
-    pub fn enter_user(&mut self, pc: u64, sp: u64) {
+    pub fn space(&self) -> MutexGuard<'_, GuestSpace> {
+        self.process.space()
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.process.options
+    }
+
+    /// Set up the first return to EL0 at `pc` with stack `sp` and `args` in x0 onward.
+    pub fn enter_user(&mut self, pc: u64, sp: u64, args: &[u64]) {
         for r in 0..31 {
-            self.vcpu.set_reg(r, 0);
+            self.vcpu
+                .set_reg(r, args.get(r as usize).copied().unwrap_or(0));
         }
         self.vcpu.set_sys(sys::SP_EL0, sp);
         self.vcpu.set_sys(sys::ELR_EL1, pc);
         self.vcpu.set_sys(sys::SPSR_EL1, spsr::MODE_EL0T);
-        self.space.take_tlb_dirty();
         self.resume(true);
     }
 
-    /// Return to EL0 through the vector page, flushing the TLB if needed.
+    /// Return to EL0 through the vector page, flushing the TLB if any vCPU
+    /// changed a live translation since this one last flushed.
     fn resume(&mut self, flush: bool) {
-        let offset = if flush || self.space.take_tlb_dirty() {
+        let generation = self.space().tlb_generation();
+        let stale = generation != self.tlb_generation;
+        self.tlb_generation = generation;
+        let offset = if flush || stale {
             vectors::RETURN_FLUSH_OFFSET
         } else {
             vectors::RETURN_OFFSET
         };
         self.vcpu.set_reg(HV_REG_PC, KERNEL_BASE + offset);
         self.vcpu.set_reg(HV_REG_CPSR, spsr::MODE_EL1H | spsr::DAIF);
+    }
+
+    /// Invalidate every vCPU's TLB and wait for it, for a vCPU that will
+    /// never resume and so never flushes on its way back to EL0.
+    pub fn flush_tlb_now(&mut self) -> Result<(), String> {
+        self.vcpu
+            .set_reg(HV_REG_PC, KERNEL_BASE + vectors::FLUSH_OFFSET);
+        self.vcpu.set_reg(HV_REG_CPSR, spsr::MODE_EL1H | spsr::DAIF);
+        let exit = self.vcpu.run().map_err(|e| e.to_string())?;
+        let esr2 = exit.exception.syndrome;
+        if exit.reason != hvf::HV_EXIT_REASON_EXCEPTION
+            || esr_class(esr2) != ec::HVC64
+            || (esr_iss(esr2) & 0xffff) as u16 != vectors::FLUSHED
+        {
+            return Err(format!("TLB flush stub exited with ESR {esr2:#x}"));
+        }
+        Ok(())
     }
 
     pub fn run(&mut self) -> Stop {
@@ -191,7 +274,7 @@ impl Kernel {
                 } else {
                     Access::Read
                 };
-                match self.space.touch(far, access) {
+                match self.space().touch(far, access) {
                     Ok(_) => None,
                     Err(fault) => Some(Stop::Crashed(format!(
                         "guest {access:?} fault: {fault:?} (ESR {esr:#x})\n{}",
