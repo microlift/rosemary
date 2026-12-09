@@ -2865,7 +2865,7 @@ fn with_contents<T>(layer: Id, f: impl FnOnce(Source) -> T) -> Option<T> {
     if let Some(surface) = iosurface::pixels(contents as CFTypeRef) {
         let swap = match surface.pixel_format {
             iosurface::PIXEL_FORMAT_BGRA => false,
-            format if format == u32::from_be_bytes(*b"RGBA") => true,
+            iosurface::PIXEL_FORMAT_RGBA => true,
             format => {
                 say_undrawn_format(format);
                 return None;

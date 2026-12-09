@@ -38,6 +38,9 @@ pub const LOCK_READ_ONLY: u32 = 1;
 /// `kCVPixelFormatType_32BGRA`: premultiplied B, G, R, A in memory order.
 pub const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 
+/// `kCVPixelFormatType_32RGBA`: premultiplied R, G, B, A in memory order.
+pub const PIXEL_FORMAT_RGBA: u32 = u32::from_be_bytes(*b"RGBA");
+
 /// Row and allocation alignment. Any alignment is correct as long as
 /// `IOSurfaceAlignProperty`, `IOSurfaceGetPropertyAlignment` and
 /// `IOSurfaceCreate` agree on it; a cache line keeps rows friendly to SIMD
@@ -1007,7 +1010,7 @@ fn packed_layout(s: &State) -> Result<(usize, usize), SnapshotError> {
     if s.bytes_per_element != 4
         || s.element_width != 1
         || s.element_height != 1
-        || !matches!(s.pixel_format, PIXEL_FORMAT_BGRA | 0x52474241)
+        || !matches!(s.pixel_format, PIXEL_FORMAT_BGRA | PIXEL_FORMAT_RGBA)
     {
         return Err(SnapshotError::Unsupported);
     }
