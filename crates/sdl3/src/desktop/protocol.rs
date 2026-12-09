@@ -577,6 +577,9 @@ impl Wire for Event {
             } => {
                 out.put(&17u8).put(window).put(scale).put(phase);
             }
+            Event::WindowExposed { window } => {
+                out.put(&18u8).put(window);
+            }
             Event::Other(kind) => {
                 out.put(&EVENT_OTHER).put(kind);
             }
@@ -664,6 +667,9 @@ impl Wire for Event {
                 scale: input.take()?,
                 phase: input.take()?,
             },
+            18 => Event::WindowExposed {
+                window: input.take()?,
+            },
             EVENT_OTHER => Event::Other(input.take()?),
             _ => return Err(Malformed),
         })
@@ -722,6 +728,7 @@ pub(crate) fn window_of(event: &Event) -> Option<WindowId> {
         | Event::WindowDisplayChanged { window }
         | Event::WindowResized { window, .. }
         | Event::WindowBackingChanged { window }
+        | Event::WindowExposed { window }
         | Event::WindowClosed { window }
         | Event::WindowFocus { window, .. }
         | Event::WindowMouse { window, .. }
@@ -745,6 +752,7 @@ pub(crate) fn about(mut event: Event, to: WindowId) -> Event {
         | Event::WindowDisplayChanged { window }
         | Event::WindowResized { window, .. }
         | Event::WindowBackingChanged { window }
+        | Event::WindowExposed { window }
         | Event::WindowClosed { window }
         | Event::WindowFocus { window, .. }
         | Event::WindowMouse { window, .. }

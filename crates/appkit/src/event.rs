@@ -453,6 +453,10 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             sdl3::video::invalidate_presentation_window(window, &window::sdl_windows());
             post(window, window::DID_CHANGE_BACKING_PROPERTIES);
         }
+        // Contents that did not change are not presented again on their own.
+        Event::WindowExposed { window } => {
+            crate::backing::present_again(sdl3::video::window_from_id(window));
+        }
         Event::WindowMouse { window, entered } => {
             // A disassociated pointer never leaves: its cursor is frozen where
             // it was, and SDL's integrated position reaching a window edge is

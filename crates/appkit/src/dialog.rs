@@ -373,7 +373,9 @@ impl Dialog {
                     return Outcome::Answered(answer);
                 }
             }
-            Event::WindowResized { window, .. } | Event::WindowBackingChanged { window }
+            Event::WindowResized { window, .. }
+            | Event::WindowBackingChanged { window }
+            | Event::WindowExposed { window }
                 if ours(window) =>
             {
                 self.paint();
@@ -396,10 +398,6 @@ impl Dialog {
             | Event::WindowState { window }
             | Event::WindowHitTest { window }
                 if ours(window) => {}
-            Event::Other(sdl3::video::event_type::WINDOW_EXPOSED) => {
-                self.paint();
-                return Outcome::Passed;
-            }
             Event::Other(sdl3::video::event_type::SYSTEM_THEME_CHANGED) => {
                 self.theme = theme();
                 self.paint();
