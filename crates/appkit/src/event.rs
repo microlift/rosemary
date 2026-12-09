@@ -15,15 +15,20 @@ pub fn pump(app: Id) {
     // a thread that is not drawing, and reaching here is what says this one has
     // finished with it. See `opengl::release_for_other_threads`.
     crate::opengl::release_for_other_threads();
-    gamecontroller::pump();
-    debug_resize();
-    debug_key();
-    crate::script::run();
-    trace_views();
-    while let Some(event) = sdl3::video::poll() {
-        deliver(event);
+    let window_system_due = window_system_due();
+    let mut delivered = false;
+    if window_system_due {
+        gamecontroller::pump();
+        debug_resize();
+        debug_key();
+        crate::script::run();
+        trace_views();
+        while let Some(event) = sdl3::video::poll() {
+            delivered = true;
+            deliver(event);
+        }
+        sdl3::pointer::service();
     }
-    sdl3::pointer::service();
     service_presentation();
     // General pump hooks may run guest code and are not modal-safe.
     let hooks = PUMP_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -31,7 +36,31 @@ pub fn pump(app: Id) {
         hook();
     }
     crate::application::check_last_window_closed();
-    crate::backing::pump();
+    if window_system_due {
+        crate::backing::pump_if_due(delivered);
+    }
+}
+
+/// The shortest time between two event reads and view redraws: a game not held
+/// to the display turns its loop thousands of times a second, and these change
+/// far less often than that.
+const WINDOW_SYSTEM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Whether this turn reads events and redraws views.
+fn window_system_due() -> bool {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+    let now = std::time::Instant::now();
+    LAST.with(|last| {
+        let due = last
+            .get()
+            .is_none_or(|at| now.duration_since(at) >= WINDOW_SYSTEM_INTERVAL);
+        if due {
+            last.set(Some(now));
+        }
+        due
+    })
 }
 
 /// Service SDL surface work and publication on the video thread. Both the
