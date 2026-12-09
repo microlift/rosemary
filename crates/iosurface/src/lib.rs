@@ -372,12 +372,6 @@ fn has(properties: CFTypeRef, name: &str) -> bool {
     !unsafe { corefoundation::api::CFDictionaryGetValue(properties, key(name)) }.is_null()
 }
 
-fn align_up(value: usize, alignment: usize) -> Option<usize> {
-    value
-        .checked_add(alignment - 1)
-        .map(|v| v / alignment * alignment)
-}
-
 fn alignment_of(name: &str) -> usize {
     match name {
         BYTES_PER_ROW => ROW_ALIGNMENT,
@@ -433,7 +427,10 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
     let requested_row = number(properties, BYTES_PER_ROW)
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(0);
-    let Some(bytes_per_row) = align_up(requested_row.max(minimum_row), ROW_ALIGNMENT) else {
+    let Some(bytes_per_row) = requested_row
+        .max(minimum_row)
+        .checked_next_multiple_of(ROW_ALIGNMENT)
+    else {
         return std::ptr::null();
     };
     let offset = number(properties, OFFSET)
@@ -449,11 +446,16 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
     let requested_size = number(properties, ALLOC_SIZE)
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(0);
-    let Some(alloc_size) = align_up(requested_size.max(needed), PAGE) else {
+    let Some(alloc_size) = requested_size.max(needed).checked_next_multiple_of(PAGE) else {
         return std::ptr::null();
     };
     let header = starnix::system::page_size() as usize;
-    let Some(total) = header.checked_add(alloc_size) else {
+    // The guest's allocation keeps macOS's page size; a device takes the
+    // memory in whole host pages, of which the header is one.
+    let Some(total) = header
+        .checked_add(alloc_size)
+        .and_then(|total| total.checked_next_multiple_of(header))
+    else {
         return std::ptr::null();
     };
     let Ok(object) = starnix::memory::object(total as u64) else {
@@ -852,7 +854,7 @@ pub unsafe extern "C" fn IOSurfaceRemoveAllValues(surface: CFTypeRef) {
 /// what `IOSurfaceCreate` will make of it.
 pub unsafe extern "C" fn IOSurfaceAlignProperty(property: CFTypeRef, value: usize) -> usize {
     let alignment = key_name(property).map_or(1, alignment_of);
-    align_up(value, alignment).unwrap_or(value)
+    value.checked_next_multiple_of(alignment).unwrap_or(value)
 }
 
 pub unsafe extern "C" fn IOSurfaceGetPropertyAlignment(property: CFTypeRef) -> usize {
