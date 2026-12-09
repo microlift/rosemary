@@ -378,6 +378,7 @@ entries! {
     /// The `IMP` and the type encoding of a method, which together are the whole of
     /// what a message send needs to know.
     fn method_getImplementation(method: Method) -> Imp;
+    fn method_getName(method: Method) -> Sel;
     fn method_getTypeEncoding(method: Method) -> *const c_char;
     fn method_setImplementation(method: Method, imp: Imp) -> Imp;
 

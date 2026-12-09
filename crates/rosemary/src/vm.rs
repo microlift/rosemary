@@ -1385,6 +1385,17 @@ impl Vm {
             return Ok(self.redirected());
         }
 
+        // A host `IMP` the runtime handed the guest, called as a function.
+        if let Some(imp) = crate::objc::dispatch::host_imp(callee) {
+            if let Some(state) = state {
+                state.took_redirect();
+                state.set_entered_by_jump(false);
+            }
+            let mut mem = &self.view;
+            imp.call(self, ctx, &mut mem)?;
+            return Ok(self.redirected());
+        }
+
         Err(VmError::UnknownIndirectCall { callee, resume })
     }
 

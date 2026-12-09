@@ -915,6 +915,46 @@ pub fn objc_guest_union_fixture() -> Option<String> {
         .clone()
 }
 
+/// A guest that asks the runtime for host `IMP`s and calls them directly, as
+/// Unity's Metal backend does with `-methodForSelector:`.
+pub const OBJC_HOST_IMP_M: &str = r#"
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#include <stdio.h>
+
+int main(void) {
+    NSMutableString *s = [NSMutableString string];
+    void (*append)(id, SEL, NSString *) =
+        (void *)[s methodForSelector:@selector(appendString:)];
+    append(s, @selector(appendString:), @"abc");
+    append(s, @selector(appendString:), @"def");
+
+    NSUInteger (*length)(id, SEL) =
+        (void *)[NSString instanceMethodForSelector:@selector(length)];
+    printf("%s %lu\n", s.UTF8String, (unsigned long)length(s, @selector(length)));
+
+    unichar (*at)(id, SEL, NSUInteger) =
+        (void *)class_getMethodImplementation([s class], @selector(characterAtIndex:));
+    printf("char %c\n", (char)at(s, @selector(characterAtIndex:), 4));
+
+    /* MEMORY-class return: the hidden pointer comes first. */
+    NSValue *v = [NSValue valueWithRect:NSMakeRect(1.5, 2.5, 3.5, 4.5)];
+    Method m = class_getInstanceMethod([v class], @selector(rectValue));
+    NSRect (*rect)(id, SEL) = (void *)method_getImplementation(m);
+    NSRect r = rect(v, @selector(rectValue));
+    printf("rect %.1f %.1f %.1f %.1f\n", r.origin.x, r.origin.y, r.size.width, r.size.height);
+    return 0;
+}
+"#;
+
+/// Build [`OBJC_HOST_IMP_M`], or `None` if this host cannot.
+pub fn objc_host_imp_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_objc("objc_host_imp", OBJC_HOST_IMP_M))
+        .clone()
+}
+
 pub const OBJC_REFUSALS_M: &str = r#"
 #import <Foundation/Foundation.h>
 #include <string.h>

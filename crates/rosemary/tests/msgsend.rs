@@ -217,6 +217,23 @@ fn a_guest_method_whose_encoding_is_undecidable_is_still_sent() {
 }
 
 #[test]
+fn a_host_imp_the_guest_was_handed_is_callable_directly() {
+    let Some(path) = common::objc_host_imp_fixture() else {
+        skip!("cannot build x86_64 Objective-C fixtures")
+    };
+    let Some((native_status, expected)) = common::run_native(&path) else {
+        skip!("cannot run x86_64 binaries natively")
+    };
+    let (status, out, err) = common::run_guest(&path, &[]);
+
+    assert_eq!(out, expected, "stderr: {err}");
+    assert_eq!(status, native_status, "stderr: {err}");
+    assert!(out.contains("abcdef 6\n"), "{out}");
+    assert!(out.contains("char e\n"), "{out}");
+    assert!(out.contains("rect 1.5 2.5 3.5 4.5\n"), "{out}");
+}
+
+#[test]
 fn a_loaded_image_declares_classes_and_the_guest_messages_them() {
     let Some(path) = common::objc_dlopen_fixture() else {
         skip!("cannot build x86_64 Objective-C fixtures")

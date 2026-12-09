@@ -1013,10 +1013,18 @@ fn call_runtime(
         protocols: entry.protocols,
         receiver_is_block: None,
     };
-    let Some((shapes, layout)) = struct_return_shapes(i) else {
-        return marshal::call_types(symbol, entry.types, host, ctx, mem, &convert);
-    };
-    marshal::call_laid_out(symbol, shapes, layout, host, ctx, mem, &convert)
+    // Read before the call, which leaves the argument registers the callee's.
+    let imp_return = ImpReturn::of(i).map(|kind| (kind, ctx.rdi, ctx.rsi));
+    match struct_return_shapes(i) {
+        Some((shapes, layout)) => {
+            marshal::call_laid_out(symbol, shapes, layout, host, ctx, mem, &convert)?
+        }
+        None => marshal::call_types(symbol, entry.types, host, ctx, mem, &convert)?,
+    }
+    if let Some((kind, first, second)) = imp_return {
+        kind.hand_out(symbol, vm, ctx.rax, first, second);
+    }
+    Ok(())
 }
 
 /// The general marshaller's description of every [`RUNTIME`] entry with a
@@ -1218,14 +1226,55 @@ fn send(
     }
 
     let plan = plan_for(symbol, vm, class, sel)?;
+    // Read before the send, which leaves the argument registers the callee's.
+    let lookup = imp_lookup(sel, host_receiver, arg_reg(ctx, base + 2));
+    deliver(
+        symbol,
+        vm,
+        send,
+        sel,
+        &plan.to,
+        receiver,
+        host_receiver,
+        class,
+        search.is_some(),
+        ctx,
+        mem,
+    )?;
+    if let (Some((class, wanted)), Target::Host { .. }) = (lookup, &plan.to) {
+        // SAFETY: `class` is a class the runtime owns and `wanted` the selector the
+        // guest asked about, which is what `class_getInstanceMethod` takes.
+        let method = unsafe { host::class_getInstanceMethod(class, wanted as host::Sel) };
+        hand_out_current(symbol, vm, ctx.rax, method);
+    }
+    Ok(())
+}
 
+/// Send one resolved message: `receiver` is the guest's, `host_receiver` the host's
+/// object for it, and `class` the class the method was found from - which, for a
+/// `super` send (`searched`), is not the receiver's.
+#[allow(clippy::too_many_arguments)]
+fn deliver(
+    symbol: &str,
+    vm: &Vm,
+    send: Send,
+    sel: u64,
+    to: &Target,
+    receiver: u64,
+    host_receiver: u64,
+    class: host::Class,
+    searched: bool,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let base = send.receiver_reg();
     // `ROSEMARY_TRACE_MSG` reports this send, if it names its selector.
     let watching = traced(sel);
     if let Some(name) = &watching {
         eprintln!(
             "rosemary: msg -[{} {name}] {} args={:#x},{:#x},{:#x}",
             class_of(host_receiver),
-            match plan.to {
+            match to {
                 Target::Guest(_) => "guest",
                 Target::Host { .. } | Target::CountedList(_) => "host",
             },
@@ -1235,7 +1284,7 @@ fn send(
         );
     }
 
-    let (imp, signature, layout, variadic, stret) = match &plan.to {
+    let (imp, signature, layout, variadic, stret) = match to {
         // Guest -> guest: the trampoline's whole job is the jump, and the
         // guest's registers are already the callee's. A `super` send arrived
         // with the `objc_super` structure in `rdi`, and the method is called
@@ -1313,9 +1362,7 @@ fn send(
         object_return: signature.object_return,
         protocols: &[],
         // A `super` send's `class` is where the search starts, not the receiver's.
-        receiver_is_block: search
-            .is_none()
-            .then(|| crate::shims::block::is_block_class(class as u64)),
+        receiver_is_block: (!searched).then(|| crate::shims::block::is_block_class(class as u64)),
     };
     // Named by the *message* when it fails.
     let result = marshal::call_laid_out(symbol, &signature.shapes, layout, imp, ctx, mem, &convert)
@@ -1450,26 +1497,216 @@ fn plan_for(symbol: &str, vm: &Vm, class: host::Class, sel: u64) -> Result<&'sta
 fn plan_method(symbol: &str, vm: &Vm, sel: u64, method: host::Method) -> Result<Target> {
     // SAFETY: `method` is a `Method` the runtime just returned for the class.
     let imp = unsafe { host::method_getImplementation(method) } as u64;
-    Ok(match vm.guest_behind_thunk(imp) {
-        Some(guest_imp) => Target::Guest(guest_imp),
-        None => {
-            let signature = signature_of(symbol, method)?;
-            Target::Host {
-                imp,
-                stret: matches!(
-                    signature.shapes.first(),
-                    Some(Shape::Struct(agg)) if agg.guest_class() == GuestClass::Memory
-                ),
-                variadic: match (is_variadic(sel), object_list(sel)) {
-                    (true, Some(list)) => Variadic::List(list),
-                    (true, None) => Variadic::Format,
-                    (false, _) => Variadic::No,
-                },
-                layout: marshal::Layout::of(&signature.shapes),
-                signature,
-            }
-        }
+    match vm.guest_behind_thunk(imp) {
+        Some(guest_imp) => Ok(Target::Guest(guest_imp)),
+        None => host_target(symbol, sel, method, imp),
+    }
+}
+
+/// How a send reaches `imp`, a host function implementing `method`.
+fn host_target(symbol: &str, sel: u64, method: host::Method, imp: u64) -> Result<Target> {
+    let signature = signature_of(symbol, method)?;
+    Ok(Target::Host {
+        imp,
+        stret: matches!(
+            signature.shapes.first(),
+            Some(Shape::Struct(agg)) if agg.guest_class() == GuestClass::Memory
+        ),
+        variadic: match (is_variadic(sel), object_list(sel)) {
+            (true, Some(list)) => Variadic::List(list),
+            (true, None) => Variadic::Format,
+            (false, _) => Variadic::No,
+        },
+        layout: marshal::Layout::of(&signature.shapes),
+        signature,
     })
+}
+
+/// A host `IMP` the guest was handed, which it may call through a pointer.
+///
+/// Unity's Metal backend caches `-methodForSelector:` answers and calls them
+/// directly. The callee is arm64, so the call is serviced as the send it stands
+/// for: the method the `IMP` was handed out for gives the signature, and the
+/// guest's own `self` and `_cmd` registers the rest.
+pub struct HostImp(Target);
+
+type HostImps = std::collections::HashMap<u64, &'static HostImp, crate::program::AddrHash>;
+
+fn host_imps() -> &'static std::sync::RwLock<HostImps> {
+    static IMPS: std::sync::OnceLock<std::sync::RwLock<HostImps>> = std::sync::OnceLock::new();
+    IMPS.get_or_init(Default::default)
+}
+
+/// The host `IMP` at `addr`, if the guest was handed one there.
+pub fn host_imp(addr: u64) -> Option<&'static HostImp> {
+    host_imps()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&addr)
+        .copied()
+}
+
+impl HostImp {
+    /// Service a call the guest made straight to this `IMP`.
+    pub fn call(
+        &self,
+        vm: &Vm,
+        ctx: &mut RegisterContext,
+        mem: &mut dyn GuestMemory,
+    ) -> Result<()> {
+        const SYMBOL: &str = "a host IMP called directly";
+        let Target::Host { stret, .. } = self.0 else {
+            unreachable!("only host targets are handed out")
+        };
+        let send = Send {
+            message: Message::Direct,
+            stret,
+            fixup: false,
+        };
+        let base = send.receiver_reg();
+        let receiver = arg_reg(ctx, base);
+        let host_receiver = vm.objc_host_class(receiver);
+        // Unlike a send, a call with a nil `self` still runs the method.
+        let class = match host_receiver {
+            0 => std::ptr::null_mut(),
+            // SAFETY: a non-nil `self`, which an `IMP`'s caller vouches is an
+            // object or class the runtime owns.
+            _ => unsafe { host::object_getClass(host_receiver as host::Class) },
+        };
+        let sel = arg_reg(ctx, base + 1);
+        deliver(
+            SYMBOL,
+            vm,
+            send,
+            sel,
+            &self.0,
+            receiver,
+            host_receiver,
+            class,
+            false,
+            ctx,
+            mem,
+        )
+    }
+}
+
+/// Remember `imp`, which the guest now holds, as an implementation of `method`.
+///
+/// Nothing is remembered for a guest `IMP`, which is already a thunk the
+/// indirect call resolves, nor for one whose signature cannot cross - a call to
+/// that stays refused, as an unknown indirect call.
+fn hand_out(symbol: &str, vm: &Vm, imp: u64, method: host::Method) {
+    if imp == 0 || method.is_null() || vm.guest_behind_thunk(imp).is_some() {
+        return;
+    }
+    if host_imp(imp).is_some() {
+        return;
+    }
+    // SAFETY: `method` is a `Method` the runtime returned.
+    let sel = unsafe { host::method_getName(method) } as u64;
+    let Ok(target) = host_target(symbol, sel, method, imp) else {
+        return;
+    };
+    // A nil-terminated list crosses as its counted twin's send, which a call
+    // to this particular implementation is not.
+    if matches!(
+        target,
+        Target::Host {
+            variadic: Variadic::List(_),
+            ..
+        }
+    ) {
+        return;
+    }
+    let imp_entry: &'static HostImp = Box::leak(Box::new(HostImp(target)));
+    host_imps()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(imp)
+        .or_insert(imp_entry);
+}
+
+/// [`hand_out`] for an `IMP` that is `method`'s current one, if it is: a lookup
+/// that found no method answers `_objc_msgForward`, which is no method's.
+fn hand_out_current(symbol: &str, vm: &Vm, imp: u64, method: host::Method) {
+    // SAFETY: checked non-null; a `Method` the runtime returned.
+    if !method.is_null() && unsafe { host::method_getImplementation(method) } as u64 == imp {
+        hand_out(symbol, vm, imp, method);
+    }
+}
+
+/// The class and selector an `IMP`-returning message asks about, if `sel` is one:
+/// `-methodForSelector:` answers from the receiver's class, and
+/// `+instanceMethodForSelector:` from the receiver itself.
+fn imp_lookup(sel: u64, host_receiver: u64, argument: u64) -> Option<(host::Class, u64)> {
+    #[dynamic]
+    static SELS: [u64; 2] = ["methodForSelector:", "instanceMethodForSelector:"].map(|name| {
+        let name = host::c_string(name).expect("no interior NUL");
+        // SAFETY: a NUL-terminated selector name.
+        unsafe { host::sel_registerName(name.as_ptr()) as u64 }
+    });
+    if sel == SELS[0] {
+        // SAFETY: a non-nil receiver the runtime owns; `send` returned early for nil.
+        Some((
+            unsafe { host::object_getClass(host_receiver as host::Class) },
+            argument,
+        ))
+    } else if sel == SELS[1] {
+        Some((host_receiver as host::Class, argument))
+    } else {
+        None
+    }
+}
+
+/// The [`RUNTIME`] entries that return an `IMP`, and which method it belongs to.
+#[derive(Clone, Copy)]
+enum ImpReturn {
+    /// `method_getImplementation(m)`.
+    OfMethod,
+    /// `class_getMethodImplementation(cls, sel)`.
+    Lookup,
+    /// `method_setImplementation(m, imp)`, returning `m`'s previous one.
+    PreviousOfMethod,
+    /// `class_replaceMethod(cls, sel, imp, types)`, returning the class's previous one.
+    PreviousOfClass,
+}
+
+impl ImpReturn {
+    fn of(i: usize) -> Option<Self> {
+        #[dynamic]
+        static KINDS: Vec<Option<ImpReturn>> = RUNTIME
+            .iter()
+            .map(|r| match r.name {
+                "method_getImplementation" => Some(ImpReturn::OfMethod),
+                "class_getMethodImplementation" => Some(ImpReturn::Lookup),
+                "method_setImplementation" => Some(ImpReturn::PreviousOfMethod),
+                "class_replaceMethod" => Some(ImpReturn::PreviousOfClass),
+                _ => None,
+            })
+            .collect();
+        KINDS[i]
+    }
+
+    /// Remember the `IMP` the entry just returned, given its first two arguments.
+    fn hand_out(self, symbol: &str, vm: &Vm, imp: u64, first: u64, second: u64) {
+        let method_of = |class: u64, sel: u64| {
+            // SAFETY: the guest's class, translated to the one the runtime owns,
+            // and a selector; exactly what the entry itself was just given.
+            unsafe {
+                host::class_getInstanceMethod(
+                    vm.objc_host_class(class) as host::Class,
+                    sel as host::Sel,
+                )
+            }
+        };
+        match self {
+            ImpReturn::OfMethod | ImpReturn::PreviousOfMethod => {
+                hand_out(symbol, vm, imp, first as host::Method)
+            }
+            ImpReturn::Lookup => hand_out_current(symbol, vm, imp, method_of(first, second)),
+            ImpReturn::PreviousOfClass => hand_out(symbol, vm, imp, method_of(first, second)),
+        }
+    }
 }
 
 /// Whether `ROSEMARY_TRACE_MSG` asked for this selector, and its name.
