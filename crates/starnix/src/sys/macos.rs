@@ -25,6 +25,8 @@ pub mod memory {
     #[cfg(not(target_arch = "x86_64"))]
     pub const HUGE_2MB: Option<crate::memory::HugePages> = None;
 
+    pub use crate::memory::no_dma_buf as dma_buf;
+
     pub fn exclude_from_fork(address: usize, len: usize) -> std::io::Result<()> {
         unsafe extern "C" {
             fn minherit(address: *mut core::ffi::c_void, len: usize, flags: u32) -> i32;

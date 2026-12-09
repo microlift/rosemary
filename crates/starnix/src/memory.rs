@@ -81,6 +81,19 @@ pub fn object(len: u64) -> io::Result<OwnedFd> {
     }
 }
 
+/// A dma-buf of the first `len` bytes of `object`, made by [`object`], so a
+/// device reads and writes its pages without a copy. The object can no
+/// longer shrink. Only Linux makes one, through `/dev/udmabuf`.
+pub fn dma_buf(object: &OwnedFd, len: u64) -> io::Result<OwnedFd> {
+    sys::memory::dma_buf(object, len)
+}
+
+/// Only Linux makes a dma-buf of ordinary memory.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn no_dma_buf(_object: &OwnedFd, _len: u64) -> io::Result<OwnedFd> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Leave `[address, address + len)` out of any child this process forks, as
 /// Mach's `VM_INHERIT_NONE` does.
 pub fn exclude_from_fork(address: usize, len: usize) -> io::Result<()> {
@@ -359,6 +372,48 @@ mod tests {
             *at.as_ptr() = 1;
             libc::munmap(at.as_ptr().cast(), page);
         }
+    }
+
+    #[test]
+    fn a_dma_buf_shares_its_objects_pages() {
+        let page = crate::system::page_size() as usize;
+        let object = object(page as u64).unwrap();
+        let dma_buf = match dma_buf(&object, page as u64) {
+            Err(error)
+                if cfg!(target_os = "linux")
+                    && error.kind() != io::ErrorKind::NotFound
+                    && error.kind() != io::ErrorKind::PermissionDenied =>
+            {
+                panic!("{error}")
+            }
+            Err(error) => return eprintln!("skipped: no dma-buf here: {error}"),
+            Ok(dma_buf) => dma_buf,
+        };
+        let map = |fd: &OwnedFd| {
+            // SAFETY: a new shared mapping of a page-long descriptor.
+            let at = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    page,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(at, libc::MAP_FAILED);
+            at.cast::<u8>()
+        };
+        let (written, read) = (map(&object), map(&dma_buf));
+        // SAFETY: both mappings are a page of the same memory.
+        unsafe {
+            written.add(7).write(42);
+            assert_eq!(read.add(7).read(), 42);
+            libc::munmap(written.cast(), page);
+            libc::munmap(read.cast(), page);
+        }
+        // SAFETY: a descriptor this test owns.
+        assert_ne!(unsafe { libc::ftruncate(object.as_raw_fd(), 0) }, 0);
     }
 
     #[test]

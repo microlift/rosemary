@@ -18,6 +18,8 @@ pub mod memory {
     pub fn exclude_from_fork(_address: usize, _len: usize) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+
+    pub use crate::memory::no_dma_buf as dma_buf;
 }
 
 use std::io;
