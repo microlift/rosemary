@@ -3081,6 +3081,11 @@ fn read_scene_pixel(
     x: u32,
     y: u32,
 ) -> Vec<u8> {
+    let offset = (y as usize * width as usize + x as usize) * 4;
+    read_scene_image(gpu, image, width, height)[offset..offset + 4].to_vec()
+}
+
+fn read_scene_image(gpu: &'static Gpu, image: vk::Image, width: u32, height: u32) -> Vec<u8> {
     let buffer = gpu
         .create_buffer(u64::from(width) * u64::from(height) * 4)
         .expect("GPU readback staging");
@@ -3129,10 +3134,10 @@ fn read_scene_pixel(
         );
     })
     .expect("GPU readback");
-    let offset = (y as usize * width as usize + x as usize) * 4;
-    let pixel = unsafe { std::slice::from_raw_parts(buffer.contents.add(offset), 4).to_vec() };
+    let length = width as usize * height as usize * 4;
+    let pixels = unsafe { std::slice::from_raw_parts(buffer.contents, length).to_vec() };
     gpu.destroy_buffer(buffer);
-    pixel
+    pixels
 }
 
 #[test]
@@ -18315,4 +18320,521 @@ fn metadata_only_animation_over_static_metal_recomposition_benchmark() {
         gpu.destroy_image(metal);
         sdl3::video::destroy_window(window);
     }
+}
+
+/// The window store a test presenter was last handed, and the first one, which
+/// it kept from the GPU so that every view in it was drawn on the CPU.
+static TEST_STORES: std::sync::Mutex<(Option<Vec<u8>>, Option<Vec<u8>>)> =
+    std::sync::Mutex::new((None, None));
+
+fn record_store_then_present(
+    window: sdl3::Window,
+    store: &appkit::backing::Store,
+    holes: &[appkit::backing::Hole],
+    overlays: &[appkit::backing::GpuOverlay],
+) -> appkit::backing::PresentOutcome {
+    let mut stores = TEST_STORES.lock().unwrap();
+    stores.1 = Some(store.pixels.clone());
+    if stores.0.is_none() {
+        stores.0 = Some(store.pixels.clone());
+        return appkit::backing::PresentOutcome::Deferred;
+    }
+    drop(stores);
+    crate::present::present_store(window, store, holes, overlays)
+}
+
+/// How a surface test's layer shows its contents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceLook {
+    Plain,
+    Translucent,
+    /// Contents opaque, so their alpha is ignored.
+    Opaque,
+    /// An RGBA surface.
+    Rgba,
+    /// Under its own and its parent view's rounded masks.
+    Rounded,
+    /// Over the layer's own rounded, translucent background.
+    Background,
+}
+
+/// A window whose layer shows an IOSurface, between a blue view below and a
+/// translucent red view above it, presented through the Vulkan swapchain.
+struct SurfaceScene {
+    window: objc::object::Id,
+    surface_view: objc::object::Id,
+    surface_layer: objc::object::Id,
+    surface: corefoundation::base::CFTypeRef,
+    sdl: sdl3::Window,
+    gpu: &'static Gpu,
+    entry: Arc<WindowSwapchain>,
+    /// The first store, which drew every view on the CPU.
+    cpu: Vec<u8>,
+    deadline: Instant,
+    pool: *mut std::ffi::c_void,
+    _retire_guard: AwaitTestWindowRetirements,
+}
+
+fn send<A>(receiver: objc::object::Id, selector: &str, argument: A) {
+    // SAFETY: each caller sends a selector whose prototype is `(id, SEL, A)`.
+    unsafe {
+        let send: unsafe extern "C" fn(objc::object::Id, objc::sel::Sel, A) =
+            std::mem::transmute(objc::msg::entry());
+        send(receiver, objc::sel::get(selector), argument)
+    }
+}
+
+impl SurfaceScene {
+    const WINDOW_W: usize = 120;
+    const WINDOW_H: usize = 90;
+    const WIDTH: usize = 40;
+    const HEIGHT: usize = 30;
+
+    fn pixel(image: &[u8], x: usize, y: usize) -> &[u8] {
+        &image[(y * Self::WINDOW_W + x) * 4..][..4]
+    }
+
+    fn new(with_metal: bool, look: SurfaceLook) -> Self {
+        let _retire_guard = AwaitTestWindowRetirements;
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        use foundation::geometry::{NSPoint, NSRect, NSSize};
+        use objc::object::Id;
+        let rect = |x, y, width, height| NSRect {
+            origin: NSPoint { x, y },
+            size: NSSize { width, height },
+        };
+        let window = objc::object::create_instance(
+            objc::class::lookup(c"NSWindow").unwrap(),
+            appkit::window::INSTANCE_SIZE,
+        );
+        let initialize: unsafe extern "C" fn(Id, objc::sel::Sel, NSRect, usize, usize, u8) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        assert_eq!(
+            unsafe {
+                initialize(
+                    window,
+                    objc::sel::get("initWithContentRect:styleMask:backing:defer:"),
+                    rect(0., 0., Self::WINDOW_W as f64, Self::WINDOW_H as f64),
+                    0,
+                    0,
+                    0,
+                )
+            },
+            window
+        );
+        let make_view = |frame: NSRect| {
+            let view = objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0);
+            let init: unsafe extern "C" fn(Id, objc::sel::Sel, NSRect) -> Id =
+                unsafe { std::mem::transmute(objc::msg::entry()) };
+            unsafe { init(view, objc::sel::get("initWithFrame:"), frame) }
+        };
+        let make_layer = |class: &std::ffi::CStr| {
+            let make: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
+                unsafe { std::mem::transmute(objc::msg::entry()) };
+            unsafe {
+                make(
+                    objc::class::lookup(class).unwrap() as *const _ as Id,
+                    objc::sel::get("layer"),
+                )
+            }
+        };
+        let backed = |frame: NSRect, color: Option<[f64; 4]>| {
+            let view = make_view(frame);
+            let layer = make_layer(c"CALayer");
+            send(view, "setLayer:", layer);
+            if let Some(color) = color {
+                Self::set_layer_background(layer, color);
+            }
+            (view, layer)
+        };
+        let content = make_view(rect(0., 0., Self::WINDOW_W as f64, Self::WINDOW_H as f64));
+        let (below, _) = backed(rect(10., 10., 60., 50.), Some([0., 0., 1., 1.]));
+        // Over the surface's opaque, translucent and clear columns alike.
+        let (above, _) = backed(rect(30., 30., 40., 30.), Some([1., 0., 0., 0.5]));
+        let (surface_view, surface_layer, holder) = if look == SurfaceLook::Rounded {
+            let (parent, parent_layer) = backed(rect(20., 20., 40., 30.), None);
+            let (surface_view, surface_layer) = backed(rect(0., 0., 40., 30.), None);
+            send(parent, "addSubview:", surface_view);
+            for layer in [parent_layer, surface_layer] {
+                send(layer, "setMasksToBounds:", 1u8);
+                send(layer, "setCornerRadius:", 10f64);
+            }
+            (surface_view, surface_layer, parent)
+        } else {
+            let (surface_view, surface_layer) = backed(rect(20., 20., 40., 30.), None);
+            (surface_view, surface_layer, surface_view)
+        };
+        send(window, "setContentView:", content);
+        send(content, "addSubview:", below);
+        send(content, "addSubview:", holder);
+        send(content, "addSubview:", above);
+        match look {
+            SurfaceLook::Opaque => send(surface_layer, "setContentsOpaque:", 1u8),
+            SurfaceLook::Background => {
+                Self::set_layer_background(surface_layer, [0., 1., 0., 0.75]);
+                send(surface_layer, "setCornerRadius:", 6f64);
+            }
+            SurfaceLook::Translucent => send(surface_layer, "setOpacity:", 0.6f32),
+            _ => {}
+        }
+        if with_metal {
+            let metal_view = make_view(rect(95., 60., 20., 20.));
+            send(metal_view, "setLayer:", make_layer(c"CAMetalLayer"));
+            send(content, "addSubview:", metal_view);
+        }
+        let number = |value: i64| {
+            corefoundation::collections::new_number(corefoundation::collections::Number::Integer(
+                value,
+            ))
+        };
+        let key = |name: &str| {
+            corefoundation::base::interned_name(name) as usize as corefoundation::base::CFTypeRef
+        };
+        let properties = corefoundation::collections::new_dictionary(
+            &[
+                (key("IOSurfaceWidth"), number(Self::WIDTH as i64)),
+                (key("IOSurfaceHeight"), number(Self::HEIGHT as i64)),
+                (key("IOSurfaceBytesPerElement"), number(4)),
+                (
+                    key("IOSurfacePixelFormat"),
+                    number(i64::from(match look {
+                        SurfaceLook::Rgba => iosurface::PIXEL_FORMAT_RGBA,
+                        _ => iosurface::PIXEL_FORMAT_BGRA,
+                    })),
+                ),
+            ],
+            corefoundation::callbacks::Policy::from_key_callbacks(),
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        );
+        let surface = unsafe { iosurface::IOSurfaceCreate(properties) };
+        assert!(!surface.is_null());
+        Self::paint_surface(surface, &Self::picture_of(10));
+        send(surface_layer, "setContents:", surface as Id);
+        send::<Id>(window, "orderFront:", std::ptr::null_mut());
+        *TEST_STORES.lock().unwrap() = (None, None);
+        appkit::backing::set_presenter(record_store_then_present);
+        let sdl = unsafe { appkit::window::sdl_window(window) };
+        let gpu = crate::vulkan::adapters()
+            .unwrap()
+            .first()
+            .unwrap()
+            .gpu()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let entry = loop {
+            appkit::event::pump(std::ptr::null_mut());
+            if let Some(entry) = SWAPCHAINS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|all| all.get(&(sdl as usize)).cloned())
+            {
+                break entry;
+            }
+            assert!(Instant::now() < deadline, "swapchain never initialized");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let cpu = TEST_STORES.lock().unwrap().0.clone().unwrap();
+        ensure_layer_compositor_worker(sdl as usize, &entry);
+        Self {
+            window,
+            surface_view,
+            surface_layer,
+            surface,
+            sdl,
+            gpu,
+            entry,
+            cpu,
+            deadline,
+            pool,
+            _retire_guard,
+        }
+    }
+
+    /// Opaque, translucent and clear columns, premultiplied.
+    fn picture_of(shade: u8) -> Vec<u8> {
+        let (width, height) = (Self::WIDTH, Self::HEIGHT);
+        (0..width * height)
+            .flat_map(|at| match at % width * 3 / width {
+                0 => [shade, 200, 40, 255],
+                1 => [0, shade / 2, 60, 128],
+                _ => [0, 0, 0, 0],
+            })
+            .collect()
+    }
+
+    fn picture(&self, shade: u8) -> Vec<u8> {
+        Self::picture_of(shade)
+    }
+
+    fn paint_surface(surface: corefoundation::base::CFTypeRef, pixels: &[u8]) {
+        let (width, height) = (Self::WIDTH, Self::HEIGHT);
+        unsafe {
+            assert_eq!(
+                iosurface::IOSurfaceLock(surface, 0, std::ptr::null_mut()),
+                0
+            );
+            let base = iosurface::IOSurfaceGetBaseAddress(surface) as *mut u8;
+            let stride = iosurface::IOSurfaceGetBytesPerRow(surface);
+            for row in 0..height {
+                std::ptr::copy_nonoverlapping(
+                    pixels[row * width * 4..].as_ptr(),
+                    base.add(row * stride),
+                    width * 4,
+                );
+            }
+            assert_eq!(
+                iosurface::IOSurfaceUnlock(surface, 0, std::ptr::null_mut()),
+                0
+            );
+        }
+    }
+
+    fn paint(&self, pixels: &[u8]) {
+        Self::paint_surface(self.surface, pixels);
+    }
+
+    fn publish(&self, pixels: &[u8]) {
+        self.paint(pixels);
+        send(
+            self.surface_layer,
+            "setContents:",
+            self.surface as objc::object::Id,
+        );
+    }
+
+    fn set_layer_background(layer: objc::object::Id, [r, g, b, a]: [f64; 4]) {
+        let color = unsafe { appkit::cgcontext::CGColorCreateGenericRGB(r, g, b, a) };
+        send(layer, "setBackgroundColor:", color as objc::object::Id);
+    }
+
+    fn order(&self, selector: &str) {
+        send::<objc::object::Id>(self.window, selector, std::ptr::null_mut());
+    }
+
+    fn pump_a_while(&self) {
+        for _ in 0..40 {
+            appkit::event::pump(std::ptr::null_mut());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The window's composite, in the store's BGRA order.
+    fn composite(&self, state: &mut Swapchain) -> Vec<u8> {
+        state.idle();
+        let composite = state.composite.as_ref().unwrap();
+        let mut shown = read_scene_image(
+            self.gpu,
+            composite.image,
+            Self::WINDOW_W as u32,
+            Self::WINDOW_H as u32,
+        );
+        // The store is BGRA; the compositor's target may be RGBA.
+        match composite.format {
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => {}
+            vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => {
+                for pixel in shown.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+            }
+            other => panic!("unexpected compositor format {other:?}"),
+        }
+        shown
+    }
+
+    /// Waits for the GPU to show the surface's last picture and the store to
+    /// leave the surface out, until the window's image stops changing as the
+    /// store's upload catches up; answers the GPU's whole window, and the store.
+    fn settle(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let surface_id = self.surface_view as usize | appkit::backing::NATIVE_SOURCE_BIT;
+        let mut last: Option<Vec<u8>> = None;
+        let mut steady = 0;
+        loop {
+            appkit::event::pump(std::ptr::null_mut());
+            let published = appkit::view::metal_scene(self.sdl).unwrap_or_default();
+            let item = published.iter().find(|item| item.layer == surface_id);
+            let store = TEST_STORES.lock().unwrap().1.clone().unwrap();
+            // Left by the store: the blue view below shows at the surface's
+            // opaque top-left pixel.
+            let left_out = Self::pixel(&store, 21, 40) == [255, 0, 0, 255];
+            {
+                let mut state = self.entry.state.lock().unwrap();
+                let shown = item.is_some_and(|item| {
+                    state.scene_layers.iter().any(|layer| {
+                        layer.id == surface_id
+                            && layer.ready
+                            && layer.native_published_revision == Some(item.native_revision)
+                    })
+                });
+                if shown
+                    && left_out
+                    && self.entry.pending_scene.lock().unwrap().is_none()
+                    && state.composite.is_some()
+                    && !state.scene_restore_pending
+                {
+                    assert!(item.unwrap().is_surface());
+                    let shown = self.composite(&mut state);
+                    steady = if last.as_ref() == Some(&shown) {
+                        steady + 1
+                    } else {
+                        0
+                    };
+                    last = Some(shown.clone());
+                    if steady == 5 {
+                        break (shown, store);
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < self.deadline,
+                "surface contents never reached the GPU scene"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn finish(self) {
+        appkit::backing::set_presenter(crate::present::present_store);
+        TEST_WINDOW_RETIRED.store(0, Ordering::Release);
+        forget_window(self.sdl);
+        drop(self.entry);
+        sdl3::video::destroy_window(self.sdl);
+        let teardown_deadline = Instant::now() + Duration::from_secs(5);
+        while TEST_WINDOW_RETIRED.load(Ordering::Acquire) != self.sdl as usize {
+            assert!(
+                Instant::now() < teardown_deadline,
+                "retired WSI workers must stop"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        sdl3::video::vulkan::service_surface_requests();
+        unsafe { corefoundation::api::CFRelease(self.surface) };
+        objc::arc::pool_pop(self.pool);
+    }
+}
+
+/// A layer whose contents are an IOSurface is shown by the GPU scene, under
+/// a translucent view stacked above it, exactly as the CPU composited it.
+fn surface_contents_composite_like_the_cpu(with_metal: bool, look: SurfaceLook) {
+    let mut scene = SurfaceScene::new(with_metal, look);
+    // The surface's corners, which the scene rounds and the CPU does not.
+    let rounded_corner = |at: usize| {
+        let (x, y) = (at % SurfaceScene::WINDOW_W, at / SurfaceScene::WINDOW_W);
+        look == SurfaceLook::Rounded
+            && ((20..30).contains(&x) || (50..60).contains(&x))
+            && ((40..50).contains(&y) || (60..70).contains(&y))
+    };
+    let (first, _) = scene.settle();
+    for (at, (g, c)) in first
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(scene.cpu.as_chunks::<4>().0)
+        .enumerate()
+        .filter(|(at, _)| !rounded_corner(*at))
+    {
+        assert!(
+            g.iter().zip(c).all(|(g, c)| g.abs_diff(*c) <= 1),
+            "pixel ({}, {}): GPU {g:?}, CPU {c:?}",
+            at % SurfaceScene::WINDOW_W,
+            at / SurfaceScene::WINDOW_W
+        );
+    }
+    if look == SurfaceLook::Rounded {
+        // The view below shows at the corner as it does just left of it.
+        assert_eq!(
+            SurfaceScene::pixel(&first, 20, 40),
+            SurfaceScene::pixel(&first, 19, 40)
+        );
+    }
+    if look == SurfaceLook::Background {
+        // A new background shows through the surface's clear column.
+        SurfaceScene::set_layer_background(scene.surface_layer, [1., 1., 0., 1.]);
+        let (shown, _) = scene.settle();
+        assert_eq!(SurfaceScene::pixel(&shown, 48, 65), [0, 255, 255, 255]);
+    }
+    scene.finish();
+}
+
+/// Whether this process runs the named surface test itself: not when it ran
+/// it in a child, nor without Vulkan.
+fn runs_surface_test(name: &str) -> bool {
+    !isolate_vulkan_graphical_test(name) && std::env::var_os("ROSEMARY_TEST_VULKAN").is_some()
+}
+
+macro_rules! surface_tests {
+    ($($name:ident $body:block)*) => {$(
+        #[test]
+        #[cfg(not(target_os = "macos"))]
+        fn $name() {
+            if runs_surface_test(stringify!($name)) $body
+        }
+    )*};
+}
+
+surface_tests! {
+    surface_row_change_reaches_the_gpu_alone {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        let (first, _) = scene.settle();
+        let rows = SurfaceScene::WIDTH * 4 * 3;
+        let mut changed = scene.picture(10);
+        changed[..rows].copy_from_slice(&scene.picture(250)[..rows]);
+        scene.publish(&changed);
+        let (shown, store) = scene.settle();
+        // The surface's top three rows land on window rows 40 to 42.
+        for (at, (now, before)) in shown
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(first.as_chunks::<4>().0)
+            .enumerate()
+        {
+            let (x, y) = (at % SurfaceScene::WINDOW_W, at / SurfaceScene::WINDOW_W);
+            if !(40..43).contains(&y) {
+                assert_eq!(now, before, "pixel ({x}, {y}) changed");
+            } else if (20..30).contains(&x) {
+                assert_eq!(*now, [250, 200, 40, 255], "pixel ({x}, {y}) did not");
+            }
+        }
+        // The store no longer draws the surface; the GPU does.
+        assert_ne!(
+            SurfaceScene::pixel(&store, 21, 40),
+            SurfaceScene::pixel(&shown, 21, 40)
+        );
+        scene.finish();
+    }
+
+    surface_repainted_in_place_reaches_the_gpu {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        scene.settle();
+        // Its contents left as they were.
+        scene.paint(&scene.picture(170));
+        let (repainted, _) = scene.settle();
+        assert_eq!(SurfaceScene::pixel(&repainted, 21, 40), [170, 200, 40, 255]);
+        scene.finish();
+    }
+
+    surface_published_off_the_screen_shows_once_back {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        scene.settle();
+        scene.order("orderOut:");
+        scene.pump_a_while();
+        scene.publish(&scene.picture(90));
+        scene.pump_a_while();
+        scene.order("orderFront:");
+        let (again, store) = scene.settle();
+        assert_eq!(SurfaceScene::pixel(&again, 21, 40), [90, 200, 40, 255]);
+        assert_ne!(SurfaceScene::pixel(&store, 21, 40), [90, 200, 40, 255]);
+        scene.finish();
+    }
+
+    surface_contents_under_metal_composite_like_the_cpu { surface_contents_composite_like_the_cpu(true, SurfaceLook::Plain); }
+    surface_contents_without_metal_composite_like_the_cpu { surface_contents_composite_like_the_cpu(false, SurfaceLook::Plain); }
+    translucent_surface_contents_composite_like_the_cpu { surface_contents_composite_like_the_cpu(false, SurfaceLook::Translucent); }
+    opaque_surface_contents_composite_like_the_cpu { surface_contents_composite_like_the_cpu(false, SurfaceLook::Opaque); }
+    rgba_surface_contents_composite_like_the_cpu { surface_contents_composite_like_the_cpu(false, SurfaceLook::Rgba); }
+    rounded_surface_contents_composite_like_the_cpu { surface_contents_composite_like_the_cpu(false, SurfaceLook::Rounded); }
+    background_surface_contents_composite_like_the_cpu { surface_contents_composite_like_the_cpu(false, SurfaceLook::Background); }
 }

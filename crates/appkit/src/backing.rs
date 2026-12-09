@@ -362,6 +362,18 @@ pub struct NativePixelTiles {
     pub revision: u64,
     bands: Vec<std::sync::Arc<Vec<u8>>>,
     hashes: Vec<u64>,
+    /// In place of bands: a layer's IOSurface snapshot, shared, not copied.
+    surface: Option<SurfaceCrop>,
+}
+
+/// The part of an IOSurface snapshot a [`NativePixelTiles`] stands for.
+#[derive(Clone)]
+struct SurfaceCrop {
+    snapshot: iosurface::Snapshot,
+    x: usize,
+    y: usize,
+    /// Read with full alpha, as a layer whose contents are opaque draws them.
+    opaque: bool,
 }
 
 const NATIVE_TILE_ROWS: usize = 32;
@@ -385,6 +397,30 @@ impl NativePixelTiles {
         if dst.len() != row_bytes.checked_mul(usize::try_from(height).ok()?)? {
             return None;
         }
+        if let Some(surface) = &self.surface {
+            let stride = surface.snapshot.width.checked_mul(4)?;
+            let left = (surface.x + x as usize).checked_mul(4)?;
+            // Red and blue read swapped, from an RGBA surface.
+            let swap = surface.snapshot.pixel_format == iosurface::PIXEL_FORMAT_RGBA;
+            for row in 0..height as usize {
+                let start = (surface.y + y as usize + row)
+                    .checked_mul(stride)?
+                    .checked_add(left)?;
+                let target = dst.get_mut(row * row_bytes..(row + 1) * row_bytes)?;
+                target.copy_from_slice(surface.snapshot.bytes().get(start..start + row_bytes)?);
+                if swap || surface.opaque {
+                    for pixel in target.as_chunks_mut::<4>().0 {
+                        if swap {
+                            pixel.swap(0, 2);
+                        }
+                        if surface.opaque {
+                            pixel[3] = u8::MAX;
+                        }
+                    }
+                }
+            }
+            return Some(());
+        }
         let stride = usize::try_from(self.width).ok()?.checked_mul(4)?;
         for row in 0..height as usize {
             let global_row = y as usize + row;
@@ -401,7 +437,41 @@ impl NativePixelTiles {
         self.width as usize * self.height as usize * 4
     }
     pub fn is_empty(&self) -> bool {
-        self.bands.is_empty()
+        self.bands.is_empty() && self.surface.is_none()
+    }
+    /// Whether these are a layer's IOSurface contents, not a capture.
+    pub fn is_surface(&self) -> bool {
+        self.surface.is_some()
+    }
+    /// `crop` of `snapshot`, which must lie inside it, as tiles of `revision`.
+    pub(crate) fn from_surface(
+        snapshot: iosurface::Snapshot,
+        crop: Rect,
+        opaque: bool,
+        revision: u64,
+    ) -> Option<Self> {
+        let right = usize::try_from(crop.x.checked_add(crop.width)?).ok()?;
+        let bottom = usize::try_from(crop.y.checked_add(crop.height)?).ok()?;
+        if crop.is_empty()
+            || right > snapshot.width
+            || bottom > snapshot.height
+            || snapshot.bytes().len() != snapshot.width * snapshot.height * 4
+        {
+            return None;
+        }
+        Some(Self {
+            width: u32::try_from(crop.width).ok()?,
+            height: u32::try_from(crop.height).ok()?,
+            revision,
+            bands: Vec::new(),
+            hashes: Vec::new(),
+            surface: Some(SurfaceCrop {
+                x: usize::try_from(crop.x).ok()?,
+                y: usize::try_from(crop.y).ok()?,
+                snapshot,
+                opaque,
+            }),
+        })
     }
     pub fn retained_bytes(&self) -> usize {
         self.bands.iter().map(|b| b.len()).sum()
@@ -430,6 +500,7 @@ impl NativePixelTiles {
             revision,
             bands,
             hashes,
+            surface: None,
         })
     }
     fn new_from_opaque_store(source: &Store, crop: Rect) -> Option<Self> {
@@ -455,6 +526,7 @@ impl NativePixelTiles {
             bands,
             hashes,
             revision,
+            surface: None,
         })
     }
     fn patched_regions(&self, source: &Store, crop: Rect, regions: &[Rect]) -> Option<Self> {
@@ -957,6 +1029,8 @@ struct WindowState {
     /// document moves under a clip that stays where it is.
     placed: Vec<(usize, Rect, Rect)>,
     holes: Vec<Hole>,
+    /// Each view whose contents the GPU scene shows, and where they show.
+    gpu: Vec<(usize, Rect)>,
     /// For each layer with an overlay stacked above it, the overlays'
     /// rectangles, which its own presents must leave to the store.
     covered: Vec<(usize, Vec<Rect>)>,
@@ -1049,31 +1123,46 @@ pub fn importer() -> Option<Importer> {
     query()
 }
 
-/// Windows whose last present went through the presenter, and so would draw
-/// a dma-buf overlay; and those whose presenter could not import one.
-static GPU_WINDOWS: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+/// A window whose last present went through the presenter, or whose
+/// presenter could not import a dma-buf overlay.
+#[derive(Clone, Copy, Default)]
+struct GpuWindow {
+    presented: bool,
+    refused: bool,
+}
+
+static GPU_WINDOWS: Mutex<Vec<(usize, GpuWindow)>> = Mutex::new(Vec::new());
+
+fn gpu_window(sdl: sdl3::Window) -> GpuWindow {
+    let windows = GPU_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    windows
+        .iter()
+        .find(|(window, _)| *window == sdl as usize)
+        .map_or_default(|(_, state)| *state)
+}
+
+fn gpu_window_mut(windows: &mut Vec<(usize, GpuWindow)>, sdl: sdl3::Window) -> &mut GpuWindow {
+    let key = sdl as usize;
+    if let Some(index) = windows.iter().position(|(window, _)| *window == key) {
+        &mut windows[index].1
+    } else {
+        windows.push((key, GpuWindow::default()));
+        &mut windows.last_mut().expect("pushed").1
+    }
+}
 
 /// Whether an overlay on `sdl`'s window can be a dma-buf: the presenter
 /// showed its last frame and has not failed to import one there. Otherwise
 /// it has to be pixels, which every present can draw.
 pub fn shows_dmabufs(sdl: sdl3::Window) -> bool {
-    GPU_WINDOWS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(window, refused)| window == sdl as usize && !refused)
+    let window = gpu_window(sdl);
+    window.presented && !window.refused
 }
 
-/// The presenter could not draw a dma-buf overlay on `sdl`'s window; from
-/// now on it is given pixels there.
 /// Whether an actual import failed. Unlike shows_dmabufs(), false before
 /// the first GPU present is not itself a permanent failure.
 pub fn dmabuf_import_refused(sdl: sdl3::Window) -> bool {
-    GPU_WINDOWS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(window, refused)| window == sdl as usize && refused)
+    gpu_window(sdl).refused
 }
 
 /// A rejected DMA image does not disable unrelated producers in the window.
@@ -1144,29 +1233,27 @@ pub fn shows_dmabufs_for_view(sdl: sdl3::Window, view: usize) -> bool {
     picture.is_none_or(|picture| !dmabuf_producer_refused(sdl, view, &picture))
 }
 
+/// The presenter could not draw a dma-buf overlay on `sdl`'s window; from
+/// now on it is given pixels there.
 pub fn refuse_dmabufs(sdl: sdl3::Window) {
     let mut windows = GPU_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    match windows
-        .iter_mut()
-        .find(|(window, _)| *window == sdl as usize)
-    {
-        Some(entry) => entry.1 = true,
-        None => windows.push((sdl as usize, true)),
-    }
+    gpu_window_mut(&mut windows, sdl).refused = true;
 }
 
 fn presented_through_gpu(sdl: sdl3::Window, gpu: bool) {
     let mut windows = GPU_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    let at = windows
-        .iter()
-        .position(|(window, _)| *window == sdl as usize);
-    match (at, gpu) {
-        (None, true) => windows.push((sdl as usize, false)),
-        (Some(at), false) if !windows[at].1 => {
-            windows.remove(at);
-        }
-        _ => {}
+    let window = gpu_window_mut(&mut windows, sdl);
+    let was = std::mem::replace(&mut window.presented, gpu);
+    drop(windows);
+    if was != gpu {
+        // Which contents the scene can show depends on it.
+        crate::view::invalidate_metal_scene_for_window(sdl);
     }
+}
+
+/// Whether `sdl`'s window last reached the screen through the GPU presenter.
+fn presents_through_gpu(sdl: sdl3::Window) -> bool {
+    gpu_window(sdl).presented
 }
 
 /// Let a GPU backend present stores, so that a window it also presents layers
@@ -2510,6 +2597,103 @@ fn place_view(
     }
 }
 
+/// A view whose layer contents the window's GPU scene shows from an IOSurface
+/// snapshot, in place of compose_window drawing them into the store.
+pub(crate) struct GpuSurface {
+    pub(crate) contents: crate::coreanimation::GpuContents,
+    /// The part of the contents that shows, in window pixels.
+    pub(crate) visible: Rect,
+}
+
+/// `p`'s contents as a [`GpuSurface`] on `sdl`'s window: only when the GPU
+/// presents the window and would show exactly what compose_window draws.
+fn gpu_surface(sdl: sdl3::Window, p: &Placed) -> Option<GpuSurface> {
+    let view = p.view as usize;
+    if !presents_through_gpu(sdl) {
+        return None;
+    }
+    let contents = crate::coreanimation::gpu_contents(p.view, p.rect)?;
+    // The scene applies view alpha the CPU path does not draw layer contents
+    // with.
+    if p.alpha < 1.0
+        || !crate::view::fades_contents_like_the_cpu(p.view, darwin::mach::media_time())
+        || VIEW_STORES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|stores| stores.contains_key(&view))
+        || OVERLAYS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(owner, _)| *owner == view)
+    {
+        return None;
+    }
+    let visible = contents.area.intersection(&p.clip);
+    // Chrome is copied over the store's top rows, under every scene layer.
+    let chrome = crate::decor::pixels(sdl).map_or(0, |chrome| i64::from(chrome.height));
+    (!visible.is_empty()
+        && visible.y >= chrome
+        && native_scene_extent_supported(visible.width as u32, visible.height as u32))
+    .then_some(GpuSurface { contents, visible })
+}
+
+/// Each of `placed`'s [`GpuSurface`]s. A surface's background is painted in
+/// the underlay, which only lies under the first GPU view.
+fn gpu_surfaces_placed(sdl: sdl3::Window, placed: &[Placed]) -> Vec<Option<GpuSurface>> {
+    let mut over_gpu = false;
+    placed
+        .iter()
+        .map(|p| {
+            let surface =
+                gpu_surface(sdl, p).filter(|surface| !(over_gpu && surface.contents.background));
+            over_gpu |= surface.is_some() || crate::layer::is_metal(crate::view::layer_of(p.view));
+            surface
+        })
+        .collect()
+}
+
+/// Every [`GpuSurface`] of `sdl`'s window, by view.
+pub(crate) fn gpu_surfaces(sdl: sdl3::Window) -> HashMap<usize, GpuSurface> {
+    let window = crate::window::window_for(sdl);
+    if window.is_null() || !presents_through_gpu(sdl) {
+        return HashMap::new();
+    }
+    let placed = place_tree(window, sdl);
+    placed
+        .iter()
+        .zip(gpu_surfaces_placed(sdl, &placed))
+        .filter_map(|(p, surface)| Some((p.view as usize, surface?)))
+        .collect()
+}
+
+/// The first view the GPU scene draws: a Metal layer, or a [`GpuSurface`].
+/// What lies under it is the scene's underlay.
+fn first_gpu_view(sdl: sdl3::Window, placed: &[Placed]) -> Option<usize> {
+    placed.iter().position(|p| {
+        crate::layer::is_metal(crate::view::layer_of(p.view)) || gpu_surface(sdl, p).is_some()
+    })
+}
+
+/// `placed[first]` when it is a [`GpuSurface`], whose background the
+/// underlay holds under the contents the scene shows.
+fn underlay_surface(placed: &[Placed], first: usize) -> Option<&Placed> {
+    placed
+        .get(first)
+        .filter(|p| !crate::layer::is_metal(crate::view::layer_of(p.view)))
+}
+
+/// Whether the GPU scene has shown some picture of `view`'s [`GpuSurface`]:
+/// it keeps one from then on, as it keeps a Metal layer's last drawable.
+fn gpu_surface_admitted(sdl: sdl3::Window, view: Id) -> bool {
+    GPU_ADMITTED_NATIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(sdl as usize))
+        .is_some_and(|admitted| admitted.contains_key(&(view as usize | NATIVE_SOURCE_BIT)))
+}
+
 /// Marks a native source's scene identity apart from a Metal layer's.
 pub const NATIVE_SOURCE_BIT: usize = 1 << (usize::BITS - 1);
 
@@ -3077,12 +3261,32 @@ pub fn set_native_gpu_admission(window: sdl3::Window, admitted: &[(usize, u64)])
         return;
     }
     let current: HashMap<usize, u64> = admitted.iter().copied().collect();
+    let mut surfaces: Option<Vec<usize>> = None;
     let mut registry = GPU_ADMITTED_NATIVE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     // Exact GPU admission changes require an owner-thread repaint, but the
-    // lower-content underlay has no dependency on upper source revisions.
-    let unchanged = registry.get(&(window as usize)) == Some(&current);
+    // lower-content underlay has no dependency on upper source revisions, and
+    // which picture of a GPU surface the scene shows changes nothing in the
+    // store.
+    let unchanged = registry.get(&(window as usize)).is_some_and(|old| {
+        old.len() == current.len()
+            && old.iter().all(|(id, revision)| {
+                current.get(id).is_some_and(|now| {
+                    now == revision
+                        || surfaces
+                            .get_or_insert_with(|| {
+                                crate::view::metal_scene(window)
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .filter(|layer| layer.is_surface())
+                                    .map(|layer| layer.layer)
+                                    .collect()
+                            })
+                            .contains(id)
+                })
+            })
+    });
     registry.insert(window as usize, current);
     drop(registry);
     if unchanged {
@@ -3179,7 +3383,7 @@ fn underlay_fingerprint(
     let views = VIEW_STORES.lock().unwrap_or_else(|e| e.into_inner());
     let overlays = OVERLAY_REVISIONS.lock().unwrap_or_else(|e| e.into_inner());
     let mut animating = false;
-    let deps: Vec<usize> = placed[..first]
+    let mut deps: Vec<usize> = placed[..first]
         .iter()
         .map(|placed| placed.view as usize)
         .collect();
@@ -3199,6 +3403,16 @@ fn underlay_fingerprint(
             darwin::mach::media_time(),
         );
     }
+    if let Some(p) = underlay_surface(placed, first) {
+        deps.push(p.view as usize);
+        let layer = crate::view::layer_of(p.view);
+        (p.view as usize, p.rect, p.clip).hash(&mut key);
+        crate::coreanimation::background_color_fingerprint(layer).hash(&mut key);
+        animating |= crate::coreanimation::flattened_underlay_content_animating(
+            layer,
+            darwin::mach::media_time(),
+        );
+    }
     drop(overlays);
     drop(views);
     (key.finish(), animating, deps)
@@ -3212,9 +3426,7 @@ pub fn gpu_under_metal_cached(sdl: sdl3::Window, source: &Store) -> Option<std::
         return None;
     }
     let placed = place_tree(window, sdl);
-    let first = placed
-        .iter()
-        .position(|p| crate::layer::is_metal(crate::view::layer_of(p.view)))?;
+    let first = first_gpu_view(sdl, &placed)?;
     if !can_separate_native(sdl, &placed, first) {
         // A temporarily unadmitted foreground must use flattened pixels,
         // but it does not invalidate the independently cached lower content.
@@ -3267,16 +3479,17 @@ pub(crate) fn underlay_animation_tick(sdl: sdl3::Window, now: f64) -> bool {
         false
     } else {
         let placed = place_tree(window, sdl);
-        let first = placed
-            .iter()
-            .position(|p| crate::layer::is_metal(crate::view::layer_of(p.view)));
+        let first = first_gpu_view(sdl, &placed);
         first.is_some_and(|first| {
-            placed[..first].iter().any(|p| {
-                crate::coreanimation::flattened_underlay_content_animating(
-                    crate::view::layer_of(p.view),
-                    now,
-                )
-            })
+            placed[..first]
+                .iter()
+                .chain(underlay_surface(&placed, first))
+                .any(|p| {
+                    crate::coreanimation::flattened_underlay_content_animating(
+                        crate::view::layer_of(p.view),
+                        now,
+                    )
+                })
         })
     };
     let mut running = UNDERLAY_ANIMATING_WINDOWS
@@ -3367,11 +3580,28 @@ fn can_separate_native(sdl: sdl3::Window, placed: &[Placed], first: usize) -> bo
     // yet-ready native sources must remain visible, even if ordering cannot
     // be fully resolved during that transitional frame.
     let captured = admitted_native_in_published_scene(sdl, false);
+    let above = placed[first..]
+        .iter()
+        .filter(|p| !crate::layer::is_metal(crate::view::layer_of(p.view)));
+    // A GPU surface's newest picture may still be on its way, but the scene
+    // already shows an earlier one in its place, as with a Metal drawable.
+    let mut surfaces = Vec::new();
+    let on_gpu = gpu_surfaces_placed(sdl, placed);
+    for (p, _) in placed
+        .iter()
+        .zip(&on_gpu)
+        .skip(first)
+        .filter(|(_, s)| s.is_some())
+    {
+        if !gpu_surface_admitted(sdl, p.view) {
+            return false;
+        }
+        surfaces.push(p.view);
+    }
     let views = VIEW_STORES.lock().unwrap_or_else(|e| e.into_inner());
     let overlays = OVERLAYS.lock().unwrap_or_else(|e| e.into_inner());
-    let sources = placed[first + 1..]
-        .iter()
-        .filter(|p| !crate::layer::is_metal(crate::view::layer_of(p.view)))
+    let sources = above
+        .filter(|p| !surfaces.contains(&p.view))
         .map(|p| {
             let has_store = views
                 .as_ref()
@@ -3391,7 +3621,7 @@ fn can_separate_native(sdl: sdl3::Window, placed: &[Placed], first: usize) -> bo
         .collect::<Vec<_>>();
     drop(overlays);
     drop(views);
-    let mut any = false;
+    let mut any = !surfaces.is_empty();
     for (p, drawn, has_dma) in sources {
         if !drawn || p.clip.is_empty() {
             continue;
@@ -3420,9 +3650,7 @@ pub fn gpu_under_metal(sdl: sdl3::Window, source: &Store) -> Option<Store> {
         return None;
     }
     let placed = place_tree(window, sdl);
-    let first = placed
-        .iter()
-        .position(|p| crate::layer::is_metal(crate::view::layer_of(p.view)))?;
+    let first = first_gpu_view(sdl, &placed)?;
     if !can_separate_native(sdl, &placed, first) {
         return None;
     }
@@ -3469,6 +3697,16 @@ pub fn gpu_under_metal(sdl: sdl3::Window, source: &Store) -> Option<Store> {
         }
         render(p.view, &mut bottom, p.rect, clip, Pass::Sublayers);
     }
+    if let Some(p) = underlay_surface(&placed, first) {
+        use crate::coreanimation::{Pass, render};
+        render(
+            p.view,
+            &mut bottom,
+            p.rect,
+            p.clip.intersection(&whole),
+            Pass::BackgroundColor,
+        );
+    }
     if let Some(chrome) = crate::decor::pixels(sdl) {
         copy_chrome(&mut bottom, &chrome);
     }
@@ -3492,17 +3730,36 @@ fn compose_window(window: Id) {
     };
     let (width, height) = (width.max(1) as u32, height.max(1) as u32);
     let placed = place_tree(window, sdl);
-    let first_metal = placed
-        .iter()
-        .position(|p| crate::layer::is_metal(crate::view::layer_of(p.view)));
+    let surfaces = gpu_surfaces_placed(sdl, &placed);
+    let first_gpu = placed.iter().zip(&surfaces).position(|(p, surface)| {
+        surface.is_some() || crate::layer::is_metal(crate::view::layer_of(p.view))
+    });
     // Before the damage is gathered: a change after the fingerprint can only
     // make the underlay newer than its fingerprint, never older.
-    let underlay = first_metal.map_or(UnderlayUpdate::Keep, |first| {
+    let underlay = first_gpu.map_or(UnderlayUpdate::Keep, |first| {
         underlay_update(window, sdl, &placed, first, (width, height))
     });
+    // Contents the GPU scene shows are left out of the store, damage and all.
+    let on_gpu: Vec<(usize, Rect)> = placed
+        .iter()
+        .zip(&surfaces)
+        .filter_map(|(p, surface)| {
+            let surface = surface
+                .as_ref()
+                .filter(|_| gpu_surface_admitted(sdl, p.view))?;
+            Some((p.view as usize, surface.visible))
+        })
+        .collect();
+    let drawn_on_gpu = |view: Id| on_gpu.iter().any(|(on, _)| *on == view as usize);
     let surface_damage: Vec<Rect> = placed
         .iter()
-        .flat_map(|p| crate::coreanimation::surface_contents_damage(p.view, p.rect, p.clip))
+        .flat_map(|p| {
+            let mut damage = crate::coreanimation::surface_contents_damage(p.view, p.rect, p.clip);
+            if drawn_on_gpu(p.view) {
+                damage.clear();
+            }
+            damage
+        })
         .collect();
     let now: Vec<(usize, Rect, Rect)> = placed
         .iter()
@@ -3609,6 +3866,13 @@ fn compose_window(window: Id) {
         }
         state.placed = now;
     }
+    // Where the store starts or stops leaving contents to the GPU.
+    let left = state.gpu.iter().filter(|entry| !on_gpu.contains(entry));
+    let taken = on_gpu.iter().filter(|entry| !state.gpu.contains(entry));
+    for (_, rect) in left.chain(taken) {
+        region = region.union(rect);
+    }
+    state.gpu.clone_from(&on_gpu);
     let holes_changed = state.holes.len() != holes.len()
         || state
             .holes
@@ -3661,7 +3925,7 @@ fn compose_window(window: Id) {
     let views = VIEW_STORES.lock().unwrap_or_else(|e| e.into_inner());
     let mut animating = Vec::new();
     for (index, p) in placed.iter().enumerate() {
-        if Some(index) == first_metal
+        if Some(index) == first_gpu
             && let UnderlayUpdate::Patch { cached, .. } = &underlay
         {
             let mut copy = Store::new(cached.width, cached.height);
@@ -3671,7 +3935,18 @@ fn compose_window(window: Id) {
         }
         let clip = p.clip.intersection(&region);
         use crate::coreanimation::{Pass, render};
-        render(p.view, store, p.rect, clip, Pass::Background);
+        if Some(index) == first_gpu
+            && surfaces[index].is_some()
+            && let Some(underlay) = patched.as_mut()
+        {
+            render(p.view, underlay, p.rect, clip, Pass::BackgroundColor);
+        }
+        let pass = if drawn_on_gpu(p.view) {
+            Pass::BackgroundColor
+        } else {
+            Pass::Background
+        };
+        render(p.view, store, p.rect, clip, pass);
         if let Some(source) = views
             .as_ref()
             .and_then(|views| views.get(&(p.view as usize)))
@@ -4355,10 +4630,7 @@ pub fn native_dma_above_metal(sdl: sdl3::Window) -> Vec<usize> {
         return Vec::new();
     }
     let placed = place_tree(window, sdl);
-    let Some(first) = placed
-        .iter()
-        .position(|p| crate::layer::is_metal(crate::view::layer_of(p.view)))
-    else {
+    let Some(first) = first_gpu_view(sdl, &placed) else {
         return Vec::new();
     };
     let native = admitted_native_in_published_scene(sdl, true);
@@ -5084,6 +5356,48 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_tiles_copy_their_crop_of_the_snapshot() {
+        crate::bootstrap();
+        // Pixel n is [n, 100 + n, 200 + n, n * 10].
+        let pixels: Vec<u8> = (0..6u8)
+            .flat_map(|n| [n, 100 + n, 200 + n, n * 10])
+            .collect();
+        let snapshot_of = |format: u32| {
+            let surface = crate::coreanimation::tests::test_surface(3, 2, format);
+            crate::coreanimation::tests::publish(surface, &pixels);
+            // SAFETY: this test owns `surface`.
+            unsafe {
+                let snapshot = iosurface::snapshot(surface, None).unwrap();
+                corefoundation::api::CFRelease(surface);
+                snapshot
+            }
+        };
+        let snapshot = snapshot_of(iosurface::PIXEL_FORMAT_BGRA);
+        let crop = Rect {
+            x: 1,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        let tiles = NativePixelTiles::from_surface(snapshot.clone(), crop, false, 7).unwrap();
+        assert_eq!((tiles.width, tiles.height, tiles.revision), (2, 2, 7));
+        let mut copied = vec![0; 8];
+        tiles.copy_rect_to(1, 0, 1, 2, &mut copied).unwrap();
+        assert_eq!(copied, [2, 102, 202, 20, 5, 105, 205, 50]);
+        // Opaque contents are read with full alpha.
+        let opaque = NativePixelTiles::from_surface(snapshot.clone(), crop, true, 7).unwrap();
+        opaque.copy_rect_to(1, 0, 1, 2, &mut copied).unwrap();
+        assert_eq!(copied, [2, 102, 202, 255, 5, 105, 205, 255]);
+        // RGBA contents are read as BGRA.
+        let rgba = snapshot_of(iosurface::PIXEL_FORMAT_RGBA);
+        let swapped = NativePixelTiles::from_surface(rgba, crop, false, 7).unwrap();
+        swapped.copy_rect_to(1, 0, 1, 2, &mut copied).unwrap();
+        assert_eq!(copied, [202, 102, 2, 20, 205, 105, 5, 50]);
+        let outside = Rect { x: 2, ..crop };
+        assert!(NativePixelTiles::from_surface(snapshot, outside, false, 7).is_none());
+    }
 
     #[test]
     fn a_turn_pumps_on_input_on_pending_work_or_once_a_refresh() {
@@ -6364,7 +6678,13 @@ mod tests {
         };
         let bad = picture();
         let good = picture();
-        GPU_WINDOWS.lock().unwrap().push((window as usize, false));
+        GPU_WINDOWS.lock().unwrap().push((
+            window as usize,
+            GpuWindow {
+                presented: true,
+                refused: false,
+            },
+        ));
         {
             let mut overlays = OVERLAYS.lock().unwrap();
             overlays.push((
@@ -6463,7 +6783,7 @@ mod tests {
         GPU_WINDOWS
             .lock()
             .expect("gpu windows")
-            .retain(|(key, _)| *key != 0x71b2 && *key != 0x71c3);
+            .retain(|(window, _)| *window != 0x71b2 && *window != 0x71c3);
     }
 
     fn set_thread_context_from_class(context: Id) {

@@ -919,6 +919,11 @@ impl Snapshot {
         self.published
     }
 
+    /// Whether both hold the very same copy of the pixels, published or not.
+    pub fn same_bytes(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.bytes, &other.bytes)
+    }
+
     pub fn same_pixels(&self, other: &Self) -> bool {
         self.published
             && other.published

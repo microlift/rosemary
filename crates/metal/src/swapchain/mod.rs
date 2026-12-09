@@ -3330,6 +3330,8 @@ fn preserve_refused_native_sources(
     mut live: Vec<ScenePlacement>,
     refused: &[usize],
 ) -> Vec<ScenePlacement> {
+    // FIXME (ACCURACY): a source refused for want of GPU budget shows its
+    // last accepted picture, not its new contents, until one fits again.
     live.retain_mut(|placement| {
         if !refused.contains(&placement.id) {
             return true;
