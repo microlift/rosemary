@@ -178,7 +178,7 @@ pub(crate) fn descendant_view_layers(view: Id) -> Vec<usize> {
 
 fn native_tile_id(view: Id, index: u32) -> usize {
     if index == 0 {
-        return view as usize | (1usize << (usize::BITS - 1));
+        return view as usize | crate::backing::NATIVE_SOURCE_BIT;
     }
     let mut ids = NATIVE_TILE_IDS.lock().expect("native tile IDs");
     *ids.entry((view as usize, index)).or_insert_with(|| {
@@ -199,7 +199,7 @@ fn native_tile_owner(scene_layer: usize) -> usize {
         .expect("native tile IDs")
         .iter()
         .find_map(|((owner, _), &layer)| (layer == scene_layer).then_some(*owner))
-        .unwrap_or(scene_layer & !(1usize << (usize::BITS - 1)))
+        .unwrap_or(scene_layer & !crate::backing::NATIVE_SOURCE_BIT)
 }
 
 // SAFETY: a snapshot owns only integer layer identities and a copied SDL
@@ -5748,7 +5748,7 @@ mod tests {
         assert_eq!(scene[0].layer, metal as usize);
         assert_eq!(
             scene[1].layer,
-            (native as usize) | (1usize << (usize::BITS - 1))
+            (native as usize) | crate::backing::NATIVE_SOURCE_BIT
         );
         assert_eq!(scene[1].native_pixels.as_ref().unwrap().len(), 30 * 25 * 4);
         let original_revision = scene[1].native_revision;
@@ -7028,7 +7028,7 @@ mod tests {
         assert_eq!(scene[0].layer, metal as usize);
         assert_eq!(
             scene[1].layer,
-            (oversized as usize) | (1usize << (usize::BITS - 1))
+            (oversized as usize) | crate::backing::NATIVE_SOURCE_BIT
         );
         let frame = scene[1].frame;
         let logical = unsafe { presentation_frame(oversized) }.unwrap();
@@ -7285,7 +7285,7 @@ mod tests {
         assert!(
             scene
                 .iter()
-                .any(|layer| layer.layer == ((above as usize) | (1usize << (usize::BITS - 1))))
+                .any(|layer| layer.layer == ((above as usize) | crate::backing::NATIVE_SOURCE_BIT))
         );
         let admitted = crate::backing::native_dma_above_metal(sdl);
         assert_eq!(

@@ -2510,6 +2510,9 @@ fn place_view(
     }
 }
 
+/// Marks a native source's scene identity apart from a Metal layer's.
+pub const NATIVE_SOURCE_BIT: usize = 1 << (usize::BITS - 1);
+
 /// The views placed above a Metal layer whose own drawing covers all of their
 /// rectangle.
 fn opaque_views(placed: &[Placed]) -> Vec<usize> {
@@ -2558,11 +2561,10 @@ pub(crate) fn live_metal_occlusion(
         return Vec::new();
     }
     let opaque = opaque_views(&place_tree(window, sdl));
-    let native_id_bit = 1usize << (usize::BITS - 1);
     scene
         .iter()
         .enumerate()
-        .filter(|(_, layer)| layer.layer & native_id_bit == 0)
+        .filter(|(_, layer)| layer.layer & NATIVE_SOURCE_BIT == 0)
         .map(|(index, layer)| {
             let metal = Rect {
                 x: i64::from(layer.frame.x),
@@ -2573,7 +2575,7 @@ pub(crate) fn live_metal_occlusion(
             let covered = scene[index + 1..]
                 .iter()
                 .filter(|native| {
-                    native.layer & native_id_bit != 0
+                    native.layer & NATIVE_SOURCE_BIT != 0
                         && opaque.contains(&native.native_owner)
                         && native.opacity >= 1.0
                         // Rounded clips are not fully covered by any rectangle.
@@ -3126,7 +3128,7 @@ fn admitted_native_in_published_scene(
     grouped
         .into_iter()
         .filter_map(|(owner, (total, ready))| {
-            (owner != 0 && total == ready).then_some(owner | (1usize << (usize::BITS - 1)))
+            (owner != 0 && total == ready).then_some(owner | NATIVE_SOURCE_BIT)
         })
         .collect()
 }
@@ -3394,7 +3396,7 @@ fn can_separate_native(sdl: sdl3::Window, placed: &[Placed], first: usize) -> bo
         if !drawn || p.clip.is_empty() {
             continue;
         }
-        if captured.contains(&((p.view as usize) | (1usize << (usize::BITS - 1)))) {
+        if captured.contains(&((p.view as usize) | NATIVE_SOURCE_BIT)) {
             any = true;
             continue;
         }
@@ -4364,7 +4366,7 @@ pub fn native_dma_above_metal(sdl: sdl3::Window) -> Vec<usize> {
     placed[first + 1..]
         .iter()
         .filter_map(|p| {
-            if !native.contains(&((p.view as usize) | (1usize << (usize::BITS - 1)))) {
+            if !native.contains(&((p.view as usize) | NATIVE_SOURCE_BIT)) {
                 return None;
             }
             overlays

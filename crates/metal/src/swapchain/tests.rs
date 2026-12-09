@@ -6050,7 +6050,7 @@ fn independent_translucent_native_scene_respects_metal_order_and_motion() {
     })
     .unwrap();
     let metal_id = 900usize;
-    let native_id = (1usize << (usize::BITS - 1)) | 1234;
+    let native_id = appkit::backing::NATIVE_SOURCE_BIT | 1234;
     let native_frame = appkit::view::Frame {
         x: 40,
         y: 35,
@@ -7983,7 +7983,7 @@ fn twelve_retained_native_replacements_commit_with_old_generations_pinned() {
         let y = 6 + (n / 4) * 31;
         let red = ScenePlacement {
             opacity_groups: Vec::new(),
-            id: (1usize << (usize::BITS - 1)) | (n as usize + 0x400),
+            id: appkit::backing::NATIVE_SOURCE_BIT | (n as usize + 0x400),
             frame: DirectFrame::from_frame(&appkit::view::Frame {
                 x: x as i32,
                 y: y as i32,
@@ -8129,7 +8129,7 @@ fn twelve_transaction_pinned_gpu_generations_count_toward_scene_budget() {
     // successful arithmetic budget check.
     let placement = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0x201,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0x201,
         frame: DirectFrame::from_frame(&appkit::view::Frame {
             x: 16,
             y: 14,
@@ -8207,7 +8207,7 @@ fn native_overlay_joins_last_direct_wsi_image_without_new_metal_drawable() {
     };
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 992,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 992,
         frame: DirectFrame::from_frame(&child_frame),
         opacity: 1.0,
         opaque: false,
@@ -8270,7 +8270,7 @@ fn rounded_native_opaque_overlay_preserves_metal_corners() {
     })
     .expect("static green metal source");
     let metal_layer = 0x313;
-    let native_layer = (1usize << (usize::BITS - 1)) | 0x314;
+    let native_layer = appkit::backing::NATIVE_SOURCE_BIT | 0x314;
     let bottom = test_opaque_metal_placement(metal_layer, DirectFrame::from_frame(&whole));
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
@@ -8880,7 +8880,7 @@ fn many_offscreen_six_k_dma_views_stage_in_bounded_visible_gpu_budget() {
     for n in 0..12usize {
         let placement = ScenePlacement {
             opacity_groups: Vec::new(),
-            id: (1usize << (usize::BITS - 1)) | (n + 0x6010),
+            id: appkit::backing::NATIVE_SOURCE_BIT | (n + 0x6010),
             frame: DirectFrame::from_frame(&full),
             opacity: 1.0,
             opaque: false,
@@ -8971,7 +8971,7 @@ fn oversized_external_dma_buff_composes_actual_source_pixels() {
         })
         .expect("clear static Metal background");
         let metal_id = 0x6b1usize;
-        let native_id = (1usize << (usize::BITS - 1)) | 0x6b2;
+        let native_id = appkit::backing::NATIVE_SOURCE_BIT | 0x6b2;
         let bottom = test_opaque_metal_placement(metal_id, DirectFrame::from_frame(&whole));
         let huge_frame = appkit::view::Frame {
             x: 40,
@@ -9075,7 +9075,7 @@ fn linear_dma_fallback_maps_only_far_visible_rows_and_keeps_texel_offsets() {
     );
     let scene = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 123,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 123,
         frame: DirectFrame {
             window: 1,
             x: -512,
@@ -9236,7 +9236,7 @@ fn rejected_linear_dma_without_prior_native_image_stays_in_final_pixels() {
         height,
         ..whole
     };
-    let id = (1usize << (usize::BITS - 1)) | 0xa017usize;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xa017usize;
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
         id,
@@ -9338,7 +9338,7 @@ fn refused_native_dma_buff_does_not_block_later_cpu_scene() {
     })
     .unwrap();
     let id = 7077usize;
-    let native_id = (1usize << (usize::BITS - 1)) | 7078;
+    let native_id = appkit::backing::NATIVE_SOURCE_BIT | 7078;
     let bottom = test_opaque_metal_placement(id, DirectFrame::from_frame(&whole));
     state.layers.push(id);
     state.synchronize_scene(window as usize, std::slice::from_ref(&bottom));
@@ -9649,7 +9649,7 @@ fn exercise_direct_first_native_rejection(busy_restore: bool) {
         height: 24,
         ..whole
     };
-    let missing_id = (1usize << (usize::BITS - 1)) | 0x55bbu64 as usize;
+    let missing_id = appkit::backing::NATIVE_SOURCE_BIT | 0x55bbu64 as usize;
     let missing = ScenePlacement {
         opacity_groups: Vec::new(),
         id: missing_id,
@@ -9679,7 +9679,7 @@ fn exercise_direct_first_native_rejection(busy_restore: bool) {
         // A previously absent stage writes the accumulator before rejecting B.
         proposal.push(ScenePlacement {
             opacity_groups: Vec::new(),
-            id: (1usize << (usize::BITS - 1)) | 0x55aa,
+            id: appkit::backing::NATIVE_SOURCE_BIT | 0x55aa,
             frame: DirectFrame::from_frame(&appkit::view::Frame {
                 x: 70,
                 y: 45,
@@ -9871,7 +9871,7 @@ fn unreadable_dma_rejection_keeps_last_complete_scene_until_cpu_replacement() {
         height: 24,
         ..whole
     };
-    let native_id = (1usize << (usize::BITS - 1)) | 0x809123usize;
+    let native_id = appkit::backing::NATIVE_SOURCE_BIT | 0x809123usize;
     let bottom = test_opaque_metal_placement(metal_id, DirectFrame::from_frame(&whole));
     let unknown = ScenePlacement {
         opacity_groups: Vec::new(),
@@ -9900,7 +9900,7 @@ fn unreadable_dma_rejection_keeps_last_complete_scene_until_cpu_replacement() {
     // A has already been displayed at revision 9. Stage its revision 10
     // replacement before an unreadable newly introduced B. The batch must
     // restore the prior GPU allocation AND final framebuffer, not only order.
-    let earlier_id = (1usize << (usize::BITS - 1)) | 0x809124usize;
+    let earlier_id = appkit::backing::NATIVE_SOURCE_BIT | 0x809124usize;
     let earlier_frame = appkit::view::Frame {
         x: 75,
         y: 50,
@@ -10148,7 +10148,7 @@ fn guest_metal_present_cannot_commit_unadmitted_native_geometry_before_dma_refus
     };
     let old = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xb011,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xb011,
         frame: DirectFrame::from_frame(&old_frame),
         opacity: 1.0,
         opaque: false,
@@ -10330,7 +10330,7 @@ fn pinned_scene_generation_budget_defers_dma_and_recovers_after_retirement() {
     };
     let placement = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xb015,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xb015,
         frame: DirectFrame::from_frame(&view),
         opacity: 1.0,
         opaque: false,
@@ -10625,7 +10625,7 @@ fn moving_static_large_dma_source_changes_retained_gpu_pixels() {
     let Some((window, gpu, mut state, metal, whole)) = v10_fifo_fixture() else {
         return;
     };
-    let id = (1usize << (usize::BITS - 1)) | 0x9911;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0x9911;
     let make = |crop_x| ScenePlacement {
         opacity_groups: Vec::new(),
         id,
@@ -10742,13 +10742,13 @@ fn replacing_obsolete_native_gpu_generations_makes_forward_progress() {
         let lease = BackingImageLease::create_for_window(gpu, window as usize, &old_desc)
             .expect("old 64MiB accepted image");
         state.seed_accepted_native_for_budget_test(
-            (1usize << (usize::BITS - 1)) | 0xc100 | n,
+            appkit::backing::NATIVE_SOURCE_BIT | 0xc100 | n,
             DirectFrame::from_frame(&whole),
             lease,
         );
     }
     assert!(state.scene_gpu_bytes() >= 512 * 1024 * 1024);
-    let new_id = (1usize << (usize::BITS - 1)) | 0xc200;
+    let new_id = appkit::backing::NATIVE_SOURCE_BIT | 0xc200;
     let replacement = ScenePlacement {
         opacity_groups: Vec::new(),
         id: new_id,
@@ -10856,7 +10856,7 @@ fn same_native_id_near_scene_budget_replaces_real_dma_pixels() {
         components: vk::ComponentMapping::default(),
     };
     let ids: Vec<_> = (0..28usize)
-        .map(|n| (1usize << (usize::BITS - 1)) | 0xca00 | n)
+        .map(|n| appkit::backing::NATIVE_SOURCE_BIT | 0xca00 | n)
         .collect();
     for id in &ids {
         let lease = BackingImageLease::create_for_window(gpu, window as usize, &desc)
@@ -10992,7 +10992,7 @@ fn atomic_scene_replacement_peak_reports_nonprogressing_physical_pressure() {
         let lease = BackingImageLease::create_for_window(gpu, window as usize, &desc).unwrap();
         old.push(Arc::clone(&lease));
         state.seed_accepted_native_for_budget_test(
-            (1usize << (usize::BITS - 1)) | 0xdd00 | n,
+            appkit::backing::NATIVE_SOURCE_BIT | 0xdd00 | n,
             DirectFrame::from_frame(&whole),
             lease,
         );
@@ -11017,7 +11017,7 @@ fn atomic_scene_replacement_peak_reports_nonprogressing_physical_pressure() {
     assert!(!window_gpu_capacity_available(window as usize, incoming));
     let pending = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xee00,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xee00,
         frame: DirectFrame {
             window: window as usize,
             x: 0,
@@ -11091,7 +11091,7 @@ fn temporary_window_gpu_budget_pressure_defers_native_without_hard_refusal() {
     };
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0x91ab,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0x91ab,
         frame: DirectFrame::from_frame(&view),
         opacity: 1.0,
         opaque: false,
@@ -11188,7 +11188,7 @@ fn large_cpu_native_views_crop_to_visible_window_and_keep_wsi_progress() {
     };
     let mut scene = vec![base.clone()];
     for index in 0..6usize {
-        let id = (1usize << (usize::BITS - 1)) | (0x41000 + index);
+        let id = appkit::backing::NATIVE_SOURCE_BIT | (0x41000 + index);
         scene.push(ScenePlacement {
             opacity_groups: Vec::new(),
             id,
@@ -11477,7 +11477,7 @@ fn oversized_cpu_native_view_keeps_foreground_in_final_vulkan_framebuffer() {
     })
     .unwrap();
     let metal_id = 0x6d01usize;
-    let native_id = (1usize << (usize::BITS - 1)) | (native_view as usize);
+    let native_id = appkit::backing::NATIVE_SOURCE_BIT | (native_view as usize);
     let bottom = test_opaque_metal_placement(metal_id, DirectFrame::from_frame(&whole));
     let native_frame = appkit::view::Frame {
         x: 35,
@@ -11574,7 +11574,7 @@ fn rectangular_intermediate_ca_clip_does_not_erase_lower_metal_pixels() {
     })
     .unwrap();
     let metal_id = 0x6c01usize;
-    let native_id = (1usize << (usize::BITS - 1)) | 0x6c02;
+    let native_id = appkit::backing::NATIVE_SOURCE_BIT | 0x6c02;
     let frame = appkit::view::Frame {
         x: 10,
         y: 10,
@@ -15504,7 +15504,7 @@ fn native_scene_rollback_metadata_survives_gpu_escrow() {
         cmd_test_clear_color(d, cb, old.image.image, [0.0, 1.0, 0.0, 1.0]);
     })
     .unwrap();
-    let id = (1usize << (usize::BITS - 1)) | 0xec01;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xec01;
     state.seed_accepted_native_for_budget_test(id, DirectFrame::from_frame(&whole), old);
     let layer = state.scene_layers.pop().unwrap();
     let old_revision = layer.native_revision;
@@ -15568,7 +15568,7 @@ fn atomic_768mib_native_rollback_escrow_reclaims_real_gpu_images() {
     for n in 0..28usize {
         let lease = BackingImageLease::create_for_window(gpu, window as usize, &desc).unwrap();
         state.seed_accepted_native_for_budget_test(
-            (1usize << (usize::BITS - 1)) | 0xfb00 | n,
+            appkit::backing::NATIVE_SOURCE_BIT | 0xfb00 | n,
             DirectFrame::from_frame(&whole),
             lease,
         );
@@ -15673,7 +15673,7 @@ fn native_atomic_escrow_defers_busy_scene_reader_without_refusal() {
         components: vk::ComponentMapping::default(),
     };
     let accepted = BackingImageLease::create_for_window(gpu, window as usize, &desc).unwrap();
-    let id = (1usize << (usize::BITS - 1)) | 0xab01;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xab01;
     state.seed_accepted_native_for_budget_test(id, DirectFrame::from_frame(&whole), accepted);
     let mut rollback = state
         .scene_layers
@@ -15767,7 +15767,7 @@ fn atomic_native_replacement_commits_after_768mib_gpu_peak() {
     for index in 0..28usize {
         let lease = BackingImageLease::create_for_window(gpu, window as usize, &desc).unwrap();
         state.seed_accepted_native_for_budget_test(
-            (1usize << (usize::BITS - 1)) | 0xfe00 | index,
+            appkit::backing::NATIVE_SOURCE_BIT | 0xfe00 | index,
             DirectFrame::from_frame(&full),
             lease,
         );
@@ -15945,7 +15945,7 @@ fn rejected_linear_dma_worker_commits_original_publication() {
             stride,
         }],
     });
-    let id = (1usize << (usize::BITS - 1)) | 0xa021usize;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xa021usize;
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
         id,
@@ -16056,7 +16056,7 @@ fn native_upload_failed_fence_wait_retains_gpu_resources_until_completion() {
     let baseline = before.held.load(Ordering::Acquire);
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xd21,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xd21,
         frame: DirectFrame::from_frame(&appkit::view::Frame {
             x: 5,
             y: 6,
@@ -16131,7 +16131,7 @@ fn native_dma_failed_fence_wait_keeps_descriptor_and_import_alive() {
     let available_passes = crate::overlay::available_passes_for_test(gpu);
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xd22,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xd22,
         frame: DirectFrame::from_frame(&appkit::view::Frame {
             x: 5,
             y: 6,
@@ -16327,7 +16327,7 @@ fn native_cpu_producer_damage_reuses_only_exact_gpu_base_and_rolls_back_on_faile
         return;
     };
     let picture = real_gbm_picture_with_pixels(32, 32, |_, _| [0, 0, 0, 0]);
-    let id = (1usize << (usize::BITS - 1)) | 0xac41;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xac41;
     let frame = DirectFrame::from_frame(&appkit::view::Frame {
         x: 5,
         y: 6,
@@ -16524,7 +16524,7 @@ fn extra_native_window_crop_invalidates_damage_before_mixed_dma_gpu_upload() {
     let mut pixels = [200u8, 0, 0, 255].repeat(30 * 16);
     let mut placement = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xabce,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xabce,
         frame: DirectFrame::from_frame(&appkit::view::Frame {
             x: -5,
             y: 10,
@@ -16639,7 +16639,7 @@ fn transient_native_dma_import_retries_new_gpu_only_producer_without_window_blac
     };
     let first = real_gbm_picture_with_pixels(32, 32, |_, _| [0, 0, 255, 255]);
     let second = real_gbm_picture_with_pixels(32, 32, |_, _| [40, 60, 80, 255]);
-    let id = (1usize << (usize::BITS - 1)) | 0xdab1;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xdab1;
     let mut source = ScenePlacement {
         opacity_groups: Vec::new(),
         id,
@@ -16884,7 +16884,7 @@ fn compositor_worker_retries_same_dma_revision_after_temporary_import_failure() 
         .unwrap()
         .clone();
     let picture = real_gbm_picture_with_pixels(32, 32, |_, _| [15, 45, 175, 255]);
-    let native_id = (1usize << (usize::BITS - 1)) | 0xda44;
+    let native_id = appkit::backing::NATIVE_SOURCE_BIT | 0xda44;
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
         id: native_id,
@@ -16984,7 +16984,7 @@ fn cached_unsupported_dma_uses_cpu_fallback_on_metadata_only_scene_change() {
     };
     let picture = real_gbm_picture_with_pixels(22, 18, |_, _| [9, 81, 202, 255]);
     assert_eq!(picture.modifier, 0, "CPU fallback fixture must be linear");
-    let id = (1usize << (usize::BITS - 1)) | 0xda45;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xda45;
     let mut placement = ScenePlacement {
         opacity_groups: Vec::new(),
         id,
@@ -17133,7 +17133,7 @@ fn unsupported_device_modifier_is_hard_refusal_not_endless_dma_retry() {
     });
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xdaf0,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xdaf0,
         frame: DirectFrame::from_frame(&appkit::view::Frame {
             x: 8,
             y: 8,
@@ -17214,7 +17214,7 @@ fn invalid_supported_dma_plane_layout_is_not_retried() {
     });
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xda91,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xda91,
         frame: DirectFrame::from_frame(&appkit::view::Frame {
             x: 8,
             y: 8,
@@ -18242,7 +18242,7 @@ fn metadata_only_animation_over_static_metal_recomposition_benchmark() {
             };
             placements.push(ScenePlacement {
                 opacity_groups: Vec::new(),
-                id: (1usize << (usize::BITS - 1)) | (0x6f00 + i),
+                id: appkit::backing::NATIVE_SOURCE_BIT | (0x6f00 + i),
                 frame: DirectFrame::from_frame(&at),
                 opacity: 1.,
                 opaque: false,
