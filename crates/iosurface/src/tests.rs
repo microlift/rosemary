@@ -581,3 +581,56 @@ fn revalidation_reports_the_rectangle_that_changed() {
     assert_eq!(updated.bytes(), &expected);
     unsafe { corefoundation::api::CFRelease(image) };
 }
+
+fn gpu_memory(surface: CFTypeRef) -> Option<Arc<GpuMemory>> {
+    let memory = gpu_picture(surface, Some);
+    if memory.is_none() {
+        eprintln!("skipped: this host cannot share surface memory with a device");
+    }
+    memory
+}
+
+#[test]
+fn a_device_sees_the_surface_pixels_without_a_copy() {
+    let surface = bgra(3, 2);
+    let Some(memory) = gpu_memory(surface) else {
+        return;
+    };
+    assert!(Arc::ptr_eq(&memory, &gpu_memory(surface).unwrap()));
+    publish_pixels(surface, 9);
+    let len = (memory.offset + memory.bytes_per_row * 2) as usize;
+    let at = map(&memory.dma_buf, len).unwrap();
+    // SAFETY: the second row of the mapping just made.
+    let row = unsafe {
+        std::slice::from_raw_parts(at.add((memory.offset + memory.bytes_per_row) as usize), 12)
+    };
+    assert_eq!(row, &[9; 12]);
+    unmap(at, len);
+    // SAFETY: the test's own surface.
+    unsafe { corefoundation::api::CFRelease(surface) };
+}
+
+#[test]
+fn a_writer_waits_for_a_device_read_and_holds_new_ones_back() {
+    let surface = bgra(2, 2);
+    let Some(memory) = gpu_memory(surface) else {
+        return;
+    };
+    let read = memory.read().unwrap();
+    let address = surface as usize;
+    let writer = std::thread::spawn(move || {
+        // SAFETY: the test keeps the surface alive until this joins.
+        unsafe { IOSurfaceLock(address as CFTypeRef, 0, std::ptr::null_mut()) }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(!writer.is_finished());
+    drop(read);
+    assert_eq!(writer.join().unwrap(), SUCCESS);
+    assert!(memory.read().is_none());
+    // SAFETY: the lock the writer took, and the test's own surface.
+    unsafe {
+        IOSurfaceUnlock(surface, 0, std::ptr::null_mut());
+        corefoundation::api::CFRelease(surface);
+    }
+    assert!(memory.read().is_some());
+}

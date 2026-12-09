@@ -1,19 +1,19 @@
 use std::sync::atomic::AtomicU32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Scope {
+pub enum Scope {
     Private,
     Shared,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WakeCount {
+pub enum WakeCount {
     One,
     All,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WaitError {
+pub enum WaitError {
     Interrupted,
     TimedOut,
     Changed,
@@ -48,7 +48,7 @@ fn classify(error: i32) -> WaitError {
 /// # Safety
 ///
 /// `word` must remain at a stable, naturally aligned address for the call.
-pub(crate) unsafe fn wait_u32(
+pub unsafe fn wait_u32(
     word: &AtomicU32,
     expected: u32,
     timeout_ns: Option<u64>,
@@ -90,11 +90,7 @@ unsafe fn park_u32(
 ///
 /// `word` must remain at a stable, naturally aligned address for the call.
 #[cfg(target_os = "linux")]
-pub(crate) unsafe fn wake_u32(
-    word: &AtomicU32,
-    count: WakeCount,
-    scope: Scope,
-) -> Result<usize, i32> {
+pub unsafe fn wake_u32(word: &AtomicU32, count: WakeCount, scope: Scope) -> Result<usize, i32> {
     use rustix::thread::futex::{self, Flags};
 
     let flags = match scope {
@@ -165,11 +161,7 @@ unsafe fn park_u32(
 ///
 /// As the Linux form above.
 #[cfg(target_os = "macos")]
-pub(crate) unsafe fn wake_u32(
-    word: &AtomicU32,
-    count: WakeCount,
-    scope: Scope,
-) -> Result<usize, i32> {
+pub unsafe fn wake_u32(word: &AtomicU32, count: WakeCount, scope: Scope) -> Result<usize, i32> {
     let mut operation = ulock_operation(scope) | ulock::NO_ERRNO;
     if count == WakeCount::All {
         operation |= ulock::WAKE_ALL;
@@ -262,11 +254,7 @@ unsafe fn park_u32(
 ///
 /// As the Linux form above.
 #[cfg(target_os = "freebsd")]
-pub(crate) unsafe fn wake_u32(
-    word: &AtomicU32,
-    count: WakeCount,
-    scope: Scope,
-) -> Result<usize, i32> {
+pub unsafe fn wake_u32(word: &AtomicU32, count: WakeCount, scope: Scope) -> Result<usize, i32> {
     let operation = match scope {
         Scope::Private => libc::UMTX_OP_WAKE_PRIVATE,
         Scope::Shared => libc::UMTX_OP_WAKE,
@@ -341,11 +329,7 @@ unsafe fn park_u32(
 ///
 /// As the Linux form above.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
-pub(crate) unsafe fn wake_u32(
-    _word: &AtomicU32,
-    _count: WakeCount,
-    _scope: Scope,
-) -> Result<usize, i32> {
+pub unsafe fn wake_u32(_word: &AtomicU32, _count: WakeCount, _scope: Scope) -> Result<usize, i32> {
     // Polling waiters need no notification. Report a possible waiter, because this
     // cannot tell whether there was one and a caller that skips work on "nobody was
     // waiting" must not be told that wrongly.

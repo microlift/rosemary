@@ -14,6 +14,7 @@
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+use std::any::Any;
 use std::ffi::c_void;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -22,6 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use corefoundation::base::{CFTypeID, CFTypeRef};
 use darwin::mach::local::{VM_PROT_READ, VM_PROT_WRITE};
 use darwin::mach::space::{MACH_PORT_NULL, Name};
+use darwin::wait_word::{self as wait, Scope, WakeCount};
 use objc::class::Class;
 use objc::object::Id;
 
@@ -148,9 +150,26 @@ struct Shared {
     /// Completed write publications, independent of the public 32-bit seed,
     /// which can wrap.
     generation: AtomicU64,
+    /// Devices reading the pixels now, which a writer's lock waits out.
+    gpu_readers: AtomicU32,
 }
 
 impl Shared {
+    /// Sleep until no device reads the pixels. The caller counted itself as a
+    /// writer first, so a read starting now backs out; the reader that drops
+    /// the count to zero wakes this from whichever process it is in.
+    fn wait_for_gpu_readers(&self) {
+        let _host = darwin::syscall::ScopedHostSyscallContext::new();
+        loop {
+            let readers = self.gpu_readers.load(Ordering::SeqCst);
+            if readers == 0 {
+                return;
+            }
+            // SAFETY: the header lives in a mapping as long as `self`.
+            let _ = unsafe { wait::wait_u32(&self.gpu_readers, readers, None, Scope::Shared) };
+        }
+    }
+
     /// Whether this is a surface's header whose layout fits in `size` bytes
     /// of object: another process wrote it, so it is checked like input.
     fn describes(&self, size: u64) -> bool {
@@ -193,6 +212,8 @@ struct State {
     mapped: usize,
     object: OwnedFd,
     cpu_access: Mutex<CpuAccess>,
+    /// What a device shows the pixels with, made the first time it is asked.
+    gpu_picture: OnceLock<Option<Arc<dyn Any + Send + Sync>>>,
     /// `IOSurfaceSetValue`'s pairs, both retained.
     ///
     /// FIXME (ACCURACY): kept by each process, where a Mac keeps them with the
@@ -228,8 +249,26 @@ impl State {
                 identity: Arc::new(()),
                 cached: None,
             }),
+            gpu_picture: OnceLock::new(),
             values: Mutex::new(Vec::new()),
         }
+    }
+
+    fn gpu_memory(&self) -> Option<GpuMemory> {
+        packed_layout(self).ok()?;
+        let dma_buf = starnix::memory::dma_buf(&self.object, self.mapped as u64).ok()?;
+        let header_len = self.shared().header as usize;
+        let header = map(&self.object, header_len)?;
+        Some(GpuMemory {
+            dma_buf,
+            offset: self.shared().header + self.offset as u64,
+            bytes_per_row: self.bytes_per_row as u64,
+            width: u32::try_from(self.width).ok()?,
+            height: u32::try_from(self.height).ok()?,
+            pixel_format: self.pixel_format,
+            header: header.cast(),
+            header_len,
+        })
     }
 
     fn shared(&self) -> &Shared {
@@ -492,6 +531,7 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
             writers: AtomicU32::new(0),
             write_epoch: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            gpu_readers: AtomicU32::new(0),
         })
     };
     let surface = surface(State::new(object, mapping, total));
@@ -596,11 +636,18 @@ pub unsafe extern "C" fn IOSurfaceLock(surface: CFTypeRef, options: u32, seed: *
         return BAD_ARGUMENT;
     };
     access.locks = locks;
-    if options & LOCK_READ_ONLY == 0 {
+    let writing = options & LOCK_READ_ONLY == 0;
+    if writing {
         access.writers += 1;
         // Counted before the epoch moves: see `open_gate`.
         shared.writers.fetch_add(1, Ordering::SeqCst);
         shared.write_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+    drop(access);
+    // As a Mac's lock waits for the GPU: what a device is reading must not
+    // change under it. Counted as a writer first, so no new read starts.
+    if writing {
+        shared.wait_for_gpu_readers();
     }
     if !seed.is_null() {
         // SAFETY: the caller's out-pointer.
@@ -949,6 +996,14 @@ pub struct Publication {
     generation: u64,
 }
 
+impl PartialEq for Publication {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation && Arc::ptr_eq(&self.identity, &other.identity)
+    }
+}
+
+impl Eq for Publication {}
+
 /// The surface's last image, held weakly so a pooled surface no layer shows
 /// does not pin a full frame for the rest of its life.
 struct CachedSnapshot {
@@ -1232,6 +1287,76 @@ unsafe fn snapshot_impl(
     }
     access.cached = Some(CachedSnapshot::of(&result));
     Ok((result, changed))
+}
+
+/// A surface's memory as a device reads it, without a copy.
+pub struct GpuMemory {
+    /// The whole memory object.
+    pub dma_buf: OwnedFd,
+    /// Where the first visible row starts in `dma_buf`.
+    pub offset: u64,
+    pub bytes_per_row: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: u32,
+    /// The header, mapped apart from the surface's own mapping, which goes
+    /// with the surface while a device may still be reading.
+    header: *const Shared,
+    header_len: usize,
+}
+
+// SAFETY: the header is a mapping this value owns, used only through atomics.
+unsafe impl Send for GpuMemory {}
+unsafe impl Sync for GpuMemory {}
+
+impl Drop for GpuMemory {
+    fn drop(&mut self) {
+        unmap(self.header.cast_mut().cast(), self.header_len);
+    }
+}
+
+impl GpuMemory {
+    /// Keep CPU writers out while a device reads the pixels, or `None` while
+    /// one holds the surface locked.
+    pub fn read(&self) -> Option<GpuRead<'_>> {
+        // SAFETY: the header mapping lives as long as `self`.
+        let shared = unsafe { &*self.header };
+        // Counted before writers are checked, as a writer counts itself
+        // before checking readers, so one of the two always sees the other.
+        shared.gpu_readers.fetch_add(1, Ordering::SeqCst);
+        let read = GpuRead(shared);
+        (shared.writers.load(Ordering::SeqCst) == 0).then_some(read)
+    }
+}
+
+/// A device reading a surface: see [`GpuMemory::read`].
+pub struct GpuRead<'a>(&'a Shared);
+
+impl Drop for GpuRead<'_> {
+    fn drop(&mut self) {
+        let readers = &self.0.gpu_readers;
+        if readers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _host = darwin::syscall::ScopedHostSyscallContext::new();
+            // SAFETY: the header lives in a mapping as long as the surface.
+            let _ = unsafe { wait::wake_u32(readers, WakeCount::All, Scope::Shared) };
+        }
+    }
+}
+
+/// What `make` turns the surface's memory into for a device to show it
+/// without a copy: made once, and kept for as long as the surface lives.
+/// `None` where the host cannot share the memory with a device, or for a
+/// surface which is not of packed 32-bit pixels.
+pub fn gpu_picture<T: Send + Sync + 'static>(
+    object: CFTypeRef,
+    make: impl FnOnce(GpuMemory) -> Option<T>,
+) -> Option<Arc<T>> {
+    let s = state(object)?;
+    let picture = s.gpu_picture.get_or_init(|| {
+        let picture = s.gpu_memory().and_then(make)?;
+        Some(Arc::new(picture) as Arc<dyn Any + Send + Sync>)
+    });
+    picture.clone()?.downcast().ok()
 }
 
 /// Metadata only: an active CPU writer or a later publication needs a redraw.
