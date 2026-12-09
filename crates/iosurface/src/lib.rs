@@ -927,42 +927,6 @@ impl Snapshot {
             && self.pixel_format == other.pixel_format
             && Arc::ptr_eq(&self.bytes, &other.bytes)
     }
-
-    /// The smallest rectangle holding every pixel that differs from `other`,
-    /// as `(x, y, width, height)` with the top row first and nothing in it
-    /// when none differs. `None` when the two are not the same shape.
-    pub fn changed_rect(&self, other: &Self) -> Option<(usize, usize, usize, usize)> {
-        if (self.width, self.height, self.pixel_format)
-            != (other.width, other.height, other.pixel_format)
-        {
-            return None;
-        }
-        let (mut left, mut top, mut right, mut bottom) = (self.width, self.height, 0, 0);
-        // One buffer shared by both needs no comparing.
-        let rows = if Arc::ptr_eq(&self.bytes, &other.bytes) {
-            0
-        } else {
-            self.height
-        };
-        for y in 0..rows {
-            let row = y * self.width * 4..(y + 1) * self.width * 4;
-            if self.bytes[row.clone()] == other.bytes[row.clone()] {
-                continue;
-            }
-            let pixels = self.bytes[row.clone()].as_chunks::<4>().0;
-            let mut differs = pixels.iter().zip(other.bytes[row].as_chunks::<4>().0);
-            let Some(first) = differs.clone().position(|(new, old)| new != old) else {
-                continue;
-            };
-            let last = differs.rposition(|(new, old)| new != old).unwrap_or(first);
-            (left, right) = (left.min(first), right.max(last + 1));
-            (top, bottom) = (top.min(y), y + 1);
-        }
-        Some(match bottom {
-            0 => (0, 0, 0, 0),
-            _ => (left, top, right - left, bottom - top),
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1001,6 +965,9 @@ impl CachedSnapshot {
         }
     }
 }
+
+/// `(x, y, width, height)` with the top row first, empty when nothing changed.
+pub type ChangedRect = (usize, usize, usize, usize);
 
 const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 
@@ -1114,20 +1081,52 @@ impl Gate {
         }
     }
 
-    fn matches(&self, s: &State, p: &Snapshot) -> bool {
-        (0..s.height)
-            .all(|y| self.row(s, y) == &p.bytes[y * self.row_bytes..(y + 1) * self.row_bytes])
+    /// Copy the live rows and find the smallest rectangle in which they
+    /// differ from `base`. An unchanged image keeps `base`'s copy.
+    fn copy_changes(&self, s: &State, base: &Snapshot) -> (Arc<[u8]>, ChangedRect) {
+        let rows = |y: usize| y * self.row_bytes..(y + 1) * self.row_bytes;
+        let Some(first_row) = (0..s.height).find(|&y| self.row(s, y) != &base.bytes[rows(y)])
+        else {
+            return (base.bytes.clone(), (0, 0, 0, 0));
+        };
+        let mut bytes = Arc::<[u8]>::new_uninit_slice(self.length);
+        let copy = Arc::get_mut(&mut bytes).expect("a new allocation is not shared");
+        // The rows above were equal to the live ones.
+        let above = first_row * self.row_bytes;
+        copy[..above].write_copy_of_slice(&base.bytes[..above]);
+        let (mut left, mut top, mut right, mut bottom) = (s.width, s.height, 0, 0);
+        for y in first_row..s.height {
+            let old = &base.bytes[rows(y)];
+            // Compare the copy, which a lockless writer cannot change under us.
+            let new = copy[rows(y)].write_copy_of_slice(self.row(s, y));
+            if new == old {
+                continue;
+            }
+            let mut pixels = new.as_chunks::<4>().0.iter().zip(old.as_chunks::<4>().0);
+            let first = pixels
+                .clone()
+                .position(|(new, old)| new != old)
+                .unwrap_or(0);
+            let last = pixels.rposition(|(new, old)| new != old).unwrap_or(first);
+            (left, right) = (left.min(first), right.max(last + 1));
+            (top, bottom) = (top.min(y), y + 1);
+        }
+        if bottom == 0 {
+            return (base.bytes.clone(), (0, 0, 0, 0));
+        }
+        // SAFETY: every row was written above.
+        let bytes = unsafe { bytes.assume_init() };
+        (bytes, (left, top, right - left, bottom - top))
     }
 
-    fn copy(&self, s: &State) -> Result<Arc<[u8]>, SnapshotError> {
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(self.length)
-            .map_err(|_| SnapshotError::Unsupported)?;
-        for y in 0..s.height {
-            bytes.extend_from_slice(self.row(s, y));
+    fn copy(&self, s: &State) -> Arc<[u8]> {
+        let mut bytes = Arc::<[u8]>::new_uninit_slice(self.length);
+        let copy = Arc::get_mut(&mut bytes).expect("a new allocation is not shared");
+        for (y, row) in copy.chunks_exact_mut(self.row_bytes).enumerate() {
+            row.write_copy_of_slice(self.row(s, y));
         }
-        Ok(bytes.into())
+        // SAFETY: every row was written above.
+        unsafe { bytes.assume_init() }
     }
 
     fn snapshot(&self, s: &State, bytes: Arc<[u8]>) -> Snapshot {
@@ -1172,20 +1171,21 @@ pub unsafe fn snapshot(
     previous: Option<&Snapshot>,
 ) -> Result<Snapshot, SnapshotError> {
     // SAFETY: the caller retains the surface and must respect the CPU lock contract.
-    unsafe { snapshot_impl(object, previous, false) }
+    unsafe { snapshot_impl(object, previous, false) }.map(|(snapshot, _)| snapshot)
 }
 
 /// Recompare live bytes for an explicit layer contents assignment, even when
 /// the publication generation is unchanged. This also handles guests which
 /// edit their surface through IOSurfaceGetBaseAddress without CPU locks.
-/// Such unsynchronized writers are not safe to read concurrently.
+/// Such unsynchronized writers are not safe to read concurrently. Also gives
+/// the rectangle that changed since `previous`, unless it has another shape.
 ///
 /// # Safety
 /// The caller retains `object`. Concurrent writes must be synchronized.
 pub unsafe fn snapshot_revalidated(
     object: CFTypeRef,
     previous: Option<&Snapshot>,
-) -> Result<Snapshot, SnapshotError> {
+) -> Result<(Snapshot, Option<ChangedRect>), SnapshotError> {
     // SAFETY: as documented for snapshot_revalidated.
     unsafe { snapshot_impl(object, previous, true) }
 }
@@ -1194,7 +1194,7 @@ unsafe fn snapshot_impl(
     object: CFTypeRef,
     previous: Option<&Snapshot>,
     revalidate: bool,
-) -> Result<Snapshot, SnapshotError> {
+) -> Result<(Snapshot, Option<ChangedRect>), SnapshotError> {
     let s = state(object).ok_or(SnapshotError::Unsupported)?;
     let gate = open_gate(s)?;
     let compatible = previous.filter(|p| gate.fits(s, p));
@@ -1204,12 +1204,17 @@ unsafe fn snapshot_impl(
     };
     let reusable = [shared, compatible].into_iter().flatten().find(current);
     if !revalidate && let Some(p) = reusable {
-        return Ok(p.clone());
+        return Ok((p.clone(), None));
     }
-    let (bytes, stale) = match compatible.or(shared).filter(|p| gate.matches(s, p)) {
-        Some(p) => (p.bytes.clone(), false),
-        None => (gate.copy(s)?, reusable.is_some()),
+    let (bytes, copied, changed) = match compatible.or(shared) {
+        Some(base) => {
+            let (bytes, changed) = gate.copy_changes(s, base);
+            let copied = !Arc::ptr_eq(&bytes, &base.bytes);
+            (bytes, copied, compatible.is_some().then_some(changed))
+        }
+        None => (gate.copy(s), true, None),
     };
+    let stale = copied && reusable.is_some();
     let mut result = gate.snapshot(s, bytes);
     let mut access = gate.close(s)?;
     if stale {
@@ -1219,7 +1224,7 @@ unsafe fn snapshot_impl(
         result.identity = access.identity.clone();
     }
     access.cached = Some(CachedSnapshot::of(&result));
-    Ok(result)
+    Ok((result, changed))
 }
 
 /// Metadata only: an active CPU writer or a later publication needs a redraw.

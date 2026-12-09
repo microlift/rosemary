@@ -1291,6 +1291,15 @@ unsafe extern "C" fn set_contents(receiver: Id, _sel: Sel, contents: Id) {
     replace_contents(receiver, contents);
 }
 
+/// What `replace_contents` found a surface's new contents to be.
+enum FoundContents {
+    Snapshot(iosurface::Snapshot),
+    /// A writer was painting the surface.
+    Busy,
+    /// Tracked by its publications rather than by its bytes.
+    Published(Result<iosurface::Publication, iosurface::SnapshotError>),
+}
+
 fn replace_contents(receiver: Id, contents: Id) -> bool {
     // Reserve a revision before doing any expensive pixel work, but do not
     // block unrelated layers on the global NODES mutex while comparing bytes.
@@ -1304,24 +1313,25 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
         )
     });
     // SAFETY: held retains the object for the entire CPU comparison.
-    let snapshot =
-        unsafe { iosurface::snapshot_revalidated(held.0 as CFTypeRef, previous.as_ref()) };
-    let publication = if matches!(snapshot, Err(iosurface::SnapshotError::Unsupported)) {
-        iosurface::publication(held.0 as CFTypeRef)
-    } else {
-        Err(iosurface::SnapshotError::Unsupported)
-    };
+    let (found, mut delta) =
+        match unsafe { iosurface::snapshot_revalidated(held.0 as CFTypeRef, previous.as_ref()) } {
+            Ok((snapshot, changed_rect)) => (
+                FoundContents::Snapshot(snapshot),
+                changed_rect.map(|(x, y, width, height)| Rect {
+                    x: x as i64,
+                    y: y as i64,
+                    width: width as i64,
+                    height: height as i64,
+                }),
+            ),
+            Err(iosurface::SnapshotError::Busy) => (FoundContents::Busy, None),
+            Err(iosurface::SnapshotError::Unsupported) => (
+                FoundContents::Published(iosurface::publication(held.0 as CFTypeRef)),
+                None,
+            ),
+        };
     #[cfg(test)]
     tests::pause_after_setter_snapshot();
-    let mut delta = match (&snapshot, &previous) {
-        (Ok(new), Some(old)) => new.changed_rect(old).map(|(x, y, width, height)| Rect {
-            x: x as i64,
-            y: y as i64,
-            width: width as i64,
-            height: height as i64,
-        }),
-        _ => None,
-    };
     let (old, unchanged, committed) = with_node(receiver, |node| {
         if node.contents_revision != revision {
             // A newer assignment superseded this one while it was comparing.
@@ -1337,14 +1347,16 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
         }
         // The same bytes are the same picture, published or not.
         let unchanged = delta.is_some_and(|delta| delta.is_empty());
-        node.surface_retry = matches!(snapshot, Err(iosurface::SnapshotError::Busy))
-            || matches!(publication, Err(iosurface::SnapshotError::Busy));
-        match snapshot {
-            Ok(snapshot) => {
+        node.surface_retry = matches!(
+            found,
+            FoundContents::Busy | FoundContents::Published(Err(iosurface::SnapshotError::Busy))
+        );
+        match found {
+            FoundContents::Snapshot(snapshot) => {
                 node.surface_snapshot = Some(snapshot);
                 node.surface_publication = None;
             }
-            Err(iosurface::SnapshotError::Busy) => {
+            FoundContents::Busy => {
                 // The last complete image stands in while the writer paints,
                 // but only one of the new surface's size and format: another
                 // would be placed by its own geometry while damage follows
@@ -1359,7 +1371,7 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
                 }
                 node.surface_publication = None;
             }
-            Err(iosurface::SnapshotError::Unsupported) => {
+            FoundContents::Published(publication) => {
                 node.surface_snapshot = None;
                 node.surface_publication = publication.ok();
             }
