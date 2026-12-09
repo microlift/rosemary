@@ -224,6 +224,9 @@ struct Node {
     surface_snapshot: Option<iosurface::Snapshot>,
     surface_publication: Option<iosurface::Publication>,
     surface_retry: bool,
+    /// The GPU scene last showed the contents straight from the surface's
+    /// memory, so new ones need no snapshot.
+    shown_from_memory: bool,
     /// Pixels of `surface_snapshot` changed since the compositor last took damage.
     contents_delta: Vec<Rect>,
     /// Names the picture in `surface_snapshot`, for a GPU source made of it.
@@ -271,6 +274,7 @@ impl Default for Node {
             surface_snapshot: None,
             surface_publication: None,
             surface_retry: false,
+            shown_from_memory: false,
             contents_delta: Vec::new(),
             gpu_picture: 0,
             gpu_damage: None,
@@ -694,16 +698,15 @@ const MAX_CONTENTS_DELTAS: usize = 16;
 
 /// `layer`'s new contents differ from the old only within `delta`, in the
 /// contents' own pixels.
-fn changed_contents_within(layer: Id, mut delta: Rect) {
-    with_node(layer, |node| {
-        node.contents_revision = node.contents_revision.wrapping_add(1);
-        node.metadata_revision = node.metadata_revision.wrapping_add(1);
-        if node.contents_delta.len() >= MAX_CONTENTS_DELTAS {
-            let all = node.contents_delta.drain(..);
-            delta = all.fold(delta, |all, rect| all.union(&rect));
-        }
-        node.contents_delta.push(delta);
-    });
+fn push_contents_delta(node: &mut Node, mut delta: Rect) {
+    if node.contents_delta.len() >= MAX_CONTENTS_DELTAS {
+        let all = node.contents_delta.drain(..);
+        delta = all.fold(delta, |all, rect| all.union(&rect));
+    }
+    node.contents_delta.push(delta);
+}
+
+fn invalidate_contents(layer: Id) {
     // Window compose never draws a Metal view's tree, so nothing would take
     // the rectangle there. A node still in the table is a layer not yet freed.
     let (root, under_metal) = read_all_nodes(|nodes| {
@@ -722,6 +725,15 @@ fn changed_contents_within(layer: Id, mut delta: Rect) {
         true => crate::view::invalidate_ca_layer(root),
         false => crate::view::invalidate_ca_layer_contents(root),
     }
+}
+
+fn changed_contents_within(layer: Id, delta: Rect) {
+    with_node(layer, |node| {
+        node.contents_revision = node.contents_revision.wrapping_add(1);
+        node.metadata_revision = node.metadata_revision.wrapping_add(1);
+        push_contents_delta(node, delta);
+    });
+    invalidate_contents(layer);
 }
 
 fn changed_metadata(layer: Id) {
@@ -1324,16 +1336,43 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
     // Reserve a revision before doing any expensive pixel work, but do not
     // block unrelated layers on the global NODES mutex while comparing bytes.
     let mut held = HeldContents::new(contents as usize);
-    let (revision, previous, completed_reads) = with_node(receiver, |node| {
-        node.contents_revision = node.contents_revision.wrapping_add(1);
-        (
-            node.contents_revision,
-            node.surface_snapshot.clone(),
-            node.completed_contents_reads,
-        )
-    });
-    // SAFETY: held retains the object for the entire CPU comparison.
-    let (found, mut delta) =
+    let (revision, previous, published, completed_reads, from_memory) =
+        with_node(receiver, |node| {
+            node.contents_revision = node.contents_revision.wrapping_add(1);
+            (
+                node.contents_revision,
+                node.surface_snapshot.clone(),
+                node.surface_publication
+                    .clone()
+                    .filter(|_| node.contents == held.0),
+                node.completed_contents_reads,
+                node.shown_from_memory,
+            )
+        });
+    // The GPU copies these contents straight out of the surface, so only
+    // its publications are tracked, as an oversized surface's are.
+    let (found, mut delta) = if from_memory
+        && crate::backing::surface_dmabuf(held.0 as CFTypeRef, false).is_some()
+    {
+        let publication = iosurface::publication(held.0 as CFTypeRef);
+        // The same surface with nothing published since is the same picture.
+        let unchanged = matches!(
+            (&publication, &published),
+            (Ok(now), Some(before)) if now == before
+        );
+        let delta = if unchanged {
+            Some(Rect::default())
+        } else {
+            iosurface::pixels(held.0 as CFTypeRef).map(|pixels| Rect {
+                x: 0,
+                y: 0,
+                width: pixels.width as i64,
+                height: pixels.height as i64,
+            })
+        };
+        (FoundContents::Published(publication), delta)
+    } else {
+        // SAFETY: held retains the object for the entire CPU comparison.
         match unsafe { iosurface::snapshot_revalidated(held.0 as CFTypeRef, previous.as_ref()) } {
             Ok((snapshot, changed_rect)) => (
                 FoundContents::Snapshot(snapshot),
@@ -1349,7 +1388,8 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
                 FoundContents::Published(iosurface::publication(held.0 as CFTypeRef)),
                 None,
             ),
-        };
+        }
+    };
     #[cfg(test)]
     tests::pause_after_setter_snapshot();
     let (old, unchanged, committed) = with_node(receiver, |node| {
@@ -1371,6 +1411,7 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
             found,
             FoundContents::Busy | FoundContents::Published(Err(iosurface::SnapshotError::Busy))
         );
+        let from_published = matches!(found, FoundContents::Published(_));
         match found {
             FoundContents::Snapshot(snapshot) => {
                 node.surface_snapshot = Some(snapshot);
@@ -1398,7 +1439,7 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
         }
         node.decoded = None;
         if !unchanged {
-            new_gpu_picture(node, delta);
+            new_gpu_picture(node, (!from_published).then_some(delta).flatten());
         }
         (
             std::mem::replace(&mut node.contents, std::mem::replace(&mut held.0, 0)),
@@ -1441,7 +1482,8 @@ fn new_gpu_picture(node: &mut Node, delta: Option<Rect>) {
 pub(crate) struct GpuContents {
     /// The layer fills a background color under the contents.
     pub(crate) background: bool,
-    pub(crate) snapshot: iosurface::Snapshot,
+    /// None where the contents are shown straight from `picture`.
+    pub(crate) snapshot: Option<iosurface::Snapshot>,
     /// Where the snapshot lands, in window pixels.
     pub(crate) area: Rect,
     /// The layer ignores the contents' alpha.
@@ -1477,36 +1519,54 @@ pub(crate) fn gpu_contents(view: Id, rect: Rect) -> Option<GpuContents> {
     if root.is_null() || crate::layer::is_metal(root) {
         return None;
     }
-    let (contents, snapshot, generation, gravity, background, opaque) = read_node(root, |node| {
-        let node = node?;
-        if node.hidden || !node.sublayers.is_empty() || node.surface_retry {
-            return None;
+    let (contents, snapshot, publication, generation, gravity, background, opaque) =
+        read_node(root, |node| {
+            let node = node?;
+            if node.hidden || !node.sublayers.is_empty() || node.surface_retry {
+                return None;
+            }
+            Some((
+                HeldContents::new(node.contents),
+                node.surface_snapshot.clone(),
+                node.surface_publication.clone(),
+                node.gpu_picture,
+                node.gravity,
+                node.background.is_some_and(|color| color[3] > 0.0),
+                node.contents_opaque,
+            ))
+        })?;
+    let surface = contents.0 as CFTypeRef;
+    // Without a snapshot only the surface's own memory can be shown.
+    let (width, height, current) = match (&snapshot, &publication) {
+        (Some(snapshot), _) => (
+            snapshot.width,
+            snapshot.height,
+            iosurface::snapshot_is_current(surface, snapshot),
+        ),
+        (None, Some(publication)) => {
+            let pixels = iosurface::pixels(surface)?;
+            let current = iosurface::publication_is_current(surface, publication);
+            (pixels.width, pixels.height, current)
         }
-        Some((
-            HeldContents::new(node.contents),
-            node.surface_snapshot.clone()?,
-            node.gpu_picture,
-            node.gravity,
-            node.background.is_some_and(|color| color[3] > 0.0),
-            node.contents_opaque,
-        ))
-    })?;
-    if !iosurface::snapshot_is_current(contents.0 as CFTypeRef, &snapshot) {
-        return None;
-    }
+        (None, None) => return None,
+    };
     let mapping = Mapping::for_view(view, rect)?;
     let contents_scale = crate::layer::contents_scale_of(root);
     let placed = place(
         gravity,
         mapping.to_pixels(mapping.view_bounds),
-        snapshot.width as f64 / contents_scale * mapping.scale_x,
-        snapshot.height as f64 / contents_scale * mapping.scale_y,
+        width as f64 / contents_scale * mapping.scale_x,
+        height as f64 / contents_scale * mapping.scale_y,
     );
-    if !drawn_one_to_one(placed, (snapshot.width, snapshot.height), (false, false)) {
+    if !drawn_one_to_one(placed, (width, height), (false, false)) {
         return None;
     }
     let area = source_area(placed)?;
-    let picture = crate::backing::surface_dmabuf(contents.0 as CFTypeRef, opaque);
+    let picture = crate::backing::surface_dmabuf(surface, opaque);
+    let generation = match current {
+        true => generation,
+        false => written_in_place(root, contents.0)?,
+    };
     Some(GpuContents {
         background,
         area,
@@ -1515,6 +1575,43 @@ pub(crate) fn gpu_contents(view: Id, rect: Rect) -> Option<GpuContents> {
         snapshot,
         generation,
     })
+}
+
+/// The guest wrote `layer`'s surface in place since its contents were set:
+/// the scene shows that straight from the surface's memory as a new picture,
+/// whose id this is, and a snapshot only by being set again.
+fn written_in_place(layer: Id, contents: usize) -> Option<u64> {
+    let full = iosurface::pixels(contents as CFTypeRef).map(|pixels| Rect {
+        x: 0,
+        y: 0,
+        width: pixels.width as i64,
+        height: pixels.height as i64,
+    });
+    let picture = with_node(layer, |node| {
+        if node.contents != contents || !node.shown_from_memory || node.surface_snapshot.is_some() {
+            return None;
+        }
+        node.surface_publication = Some(iosurface::publication(contents as CFTypeRef).ok()?);
+        new_gpu_picture(node, None);
+        if let Some(delta) = full {
+            // Do not bump `contents_revision`: an in-flight `setContents:` uses
+            // it to tell whether a newer assignment superseded it.
+            node.metadata_revision = node.metadata_revision.wrapping_add(1);
+            push_contents_delta(node, delta);
+        }
+        Some(node.gpu_picture)
+    })?;
+    match full {
+        Some(_) => invalidate_contents(layer),
+        None => changed_metadata(layer),
+    }
+    Some(picture)
+}
+
+/// The GPU scene shows `layer` straight from its surface's memory, or no
+/// longer does: new contents then need no CPU copy of their own.
+pub(crate) fn set_shown_from_memory(layer: Id, shown: bool) {
+    with_node(layer, |node| node.shown_from_memory = shown);
 }
 
 /// The scene revision for `crop` of `layer`'s GPU contents `picture`, and
@@ -2975,6 +3072,8 @@ fn snapshot_source(snapshot: &iosurface::Snapshot) -> Source<'_> {
 /// Run `f` over `layer`'s contents, if it has any this can draw.
 fn with_contents<T>(layer: Id, f: impl FnOnce(Source) -> T) -> Option<T> {
     let (held, cached, previous, revision, _reading) = with_node(layer, |node| {
+        // Drawn here, it needs a snapshot of new contents again.
+        node.shown_from_memory = false;
         let cached = node
             .decoded
             .as_ref()
@@ -4762,6 +4861,44 @@ pub(crate) mod tests {
         // SAFETY: the surface made above.
         unsafe { corefoundation::api::CFRelease(a) };
         objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn a_surface_shown_from_memory_set_again_unwritten_is_unchanged() {
+        with_layer_and_surface(|layer, a| {
+            if crate::backing::surface_dmabuf(a, false).is_none() {
+                // This host cannot show a surface from its memory.
+                return;
+            }
+            publish(a, &[1; 8]);
+            replace_contents(layer, a as Id);
+            set_shown_from_memory(layer, true);
+            assert!(!replace_contents(layer, a as Id));
+            assert!(replace_contents(layer, a as Id));
+            publish(a, &[2; 8]);
+            assert!(!replace_contents(layer, a as Id));
+        });
+    }
+
+    #[test]
+    fn a_surface_shown_from_memory_written_in_place_is_a_new_picture() {
+        with_layer_and_surface(|layer, a| {
+            if crate::backing::surface_dmabuf(a, false).is_none() {
+                // This host cannot show a surface from its memory.
+                return;
+            }
+            publish(a, &[1; 8]);
+            replace_contents(layer, a as Id);
+            assert_eq!(written_in_place(layer, a as usize), None);
+            set_shown_from_memory(layer, true);
+            replace_contents(layer, a as Id);
+            let before = gpu_picture(layer);
+            publish(a, &[2; 8]);
+            let after = written_in_place(layer, a as usize).unwrap();
+            assert_ne!(after, before);
+            assert_eq!(gpu_picture(layer), after);
+            assert!(replace_contents(layer, a as Id));
+        });
     }
 
     /// Publishes two pixels to `a` and sets it as `layer`'s contents again.
@@ -6656,6 +6793,30 @@ pub(crate) mod tests {
             vec![second_pixel]
         );
         assert!(surface_contents_damage(view, whole, whole).is_empty());
+        unsafe {
+            corefoundation::api::CFRelease(first);
+            corefoundation::api::CFRelease(second);
+        }
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn contents_the_gpu_shows_from_memory_are_not_copied() {
+        let pool = objc::arc::pool_push();
+        let (_view, root) = layered_view(8.0, 8.0);
+        let (first, second) = (surface(), surface());
+        publish(first, &[1; 8]);
+        publish(second, &[2; 8]);
+        let copied = || read_node(root, |node| node.unwrap().surface_snapshot.is_some());
+        replace_contents(root, first as Id);
+        set_shown_from_memory(root, true);
+        replace_contents(root, second as Id);
+        let shares_memory = crate::backing::surface_dmabuf(second, false).is_some();
+        assert_eq!(copied(), !shares_memory);
+        // Drawn on the CPU, its next contents are copied again.
+        with_contents(root, |_| ());
+        replace_contents(root, first as Id);
+        assert!(copied());
         unsafe {
             corefoundation::api::CFRelease(first);
             corefoundation::api::CFRelease(second);

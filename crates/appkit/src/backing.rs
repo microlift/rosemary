@@ -2660,6 +2660,10 @@ fn gpu_surface(sdl: sdl3::Window, p: &Placed) -> Option<GpuSurface> {
     if !shows_dmabufs(sdl) {
         contents.picture = None;
     }
+    // Without `picture` only a snapshot can be shown.
+    if contents.picture.is_none() && contents.snapshot.is_none() {
+        return None;
+    }
     // The scene applies view alpha the CPU path does not draw layer contents
     // with.
     if p.alpha < 1.0

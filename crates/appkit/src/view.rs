@@ -1421,6 +1421,7 @@ fn gpu_surface_scene_layer(
             rect,
         }),
     };
+    crate::coreanimation::set_shown_from_memory(layer_of(view), surface.contents.picture.is_some());
     let (tiles, capture, dma_sample) = match &surface.contents.picture {
         Some(_) => {
             let (x, y) = (u32::try_from(crop.x).ok()?, u32::try_from(crop.y).ok()?);
@@ -1432,7 +1433,7 @@ fn gpu_surface_scene_layer(
         }
         None => {
             let tiles = crate::backing::NativePixelTiles::from_surface(
-                surface.contents.snapshot.clone(),
+                surface.contents.snapshot.clone()?,
                 crop,
                 surface.contents.opaque,
                 revision,
