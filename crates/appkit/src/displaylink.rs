@@ -20,6 +20,8 @@ pub struct DisplayLink {
     range: FrameRateRange,
     paused: u8,
     invalidated: u8,
+    /// The media time the link's timer was last armed for.
+    due: f64,
 }
 
 /// `CAFrameRateRange`: three `float`s, which AAPCS64 passes and returns in
@@ -100,6 +102,19 @@ fn refresh_around(when: f64, interval: f64, last: f64) -> (f64, f64) {
     (shown, shown + interval)
 }
 
+/// When a link that began a call at `when` calls next: at the first refresh
+/// after that, on the same fixed grid as its stamps, as a vsync arriving while
+/// the main thread is busy leaves the link pending until the loop is free.
+/// Never before a refresh after `due`, the time it was armed for, so a call
+/// that the clock places a hair before its refresh is not called twice for it.
+fn next_call(when: f64, interval: f64, due: f64) -> f64 {
+    if !(interval.is_finite() && interval > 0.0) {
+        return when;
+    }
+    let first_after = ((when / interval).floor() + 1.0) * interval;
+    first_after.max(due + interval)
+}
+
 /// One turn of a link: stamp it and send the selector to the target.
 unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
     let object = info as Id;
@@ -117,14 +132,13 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
         let (shown, next) = refresh_around(when, interval, link.timestamp);
         link.timestamp = shown;
         link.target_timestamp = next;
-        // Due again at that refresh, not an interval after whenever the loop
-        // got round to this one: the lateness would otherwise add up, and the
-        // link would run slower than the display it stands for.
         if !link.timer.is_null() {
             // SAFETY: the `Arc` `schedule` leaked into the object, still held.
             let timer = unsafe { &*(link.timer as *const corefoundation::runloop::Timer) };
-            let wait = (next - when).max(0.0);
-            if wait.is_finite() {
+            let call = next_call(when, interval, link.due);
+            let wait = call - when;
+            if wait.is_finite() && wait >= 0.0 {
+                link.due = call;
                 timer.set_next(at + std::time::Duration::from_secs_f64(wait));
             }
         }
@@ -444,6 +458,22 @@ mod tests {
                 last = grid;
             }
         }
+    }
+
+    #[test]
+    fn a_link_calls_at_the_first_refresh_after_its_call_began() {
+        let interval = 0.25;
+        // On time, and a frame that fits: the next refresh.
+        assert_eq!(next_call(10.0, interval, 10.0), 10.25);
+        assert_eq!(next_call(10.1, interval, 10.0), 10.25);
+        // Late by most of a refresh: still the next one, not the one after it.
+        assert_eq!(next_call(10.24, interval, 10.0), 10.25);
+        // Late past refreshes the busy loop missed: one call, at the next.
+        assert_eq!(next_call(10.6, interval, 10.0), 10.75);
+        // A clock reading a hair before the refresh it was armed for.
+        assert_eq!(next_call(9.999_999, interval, 10.0), 10.25);
+        // The first call, armed for nothing yet.
+        assert_eq!(next_call(10.1, interval, 0.0), 10.25);
     }
 
     #[test]
