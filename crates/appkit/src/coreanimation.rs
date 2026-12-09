@@ -1446,6 +1446,9 @@ pub(crate) struct GpuContents {
     pub(crate) area: Rect,
     /// The layer ignores the contents' alpha.
     pub(crate) opaque: bool,
+    /// The surface's own memory, where the GPU can copy its pixels out
+    /// without a copy on the CPU.
+    pub(crate) picture: Option<std::sync::Arc<crate::backing::Dmabuf>>,
     /// The picture these contents are, read with them: the layer's may have
     /// moved on since.
     pub(crate) generation: u64,
@@ -1503,10 +1506,12 @@ pub(crate) fn gpu_contents(view: Id, rect: Rect) -> Option<GpuContents> {
         return None;
     }
     let area = source_area(placed)?;
+    let picture = crate::backing::surface_dmabuf(contents.0 as CFTypeRef, opaque);
     Some(GpuContents {
         background,
         area,
         opaque,
+        picture,
         snapshot,
         generation,
     })

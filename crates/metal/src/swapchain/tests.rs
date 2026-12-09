@@ -8340,6 +8340,7 @@ fn large_native_dma_source_requires_no_event_thread_pixel_allocation() {
         fourcc: 0,
         modifier: 0,
         planes: vec![],
+        surface: None,
     });
     let admitted = native_scene_source(
         None,
@@ -8417,13 +8418,19 @@ fn real_gbm_picture_with_pixels(
         assert!(!device.is_null(), "GBM device creation failed");
         // Linear AR24 is the portable format for this pixel oracle. No CPU
         // zeroed 6K image is ever handed to AppKit or the Metal worker.
-        let bo = create_bo(device, width, height, u32::from_le_bytes(*b"AR24"), 16);
+        let bo = create_bo(
+            device,
+            width,
+            height,
+            appkit::backing::DRM_FORMAT_ARGB8888,
+            16,
+        );
         assert!(!bo.is_null(), "GBM rejected 6K linear AR24");
         let modifier = bo_modifier(bo);
         assert!(
             importer
                 .formats
-                .contains(&(u32::from_le_bytes(*b"AR24"), modifier)),
+                .contains(&(appkit::backing::DRM_FORMAT_ARGB8888, modifier)),
             "Vulkan importer does not support GBM modifier {modifier:#x}"
         );
         let mut stride = 0u32;
@@ -8457,13 +8464,14 @@ fn real_gbm_picture_with_pixels(
         Arc::new(appkit::backing::Dmabuf {
             width,
             height,
-            fourcc: u32::from_le_bytes(*b"AR24"),
+            fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
             modifier,
             planes: vec![appkit::backing::DmabufPlane {
                 fd: std::os::fd::OwnedFd::from_raw_fd(exported),
                 offset: 0,
                 stride,
             }],
+            surface: None,
         })
     }
 }
@@ -9103,13 +9111,14 @@ fn linear_dma_fallback_maps_only_far_visible_rows_and_keeps_texel_offsets() {
             dmabuf: Some(Arc::new(appkit::backing::Dmabuf {
                 width: 1024,
                 height: 1024,
-                fourcc: u32::from_le_bytes(*b"AR24"),
+                fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
                 modifier: 0,
                 planes: vec![appkit::backing::DmabufPlane {
                     fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
                     offset: 0,
                     stride: 4096,
                 }],
+                surface: None,
             })),
             dma_sample: None,
         }),
@@ -9163,9 +9172,10 @@ fn linear_dma_fallback_maps_only_far_visible_rows_and_keeps_texel_offsets() {
     clone.dmabuf = Some(Arc::new(appkit::backing::Dmabuf {
         width: 1024,
         height: 1024,
-        fourcc: u32::from_le_bytes(*b"AR24"),
+        fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
         modifier: 123,
         planes: vec![],
+        surface: None,
     }));
     assert!(linear_dmabuf_cpu_fallback(&unsupported).is_none());
     drop(original);
@@ -9226,13 +9236,14 @@ fn rejected_linear_dma_without_prior_native_image_stays_in_final_pixels() {
     let picture = Arc::new(appkit::backing::Dmabuf {
         width,
         height,
-        fourcc: u32::from_le_bytes(*b"AR24"),
+        fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
         modifier: 0,
         planes: vec![appkit::backing::DmabufPlane {
             fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
             offset: 0,
             stride,
         }],
+        surface: None,
     });
     let native_frame = appkit::view::Frame {
         x: 40,
@@ -9379,6 +9390,7 @@ fn refused_native_dma_buff_does_not_block_later_cpu_scene() {
                 fourcc: 0,
                 modifier: 0,
                 planes: vec![],
+                surface: None,
             })),
             dma_sample: None,
         }),
@@ -9675,6 +9687,7 @@ fn exercise_direct_first_native_rejection(busy_restore: bool) {
                 fourcc: 0,
                 modifier: u64::MAX,
                 planes: vec![],
+                surface: None,
             })),
             dma_sample: None,
         }),
@@ -9898,6 +9911,7 @@ fn unreadable_dma_rejection_keeps_last_complete_scene_until_cpu_replacement() {
                 fourcc: 0,
                 modifier: u64::MAX,
                 planes: vec![],
+                surface: None,
             })),
             dma_sample: None,
         }),
@@ -10225,6 +10239,7 @@ fn guest_metal_present_cannot_commit_unadmitted_native_geometry_before_dma_refus
                 fourcc: 0,
                 modifier: 0,
                 planes: vec![],
+                surface: None,
             })),
             dma_sample: None,
         }),
@@ -11048,6 +11063,7 @@ fn atomic_scene_replacement_peak_reports_nonprogressing_physical_pressure() {
                 fourcc: 0,
                 modifier: 0,
                 planes: vec![],
+                surface: None,
             })),
             dma_sample: None,
         }),
@@ -15942,13 +15958,14 @@ fn rejected_linear_dma_worker_commits_original_publication() {
     let picture = Arc::new(appkit::backing::Dmabuf {
         width,
         height,
-        fourcc: u32::from_le_bytes(*b"AR24"),
+        fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
         modifier: 0,
         planes: vec![appkit::backing::DmabufPlane {
             fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
             offset: 0,
             stride,
         }],
+        surface: None,
     });
     let id = appkit::backing::NATIVE_SOURCE_BIT | 0xa021usize;
     let native = ScenePlacement {
@@ -17135,6 +17152,7 @@ fn unsupported_device_modifier_is_hard_refusal_not_endless_dma_retry() {
                 stride: p.stride,
             })
             .collect(),
+        surface: None,
     });
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
@@ -17216,6 +17234,7 @@ fn invalid_supported_dma_plane_layout_is_not_retried() {
                 stride: 0,
             })
             .collect(),
+        surface: None,
     });
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
@@ -18358,6 +18377,16 @@ enum SurfaceLook {
     Background,
 }
 
+/// Whether this host can hand a surface's memory to the GPU.
+fn host_shares_surface_memory() -> bool {
+    cfg!(target_os = "linux")
+        && std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/udmabuf")
+            .is_ok()
+}
+
 /// A window whose layer shows an IOSurface, between a blue view below and a
 /// translucent red view above it, presented through the Vulkan swapchain.
 struct SurfaceScene {
@@ -18684,7 +18713,11 @@ impl SurfaceScene {
                     && state.composite.is_some()
                     && !state.scene_restore_pending
                 {
-                    assert!(item.unwrap().is_surface());
+                    // Copied straight out of the surface, where the host can
+                    // hand its memory to the GPU.
+                    let item = item.unwrap();
+                    assert!(item.is_surface());
+                    assert_eq!(item.native_dmabuf.is_some(), host_shares_surface_memory());
                     let shown = self.composite(&mut state);
                     steady = if last.as_ref() == Some(&shown) {
                         steady + 1
@@ -18769,23 +18802,25 @@ fn surface_contents_composite_like_the_cpu(with_metal: bool, look: SurfaceLook) 
 }
 
 /// Whether this process runs the named surface test itself: not when it ran
-/// it in a child, nor without Vulkan.
-fn runs_surface_test(name: &str) -> bool {
-    !isolate_vulkan_graphical_test(name) && std::env::var_os("ROSEMARY_TEST_VULKAN").is_some()
+/// it in a child, nor without Vulkan or, if it needs it, shared surface memory.
+fn runs_surface_test(name: &str, needs_shared_memory: bool) -> bool {
+    std::env::var_os("ROSEMARY_TEST_VULKAN").is_some()
+        && (!needs_shared_memory || host_shares_surface_memory())
+        && !isolate_vulkan_graphical_test(name)
 }
 
 macro_rules! surface_tests {
-    ($($name:ident $body:block)*) => {$(
+    ($($name:ident($needs_shared_memory:expr) $body:block)*) => {$(
         #[test]
         #[cfg(not(target_os = "macos"))]
         fn $name() {
-            if runs_surface_test(stringify!($name)) $body
+            if runs_surface_test(stringify!($name), $needs_shared_memory) $body
         }
     )*};
 }
 
 surface_tests! {
-    surface_row_change_reaches_the_gpu_alone {
+    surface_row_change_reaches_the_gpu_alone(false) {
         let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
         let (first, _) = scene.settle();
         let rows = SurfaceScene::WIDTH * 4 * 3;
@@ -18816,7 +18851,7 @@ surface_tests! {
         scene.finish();
     }
 
-    surface_repainted_in_place_reaches_the_gpu {
+    surface_repainted_in_place_reaches_the_gpu(false) {
         let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
         scene.settle();
         // Its contents left as they were.
@@ -18826,14 +18861,14 @@ surface_tests! {
         scene.finish();
     }
 
-    window_asked_to_present_again_presents_with_a_cached_underlay {
+    window_asked_to_present_again_presents_with_a_cached_underlay(false) {
         let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
         scene.settle();
         scene.presents_after(|| appkit::backing::present_again(scene.sdl));
         scene.finish();
     }
 
-    window_ordered_out_and_back_presents_again {
+    window_ordered_out_and_back_presents_again(false) {
         let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
         scene.settle();
         scene.order("orderOut:");
@@ -18841,7 +18876,7 @@ surface_tests! {
         scene.finish();
     }
 
-    surface_published_off_the_screen_shows_once_back {
+    surface_published_off_the_screen_shows_once_back(false) {
         let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
         scene.settle();
         scene.order("orderOut:");
@@ -18855,7 +18890,7 @@ surface_tests! {
         scene.finish();
     }
 
-    window_exposed_by_the_host_presents_again {
+    window_exposed_by_the_host_presents_again(false) {
         let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
         scene.settle();
         // The host's own event, which no request reliably draws: a compositor may
@@ -18869,11 +18904,23 @@ surface_tests! {
         scene.finish();
     }
 
-    surface_contents_under_metal_composite_like_the_cpu { surface_contents_composite_like_the_cpu(true, SurfaceLook::Plain); }
-    surface_contents_without_metal_composite_like_the_cpu { surface_contents_composite_like_the_cpu(false, SurfaceLook::Plain); }
-    translucent_surface_contents_composite_like_the_cpu { surface_contents_composite_like_the_cpu(false, SurfaceLook::Translucent); }
-    opaque_surface_contents_composite_like_the_cpu { surface_contents_composite_like_the_cpu(false, SurfaceLook::Opaque); }
-    rgba_surface_contents_composite_like_the_cpu { surface_contents_composite_like_the_cpu(false, SurfaceLook::Rgba); }
-    rounded_surface_contents_composite_like_the_cpu { surface_contents_composite_like_the_cpu(false, SurfaceLook::Rounded); }
-    background_surface_contents_composite_like_the_cpu { surface_contents_composite_like_the_cpu(false, SurfaceLook::Background); }
+    surface_turned_opaque_is_copied_from_memory_imported_once(true) {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        scene.settle();
+        let imports = crate::overlay::memory_imports_for_test();
+        send(scene.surface_layer, "setContentsOpaque:", 1u8);
+        let (shown, _) = scene.settle();
+        // The surface's translucent column, its alpha now ignored.
+        assert_eq!(SurfaceScene::pixel(&shown, 40, 65), [0, 5, 60, 255]);
+        assert_eq!(crate::overlay::memory_imports_for_test(), imports);
+        scene.finish();
+    }
+
+    surface_contents_under_metal_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(true, SurfaceLook::Plain); }
+    surface_contents_without_metal_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Plain); }
+    translucent_surface_contents_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Translucent); }
+    opaque_surface_contents_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Opaque); }
+    rgba_surface_contents_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Rgba); }
+    rounded_surface_contents_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Rounded); }
+    background_surface_contents_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Background); }
 }

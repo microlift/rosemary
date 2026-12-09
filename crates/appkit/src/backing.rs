@@ -1079,7 +1079,51 @@ pub struct Dmabuf {
     pub fourcc: u32,
     pub modifier: u64,
     pub planes: Vec<DmabufPlane>,
+    /// The IOSurface whose memory this is, whose CPU writers are kept out
+    /// while the GPU reads it.
+    pub surface: Option<std::sync::Arc<iosurface::GpuMemory>>,
 }
+
+/// `surface`'s memory as a dma-buf the GPU copies its pixels out of, its
+/// alpha ignored when `opaque`.
+pub(crate) fn surface_dmabuf(
+    surface: corefoundation::base::CFTypeRef,
+    opaque: bool,
+) -> Option<std::sync::Arc<Dmabuf>> {
+    let dmabufs = iosurface::gpu_picture(surface, |memory| {
+        let (alpha, opaque) = match memory.pixel_format {
+            iosurface::PIXEL_FORMAT_BGRA => (DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888),
+            iosurface::PIXEL_FORMAT_RGBA => (DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888),
+            _ => return None,
+        };
+        let memory = std::sync::Arc::new(memory);
+        let dmabuf = |fourcc: u32| {
+            Some(std::sync::Arc::new(Dmabuf {
+                width: memory.width,
+                height: memory.height,
+                fourcc,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+                planes: vec![DmabufPlane {
+                    fd: memory.dma_buf.try_clone().ok()?,
+                    offset: u32::try_from(memory.offset).ok()?,
+                    stride: u32::try_from(memory.bytes_per_row).ok()?,
+                }],
+                surface: Some(std::sync::Arc::clone(&memory)),
+            }))
+        };
+        // Both kept with the surface, so the GPU imports its memory once.
+        Some([dmabuf(alpha)?, dmabuf(opaque)?])
+    })?;
+    Some(std::sync::Arc::clone(&dmabufs[usize::from(opaque)]))
+}
+
+/// The DRM fourccs (drm_fourcc.h) of the 32-bit formats IOSurfaces are
+/// shown as: byte order B, G, R, A for `*RGB8888`, R, G, B, A for `*BGR8888`.
+pub const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+pub const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
+pub const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
 pub struct DmabufPlane {
     pub fd: std::os::fd::OwnedFd,
@@ -2612,7 +2656,10 @@ fn gpu_surface(sdl: sdl3::Window, p: &Placed) -> Option<GpuSurface> {
     if !presents_through_gpu(sdl) {
         return None;
     }
-    let contents = crate::coreanimation::gpu_contents(p.view, p.rect)?;
+    let mut contents = crate::coreanimation::gpu_contents(p.view, p.rect)?;
+    if !shows_dmabufs(sdl) {
+        contents.picture = None;
+    }
     // The scene applies view alpha the CPU path does not draw layer contents
     // with.
     if p.alpha < 1.0
@@ -6404,6 +6451,7 @@ mod tests {
             fourcc: 0,
             modifier: 0,
             planes: Vec::new(),
+            surface: None,
         });
         set_overlay(
             view,
@@ -6667,13 +6715,14 @@ mod tests {
             std::sync::Arc::new(Dmabuf {
                 width: 2,
                 height: 2,
-                fourcc: u32::from_le_bytes(*b"AR24"),
+                fourcc: DRM_FORMAT_ARGB8888,
                 modifier: 0,
                 planes: vec![DmabufPlane {
                     fd: OwnedFd::from(std::fs::File::open("/dev/null").unwrap()),
                     offset: 0,
                     stride: 8,
                 }],
+                surface: None,
             })
         };
         let bad = picture();

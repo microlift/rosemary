@@ -285,6 +285,7 @@ impl Gpu {
             fourcc: format.code as u32,
             modifier: format.modifier.into(),
             planes,
+            surface: None,
         });
         pool.targets.push(Target {
             dmabuf,

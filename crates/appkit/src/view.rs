@@ -144,9 +144,14 @@ impl MetalSceneLayer {
         self.native_pixels.is_some() || self.native_tiles.is_some()
     }
 
-    /// Whether this is a layer's IOSurface contents.
+    /// Whether this is a layer's IOSurface contents, as a snapshot or as the
+    /// surface's own memory.
     pub fn is_surface(&self) -> bool {
         self.native_tiles.as_ref().is_some_and(|t| t.is_surface())
+            || self
+                .native_dmabuf
+                .as_ref()
+                .is_some_and(|p| p.surface.is_some())
     }
 }
 
@@ -1416,12 +1421,25 @@ fn gpu_surface_scene_layer(
             rect,
         }),
     };
-    let tiles = crate::backing::NativePixelTiles::from_surface(
-        surface.contents.snapshot.clone(),
-        crop,
-        surface.contents.opaque,
-        revision,
-    )?;
+    let (tiles, capture, dma_sample) = match &surface.contents.picture {
+        Some(_) => {
+            let (x, y) = (u32::try_from(crop.x).ok()?, u32::try_from(crop.y).ok()?);
+            let (width, height) = (
+                u32::try_from(area.width).ok()?,
+                u32::try_from(area.height).ok()?,
+            );
+            (None, None, Some((width, height, x, y)))
+        }
+        None => {
+            let tiles = crate::backing::NativePixelTiles::from_surface(
+                surface.contents.snapshot.clone(),
+                crop,
+                surface.contents.opaque,
+                revision,
+            )?;
+            (Some(std::sync::Arc::new(tiles)), Some(capture), None)
+        }
+    };
     Some(MetalSceneLayer {
         opacity_groups: opacity_groups.to_vec(),
         layer: native_tile_id(view, 0),
@@ -1435,12 +1453,12 @@ fn gpu_surface_scene_layer(
         // falls back to leaves contents square under one.
         rounded: rounded.to_vec(),
         occluded: Vec::new(),
-        native_cpu_capture: Some(capture),
+        native_cpu_capture: capture,
         native_pixels: None,
-        native_tiles: Some(std::sync::Arc::new(tiles)),
-        native_dmabuf: None,
+        native_tiles: tiles,
+        native_dmabuf: surface.contents.picture.clone(),
         native_revision: revision,
-        native_dma_sample: None,
+        native_dma_sample: dma_sample,
     })
 }
 
@@ -1500,7 +1518,8 @@ fn same_metal_scene(a: &[MetalSceneLayer], b: &[MetalSceneLayer]) -> bool {
                 && a.native_dma_sample == b.native_dma_sample
                 && a.native_pixels.is_some() == b.native_pixels.is_some()
                 && a.native_tiles.is_some() == b.native_tiles.is_some()
-                && a.native_dmabuf.is_some() == b.native_dmabuf.is_some()
+                && a.native_dmabuf.as_ref().map(|p| p.fourcc)
+                    == b.native_dmabuf.as_ref().map(|p| p.fourcc)
                 && a.rounded.len() == b.rounded.len()
                 && a.rounded
                     .iter()
@@ -7064,6 +7083,7 @@ mod tests {
                         fourcc: 0,
                         modifier: 0,
                         planes: vec![],
+                        surface: None,
                     },
                 )),
             },
@@ -7345,6 +7365,7 @@ mod tests {
                 fourcc: 0,
                 modifier: 0,
                 planes: vec![],
+                surface: None,
             })),
             native_dma_sample: Some((6016, 3384, 5500, 3200)),
             native_revision: 88,
@@ -7410,6 +7431,7 @@ mod tests {
             fourcc: 0,
             modifier: 0,
             planes: vec![],
+            surface: None,
         });
         for native in [below, above, huge] {
             crate::backing::set_overlay(

@@ -174,22 +174,25 @@ pub(super) enum ScenePrepared {
 const SCENE_IMAGE_BUDGET: u64 = 512 * 1024 * 1024;
 
 // An exact, host-owned copy of an acknowledged native GPU generation.
-// This is deliberately limited to the 32-bit native surface format: a
-// nonmatching source is not safe to reconstruct through a lossy conversion.
+// This is deliberately limited to the 32-bit native formats: a nonmatching
+// source is not safe to reconstruct through a lossy conversion. The bytes go
+// back under the same view swizzle, which a copy does not apply.
 // CPU escrow is not an admission acknowledgement or a visible scene image.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct NativeGpuEscrow {
     width: u32,
     height: u32,
     format: vk::Format,
+    components: vk::ComponentMapping,
     pub(super) pixels: Vec<u8>,
 }
 
 impl NativeGpuEscrow {
     const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    const FORMATS: [vk::Format; 2] = [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM];
 
     pub(super) fn extent(image: &GpuImage) -> Result<u64, String> {
-        if image.format != vk::Format::B8G8R8A8_UNORM
+        if !Self::FORMATS.contains(&image.format)
             || image.depth != 1
             || image.levels != 1
             || image.layers != 1
@@ -244,10 +247,11 @@ impl NativeGpuEscrow {
             buffer: gpu.create_staging_buffer(bytes)?,
         }));
         let source = snapshot.image.image;
-        let (width, height, format) = (
+        let (width, height, format, components) = (
             snapshot.image.width,
             snapshot.image.height,
             snapshot.image.format,
+            snapshot.image.components,
         );
         let read = gpu.one_shot_owned(
             (Arc::clone(&buffer), charge, Arc::clone(snapshot)),
@@ -316,6 +320,7 @@ impl NativeGpuEscrow {
             width,
             height,
             format,
+            components,
             pixels,
         }))
     }
@@ -331,7 +336,7 @@ impl NativeGpuEscrow {
         if gpu.lost.load(Ordering::Acquire) {
             return Err("cannot restore native image on a lost GPU".into());
         }
-        if self.format != vk::Format::B8G8R8A8_UNORM
+        if !Self::FORMATS.contains(&self.format)
             || u64::from(self.width) * u64::from(self.height) * 4 != self.pixels.len() as u64
         {
             return Err("invalid native GPU escrow restoration extent".into());
@@ -340,20 +345,7 @@ impl NativeGpuEscrow {
         let image = BackingImageLease::create_for_window(
             gpu,
             window,
-            &ImageDescription {
-                image_type: vk::ImageType::TYPE_2D,
-                view_type: vk::ImageViewType::TYPE_2D,
-                format: self.format,
-                width: self.width,
-                height: self.height,
-                depth: 1,
-                levels: 1,
-                layers: 1,
-                samples: 1,
-                usage: gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
-                cube: false,
-                components: vk::ComponentMapping::default(),
-            },
+            &super::staged_description(self.format, self.width, self.height, self.components),
         )?;
         let charge = GpuCharge::reserve(window, size)?;
         let staging = Arc::new(Mutex::new(EscrowBuffer {
@@ -415,8 +407,13 @@ pub(super) fn scene_image_bytes(source: PresentSource) -> u64 {
         .saturating_mul(bytes)
 }
 
+/// Whether `image` can take a blit of `source`: a blit writes values as they
+/// are, which a view swizzle would then misread.
 fn source_matches(image: &GpuImage, source: PresentSource) -> bool {
-    image.width == source.width && image.height == source.height && image.format == source.format
+    image.width == source.width
+        && image.height == source.height
+        && image.format == source.format
+        && image.viewed_through(vk::ComponentMapping::default())
 }
 
 // Descriptor sets are separate for every GPU in-flight frame. Reusing one
@@ -770,26 +767,18 @@ fn scene_image(
     BackingImageLease::create_for_window(
         gpu,
         window,
-        &ImageDescription {
-            image_type: vk::ImageType::TYPE_2D,
-            view_type: vk::ImageViewType::TYPE_2D,
-            format: source.format,
-            width: source.width,
-            height: source.height,
-            depth: 1,
-            levels: 1,
-            layers: 1,
-            samples: 1,
-            usage: gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
-            cube: false,
-            components: vk::ComponentMapping::default(),
-        },
+        &super::staged_description(
+            source.format,
+            source.width,
+            source.height,
+            vk::ComponentMapping::default(),
+        ),
     )
 }
 
 /// Synchronize transfers, sampled images and the storage compositor across
 /// the two pipeline stages, including prior WSI/rounding compute reads.
-unsafe fn scene_sync(
+pub(super) unsafe fn scene_sync(
     device: &ash::Device,
     cb: vk::CommandBuffer,
     from: vk::PipelineStageFlags,
@@ -2757,6 +2746,8 @@ impl Swapchain {
                     && !self.scene_has_opacity_groups(layer)
                     && scene.opaque
                     && scene.rounded.is_empty()
+                    // Presenting copies texels, past the view's swizzle.
+                    && scene.snapshot.image.viewed_through(vk::ComponentMapping::default())
                     && scene
                         .clip
                         .is_none_or(|clip| scene_clip_contains(&clip.frame(), &frame))

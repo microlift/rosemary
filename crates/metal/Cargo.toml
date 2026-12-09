@@ -13,6 +13,7 @@ corefoundation.workspace = true
 prefix.workspace = true
 darwin.workspace = true
 foundation.workspace = true
+iosurface.workspace = true
 objc.workspace = true
 metal_translate.workspace = true
 rspirv.workspace = true
@@ -24,7 +25,6 @@ static_init.workspace = true
 
 [dev-dependencies]
 sdl3 = { workspace = true, features = ["test-support"] }
-iosurface.workspace = true
 half.workspace = true
 
 [lints]
