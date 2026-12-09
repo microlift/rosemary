@@ -1,0 +1,973 @@
+//! Syscalls taken at EL0: forwarded to the host with guest buffers bounced
+//! through the kernel, except for the ones that act on the guest's own
+//! address space or thread state.
+
+use std::ffi::CString;
+
+use machish::memory::Prot;
+
+use crate::hvf::sys;
+use crate::kernel::{Kernel, Stop};
+use crate::numbers::{bsd, mach};
+use crate::space::{ANYWHERE_MIN, Access, Backing};
+
+/// arm64 xnu's platform syscall: `x16` holds this and `x3` the call.
+const PLATFORM_SYSCALL: u64 = 0x8000_0000;
+/// `thread_set_tsd_base`, the platform call setting TPIDRRO_EL0.
+const PLATFORM_SET_TSD_BASE: u64 = 2;
+
+const MAXPATHLEN: usize = 1024;
+
+/// <sys/fcntl.h> code-signing commands the libc crate does not carry.
+const F_ADDFILESIGS: i32 = 61;
+const F_ADDFILESIGS_RETURN: i32 = 97;
+const F_CHECK_LV: i32 = 98;
+/// Upper bound on one bounced buffer, so a bogus length cannot exhaust the host.
+const MAX_BOUNCE: usize = 64 << 20;
+
+const KERN_SUCCESS: u64 = 0;
+const KERN_INVALID_ADDRESS: u64 = 1;
+const KERN_NO_SPACE: u64 = 3;
+const KERN_INVALID_ARGUMENT: u64 = 4;
+const MACH_SEND_INVALID_DEST: u64 = 0x1000_0003;
+const VM_FLAGS_ANYWHERE: u64 = 0x1;
+const VM_FLAGS_OVERWRITE: u64 = 0x4000;
+
+type SysResult = Result<(u64, u64), i32>;
+
+struct Args {
+    x: [u64; 8],
+}
+
+impl Args {
+    fn int(&self, i: usize) -> i32 {
+        self.x[i] as i32
+    }
+}
+
+fn host_errno() -> i32 {
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO)
+}
+
+/// Convert a host libc `-1`-on-error return.
+fn host(ret: i64) -> SysResult {
+    if ret == -1 {
+        Err(host_errno())
+    } else {
+        Ok((ret as u64, 0))
+    }
+}
+
+fn copy_in(k: &mut Kernel, ptr: u64, len: usize) -> Result<Vec<u8>, i32> {
+    if len > MAX_BOUNCE {
+        return Err(libc::E2BIG);
+    }
+    let mut buf = vec![0; len];
+    k.space.copy_in(ptr, &mut buf).map_err(|_| libc::EFAULT)?;
+    Ok(buf)
+}
+
+fn copy_out(k: &mut Kernel, ptr: u64, data: &[u8]) -> Result<(), i32> {
+    k.space
+        .copy_out(ptr, data, Access::Write)
+        .map_err(|_| libc::EFAULT)
+}
+
+fn path(k: &mut Kernel, ptr: u64) -> Result<CString, i32> {
+    let bytes = k
+        .space
+        .read_cstr(ptr, MAXPATHLEN)
+        .map_err(|_| libc::EFAULT)?;
+    CString::new(bytes).map_err(|_| libc::EINVAL)
+}
+
+fn out_buffer(len: u64) -> Result<Vec<u8>, i32> {
+    let len = usize::try_from(len).map_err(|_| libc::EINVAL)?;
+    if len > MAX_BOUNCE {
+        return Err(libc::E2BIG);
+    }
+    Ok(vec![0; len])
+}
+
+fn prot_from_bits(bits: i32) -> Prot {
+    Prot {
+        read: bits & libc::PROT_READ != 0,
+        write: bits & libc::PROT_WRITE != 0,
+        exec: bits & libc::PROT_EXEC != 0,
+    }
+}
+
+/// Service the `svc #0x80` that trapped. `None` resumes the guest.
+pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
+    let mut a = Args {
+        x: core::array::from_fn(|i| k.vcpu.reg(i as u32)),
+    };
+    let number = k.vcpu.reg(16);
+    if number == PLATFORM_SYSCALL {
+        let result = platform(k, &a);
+        k.set_syscall_result(result);
+        return None;
+    }
+    let signed = number as i32;
+    if signed < 0 {
+        let trap = signed.unsigned_abs();
+        let kr = mach_trap(k, trap, &a);
+        if k.options.trace_syscalls {
+            eprintln!("[hv] mach {} -> {kr:#x}", names::mach(trap));
+        }
+        // Mach traps return a kern_return_t in x0 and no error flag.
+        k.vcpu.set_reg(0, kr);
+        return None;
+    }
+    let mut number = signed as u32;
+    if number == bsd::SYS_syscall {
+        number = a.x[0] as u32;
+        a.x.copy_within(1.., 0);
+    }
+    if number == bsd::SYS_exit {
+        return Some(Stop::Exited(a.int(0)));
+    }
+    if matches!(
+        number,
+        bsd::SYS_terminate_with_payload | bsd::SYS_abort_with_payload
+    ) {
+        return Some(Stop::Crashed(abort_reason(k, number, &a)));
+    }
+    let result = bsd_call(k, number, &a);
+    if k.options.trace_syscalls {
+        eprintln!(
+            "[hv] {}({:#x}, {:#x}, {:#x}, {:#x}) -> {result:x?}",
+            names::bsd(number),
+            a.x[0],
+            a.x[1],
+            a.x[2],
+            a.x[3]
+        );
+    }
+    k.set_syscall_result(result);
+    None
+}
+
+fn platform(k: &mut Kernel, a: &Args) -> SysResult {
+    match a.x[3] {
+        PLATFORM_SET_TSD_BASE => {
+            k.vcpu.set_sys(sys::TPIDRRO_EL0, a.x[0]);
+            Ok((0, 0))
+        }
+        call => {
+            eprintln!("[hv] unimplemented platform syscall {call}");
+            Err(libc::ENOSYS)
+        }
+    }
+}
+
+fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
+    // SAFETY (all `libc` calls below): every pointer handed to the host is a
+    // bounce buffer or C string owned by this frame, sized as passed.
+    unsafe {
+        match number {
+            bsd::SYS_read | bsd::SYS_read_nocancel => {
+                let mut buf = out_buffer(a.x[2])?;
+                let n = host(libc::read(a.int(0), buf.as_mut_ptr().cast(), buf.len()) as i64)?;
+                copy_out(k, a.x[1], &buf[..n.0 as usize])?;
+                Ok(n)
+            }
+            bsd::SYS_pread | bsd::SYS_pread_nocancel => {
+                let mut buf = out_buffer(a.x[2])?;
+                let n =
+                    host(
+                        libc::pread(a.int(0), buf.as_mut_ptr().cast(), buf.len(), a.x[3] as i64)
+                            as i64,
+                    )?;
+                copy_out(k, a.x[1], &buf[..n.0 as usize])?;
+                Ok(n)
+            }
+            bsd::SYS_write | bsd::SYS_write_nocancel => {
+                let buf = copy_in(k, a.x[1], a.x[2] as usize)?;
+                host(libc::write(a.int(0), buf.as_ptr().cast(), buf.len()) as i64)
+            }
+            bsd::SYS_pwrite => {
+                let buf = copy_in(k, a.x[1], a.x[2] as usize)?;
+                host(libc::pwrite(a.int(0), buf.as_ptr().cast(), buf.len(), a.x[3] as i64) as i64)
+            }
+            bsd::SYS_open | bsd::SYS_open_nocancel => {
+                let p = path(k, a.x[0])?;
+                host(i64::from(libc::open(
+                    p.as_ptr(),
+                    a.int(1),
+                    a.x[2] as libc::c_uint,
+                )))
+            }
+            bsd::SYS_openat | bsd::SYS_openat_nocancel => {
+                let p = path(k, a.x[1])?;
+                host(i64::from(libc::openat(
+                    a.int(0),
+                    p.as_ptr(),
+                    a.int(2),
+                    a.x[3] as libc::c_uint,
+                )))
+            }
+            bsd::SYS_close | bsd::SYS_close_nocancel => host(i64::from(libc::close(a.int(0)))),
+            bsd::SYS_dup => host(i64::from(libc::dup(a.int(0)))),
+            bsd::SYS_shared_region_check_np => match k.shared_region {
+                Some(base) => {
+                    copy_out(k, a.x[0], &base.to_le_bytes())?;
+                    Ok((0, 0))
+                }
+                None => Err(libc::EINVAL),
+            },
+            bsd::SYS_shared_region_map_and_slide_2_np => shared_region_map(k, a),
+            bsd::SYS_fsgetpath => {
+                const FSID_SIZE: usize = 8;
+                let mut fsid = copy_in(k, a.x[2], FSID_SIZE)?;
+                let mut buf = out_buffer(a.x[1])?;
+                let n = fsgetpath(
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    fsid.as_mut_ptr().cast(),
+                    a.x[3],
+                );
+                let n = host(n as i64)?;
+                copy_out(k, a.x[0], &buf[..n.0 as usize])?;
+                Ok(n)
+            }
+            bsd::SYS_access => {
+                let p = path(k, a.x[0])?;
+                host(i64::from(libc::access(p.as_ptr(), a.int(1))))
+            }
+            bsd::SYS_faccessat => {
+                let p = path(k, a.x[1])?;
+                host(i64::from(libc::faccessat(
+                    a.int(0),
+                    p.as_ptr(),
+                    a.int(2),
+                    a.int(3),
+                )))
+            }
+            bsd::SYS_stat64 | bsd::SYS_lstat64 => {
+                let p = path(k, a.x[0])?;
+                let mut st: libc::stat = core::mem::zeroed();
+                let r = if number == bsd::SYS_stat64 {
+                    libc::stat(p.as_ptr(), &mut st)
+                } else {
+                    libc::lstat(p.as_ptr(), &mut st)
+                };
+                host(i64::from(r))?;
+                copy_out(k, a.x[1], as_bytes(&st))?;
+                Ok((0, 0))
+            }
+            bsd::SYS_fstat64 => {
+                let mut st: libc::stat = core::mem::zeroed();
+                host(i64::from(libc::fstat(a.int(0), &mut st)))?;
+                copy_out(k, a.x[1], as_bytes(&st))?;
+                Ok((0, 0))
+            }
+            bsd::SYS_fstatat64 => {
+                let p = path(k, a.x[1])?;
+                let mut st: libc::stat = core::mem::zeroed();
+                host(i64::from(libc::fstatat(
+                    a.int(0),
+                    p.as_ptr(),
+                    &mut st,
+                    a.int(3),
+                )))?;
+                copy_out(k, a.x[2], as_bytes(&st))?;
+                Ok((0, 0))
+            }
+            bsd::SYS_readlink => {
+                let p = path(k, a.x[0])?;
+                let mut buf = out_buffer(a.x[2])?;
+                let n =
+                    host(libc::readlink(p.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) as i64)?;
+                copy_out(k, a.x[1], &buf[..n.0 as usize])?;
+                Ok(n)
+            }
+            bsd::SYS_fcntl | bsd::SYS_fcntl_nocancel => fcntl(k, a),
+            bsd::SYS_getpid => Ok((libc::getpid() as u64, 0)),
+            bsd::SYS_getuid => Ok((u64::from(libc::getuid()), 0)),
+            bsd::SYS_geteuid => Ok((u64::from(libc::geteuid()), 0)),
+            bsd::SYS_getgid => Ok((u64::from(libc::getgid()), 0)),
+            bsd::SYS_getegid => Ok((u64::from(libc::getegid()), 0)),
+            bsd::SYS_issetugid => Ok((libc::issetugid() as u64, 0)),
+            bsd::SYS_thread_selfid => {
+                let mut tid = 0u64;
+                libc::pthread_threadid_np(0 as libc::pthread_t, &mut tid);
+                Ok((tid, 0))
+            }
+            bsd::SYS_gettimeofday => {
+                let mut tv: libc::timeval = core::mem::zeroed();
+                host(i64::from(libc::gettimeofday(
+                    &mut tv,
+                    core::ptr::null_mut(),
+                )))?;
+                if a.x[0] != 0 {
+                    copy_out(k, a.x[0], as_bytes(&tv))?;
+                }
+                // xnu also returns the time in x0/x1, which libsystem's wrapper reads.
+                Ok((tv.tv_sec as u64, tv.tv_usec as u64))
+            }
+            bsd::SYS_getentropy => {
+                let mut buf = out_buffer(a.x[1])?;
+                host(i64::from(libc::getentropy(
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )))?;
+                copy_out(k, a.x[0], &buf)?;
+                Ok((0, 0))
+            }
+            bsd::SYS_getrlimit => {
+                let mut rl: libc::rlimit = core::mem::zeroed();
+                host(i64::from(libc::getrlimit(a.int(0), &mut rl)))?;
+                copy_out(k, a.x[1], as_bytes(&rl))?;
+                Ok((0, 0))
+            }
+            bsd::SYS_sysctl => sysctl(k, a),
+            bsd::SYS_sysctlbyname => sysctlbyname(k, a),
+            bsd::SYS_csops | bsd::SYS_csops_audittoken => forward_csops(k, number, a),
+            bsd::SYS_proc_info => proc_info(k, a),
+            bsd::SYS_mmap => mmap(k, a),
+            bsd::SYS_munmap => {
+                k.space.unmap(a.x[0], a.x[1]);
+                Ok((0, 0))
+            }
+            bsd::SYS_mprotect => {
+                k.space
+                    .protect(a.x[0], a.x[1], prot_from_bits(a.int(2)))
+                    .map_err(|_| libc::ENOMEM)?;
+                Ok((0, 0))
+            }
+            bsd::SYS_madvise => Ok((0, 0)),
+            // FIXME (ACCURACY): signal state is accepted and discarded until
+            // the kernel delivers signals into the guest.
+            bsd::SYS_sigprocmask | bsd::SYS_sigaction | bsd::SYS_sigaltstack => Ok((0, 0)),
+            bsd::SYS_kdebug_typefilter | bsd::SYS_kdebug_trace_string | bsd::SYS_kdebug_trace64 => {
+                Err(libc::ENOTSUP)
+            }
+            _ => {
+                eprintln!("[hv] unimplemented syscall {}", names::bsd(number));
+                Err(libc::ENOSYS)
+            }
+        }
+    }
+}
+
+fn as_bytes<T>(v: &T) -> &[u8] {
+    // SAFETY: plain-old-data host structures, read as their bytes.
+    unsafe { core::slice::from_raw_parts((v as *const T).cast(), size_of::<T>()) }
+}
+
+fn fcntl(k: &mut Kernel, a: &Args) -> SysResult {
+    /// `struct fsignatures`, whose `fs_blob_start` is a file offset for these commands.
+    const FSIGNATURES_SIZE: usize = 56;
+    /// `struct fchecklv`; its message pointer is replaced by null.
+    const FCHECKLV_SIZE: usize = 24;
+    const FCHECKLV_MESSAGE: usize = 16;
+    let (fd, cmd) = (a.int(0), a.int(1));
+    // SAFETY: as in `bsd_call`.
+    unsafe {
+        match cmd {
+            libc::F_GETPATH => {
+                let mut buf = [0u8; MAXPATHLEN];
+                host(i64::from(libc::fcntl(fd, cmd, buf.as_mut_ptr())))?;
+                let len = buf.iter().position(|&b| b == 0).unwrap_or(MAXPATHLEN - 1) + 1;
+                copy_out(k, a.x[2], &buf[..len])?;
+                Ok((0, 0))
+            }
+            F_ADDFILESIGS_RETURN | F_ADDFILESIGS => {
+                let mut s = copy_in(k, a.x[2], FSIGNATURES_SIZE)?;
+                let r = host(i64::from(libc::fcntl(fd, cmd, s.as_mut_ptr())))?;
+                copy_out(k, a.x[2], &s)?;
+                Ok(r)
+            }
+            F_CHECK_LV => {
+                let mut s = copy_in(k, a.x[2], FCHECKLV_SIZE)?;
+                s[FCHECKLV_MESSAGE..].fill(0);
+                host(i64::from(libc::fcntl(fd, cmd, s.as_mut_ptr())))
+            }
+            libc::F_GETFD
+            | libc::F_SETFD
+            | libc::F_GETFL
+            | libc::F_SETFL
+            | libc::F_DUPFD
+            | libc::F_DUPFD_CLOEXEC
+            | libc::F_NOCACHE
+            | libc::F_FULLFSYNC
+            | libc::F_SETNOSIGPIPE
+            | libc::F_GETNOSIGPIPE => host(i64::from(libc::fcntl(fd, cmd, a.x[2] as libc::c_int))),
+            _ => {
+                eprintln!("[hv] unimplemented fcntl command {cmd}");
+                Err(libc::EINVAL)
+            }
+        }
+    }
+}
+
+/// Run a host sysctl with bounced old/new buffers and the guest's `oldlenp`.
+fn sysctl_common(
+    k: &mut Kernel,
+    oldp: u64,
+    oldlenp: u64,
+    newp: u64,
+    newlen: u64,
+    call: impl FnOnce(*mut libc::c_void, *mut usize, *mut libc::c_void, usize) -> i32,
+) -> SysResult {
+    let mut oldlen = if oldlenp != 0 {
+        k.space.read_u64(oldlenp).map_err(|_| libc::EFAULT)? as usize
+    } else {
+        0
+    };
+    let mut old = out_buffer(oldlen as u64)?;
+    let mut new = if newp != 0 {
+        copy_in(k, newp, newlen as usize)?
+    } else {
+        Vec::new()
+    };
+    let r = call(
+        if oldp != 0 {
+            old.as_mut_ptr().cast()
+        } else {
+            core::ptr::null_mut()
+        },
+        if oldlenp != 0 {
+            &mut oldlen
+        } else {
+            core::ptr::null_mut()
+        },
+        if newp != 0 {
+            new.as_mut_ptr().cast()
+        } else {
+            core::ptr::null_mut()
+        },
+        new.len(),
+    );
+    let errno = (r == -1).then(host_errno);
+    // ENOMEM still reports the needed length.
+    if oldlenp != 0 {
+        copy_out(k, oldlenp, &(oldlen as u64).to_le_bytes())?;
+    }
+    if let Some(e) = errno {
+        return Err(e);
+    }
+    if oldp != 0 {
+        copy_out(k, oldp, &old[..oldlen.min(old.len())])?;
+    }
+    Ok((0, 0))
+}
+
+fn sysctl(k: &mut Kernel, a: &Args) -> SysResult {
+    const CTL_MAXNAME: u64 = 12;
+    let namelen = a.x[1];
+    if namelen > CTL_MAXNAME {
+        return Err(libc::EINVAL);
+    }
+    let raw = copy_in(k, a.x[0], namelen as usize * 4)?;
+    let mut name: Vec<libc::c_int> = raw
+        .chunks(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    if name.first() == Some(&libc::CTL_KERN) && name.get(1) == Some(&libc::KERN_USRSTACK64) {
+        eprintln!("[hv] FIXME: kern.usrstack64 reports the host's stack");
+    }
+    // SAFETY: all pointers are bounce buffers sized as passed.
+    sysctl_common(k, a.x[2], a.x[3], a.x[4], a.x[5], |o, ol, n, nl| unsafe {
+        libc::sysctl(name.as_mut_ptr(), name.len() as u32, o, ol, n, nl)
+    })
+}
+
+fn sysctlbyname(k: &mut Kernel, a: &Args) -> SysResult {
+    let name = copy_in(k, a.x[0], a.x[1] as usize)?;
+    let name = CString::new(name).map_err(|_| libc::EINVAL)?;
+    // SAFETY: all pointers are bounce buffers sized as passed.
+    sysctl_common(k, a.x[2], a.x[3], a.x[4], a.x[5], |o, ol, n, nl| unsafe {
+        libc::sysctlbyname(name.as_ptr(), o, ol, n, nl)
+    })
+}
+
+unsafe extern "C" {
+    fn fsgetpath(buf: *mut libc::c_char, size: usize, fsid: *mut libc::c_void, objid: u64)
+    -> isize;
+    fn csops(
+        pid: libc::pid_t,
+        ops: u32,
+        useraddr: *mut libc::c_void,
+        usersize: usize,
+    ) -> libc::c_int;
+    fn csops_audittoken(
+        pid: libc::pid_t,
+        ops: u32,
+        useraddr: *mut libc::c_void,
+        usersize: usize,
+        token: *mut libc::c_void,
+    ) -> libc::c_int;
+    fn proc_pidinfo(
+        pid: libc::c_int,
+        flavor: libc::c_int,
+        arg: u64,
+        buffer: *mut libc::c_void,
+        size: libc::c_int,
+    ) -> libc::c_int;
+}
+
+fn forward_csops(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
+    const AUDIT_TOKEN_SIZE: usize = 32;
+    let mut buf = if a.x[2] != 0 {
+        copy_in(k, a.x[2], a.x[3] as usize)?
+    } else {
+        Vec::new()
+    };
+    let ptr = if a.x[2] != 0 {
+        buf.as_mut_ptr().cast()
+    } else {
+        core::ptr::null_mut()
+    };
+    // SAFETY: bounce buffers sized as passed.
+    let r = unsafe {
+        if number == bsd::SYS_csops {
+            csops(a.int(0), a.x[1] as u32, ptr, buf.len())
+        } else {
+            let mut token = copy_in(k, a.x[4], AUDIT_TOKEN_SIZE)?;
+            csops_audittoken(
+                a.int(0),
+                a.x[1] as u32,
+                ptr,
+                buf.len(),
+                token.as_mut_ptr().cast(),
+            )
+        }
+    };
+    let errno = (r == -1).then(host_errno);
+    if a.x[2] != 0 {
+        copy_out(k, a.x[2], &buf)?;
+    }
+    errno.map_or(Ok((r as u64, 0)), Err)
+}
+
+fn proc_info(k: &mut Kernel, a: &Args) -> SysResult {
+    /// `PROC_INFO_CALL_PIDINFO`, the only call routed so far.
+    const PROC_INFO_CALL_PIDINFO: u64 = 2;
+    if a.x[0] != PROC_INFO_CALL_PIDINFO {
+        eprintln!("[hv] unimplemented proc_info call {}", a.x[0]);
+        return Err(libc::ENOTSUP);
+    }
+    let mut buf = out_buffer(a.x[5])?;
+    // SAFETY: bounce buffer sized as passed.
+    let n = unsafe {
+        proc_pidinfo(
+            a.int(1),
+            a.int(2),
+            a.x[3],
+            buf.as_mut_ptr().cast(),
+            buf.len() as i32,
+        )
+    };
+    if n <= 0 {
+        return Err(host_errno());
+    }
+    copy_out(k, a.x[4], &buf[..n as usize])?;
+    Ok((n as u64, 0))
+}
+
+/// Choose where a new mapping of `size` bytes goes.
+fn place(k: &mut Kernel, hint: u64, size: u64, fixed: bool) -> Result<u64, i32> {
+    if fixed {
+        if !hint.is_multiple_of(crate::arm::PAGE_SIZE) {
+            return Err(libc::EINVAL);
+        }
+        k.space.unmap(hint, size);
+        return Ok(hint);
+    }
+    if hint != 0 && k.space.is_free(hint, size) {
+        return Ok(hint);
+    }
+    k.space
+        .find_free(size, crate::arm::PAGE_SIZE, ANYWHERE_MIN)
+        .ok_or(libc::ENOMEM)
+}
+
+fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
+    let (addr, len, prot_bits, flags, fd, off) =
+        (a.x[0], a.x[1], a.int(2), a.int(3), a.int(4), a.x[5]);
+    if len == 0 || off % crate::arm::PAGE_SIZE != 0 {
+        return Err(libc::EINVAL);
+    }
+    let size = len.next_multiple_of(crate::arm::PAGE_SIZE);
+    let prot = prot_from_bits(prot_bits);
+    if flags & libc::MAP_ANON != 0 {
+        let at = place(k, addr, size, flags & libc::MAP_FIXED != 0)?;
+        k.space.insert(at, size, prot, Backing::Anon);
+        return Ok((at, 0));
+    }
+
+    if flags & libc::MAP_SHARED != 0 && prot.write {
+        // Pages are copies (see `Backing::File`), so writes would never reach the file.
+        eprintln!("[hv] refusing writable MAP_SHARED file mapping");
+        return Err(libc::ENOTSUP);
+    }
+    // FIXME (ACCURACY): a read-only MAP_SHARED mapping does not see later
+    // changes to the file, since its pages are copied on first touch.
+    let file = dup_file(fd)?;
+    let at = place(k, addr, size, flags & libc::MAP_FIXED != 0)?;
+    k.space.insert(
+        at,
+        size,
+        prot,
+        Backing::File {
+            file,
+            offset: off,
+            slide: None,
+        },
+    );
+    Ok((at, 0))
+}
+
+/// `shared_region_map_and_slide_2_np`: map the shared cache's files where
+/// dyld asks, rebasing their pointers by each file's slide as pages populate.
+fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
+    /// `struct shared_file_np`: fd, mapping count, slide.
+    const FILE_SIZE: usize = 12;
+    /// `struct shared_file_mapping_slide_np`.
+    const MAPPING_SIZE: usize = 48;
+    const PROT_MASK: i32 = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+    if k.shared_region.is_some() {
+        return Err(libc::EEXIST);
+    }
+    let (files_count, mappings_count) = (a.x[0] as usize, a.x[2] as usize);
+    let files = copy_in(k, a.x[1], files_count * FILE_SIZE)?;
+    let mappings = copy_in(k, a.x[3], mappings_count * MAPPING_SIZE)?;
+    let word = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let half = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+
+    // Map every file first: the slide info is read from the region just mapped.
+    let mut next = 0usize;
+    let mut base = None;
+    let mut slid = Vec::new();
+    let mut region_slide = None;
+    for f in files.chunks(FILE_SIZE) {
+        let (fd, count, file_slide) = (
+            half(f, 0) as i32,
+            half(f, 4) as usize,
+            u64::from(half(f, 8)),
+        );
+        // dyld sets the slide on the first file only; the whole region moves by it.
+        let slide = *region_slide.get_or_insert(file_slide);
+        if fd == -1 {
+            // No file: dyld's dynamic data, copied from its memory at the "file offset".
+            for m in mappings.chunks(MAPPING_SIZE).skip(next).take(count) {
+                let (address, size, source) = (word(m, 0), word(m, 8), word(m, 16));
+                let prot = prot_from_bits(half(m, 44) as i32 & PROT_MASK);
+                let data = copy_in(k, source, size as usize)?;
+                let at = address + slide;
+                base.get_or_insert(at);
+                k.space.unmap(at, size);
+                k.space.insert(at, size, prot, Backing::Anon);
+                k.space
+                    .copy_out(at, &data, Access::Load)
+                    .map_err(|_| libc::ENOMEM)?;
+            }
+            next += count;
+            continue;
+        }
+        let file = dup_file(fd)?;
+        for m in mappings.chunks(MAPPING_SIZE).skip(next).take(count) {
+            let (address, size, offset) = (word(m, 0), word(m, 8), word(m, 16));
+            let (slide_size, slide_start) = (word(m, 24), word(m, 32));
+            let prot = prot_from_bits(half(m, 44) as i32 & PROT_MASK);
+            let at = address + slide;
+            base.get_or_insert(at);
+            k.space.unmap(at, size);
+            k.space.insert(
+                at,
+                size,
+                prot,
+                Backing::File {
+                    file: file.clone(),
+                    offset,
+                    slide: None,
+                },
+            );
+            if slide_size != 0 {
+                slid.push((
+                    at,
+                    size,
+                    prot,
+                    file.clone(),
+                    offset,
+                    slide,
+                    slide_start,
+                    slide_size,
+                ));
+            }
+        }
+        next += count;
+    }
+    if next != mappings_count {
+        return Err(libc::EINVAL);
+    }
+    for (at, size, prot, file, offset, slide, slide_start, slide_size) in slid {
+        // An unslid address inside the cache's own mappings.
+        let slide_start = slide_start + slide;
+        let bytes = copy_in(k, slide_start, slide_size as usize).inspect_err(|_| {
+            eprintln!("[hv] shared cache slide info unreadable at {slide_start:#x}+{slide_size:#x} (slide {slide:#x})");
+        })?;
+        let info = crate::slide::SlideInfo::parse(&bytes, slide, offset).map_err(|e| {
+            eprintln!("[hv] shared cache slide info rejected: {e:?}");
+            libc::EINVAL
+        })?;
+        k.space.unmap(at, size);
+        k.space.insert(
+            at,
+            size,
+            prot,
+            Backing::File {
+                file,
+                offset,
+                slide: Some(std::sync::Arc::new(info)),
+            },
+        );
+    }
+    if k.options.trace_syscalls {
+        eprintln!("[hv] shared cache mapped, base {base:x?}");
+    }
+    k.shared_region = base;
+    Ok((0, 0))
+}
+
+/// Keep the guest's descriptor's file open for the mapping's lifetime.
+fn dup_file(fd: i32) -> Result<std::sync::Arc<std::fs::File>, i32> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` returns a new descriptor we own, or -1.
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup == -1 {
+        return Err(host_errno());
+    }
+    // SAFETY: `dup` is a fresh descriptor owned by nothing else.
+    Ok(std::sync::Arc::new(unsafe {
+        std::fs::File::from_raw_fd(dup)
+    }))
+}
+
+fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
+    // SAFETY: host Mach calls on the companion's own task, which is the guest's task.
+    unsafe {
+        let task_self = u64::from(mach_task_self_);
+        match trap {
+            mach::task_self_trap => task_self,
+            mach::thread_self_trap => u64::from(mach_thread_self()),
+            mach::host_self_trap => u64::from(mach_host_self()),
+            mach::mach_reply_port => u64::from(mach_reply_port()),
+            mach::_kernelrpc_mach_vm_allocate_trap => {
+                if a.x[0] != task_self {
+                    return KERN_INVALID_ARGUMENT;
+                }
+                let size = a.x[2].next_multiple_of(crate::arm::PAGE_SIZE);
+                let at = if a.x[3] & VM_FLAGS_ANYWHERE != 0 {
+                    match k.space.find_free(size, crate::arm::PAGE_SIZE, ANYWHERE_MIN) {
+                        Some(at) => at,
+                        None => return KERN_NO_SPACE,
+                    }
+                } else {
+                    let Ok(at) = k.space.read_u64(a.x[1]) else {
+                        return KERN_INVALID_ADDRESS;
+                    };
+                    if !k.space.is_free(at, size) {
+                        return KERN_NO_SPACE;
+                    }
+                    at
+                };
+                k.space.insert(at, size, Prot::RW, Backing::Anon);
+                if copy_out(k, a.x[1], &at.to_le_bytes()).is_err() {
+                    return KERN_INVALID_ADDRESS;
+                }
+                KERN_SUCCESS
+            }
+            mach::_kernelrpc_mach_vm_deallocate_trap => {
+                if a.x[0] != task_self {
+                    return KERN_INVALID_ARGUMENT;
+                }
+                k.space.unmap(a.x[1], a.x[2]);
+                KERN_SUCCESS
+            }
+            mach::_kernelrpc_mach_port_deallocate_trap => {
+                u64::from(mach_port_deallocate(a.x[0] as u32, a.x[1] as u32) as u32)
+            }
+            mach::_kernelrpc_mach_port_mod_refs_trap => u64::from(mach_port_mod_refs(
+                a.x[0] as u32,
+                a.x[1] as u32,
+                a.x[2] as u32,
+                a.x[3] as i32,
+            ) as u32),
+            mach::_kernelrpc_mach_vm_map_trap => {
+                // (target, *address, size, mask, flags, cur_protection)
+                if a.x[0] != task_self {
+                    return KERN_INVALID_ARGUMENT;
+                }
+                let size = a.x[2].next_multiple_of(crate::arm::PAGE_SIZE);
+                let (mask, flags) = (a.x[3], a.x[4]);
+                let at = if flags & VM_FLAGS_ANYWHERE != 0 {
+                    let align = (mask + 1).max(crate::arm::PAGE_SIZE);
+                    match k.space.find_free(size, align, ANYWHERE_MIN) {
+                        Some(at) => at,
+                        None => return KERN_NO_SPACE,
+                    }
+                } else {
+                    let Ok(at) = k.space.read_u64(a.x[1]) else {
+                        return KERN_INVALID_ADDRESS;
+                    };
+                    if flags & VM_FLAGS_OVERWRITE != 0 {
+                        k.space.unmap(at, size);
+                    } else if !k.space.is_free(at, size) {
+                        return KERN_NO_SPACE;
+                    }
+                    at
+                };
+                k.space
+                    .insert(at, size, prot_from_bits(a.int(5)), Backing::Anon);
+                if copy_out(k, a.x[1], &at.to_le_bytes()).is_err() {
+                    return KERN_INVALID_ADDRESS;
+                }
+                KERN_SUCCESS
+            }
+            mach::_kernelrpc_mach_vm_protect_trap => {
+                if a.x[0] != task_self {
+                    return KERN_INVALID_ARGUMENT;
+                }
+                // FIXME (ACCURACY): maximum protection is not tracked, so
+                // lowering it is accepted without effect.
+                if a.x[3] != 0 {
+                    return KERN_SUCCESS;
+                }
+                match k.space.protect(a.x[1], a.x[2], prot_from_bits(a.int(4))) {
+                    Ok(()) => KERN_SUCCESS,
+                    Err(_) => KERN_INVALID_ADDRESS,
+                }
+            }
+            mach::_kernelrpc_mach_port_construct_trap => port_construct(k, a),
+            mach::mach_msg2_trap => crate::mach_msg::trap(k, &a.x),
+            mach::_kernelrpc_mach_port_destruct_trap => {
+                u64::from(
+                    mach_port_destruct(a.x[0] as u32, a.x[1] as u32, a.x[2] as i32, a.x[3]) as u32,
+                )
+            }
+            mach::_kernelrpc_mach_port_allocate_trap => {
+                let mut name = 0u32;
+                let kr = mach_port_allocate(a.x[0] as u32, a.x[1] as u32, &mut name);
+                if kr == 0 && copy_out(k, a.x[2], &name.to_le_bytes()).is_err() {
+                    return KERN_INVALID_ADDRESS;
+                }
+                u64::from(kr as u32)
+            }
+            mach::_kernelrpc_mach_port_insert_right_trap => u64::from(mach_port_insert_right(
+                a.x[0] as u32,
+                a.x[1] as u32,
+                a.x[2] as u32,
+                a.x[3] as u32,
+            ) as u32),
+            mach::_kernelrpc_mach_port_guard_trap => {
+                u64::from(
+                    mach_port_guard(a.x[0] as u32, a.x[1] as u32, a.x[2], a.x[3] as i32) as u32,
+                )
+            }
+            mach::_kernelrpc_mach_port_unguard_trap => {
+                u64::from(mach_port_unguard(a.x[0] as u32, a.x[1] as u32, a.x[2]) as u32)
+            }
+            mach::mach_timebase_info_trap => {
+                let mut tb = [0u32; 2];
+                mach_timebase_info(&mut tb);
+                if copy_out(k, a.x[0], as_bytes(&tb)).is_err() {
+                    return KERN_INVALID_ADDRESS;
+                }
+                KERN_SUCCESS
+            }
+            _ => {
+                eprintln!("[hv] unimplemented mach trap {}", names::mach(trap));
+                MACH_SEND_INVALID_DEST
+            }
+        }
+    }
+}
+
+unsafe extern "C" {
+    static mach_task_self_: u32;
+    fn mach_thread_self() -> u32;
+    fn mach_host_self() -> u32;
+    /// Fills `{numer, denom}`.
+    fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
+    fn mach_port_deallocate(task: u32, name: u32) -> i32;
+    fn mach_reply_port() -> u32;
+    fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: i32) -> i32;
+    fn mach_port_construct(task: u32, options: *mut u8, context: u64, name: *mut u32) -> i32;
+    fn mach_port_destruct(task: u32, name: u32, srdelta: i32, guard: u64) -> i32;
+    fn mach_port_allocate(task: u32, right: u32, name: *mut u32) -> i32;
+    fn mach_port_insert_right(task: u32, name: u32, poly: u32, poly_poly: u32) -> i32;
+    fn mach_port_guard(task: u32, name: u32, guard: u64, strict: i32) -> i32;
+    fn mach_port_unguard(task: u32, name: u32, guard: u64) -> i32;
+}
+
+/// `mach_port_construct`, with the guest's `mach_port_options_t` bounced.
+fn port_construct(k: &mut Kernel, a: &Args) -> u64 {
+    /// `sizeof(mach_port_options_t)`: flags, limits, then a 16-byte union.
+    const OPTIONS_SIZE: usize = 24;
+    /// `MPO_SERVICE_PORT`: the union then holds a pointer the host cannot follow.
+    const MPO_SERVICE_PORT: u32 = 0x400;
+    let Ok(mut options) = copy_in(k, a.x[1], OPTIONS_SIZE) else {
+        return KERN_INVALID_ADDRESS;
+    };
+    let flags = u32::from_le_bytes(options[..4].try_into().unwrap());
+    if flags & MPO_SERVICE_PORT != 0 {
+        eprintln!("[hv] unimplemented mach_port_construct with MPO_SERVICE_PORT");
+        return KERN_INVALID_ARGUMENT;
+    }
+    let mut name = 0u32;
+    // SAFETY: `options` is a bounce buffer of the structure's full size.
+    let kr = unsafe { mach_port_construct(a.x[0] as u32, options.as_mut_ptr(), a.x[2], &mut name) };
+    if kr == 0 && copy_out(k, a.x[3], &name.to_le_bytes()).is_err() {
+        return KERN_INVALID_ADDRESS;
+    }
+    u64::from(kr as u32)
+}
+
+fn abort_reason(k: &mut Kernel, number: u32, a: &Args) -> String {
+    // terminate_with_payload has a leading pid argument that abort_with_payload lacks.
+    let base = if number == bsd::SYS_terminate_with_payload {
+        1
+    } else {
+        0
+    };
+    let (namespace, code, message) = (a.x[base], a.x[base + 1], a.x[base + 4]);
+    let text = k
+        .space
+        .read_cstr(message, 4096)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    format!("guest aborted (namespace {namespace}, code {code:#x}): {text}")
+}
+
+/// Names for diagnostics, read from the generated table rather than repeated here.
+mod names {
+    const TABLE: &str = include_str!("../../darwin/src/syscall/numbers.rs");
+
+    fn find(module: &str, prefix: &str, number: u32) -> String {
+        let Some(start) = TABLE.find(&format!("pub mod {module} {{")) else {
+            return number.to_string();
+        };
+        let body = &TABLE[start..];
+        let body = &body[..body.find("\n}").unwrap_or(body.len())];
+        let suffix = format!(": u32 = {number};");
+        body.lines()
+            .find(|l| l.trim_end().ends_with(&suffix))
+            .and_then(|l| l.trim().strip_prefix("pub const "))
+            .and_then(|l| l.split(':').next())
+            .map(|n| n.trim_start_matches(prefix).to_string())
+            .unwrap_or_else(|| number.to_string())
+    }
+
+    pub fn bsd(number: u32) -> String {
+        find("bsd", "SYS_", number)
+    }
+
+    pub fn mach(number: u32) -> String {
+        find("mach", "", number)
+    }
+}

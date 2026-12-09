@@ -1,0 +1,120 @@
+# Design: the Hypervisor.framework companion
+
+Status: experiment. `crates/hypervisor` (`rosemary-hv`) launches ordinary dynamically linked arm64 programs
+through the host's `/usr/lib/dyld` and the shared cache. libSystem and libobjc initialize, `printf`, `malloc`
+and `mach_absolute_time` work, and the program exits with its own status. This works with and without `--tso`.
+
+## Goal
+
+Run Rosemary itself, and the host's arm64 libraries it bridges to, inside a VM whose address space a thin
+XNU-like kernel owns. That gives three things the host process cannot:
+
+* **The low 4 GiB.** The kernel's page tables decide what is mapped, so 32-bit guests get `[0, 4 GiB)` with no
+  address offsetting and no pointer translation in bridged libraries. This replaces the "relocate the low
+  4 GiB" plan in `low-address-space.md`, which needed every host call's pointers converted.
+* **Hardware TSO.** `HV_SYS_REG_ACTLR_EL1` exposes ACTLR_EL1.EnTSO (macOS 15+). `rosemary-hv --tso` sets it
+  and reads it back. No kext and no Rosetta process are needed.
+* **4 KiB pages.** Stage 1 uses a 4 KiB granule whatever the host uses, so x86-64 images get their native
+  protection granularity.
+
+## Shape
+
+```
+host process (rosemary-hv)                      VM
++---------------------------------+             +-------------------------------+
+| kernel: VM map, page tables,    |  hvc #vec   | EL1: vector page only         |
+| syscall forwarding, exec        | <---------- |   (hvc to host, eret back)    |
+| Hypervisor.framework            |  resume at  | EL0: dyld -> Rosemary -> libs |
+|                                 | ----------> |                               |
++---------------------------------+  eret stub  +-------------------------------+
+```
+
+* **EL1 is a stub.** Every vector is `hvc #<index>`. The host reads ESR/ELR/FAR_EL1, services the exception
+  and resumes at an `eret` (or `tlbi vmalle1; eret`) in the same page. All kernel logic is host code for now.
+  Paths that prove hot (page faults, `ulock`, futex-like waits) are the first candidates to move into real
+  EL1 code.
+* **Guest physical memory** is an 8 GiB `MAP_NORESERVE` pool mapped once at IPA `0x4000_0000`. The host
+  commits pages as the guest touches them.
+* **Guest virtual memory** is a VM map (`space.rs`) plus 4-level, 4 KiB stage-1 tables that the host edits
+  directly. Anonymous and file mappings populate on first touch. `PROT_NONE` keeps pages present but EL1-only,
+  so their contents survive.
+* **exec** follows xnu: machish maps the executable with `map_segments` and `protect_segments`, then maps
+  `LC_LOAD_DYLINKER` with a forced slide. `__PAGEZERO` is honoured as a no-access VMA (machish skips it, as it
+  must in a host-native space). The stack holds `[mh] argc argv 0 envp 0 apple 0`. machish now accepts
+  `MH_DYLINKER` images.
+* **Syscalls** are forwarded, with guest buffers copied in and out per call, like `copyin`/`copyout`.
+  Calls that act on the address space (`mmap`, `munmap`, `mprotect`, `mach_vm_*` on `mach_task_self()`)
+  and on thread state (`thread_set_tsd_base` sets TPIDRRO_EL0) are handled by the kernel. Guest fds and Mach
+  port names are the host process's own, which keeps forwarding trivial.
+
+## Hard constraints found so far
+
+### Never put host file pages in stage 2
+
+Mapping a host file `mmap` into the guest with `hv_vm_map` **panicked the host kernel**:
+
+```
+[SPTM] VIOLATION_ILLEGAL_MAPPING_TYPE: sptm_map_page - root_pt_fte->type(XNU_STAGE2_ROOT_TABLE),
+page_fte->type(XNU_USER_EXEC), vaddr(0x240000000)
+```
+
+A page-cache page of a signed binary that is mapped executable anywhere is typed `XNU_USER_EXEC` by SPTM, and
+inserting it into a stage-2 table is a fatal violation. xnu does not refuse the `hv_vm_map`; it panics when the
+stage-2 fault is taken. So file mappings are **copied** into pool pages on first touch (`Backing::File`), and
+`PhysMemory::insert_host` is for anonymous host memory only. This costs page sharing with other processes,
+including for the shared cache. It should be reported to Apple, since an entitled user process can take down
+the machine.
+
+The same rule applies to any future plan to share host memory with the guest (IOSurface, GPU buffers,
+`mach_make_memory_entry`): only anonymous, never-executable host memory may go into stage 2.
+
+### The commpage cannot be mapped
+
+`hv_vm_map` refuses the kernel-owned commpages (`0xFFFFFC000` and the read-only page at `0xFFFFF4000`).
+Both are snapshotted at boot (`FIXME (ACCURACY)`: fields the kernel updates later go stale). In the copy,
+`_COMM_PAGE_USER_TIMEBASE` is changed from `USER_TIMEBASE_NOSPEC_APPLE` to `USER_TIMEBASE_SPEC`, because the
+hypervisor traps Apple's `ACNTVCT_EL0` (`S3_4_C15_C10_6`). The vtimer offset is set to the commpage's
+`_COMM_PAGE_TIMEBASE_OFFSET`, so the guest's `mach_absolute_time()` equals the host's.
+
+### Pointer authentication is off
+
+The vCPU runs with SCTLR_EL1.EnIA/IB/DA/DB clear, so arm64e code's PAC instructions are no-ops
+(`FIXME (ACCURACY)`). The shared cache's authenticated pointers are slid as plain pointers and `aut*` passes
+them through. Re-enabling PAC means signing them during slide with the guest's keys, which only EL1 code can do.
+
+### The shared region
+
+`shared_region_check_np` and `shared_region_map_and_slide_2_np` are implemented by the kernel, because release
+macOS ignores `DYLD_SHARED_REGION=private`. Details that are easy to get wrong:
+
+* dyld puts the slide on the first file entry only. The whole region, every file included, moves by it.
+* An entry with `fd == -1` is dyld's dynamic data. Its "file offset" is a user address to copy `size` bytes from.
+* `sms_slide_start` is an unslid address inside the cache mappings, so it is read after mapping, at `+slide`.
+* Slide info v5: `page_starts` are byte offsets, and chain links are 8-byte strides at bit 52 in both the plain
+  and the authenticated layout.
+
+### Commpage and per-process state
+
+* `_COMM_PAGE_APRR_SUPPORT` is cleared: EL0 cannot reach Apple's SPRR registers in the vCPU, so `MAP_JIT`
+  toggling would trap.
+* The apple strings must carry `ptr_munge`, `stack_guard`, `malloc_entropy` and `th_port`. libpthread
+  aborts ("Token from the kernel is 0") without them.
+
+### Mach messages
+
+`mach_msg2_trap` is forwarded to the host's own `mach_msg2_trap` with the guest's options intact. The classic
+`mach_msg` drops the high option bits that route kobject calls, and the host kernel answers a kobject call
+without `MACH64_SEND_KOBJECT_CALL` with an `EXC_GUARD` kill. Out-of-line regions are copied out of guest memory
+on send and into new guest mappings on receive. Requests to the task port that act on per-task state the
+guest cannot share with the host process are answered by the kernel. For now that is only the
+`task_restartable_ranges_*` routines, which are accepted and not enforced (`FIXME (ACCURACY)`, correct only
+while there is one vCPU).
+
+## Next steps
+
+1. Remaining forwarded calls seen at startup: `getattrlist`, `ioctl`, `socket`, `shm_open`, `__mac_syscall`,
+   and the `mach_msg2` vector form.
+2. Slide info v3 for older caches, and v5 chained fixups for `Backing::File` regions that cross a 16K slide page.
+3. `bsdthread_create` with one vCPU per host thread, and signal delivery into the guest.
+4. Release copied file pages and host regions on unmap. Both currently leak (`FIXME (ACCURACY)`).
+5. Run Rosemary under dyld, then a 32-bit-addressed guest in the low 4 GiB.

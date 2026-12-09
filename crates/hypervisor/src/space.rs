@@ -1,0 +1,565 @@
+//! The guest's virtual address space: stage-1 translation tables at a 4 KiB
+//! granule, owned and edited by the host, plus the VM map they are built from.
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+
+use machish::memory::{AddressSpace, Placement, Prot};
+use machish::raw::Word;
+
+use crate::arm::{PAGE_SIZE, TABLE_ENTRIES, pte};
+use crate::hvf::HvIpa;
+use crate::phys::{PhysError, PhysMemory};
+use crate::slide::SlideInfo;
+
+/// Base of the kernel half (TTBR1), where the vector page lives.
+pub const KERNEL_BASE: u64 = 0xffff_ff80_0000_0000;
+/// Lowest address an unhinted allocation picks: above a 64-bit image's 4 GiB
+/// page zero. Fixed mappings may still go lower, which is the point.
+pub const ANYWHERE_MIN: u64 = 0x1_0000_0000;
+/// One past the highest user address TTBR0 translates.
+pub const USER_END: u64 = 1 << crate::arm::VA_BITS;
+
+const LEVEL_SHIFTS: [u32; 4] = [39, 30, 21, 12];
+
+#[derive(Clone, Debug)]
+pub enum Backing {
+    /// Zero-fill pages from the RAM pool, allocated on first touch.
+    Anon,
+    /// Pool pages filled from `file` at `offset` (for the region's first page) on first touch.
+    ///
+    /// Copied, never mapped: a host page-cache page of a signed binary is typed
+    /// executable by SPTM, and inserting one into a stage-2 table panics the
+    /// host kernel (`VIOLATION_ILLEGAL_MAPPING_TYPE`).
+    File {
+        file: Arc<std::fs::File>,
+        offset: u64,
+        /// Shared cache slide info rebasing the pointers in these pages.
+        slide: Option<Arc<SlideInfo>>,
+    },
+    /// Host memory already in guest physical space; the region's first page is at `ipa`.
+    /// Only for anonymous host memory, for the reason given on `File`.
+    Host { ipa: HvIpa },
+}
+
+#[derive(Clone, Debug)]
+pub struct Vma {
+    pub end: u64,
+    pub prot: Prot,
+    pub backing: Backing,
+}
+
+/// Why a guest access could not be satisfied.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// Nothing is mapped at the address.
+    Unmapped(u64),
+    /// Mapped, but the access is not permitted.
+    Protection(u64),
+    /// Guest physical memory ran out.
+    OutOfMemory,
+    /// Reading the backing file failed.
+    Io(u64),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    Execute,
+    /// A kernel write that ignores user protection, as when loading an image.
+    Load,
+}
+
+pub struct GuestSpace {
+    pub phys: PhysMemory,
+    ttbr0: HvIpa,
+    ttbr1: HvIpa,
+    vmas: BTreeMap<u64, Vma>,
+    /// A live translation was changed or removed since the last TLB flush.
+    tlb_dirty: bool,
+}
+
+fn page_down(v: u64) -> u64 {
+    v & !(PAGE_SIZE - 1)
+}
+
+fn page_up(v: u64) -> u64 {
+    v.next_multiple_of(PAGE_SIZE)
+}
+
+impl GuestSpace {
+    pub fn new(mut phys: PhysMemory) -> Result<Self, PhysError> {
+        let ttbr0 = phys.alloc_page()?;
+        let ttbr1 = phys.alloc_page()?;
+        Ok(GuestSpace {
+            phys,
+            ttbr0,
+            ttbr1,
+            vmas: BTreeMap::new(),
+            tlb_dirty: false,
+        })
+    }
+
+    pub fn ttbr0(&self) -> HvIpa {
+        self.ttbr0
+    }
+
+    pub fn ttbr1(&self) -> HvIpa {
+        self.ttbr1
+    }
+
+    /// Whether the guest TLB must be flushed before resuming, clearing the flag.
+    pub fn take_tlb_dirty(&mut self) -> bool {
+        core::mem::take(&mut self.tlb_dirty)
+    }
+
+    /// Map one EL1-only page of kernel text at `va` in the kernel half.
+    pub fn map_kernel_text(&mut self, va: u64, code: &[u8]) -> Result<(), Fault> {
+        assert!(va >= KERNEL_BASE && code.len() as u64 <= PAGE_SIZE);
+        let ipa = self.phys.alloc_page().map_err(|_| Fault::OutOfMemory)?;
+        let host = self.phys.host_ptr(ipa).unwrap();
+        // SAFETY: a fresh pool page of PAGE_SIZE bytes.
+        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), host, code.len()) };
+        const AP_EL1_RO: u64 = 0b10 << 6;
+        let entry = (ipa & pte::ADDR_MASK)
+            | pte::VALID
+            | pte::TABLE_OR_PAGE
+            | pte::ATTR_NORMAL
+            | pte::SH_INNER
+            | pte::AF
+            | pte::UXN
+            | AP_EL1_RO;
+        let slot = self.walk(va, true)?.ok_or(Fault::OutOfMemory)?;
+        // SAFETY: `walk` returned a live level-3 slot.
+        unsafe { slot.write(entry) };
+        Ok(())
+    }
+
+    /// The level-3 slot for `va`, creating intermediate tables if `create`.
+    fn walk(&mut self, va: u64, create: bool) -> Result<Option<*mut u64>, Fault> {
+        let mut table = if va >= KERNEL_BASE {
+            self.ttbr1
+        } else {
+            self.ttbr0
+        };
+        for (level, shift) in LEVEL_SHIFTS.iter().enumerate() {
+            let index = ((va >> shift) as usize) & (TABLE_ENTRIES - 1);
+            let host = self
+                .phys
+                .host_ptr(table)
+                .expect("table outside guest memory") as *mut u64;
+            // SAFETY: tables are whole pool pages; `index` < 512.
+            let slot = unsafe { host.add(index) };
+            if level == LEVEL_SHIFTS.len() - 1 {
+                return Ok(Some(slot));
+            }
+            // SAFETY: as above.
+            let entry = unsafe { slot.read() };
+            if entry & pte::VALID != 0 {
+                table = entry & pte::ADDR_MASK;
+                continue;
+            }
+            if !create {
+                return Ok(None);
+            }
+            let next = self.phys.alloc_page().map_err(|_| Fault::OutOfMemory)?;
+            // SAFETY: as above.
+            unsafe { slot.write(next | pte::VALID | pte::TABLE_OR_PAGE) };
+            table = next;
+        }
+        unreachable!()
+    }
+
+    fn leaf(ipa: HvIpa, prot: Prot) -> u64 {
+        let mut e = (ipa & pte::ADDR_MASK)
+            | pte::VALID
+            | pte::TABLE_OR_PAGE
+            | pte::ATTR_NORMAL
+            | pte::SH_INNER
+            | pte::AF
+            | pte::PXN;
+        // PROT_NONE keeps the page, visible only to EL1, so its contents survive.
+        e |= if prot == Prot::NONE {
+            pte::AP_EL1_RW
+        } else if prot.write {
+            pte::AP_RW
+        } else {
+            pte::AP_RO
+        };
+        if !prot.exec {
+            e |= pte::UXN;
+        }
+        e
+    }
+
+    /// The VMA containing `va`, with its start.
+    pub fn vma_at(&self, va: u64) -> Option<(u64, Vma)> {
+        let (&start, vma) = self.vmas.range(..=va).next_back()?;
+        (va < vma.end).then(|| (start, vma.clone()))
+    }
+
+    fn overlaps(&self, start: u64, end: u64) -> bool {
+        if let Some((_, v)) = self.vmas.range(..start).next_back()
+            && v.end > start
+        {
+            return true;
+        }
+        self.vmas.range(start..end).next().is_some()
+    }
+
+    /// The lowest free range of `size` bytes at or above `min`, aligned to `align`.
+    pub fn find_free(&self, size: u64, align: u64, min: u64) -> Option<u64> {
+        let align = align.max(PAGE_SIZE);
+        let mut cand = min.next_multiple_of(align);
+        for (&start, vma) in self.vmas.range(..) {
+            if vma.end <= cand {
+                continue;
+            }
+            if start >= cand.checked_add(size)? {
+                break;
+            }
+            cand = vma.end.next_multiple_of(align);
+        }
+        (cand.checked_add(size)? <= USER_END).then_some(cand)
+    }
+
+    pub fn is_free(&self, start: u64, size: u64) -> bool {
+        start.checked_add(size).is_some_and(|end| end <= USER_END)
+            && !self.overlaps(start, start + size)
+    }
+
+    /// Split the VMA spanning `at`, if any, so a VMA boundary falls there.
+    fn split(&mut self, at: u64) {
+        let Some((start, vma)) = self.vma_at(at) else {
+            return;
+        };
+        if start == at {
+            return;
+        }
+        let tail_backing = match vma.backing {
+            Backing::Anon => Backing::Anon,
+            Backing::File {
+                file,
+                offset,
+                slide,
+            } => Backing::File {
+                file,
+                offset: offset + (at - start),
+                slide,
+            },
+            Backing::Host { ipa } => Backing::Host {
+                ipa: ipa + (at - start),
+            },
+        };
+        self.vmas.get_mut(&start).unwrap().end = at;
+        self.vmas.insert(
+            at,
+            Vma {
+                end: vma.end,
+                prot: vma.prot,
+                backing: tail_backing,
+            },
+        );
+    }
+
+    /// Insert a mapping over a range the caller has checked or cleared.
+    pub fn insert(&mut self, start: u64, size: u64, prot: Prot, backing: Backing) {
+        debug_assert!(!self.overlaps(start, start + size));
+        self.vmas.insert(
+            start,
+            Vma {
+                end: start + size,
+                prot,
+                backing,
+            },
+        );
+    }
+
+    /// Remove every mapping in `[start, start+size)`.
+    pub fn unmap(&mut self, start: u64, size: u64) {
+        let (start, end) = (page_down(start), page_up(start + size));
+        self.split(start);
+        self.split(end);
+        let doomed: Vec<(u64, Vma)> = self
+            .vmas
+            .range(start..end)
+            .map(|(&s, v)| (s, v.clone()))
+            .collect();
+        for (s, vma) in doomed {
+            self.vmas.remove(&s);
+            let mut va = s;
+            while va < vma.end {
+                if let Ok(Some(slot)) = self.walk(va, false) {
+                    // SAFETY: live level-3 slot.
+                    let entry = unsafe { slot.read() };
+                    if entry & pte::VALID != 0 {
+                        if !matches!(vma.backing, Backing::Host { .. }) {
+                            self.phys.free_page(entry & pte::ADDR_MASK);
+                        }
+                        // SAFETY: as above.
+                        unsafe { slot.write(0) };
+                        self.tlb_dirty = true;
+                    }
+                }
+                va += PAGE_SIZE;
+            }
+        }
+    }
+
+    /// Change the protection of every mapping in `[start, start+size)`.
+    pub fn protect(&mut self, start: u64, size: u64, prot: Prot) -> Result<(), Fault> {
+        let (start, end) = (page_down(start), page_up(start + size));
+        let mut va = start;
+        while va < end {
+            if self.vma_at(va).is_none() {
+                return Err(Fault::Unmapped(va));
+            }
+            va = self.vma_at(va).unwrap().1.end;
+        }
+        self.split(start);
+        self.split(end);
+        let starts: Vec<u64> = self.vmas.range(start..end).map(|(&s, _)| s).collect();
+        for s in starts {
+            let vma = self.vmas.get_mut(&s).unwrap();
+            vma.prot = prot;
+            let vma_end = vma.end;
+            let mut va = s;
+            while va < vma_end {
+                if let Ok(Some(slot)) = self.walk(va, false) {
+                    // SAFETY: live level-3 slot.
+                    let entry = unsafe { slot.read() };
+                    if entry & pte::VALID != 0 {
+                        let new = Self::leaf(entry & pte::ADDR_MASK, prot);
+                        if new != entry {
+                            // SAFETY: as above.
+                            unsafe { slot.write(new) };
+                            self.tlb_dirty = true;
+                        }
+                    }
+                }
+                va += PAGE_SIZE;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a guest access to `va`, populating the page on first touch.
+    /// Returns the IPA of the page.
+    pub fn touch(&mut self, va: u64, access: Access) -> Result<HvIpa, Fault> {
+        let page = page_down(va);
+        let (start, vma) = self.vma_at(page).ok_or(Fault::Unmapped(va))?;
+        let allowed = match access {
+            Access::Read => vma.prot.read || vma.prot.write || vma.prot.exec,
+            Access::Write => vma.prot.write,
+            Access::Execute => vma.prot.exec,
+            Access::Load => true,
+        };
+        if !allowed {
+            return Err(Fault::Protection(va));
+        }
+        let slot = self.walk(page, true)?.ok_or(Fault::OutOfMemory)?;
+        // SAFETY: live level-3 slot.
+        let entry = unsafe { slot.read() };
+        if entry & pte::VALID != 0 {
+            return Ok(entry & pte::ADDR_MASK);
+        }
+        let ipa = match &vma.backing {
+            Backing::Anon => self.phys.alloc_page().map_err(|_| Fault::OutOfMemory)?,
+            Backing::File {
+                file,
+                offset,
+                slide: None,
+            } => {
+                let ipa = self.phys.alloc_page().map_err(|_| Fault::OutOfMemory)?;
+                // SAFETY: a fresh pool page of PAGE_SIZE bytes.
+                let buf = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        self.phys.host_ptr(ipa).unwrap(),
+                        PAGE_SIZE as usize,
+                    )
+                };
+                if read_full(file, offset + (page - start), buf).is_err() {
+                    self.phys.free_page(ipa);
+                    return Err(Fault::Io(va));
+                }
+                ipa
+            }
+            Backing::File {
+                file,
+                offset,
+                slide: Some(info),
+            } => return self.populate_slid(page, start, &vma, file, offset + (page - start), info),
+            Backing::Host { ipa } => ipa + (page - start),
+        };
+        // SAFETY: as above.
+        unsafe { slot.write(Self::leaf(ipa, vma.prot)) };
+        Ok(ipa)
+    }
+
+    /// Populate every 4 KiB page of the slide page holding file offset `at`
+    /// that falls in this VMA, since a rebase chain can cross guest pages.
+    fn populate_slid(
+        &mut self,
+        page: u64,
+        start: u64,
+        vma: &Vma,
+        file: &std::fs::File,
+        at: u64,
+        info: &SlideInfo,
+    ) -> Result<HvIpa, Fault> {
+        let index = (at - info.mapping_offset) / info.page_size;
+        let slide_page = info.mapping_offset + index * info.page_size;
+        let mut buf = vec![0u8; info.page_size as usize];
+        read_full(file, slide_page, &mut buf).map_err(|_| Fault::Io(page))?;
+        info.apply(index as usize, &mut buf);
+        let first_va = page - (at - slide_page);
+        let mut wanted = None;
+        for (i, chunk) in buf.chunks(PAGE_SIZE as usize).enumerate() {
+            let va = first_va + i as u64 * PAGE_SIZE;
+            if va < start || va >= vma.end {
+                continue;
+            }
+            let slot = self.walk(va, true)?.ok_or(Fault::OutOfMemory)?;
+            // SAFETY: live level-3 slot.
+            let entry = unsafe { slot.read() };
+            let ipa = if entry & pte::VALID != 0 {
+                entry & pte::ADDR_MASK
+            } else {
+                let ipa = self.phys.alloc_page().map_err(|_| Fault::OutOfMemory)?;
+                // SAFETY: a fresh pool page of PAGE_SIZE bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        chunk.as_ptr(),
+                        self.phys.host_ptr(ipa).unwrap(),
+                        chunk.len(),
+                    )
+                };
+                // SAFETY: as above.
+                unsafe { slot.write(Self::leaf(ipa, vma.prot)) };
+                ipa
+            };
+            if va == page {
+                wanted = Some(ipa);
+            }
+        }
+        wanted.ok_or(Fault::Unmapped(page))
+    }
+
+    /// Copy guest memory at `va` into `out`.
+    pub fn copy_in(&mut self, va: u64, out: &mut [u8]) -> Result<(), Fault> {
+        self.each_chunk(va, out.len(), Access::Read, |host, off, len| {
+            // SAFETY: `host` points at `len` bytes of one guest page.
+            unsafe { core::ptr::copy_nonoverlapping(host, out[off..].as_mut_ptr(), len) }
+        })
+    }
+
+    /// Copy `data` into guest memory at `va` under `access` rules.
+    pub fn copy_out(&mut self, va: u64, data: &[u8], access: Access) -> Result<(), Fault> {
+        self.each_chunk(va, data.len(), access, |host, off, len| {
+            // SAFETY: `host` points at `len` bytes of one guest page.
+            unsafe { core::ptr::copy_nonoverlapping(data[off..].as_ptr(), host, len) }
+        })
+    }
+
+    fn each_chunk(
+        &mut self,
+        va: u64,
+        len: usize,
+        access: Access,
+        mut f: impl FnMut(*mut u8, usize, usize),
+    ) -> Result<(), Fault> {
+        let mut done = 0usize;
+        while done < len {
+            let at = va.checked_add(done as u64).ok_or(Fault::Unmapped(va))?;
+            let in_page = (PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize;
+            let n = in_page.min(len - done);
+            let ipa = self.touch(at, access)?;
+            let host = self
+                .phys
+                .host_ptr(ipa + (at & (PAGE_SIZE - 1)))
+                .ok_or(Fault::Unmapped(at))?;
+            f(host, done, n);
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// A NUL-terminated string at `va`, up to `max` bytes.
+    pub fn read_cstr(&mut self, va: u64, max: usize) -> Result<Vec<u8>, Fault> {
+        let mut out = Vec::new();
+        let mut byte = [0u8];
+        while out.len() < max {
+            self.copy_in(va + out.len() as u64, &mut byte)?;
+            if byte[0] == 0 {
+                return Ok(out);
+            }
+            out.push(byte[0]);
+        }
+        Err(Fault::Protection(va))
+    }
+
+    pub fn read_u64(&mut self, va: u64) -> Result<u64, Fault> {
+        let mut b = [0u8; 8];
+        self.copy_in(va, &mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+}
+
+/// Fill `buf` from `file` at `at`; bytes past end of file stay zero, as a
+/// host mapping would read them.
+fn read_full(file: &std::fs::File, at: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        match file.read_at(&mut buf[done..], at + done as u64) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+impl AddressSpace for GuestSpace {
+    fn reserve(
+        &mut self,
+        size: usize,
+        align: usize,
+        placement: Placement,
+    ) -> machish::Result<Word> {
+        let size = page_up(size as u64);
+        let at = match placement {
+            Placement::Fixed(a) if self.is_free(a, size) => a,
+            Placement::Fixed(_) => return Err(machish::Error::Memory("fixed range is occupied")),
+            Placement::Preferred(a) if a >= ANYWHERE_MIN && self.is_free(a, size) => a,
+            _ => self
+                .find_free(size, align as u64, ANYWHERE_MIN)
+                .ok_or(machish::Error::Memory("guest address space exhausted"))?,
+        };
+        self.insert(at, size, Prot::RW, Backing::Anon);
+        Ok(at)
+    }
+
+    fn write(&mut self, addr: Word, data: &[u8]) -> machish::Result<()> {
+        self.copy_out(addr, data, Access::Load)
+            .map_err(|_| machish::Error::Memory("write outside guest mappings"))
+    }
+
+    fn read(&self, _addr: Word, _out: &mut [u8]) -> machish::Result<()> {
+        // Reads populate pages, which needs `&mut self`; the exec path never reads back.
+        Err(machish::Error::Memory(
+            "read-back is unsupported in guest space",
+        ))
+    }
+
+    fn protect(&mut self, addr: Word, len: usize, prot: Prot) -> machish::Result<()> {
+        GuestSpace::protect(self, addr, len as u64, prot)
+            .map_err(|_| machish::Error::Memory("protect outside guest mappings"))
+    }
+
+    fn protect_granularity(&self) -> u64 {
+        PAGE_SIZE
+    }
+}
