@@ -321,7 +321,9 @@ struct Swapchain {
     injected_post_scene_record_error: Option<vk::Result>,
     #[cfg(test)]
     injected_queue_present_error: Option<vk::Result>,
+    /// Images handed to the presentation engine.
     #[cfg(test)]
+    presented_images: usize,
     #[cfg(test)]
     injected_queue_submit_error: Option<vk::Result>,
     /// vkAcquireNextImageKHR succeeded, but its semaphore wait has not yet
@@ -4890,6 +4892,7 @@ impl Swapchain {
             #[cfg(test)]
             injected_queue_present_error: None,
             #[cfg(test)]
+            presented_images: 0,
             #[cfg(test)]
             injected_queue_submit_error: None,
             acquired_unsubmitted: None,
@@ -5732,6 +5735,10 @@ impl Swapchain {
         // then replaces its result to exercise the post-acquire error path.
         #[cfg(test)]
         let result = self.injected_queue_present_error.take().map_or(result, Err);
+        #[cfg(test)]
+        if result.is_ok() {
+            self.presented_images += 1;
+        }
         // Exclude device loss and allocation failures from present-fence
         // waits. The Gamescope WSI opt-in can also omit a signal on ordinary
         // failed presents; keep that driver quirk out of normal WSI paths.

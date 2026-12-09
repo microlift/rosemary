@@ -18621,6 +18621,16 @@ impl SurfaceScene {
         }
     }
 
+    /// Asserts the window presents another image once `action` has run.
+    fn presents_after(&self, action: impl FnOnce()) {
+        let presented = || self.entry.state.lock().unwrap().presented_images;
+        self.pump_a_while();
+        let before = presented();
+        action();
+        self.pump_a_while();
+        assert!(presented() > before);
+    }
+
     /// The window's composite, in the store's BGRA order.
     fn composite(&self, state: &mut Swapchain) -> Vec<u8> {
         state.idle();
@@ -18816,6 +18826,21 @@ surface_tests! {
         scene.finish();
     }
 
+    window_asked_to_present_again_presents_with_a_cached_underlay {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        scene.settle();
+        scene.presents_after(|| appkit::backing::present_again(scene.sdl));
+        scene.finish();
+    }
+
+    window_ordered_out_and_back_presents_again {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        scene.settle();
+        scene.order("orderOut:");
+        scene.presents_after(|| scene.order("orderFront:"));
+        scene.finish();
+    }
+
     surface_published_off_the_screen_shows_once_back {
         let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
         scene.settle();
@@ -18827,6 +18852,20 @@ surface_tests! {
         let (again, store) = scene.settle();
         assert_eq!(SurfaceScene::pixel(&again, 21, 40), [90, 200, 40, 255]);
         assert_ne!(SurfaceScene::pixel(&store, 21, 40), [90, 200, 40, 255]);
+        scene.finish();
+    }
+
+    window_exposed_by_the_host_presents_again {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        scene.settle();
+        // The host's own event, which no request reliably draws: a compositor may
+        // ignore one to minimize and restore.
+        scene.presents_after(|| {
+            assert!(sdl3::video::push_window_event_for_test(
+                sdl3::video::event_type::WINDOW_EXPOSED,
+                scene.sdl
+            ))
+        });
         scene.finish();
     }
 
