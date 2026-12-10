@@ -635,6 +635,16 @@ fn rehome_popup_descendants(old: sdl3::Window, replacement: sdl3::Window) {
     }
 }
 
+/// Whether a live `NSWindow` is a popup below this SDL window.
+fn parents_live_window(sdl: sdl3::Window) -> bool {
+    sdl3::video::window_family(sdl)
+        .into_iter()
+        .skip(1)
+        .any(|member| {
+            sdl3::video::live_window_id(member).is_some() && !window_for(member).is_null()
+        })
+}
+
 /// Destroy an SDL window, telling everything keyed on it first.
 fn destroy_sdl_window(sdl: sdl3::Window) {
     // SDL_DestroyWindow recursively frees popups. Reconcile every descendant
@@ -2901,8 +2911,10 @@ unsafe extern "C" fn order_out(receiver: Id, _sel: Sel, _sender: Id) {
 /// since whoever else holds it would otherwise follow `-window` into freed memory,
 /// and the window leaves every table that answers with it.
 ///
-/// The SDL window is hidden rather than destroyed: a Metal swapchain may still
-/// be keyed by it, and that table is not this crate's to clear.
+/// The SDL window is destroyed with it, and the destroy hooks retire what is
+/// keyed by it, such as a Metal swapchain with its threads and device files.
+/// A window that a live window still hangs from is only hidden, because that
+/// child could not be shown again without it.
 pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
     crate::event::forget_announced(receiver);
     crate::sheet::forget(receiver);
@@ -2947,6 +2959,12 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
     ));
     // SAFETY: `-orderOut:` is `void (id, SEL, id)`; it also gives up key status.
     unsafe { order_out(receiver, sel, std::ptr::null_mut()) };
+    let sdl = window.sdl;
+    if !sdl.is_null() && !parents_live_window(sdl) {
+        crate::opengl::protect_remade_family(sdl);
+        destroy_sdl_window(sdl);
+        window.sdl = std::ptr::null_mut();
+    }
     objc::arc::destroy_weak(&mut window.first_responder);
     objc::arc::destroy_weak(&mut window.initial_first_responder);
     WINDOWS
@@ -4909,6 +4927,41 @@ mod tests {
             assert_eq!(key_window(), under);
             assert_eq!(key_target(under), under);
         }
+    }
+
+    static DESTROYED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    fn note_destroyed(window: sdl3::Window) {
+        DESTROYED.lock().unwrap().push(window as usize);
+    }
+
+    /// A toolkit makes a new window for every menu and tooltip and frees it
+    /// after. Its SDL window must go too, or every one keeps its Metal
+    /// swapchain, threads and device files until the process runs out.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn a_freed_window_destroys_its_sdl_window_and_leaves_the_others() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        add_destroy_hook(note_destroyed);
+        let kept = titled_window();
+        let freed = titled_window();
+        let kept_sdl = window_of(kept).sdl;
+        let freed_sdl = window_of(freed).sdl;
+        assert!(sdl3::video::live_window_id(freed_sdl).is_some());
+
+        assert_eq!(objc::arc::retain_count(freed), 1);
+        objc::arc::release(freed);
+        assert!(sdl3::video::live_window_id(freed_sdl).is_none());
+        assert!(DESTROYED.lock().unwrap().contains(&(freed_sdl as usize)));
+
+        assert!(sdl3::video::live_window_id(kept_sdl).is_some());
+        assert!(!DESTROYED.lock().unwrap().contains(&(kept_sdl as usize)));
+        objc::arc::release(kept);
     }
 
     #[test]
