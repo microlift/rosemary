@@ -19,6 +19,9 @@ struct Region {
     size: u64,
     /// Whether the host has since unmapped or replaced `host`.
     dead: bool,
+    /// Where the companion reaches the memory, if not at `host`: memory the
+    /// host may replace is reached through a view of what the guest sees.
+    view: Option<HostView>,
 }
 
 // SAFETY: the pool and regions are host mappings this value owns outright;
@@ -43,6 +46,9 @@ pub enum PhysError {
     /// Host memory that may not enter stage 2: file-backed, possibly
     /// executable, or not wholly mapped.
     NotData(u64),
+    /// Host memory the host may replace whose identity cannot be held to
+    /// notice it. See [`crate::watch`].
+    Unwatchable(u64),
 }
 
 impl From<HvError> for PhysError {
@@ -61,6 +67,12 @@ impl std::fmt::Display for PhysError {
                 write!(
                     f,
                     "host memory at {at:#x} is not anonymous, never-executable data"
+                )
+            }
+            PhysError::Unwatchable(at) => {
+                write!(
+                    f,
+                    "host memory at {at:#x} cannot be watched for replacement"
                 )
             }
         }
@@ -95,6 +107,7 @@ impl PhysMemory {
                 host: NonNull::new(host.cast()).expect("mmap returned null"),
                 size: pool_size,
                 dead: false,
+                view: None,
             },
             pool_used: 0,
             free_pages: Vec::new(),
@@ -146,7 +159,21 @@ impl PhysMemory {
     ) -> Result<HvIpa, PhysError> {
         forbid_exec(host.as_ptr() as u64, size, writable)?;
         check_data_only(host.as_ptr() as u64, size, false)?;
-        self.map_region(host, size, writable)
+        self.map_region(host, size, writable, None)
+    }
+
+    /// Insert memory the host may replace, as `insert_host` does, reaching
+    /// it from the companion through `view` from then on.
+    pub fn insert_host_viewed(
+        &mut self,
+        host: NonNull<u8>,
+        size: u64,
+        writable: bool,
+        view: HostView,
+    ) -> Result<HvIpa, PhysError> {
+        forbid_exec(host.as_ptr() as u64, size, writable)?;
+        check_data_only(host.as_ptr() as u64, size, false)?;
+        self.map_region(host, size, writable, Some(view))
     }
 
     /// Make a writable shared mapping of a data file at `host` guest-visible,
@@ -157,7 +184,7 @@ impl PhysMemory {
     pub fn insert_host_file(&mut self, host: NonNull<u8>, size: u64) -> Result<HvIpa, PhysError> {
         forbid_exec(host.as_ptr() as u64, size, true)?;
         check_data_only(host.as_ptr() as u64, size, true)?;
-        self.map_region(host, size, true)
+        self.map_region(host, size, true, None)
     }
 
     fn map_region(
@@ -165,6 +192,7 @@ impl PhysMemory {
         host: NonNull<u8>,
         size: u64,
         writable: bool,
+        view: Option<HostView>,
     ) -> Result<HvIpa, PhysError> {
         let ipa = self.next_region_ipa;
         // SAFETY: the caller keeps `host` mapped until `remove_host`.
@@ -186,19 +214,9 @@ impl PhysMemory {
             host,
             size,
             dead: false,
+            view,
         });
         Ok(ipa)
-    }
-
-    /// Watch region `ipa`, host memory the host kernel mapped into this task
-    /// itself, for the host unmapping or replacing it. See [`crate::watch`].
-    pub fn watch_host(&mut self, ipa: HvIpa) {
-        if let Some(r) = self.regions.iter().find(|r| r.ipa == ipa) {
-            let at = r.host.as_ptr() as u64;
-            if let Some(object) = host_object_at(at) {
-                crate::watch::add(ipa, at, r.size, object);
-            }
-        }
     }
 
     /// Retire regions [`crate::watch`] found the host kernel has unmapped or
@@ -272,14 +290,15 @@ impl PhysMemory {
         Ok(())
     }
 
-    /// The host address backing `ipa`. None for a retired region, whose host
-    /// address may now hold memory that is not the guest's.
+    /// The host address the companion reaches `ipa` at. None for a retired
+    /// region, which no guest mapping uses any more.
     pub fn host_ptr(&self, ipa: HvIpa) -> Option<*mut u8> {
         let region = core::iter::once(&self.pool)
             .chain(self.regions.iter().filter(|r| !r.dead))
             .find(|r| ipa >= r.ipa && ipa < r.ipa + r.size)?;
-        // SAFETY: in bounds of the region's host mapping.
-        Some(unsafe { region.host.as_ptr().add((ipa - region.ipa) as usize) })
+        let base = region.view.as_ref().map_or(region.host, |v| v.at);
+        // SAFETY: in bounds of the region's host mapping, or of its view.
+        Some(unsafe { base.as_ptr().add((ipa - region.ipa) as usize) })
     }
 }
 
@@ -315,6 +334,37 @@ unsafe extern "C" {
         info: *mut RegionInfo,
         count: *mut u32,
     ) -> i32;
+    fn mach_make_memory_entry_64(
+        task: u32,
+        size: *mut u64,
+        offset: u64,
+        permission: i32,
+        object_handle: *mut u32,
+        parent_entry: u32,
+    ) -> i32;
+    fn mach_port_deallocate(task: u32, name: u32) -> i32;
+    fn mach_vm_map(
+        task: u32,
+        address: *mut u64,
+        size: u64,
+        mask: u64,
+        flags: i32,
+        object: u32,
+        offset: u64,
+        copy: i32,
+        cur_protection: i32,
+        max_protection: i32,
+        inheritance: u32,
+    ) -> i32;
+    fn mach_vm_deallocate(task: u32, address: u64, size: u64) -> i32;
+}
+
+fn data_prot(writable: bool) -> i32 {
+    if writable {
+        VM_PROT_READ | VM_PROT_WRITE
+    } else {
+        VM_PROT_READ
+    }
 }
 
 const KERN_SUCCESS: i32 = 0;
@@ -347,11 +397,7 @@ const VM_PROT_EXECUTE: i32 = 4;
 /// if `writable`), so no later `mprotect` in this process can make it
 /// executable.
 fn forbid_exec(addr: u64, size: u64, writable: bool) -> Result<(), PhysError> {
-    let max = if writable {
-        VM_PROT_READ | VM_PROT_WRITE
-    } else {
-        VM_PROT_READ
-    };
+    let max = data_prot(writable);
     // SAFETY: only narrows protection of memory the caller owns.
     let kr = unsafe { mach_vm_protect(mach_task_self_, addr, size, 1, max) };
     if kr == KERN_SUCCESS {
@@ -380,11 +426,114 @@ fn host_region(addr: u64) -> Option<(u64, u64, RegionInfo)> {
     (kr == KERN_SUCCESS).then_some((start, len, info))
 }
 
-/// The VM object mapped at `addr` in this task, if any.
-pub fn host_object_at(addr: u64) -> Option<u32> {
-    host_region(addr)
-        .filter(|&(start, _, _)| start <= addr)
-        .map(|(_, _, info)| info.object_id)
+/// Which memory a host mapping shows: the VM object behind it and where in
+/// that object it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostIdentity {
+    object: u32,
+    offset: u64,
+}
+
+/// The identity of the memory mapped at `[addr, addr + size)`, if one
+/// mapping holds all of it. An id only names an object while something
+/// holds it: xnu gives a freed object's id to the next one made, usually.
+pub fn host_identity(addr: u64, size: u64) -> Option<HostIdentity> {
+    let (start, len, info) = host_region(addr)?;
+    (start <= addr && addr + size <= start + len).then(|| HostIdentity {
+        object: info.object_id,
+        offset: info.offset + (addr - start),
+    })
+}
+
+/// A reference on the VM object mapped at a host address, through a memory
+/// entry, which keeps the object and so its id from being reused.
+pub struct HostObjectRef {
+    entry: u32,
+    size: u64,
+    writable: bool,
+}
+
+impl HostObjectRef {
+    pub fn take(addr: u64, size: u64, writable: bool) -> Option<Self> {
+        const MACH_PORT_NULL: u32 = 0;
+        let (mut len, mut entry) = (size, MACH_PORT_NULL);
+        // SAFETY: names memory of our own task; writes only the out-pointers.
+        let kr = unsafe {
+            mach_make_memory_entry_64(
+                mach_task_self_,
+                &mut len,
+                addr,
+                data_prot(writable),
+                &mut entry,
+                MACH_PORT_NULL,
+            )
+        };
+        if kr != KERN_SUCCESS {
+            return None;
+        }
+        let held = HostObjectRef {
+            entry,
+            size,
+            writable,
+        };
+        // An entry short of `size` would not hold all of it.
+        (len >= size).then_some(held)
+    }
+
+    /// Map the memory held somewhere new in this task, never executable.
+    pub fn map(&self) -> Option<HostView> {
+        const VM_FLAGS_ANYWHERE: i32 = 1;
+        const VM_INHERIT_NONE: u32 = 2;
+        let mut at = 0u64;
+        let prot = data_prot(self.writable);
+        // SAFETY: a new mapping of our own memory entry, wherever is free.
+        let kr = unsafe {
+            mach_vm_map(
+                mach_task_self_,
+                &mut at,
+                self.size,
+                0,
+                VM_FLAGS_ANYWHERE,
+                self.entry,
+                0,
+                0,
+                prot,
+                prot,
+                VM_INHERIT_NONE,
+            )
+        };
+        (kr == KERN_SUCCESS).then(|| HostView {
+            at: NonNull::new(at as *mut u8).unwrap(),
+            size: self.size,
+        })
+    }
+}
+
+/// A mapping of host memory made from a [`HostObjectRef`], which shows that
+/// memory whatever the host later maps where it was first found.
+pub struct HostView {
+    at: NonNull<u8>,
+    size: u64,
+}
+
+impl HostView {
+    pub fn addr(&self) -> u64 {
+        self.at.as_ptr() as u64
+    }
+}
+
+impl Drop for HostView {
+    fn drop(&mut self) {
+        // SAFETY: the mapping `map` made, removed once.
+        unsafe { mach_vm_deallocate(mach_task_self_, self.addr(), self.size) };
+    }
+}
+
+impl Drop for HostObjectRef {
+    fn drop(&mut self) {
+        // SAFETY: the send right `take` made, released once.
+        unsafe { mach_port_deallocate(mach_task_self_, self.entry) };
+    }
 }
 
 /// The bounds of the host mapping holding `addr`, if any.

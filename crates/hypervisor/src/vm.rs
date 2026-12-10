@@ -3,6 +3,7 @@
 //! space; sent to the host, they would act on the companion's own.
 
 use crate::kernel::Kernel;
+use crate::phys::PhysError;
 use crate::space::{ANYWHERE_MIN, Backing, GUEST_ZONE_END};
 use machish::memory::Prot;
 
@@ -623,15 +624,26 @@ pub fn adopt(k: &mut Kernel, va: u64) -> bool {
         write: writable,
         exec: false,
     };
-    let shared = space.phys.insert_host(host, len, max_writable);
+    // Memory the host may replace is shared only while it can be watched,
+    // and the companion reaches it through a view that cannot change under
+    // the guest before it is retired.
+    let watched = crate::watch::HostMapping::capture(start, len, max_writable)
+        .and_then(|mapping| Some((mapping.view()?, mapping)));
+    let shared = match watched {
+        Some((view, mapping)) => space
+            .phys
+            .insert_host_viewed(host, len, max_writable, view)
+            .map(|ipa| (ipa, mapping)),
+        None => Err(PhysError::Unwatchable(start)),
+    };
     let how = if shared.is_ok() {
         "shared"
     } else {
         "copied on touch"
     };
     match shared {
-        Ok(ipa) => {
-            space.phys.watch_host(ipa);
+        Ok((ipa, mapping)) => {
+            crate::watch::add(ipa, mapping);
             space.insert(start, len, prot, Backing::Host { ipa });
         }
         // As in `map_entry`, read-only memory stage 2 cannot take is copied
