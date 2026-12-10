@@ -76,6 +76,25 @@ the machine.
 The same rule applies to any future plan to share host memory with the guest (IOSurface, GPU buffers,
 `mach_make_memory_entry`): only anonymous, never-executable host memory may go into stage 2.
 
+### Host shared memory
+
+Services map memory into the calling task, which is the companion (`coreservicesd`'s universe, WindowServer
+state, `logd` buffers), and libraries pass memory entries around. `PhysMemory::insert_host` takes such
+memory only after lowering its maximum protection to exclude execute and checking it is anonymous, not
+copy-on-write and not a submap. Memory IOKit, IOSurface or the GPU may also map (tagged `VM_MEMORY_IOKIT`,
+`VM_MEMORY_IOSURFACE`, `VM_MEMORY_IOACCELERATOR`, or wired by its owner) is refused too, since whether SPTM
+lets stage 2 take device-mapped pages is unknown.
+
+Hypervisor.framework refuses read-only host memory (`HV_ERROR`), even when mapped read-only. Such memory is
+`Backing::HostCopy`: pool pages copied from the host on touch and invalidated whenever a Mach message or event
+reaches the guest, since that is when a service tells a client it has changed. A one-time copy is not
+enough: CarbonCore's lookups in the `coreservicesd` universe missed entries added after the copy, and fell
+back to an unbounded parent walk.
+
+To keep guest allocations from colliding with memory services map into the companion, the companion
+reserves `[4 GiB, GUEST_ZONE_END)` at boot. Host memory that appears above it is adopted at the same
+address when the guest first touches it (`vm::adopt`).
+
 ### The commpage cannot be mapped
 
 `hv_vm_map` refuses the kernel-owned commpages (`0xFFFFFC000` and the read-only page at `0xFFFFF4000`).
@@ -217,13 +236,25 @@ stacks) is aligned and sized in 16 KiB units (`arm::USER_PAGE_SIZE`). Before thi
 mapping made Cranelift `mprotect` a range starting in a hole. `MAP_FIXED` keeps 4 KiB granularity, which is
 what x86-64 images will want.
 
+## Processes
+
+A guest cannot start another process: `fork`, `vfork` and `posix_spawn` fail with `ENOTSUP`. `execve` replaces
+the image in place, in the same VM and host process, and is refused while other guest threads are alive.
+Forking the host process copies a live VM's wired, stage-2-mapped memory into a child that has no VM, and was
+running when the host kernel panicked in task teardown; Hypervisor.framework also refuses to make a VM in a
+forked child. Starting a companion per guest process avoids the fork but leaves guests unable to reach each
+other except through the host. `hypervisor-processes.md` proposes keeping every guest process in one VM,
+with a host stub per process for pid, identity and host IPC.
+
 ## Next steps
 
 1. Remaining calls seen at startup, Rosemary's included: `getattrlist`, `ioctl`, `socket`, `shm_open`,
    `__mac_syscall`, `csrctl`, `crossarch_trap`, `__disable_threadsignal`, `gettid`, `fcntl(F_ADDSIGS)`,
    `proc_info` call 5 (`PROC_INFO_CALL_SETCONTROL`), `thread_get_special_reply_port`,
-   `host_create_mach_voucher_trap`, and the `mach_msg2` vector form. `posix_spawn` is missing, so Rosemary
-   cannot start its background AOT build or a process server.
+   `host_create_mach_voucher_trap`, and the `mach_msg2` vector form. `fork` and `posix_spawn` are
+   refused (see "Processes"), so Rosemary cannot start its background AOT build or a process server.
+   Sandbox `__mac_syscall`s (check, extension issue/consume) are unimplemented; their argument blocks are
+   private and hold pointers.
 2. Slide info v3 for older caches, and v5 chained fixups for `Backing::File` regions that cross a 16K slide page.
 3. `EVFILT_MACHPORT` receive-on-delivery on workloops and `NOTE_WL_SYNC_IPC` (Mach channels, XPC), then signal
    delivery into the guest.
@@ -231,3 +262,6 @@ what x86-64 images will want.
 5. ~~Run Rosemary under dyld~~ (done, with hardware TSO). Next: a 32-bit-addressed guest in the low 4 GiB.
 6. Let x86-64 images use 4 KiB protection granularity: tell an emulated guest 4 KiB pages while Rosemary's
    own code keeps 16 KiB placements.
+7. GPU memory. OpenGL and Metal get as far as IOGPU resource creation, which maps `VM_MEMORY_IOACCELERATOR`
+   memory into the companion; the guest cannot reach it while such memory is kept out of stage 2. Either
+   stage 2 is shown to take it safely, or GPU-facing libraries run on the host side of a call bridge.
