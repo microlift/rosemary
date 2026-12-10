@@ -74,6 +74,15 @@ pub(crate) unsafe fn body<'a, T>(receiver: Id) -> &'a mut T {
     unsafe { &mut (*(receiver as *mut Object<T>)).body }
 }
 
+/// Where the body of an object is, for one whose parts different threads use.
+///
+/// # Safety
+/// As [`body`]'s, without claiming access to any of it.
+pub(crate) unsafe fn body_ptr<T>(receiver: Id) -> *mut T {
+    // SAFETY: the caller guarantees the receiver's layout.
+    unsafe { std::ptr::addr_of_mut!((*(receiver as *mut Object<T>)).body) }
+}
+
 /// Read a live body's fields without claiming exclusive access.
 ///
 /// # Safety

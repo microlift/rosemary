@@ -88,7 +88,7 @@ static MODIFIED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// Mark `start..end` of a managed buffer as written by the CPU.
 fn mark_modified(receiver: Id, start: u64, end: u64) {
     // SAFETY: a buffer of this crate's.
-    let body = unsafe { object::body::<Buffer>(receiver) };
+    let body = unsafe { object::body_ref::<Buffer>(receiver) };
     let Some(mirror) = &body.mirror else {
         return;
     };

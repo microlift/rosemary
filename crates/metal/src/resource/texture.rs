@@ -844,6 +844,8 @@ pub(super) unsafe extern "C" fn get_bytes_slice(
         staging: Some(staging),
         texture: objc::arc::retain(receiver) as usize,
     }));
+    // The copy reads what every command buffer committed before it drew.
+    gpu.recorder.wait_for_commits();
     let result = gpu.one_shot_owned(
         std::sync::Arc::clone(&staging),
         |device, command_buffer, owned| {

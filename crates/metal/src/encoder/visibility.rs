@@ -130,8 +130,9 @@ impl Occlusion {
 /// How many queries `command_buffer` has taken from its current pool.
 #[cfg(test)]
 pub(crate) fn queries_taken(command_buffer: Id) -> u32 {
-    // SAFETY: a command buffer of this crate's.
-    let command = unsafe { object::body::<CommandBuffer>(command_buffer) };
+    settle_for_test(command_buffer);
+    // SAFETY: a command buffer of this crate's, whose recorder is idle.
+    let command = unsafe { CommandBuffer::of(command_buffer) };
     command.occlusion.current.map_or(0, |(_, next)| next)
 }
 
@@ -143,7 +144,10 @@ pub(super) unsafe extern "C" fn set_visibility_result_mode(
     offset: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    unsafe { EncoderHandle::of(receiver) }.call(move |encoder| set_mode(encoder, mode, offset));
+}
+
+fn set_mode(encoder: &mut Encoder, mode: u64, offset: u64) {
     if encoder.kind != Kind::Render || !encoder.in_render_pass {
         return;
     }
@@ -265,7 +269,7 @@ fn record_resolve(
     } else {
         let staging = gpu.create_staging_buffer(results_size)?;
         let found = (staging.buffer, 0);
-        command.staging.push(staging);
+        command.arena.staging.push(staging);
         found
     };
     // SAFETY: a buffer of this crate's, retained when the pass began.

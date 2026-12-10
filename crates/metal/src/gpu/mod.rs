@@ -148,6 +148,8 @@ pub struct Gpu {
     /// The thread drawables are presented on, so presentation never holds
     /// up a commit.
     pub(crate) presenter: crate::present::Presenter,
+    /// The thread encoders' calls are recorded on.
+    pub(crate) recorder: crate::encoder::Recorder,
     /// VK_ERROR_DEVICE_LOST invalidates the logical device, not one window.
     pub(crate) lost: AtomicBool,
     memory: vk::PhysicalDeviceMemoryProperties,
@@ -1032,6 +1034,7 @@ impl Gpu {
             submissions: crate::submission::Tracker::new(),
             deferred: deferred::Deferred::default(),
             presenter: crate::present::Presenter::new(),
+            recorder: crate::encoder::Recorder::default(),
             lost: AtomicBool::new(false),
             memory,
             limits: properties.limits,

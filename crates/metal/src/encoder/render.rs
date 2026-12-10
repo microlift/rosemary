@@ -2,27 +2,24 @@ use super::*;
 
 pub(super) unsafe extern "C" fn draw_primitives(
     receiver: Id,
-    _sel: Sel,
+    sel: Sel,
     primitive: u64,
     vertex_start: u64,
     vertex_count: u64,
     instance_count: u64,
 ) {
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    let Some((device, command)) = encoder.prepare_draw(primitive, 0) else {
-        return;
-    };
-    // SAFETY: recording into this command buffer.
-    encoder.record(|| unsafe {
-        device.cmd_draw(
-            command,
-            vertex_count as u32,
-            instance_count.max(1) as u32,
-            vertex_start as u32,
+    // SAFETY: as for the form with a base instance.
+    unsafe {
+        draw_primitives_base(
+            receiver,
+            sel,
+            primitive,
+            vertex_start,
+            vertex_count,
+            instance_count,
             0,
-        );
-    });
+        )
+    };
 }
 
 pub(super) unsafe extern "C" fn draw_primitives_base(
@@ -35,26 +32,19 @@ pub(super) unsafe extern "C" fn draw_primitives_base(
     base_instance: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    let Some((device, command)) = encoder.prepare_draw(primitive, base_instance) else {
-        return;
-    };
-    // SAFETY: recording into this command buffer.
-    encoder.record(|| unsafe {
-        device.cmd_draw(
-            command,
-            vertex_count as u32,
-            instance_count.max(1) as u32,
-            vertex_start as u32,
-            base_instance as u32,
-        );
+    unsafe { EncoderHandle::of(receiver) }.emit(Op::Draw {
+        primitive: primitive.min(u64::from(u8::MAX)) as u8,
+        first: vertex_start as u32,
+        count: vertex_count as u32,
+        instances: instance_count.max(1) as u32,
+        base_instance: base_instance as u32,
     });
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe extern "C" fn draw_indexed_primitives(
     receiver: Id,
-    _sel: Sel,
+    sel: Sel,
     primitive: u64,
     index_count: u64,
     index_type: u64,
@@ -62,11 +52,11 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives(
     index_offset: u64,
     instance_count: u64,
 ) {
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    // SAFETY: as for the form with a base vertex.
     unsafe {
-        draw_indexed(
-            encoder,
+        draw_indexed_primitives_base(
+            receiver,
+            sel,
             primitive,
             index_count,
             index_type,
@@ -93,74 +83,15 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives_base(
     base_instance: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    unsafe {
-        draw_indexed(
-            encoder,
-            primitive,
-            index_count,
-            index_type,
-            index_buffer,
-            index_offset,
-            instance_count,
-            base_vertex,
-            base_instance,
-        )
-    };
-}
-
-/// # Safety
-///
-/// `index_buffer` must be null or an `MTLBuffer` of this crate's.
-#[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn draw_indexed(
-    encoder: &mut Encoder,
-    primitive: u64,
-    index_count: u64,
-    index_type: u64,
-    index_buffer: Id,
-    index_offset: u64,
-    instance_count: u64,
-    base_vertex: i64,
-    base_instance: u64,
-) {
-    if index_buffer.is_null() {
-        return;
-    }
-    let Some((device, command)) = encoder.prepare_draw(primitive, base_instance) else {
-        return;
-    };
-    // Keep the index buffer bound across draws at different offsets.
-    // Vulkan's firstIndex counts whole indices and is only 32 bits.
-    let (index_type, stride) = index_format(index_type);
-    let (index_offset, first_index) = if index_offset != 0
-        && index_offset.is_multiple_of(stride)
-        && let Ok(first) = u32::try_from(index_offset / stride)
-    {
-        (0, first)
-    } else {
-        (index_offset, 0)
-    };
-    unsafe {
-        bind_index_buffer(
-            encoder,
-            device,
-            command,
-            index_type,
-            index_buffer,
-            index_offset,
-        )
-    };
-    // SAFETY: recording into this command buffer.
-    encoder.record(|| unsafe {
-        device.cmd_draw_indexed(
-            command,
-            index_count as u32,
-            instance_count.max(1) as u32,
-            first_index,
-            base_vertex as i32,
-            base_instance as u32,
-        );
+    unsafe { EncoderHandle::of(receiver) }.draw_indexed(DrawIndexed {
+        buffer: index_buffer,
+        offset: index_offset,
+        count: index_count as u32,
+        instances: instance_count.max(1) as u32,
+        base_vertex: base_vertex as i32,
+        base_instance: base_instance as u32,
+        primitive: primitive.min(u64::from(u8::MAX)) as u8,
+        index_type: index_type as u8,
     });
 }
 
@@ -215,17 +146,19 @@ pub(super) unsafe extern "C" fn draw_primitives_indirect(
         return;
     }
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    // FIXME (ACCURACY): the base instance is in device memory, so the check a
-    // stepped vertex layout needs on it is made against zero.
-    let Some((device, command)) = encoder.prepare_draw(primitive, 0) else {
-        return;
-    };
-    // SAFETY: only a buffer of this crate's is ever bound.
-    let buffer = unsafe { object::body::<Buffer>(indirect) }.device_buffer();
-    encoder.command().retain(indirect);
-    // SAFETY: recording into this command buffer.
-    encoder.record(|| unsafe { device.cmd_draw_indirect(command, buffer, offset, 1, 16) });
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(indirect);
+    encoder.call(move |encoder| {
+        // FIXME (ACCURACY): the base instance is in device memory, so the
+        // check a stepped vertex layout needs on it is made against zero.
+        let Some((device, command)) = encoder.prepare_draw(primitive, 0) else {
+            return;
+        };
+        // SAFETY: only a buffer of this crate's is ever bound.
+        let buffer = unsafe { object::body_ref::<Buffer>(indirect) }.device_buffer();
+        // SAFETY: recording into this command buffer.
+        encoder.record(|| unsafe { device.cmd_draw_indirect(command, buffer, offset, 1, 16) });
+    });
 }
 
 /// `-drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:`.
@@ -247,28 +180,23 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives_indirect(
         return;
     }
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    // FIXME (ACCURACY): as for `-drawPrimitives:indirectBuffer:`.
-    let Some((device, command)) = encoder.prepare_draw(primitive, 0) else {
-        return;
-    };
-    // An indirect draw's first index is in the argument buffer.
-    let (index_type, _) = index_format(index_type);
-    unsafe {
-        bind_index_buffer(
-            encoder,
-            device,
-            command,
-            index_type,
-            index_buffer,
-            index_offset,
-        )
-    };
-    // SAFETY: only a buffer of this crate's is ever bound.
-    let buffer = unsafe { object::body::<Buffer>(indirect) }.device_buffer();
-    encoder.command().retain(indirect);
-    // SAFETY: recording into this command buffer.
-    encoder.record(|| unsafe { device.cmd_draw_indexed_indirect(command, buffer, offset, 1, 20) });
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(index_buffer);
+    encoder.keep(indirect);
+    encoder.call(move |encoder| {
+        // FIXME (ACCURACY): as for `-drawPrimitives:indirectBuffer:`.
+        let Some((device, command)) = encoder.prepare_draw(primitive, 0) else {
+            return;
+        };
+        // An indirect draw's first index is in the argument buffer.
+        let (index_type, _) = index_format(index_type);
+        encoder.bind_index_buffer(device, command, index_type, index_buffer, index_offset);
+        // SAFETY: only a buffer of this crate's is ever bound.
+        let buffer = unsafe { object::body_ref::<Buffer>(indirect) }.device_buffer();
+        // SAFETY: recording into this command buffer.
+        encoder
+            .record(|| unsafe { device.cmd_draw_indexed_indirect(command, buffer, offset, 1, 20) });
+    });
 }
 
 fn index_format(index_type: u64) -> (vk::IndexType, u64) {
@@ -279,25 +207,70 @@ fn index_format(index_type: u64) -> (vk::IndexType, u64) {
     }
 }
 
-/// # Safety
-///
-/// `index_buffer` must be an `MTLBuffer` of this crate's.
-unsafe fn bind_index_buffer(
-    encoder: &mut Encoder,
-    device: &ash::Device,
-    command: vk::CommandBuffer,
-    index_type: vk::IndexType,
-    index_buffer: Id,
-    index_offset: u64,
-) {
-    // SAFETY: the caller guarantees the buffer's class.
-    let buffer = unsafe { object::body::<Buffer>(index_buffer) };
-    let binding = (buffer.device_buffer(), index_offset, index_type);
-    // A buffer still bound is already retained by this command buffer.
-    if encoder.index_buffer != binding {
-        encoder.command().retain(index_buffer);
-        encoder.index_buffer = binding;
+impl Encoder {
+    pub(super) fn draw(
+        &mut self,
+        primitive: u64,
+        first: u32,
+        count: u32,
+        instances: u32,
+        base_instance: u32,
+    ) {
+        let Some((device, command)) = self.prepare_draw(primitive, u64::from(base_instance)) else {
+            return;
+        };
         // SAFETY: recording into this command buffer.
-        unsafe { device.cmd_bind_index_buffer(command, binding.0, binding.1, binding.2) };
+        self.record(|| unsafe {
+            device.cmd_draw(command, count, instances, first, base_instance);
+        });
+    }
+
+    pub(super) fn draw_indexed(&mut self, draw: DrawIndexed) {
+        let Some((device, command)) =
+            self.prepare_draw(u64::from(draw.primitive), u64::from(draw.base_instance))
+        else {
+            return;
+        };
+        // Keep the index buffer bound across draws at different offsets.
+        // Vulkan's firstIndex counts whole indices and is only 32 bits.
+        let (index_type, stride) = index_format(u64::from(draw.index_type));
+        let (index_offset, first_index) = if draw.offset != 0
+            && draw.offset.is_multiple_of(stride)
+            && let Ok(first) = u32::try_from(draw.offset / stride)
+        {
+            (0, first)
+        } else {
+            (draw.offset, 0)
+        };
+        self.bind_index_buffer(device, command, index_type, draw.buffer, index_offset);
+        // SAFETY: recording into this command buffer.
+        self.record(|| unsafe {
+            device.cmd_draw_indexed(
+                command,
+                draw.count,
+                draw.instances,
+                first_index,
+                draw.base_vertex,
+                draw.base_instance,
+            );
+        });
+    }
+
+    fn bind_index_buffer(
+        &mut self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        index_type: vk::IndexType,
+        index_buffer: Id,
+        index_offset: u64,
+    ) {
+        // SAFETY: only a buffer of this crate's is ever bound.
+        let buffer = unsafe { object::body_ref::<Buffer>(index_buffer) };
+        let binding = (buffer.device_buffer(), index_offset, index_type);
+        if self.index_buffer != binding {
+            self.index_buffer = binding;
+            // SAFETY: recording into this command buffer.
+            unsafe { device.cmd_bind_index_buffer(command, binding.0, binding.1, binding.2) };
+        }
     }
 }

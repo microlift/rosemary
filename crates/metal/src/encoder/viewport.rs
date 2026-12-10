@@ -40,6 +40,17 @@ impl ViewportState {
         }
     }
 
+    pub(super) fn set_one(&mut self, viewport: vk::Viewport) {
+        self.viewports.clear();
+        self.viewports.push(viewport);
+        self.dirty = true;
+    }
+
+    pub(super) fn set_scissor(&mut self, rectangle: vk::Rect2D) {
+        self.scissors = Scissors::Broadcast(rectangle);
+        self.dirty = true;
+    }
+
     pub(super) fn count(&self) -> u32 {
         self.viewports.len() as u32
     }
@@ -95,29 +106,33 @@ pub(super) unsafe extern "C" fn set_viewports(
     count: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    check_count(count, encoder.command().gpu.max_viewports);
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    check_count(count, encoder.gpu().max_viewports);
     if viewports.is_null() {
         objc::fail!("Metal: setViewports:count: received a null array");
     }
     // SAFETY: Metal requires count readable structures; the count is bounded above.
     let viewports = unsafe { std::slice::from_raw_parts(viewports, count as usize) };
-    encoder.viewports.viewports.clear();
-    encoder
-        .viewports
-        .viewports
-        .extend(viewports.iter().map(|viewport| {
-            // Metal's framebuffer origin is top left and clip-space Y points up.
-            vk::Viewport {
-                x: viewport.origin_x as f32,
-                y: (viewport.origin_y + viewport.height) as f32,
-                width: viewport.width as f32,
-                height: -(viewport.height as f32),
-                min_depth: viewport.znear as f32,
-                max_depth: viewport.zfar as f32,
-            }
-        }));
-    encoder.viewports.dirty = true;
+    if let [viewport] = viewports {
+        return encoder.emit(Op::SetViewport(vulkan_viewport(viewport)));
+    }
+    let viewports: Vec<_> = viewports.iter().map(vulkan_viewport).collect();
+    encoder.call(move |encoder| {
+        encoder.viewports.viewports = viewports;
+        encoder.viewports.dirty = true;
+    });
+}
+
+fn vulkan_viewport(viewport: &Viewport) -> vk::Viewport {
+    // Metal's framebuffer origin is top left and clip-space Y points up.
+    vk::Viewport {
+        x: viewport.origin_x as f32,
+        y: (viewport.origin_y + viewport.height) as f32,
+        width: viewport.width as f32,
+        height: -(viewport.height as f32),
+        min_depth: viewport.znear as f32,
+        max_depth: viewport.zfar as f32,
+    }
 }
 
 fn scissor(rect: ScissorRect) -> vk::Rect2D {
@@ -144,9 +159,8 @@ fn scissor(rect: ScissorRect) -> vk::Rect2D {
 
 pub(super) unsafe extern "C" fn set_scissor(receiver: Id, _sel: Sel, rect: ScissorRect) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    encoder.viewports.scissors = Scissors::Broadcast(scissor(rect));
-    encoder.viewports.dirty = true;
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.emit(Op::SetScissor(scissor(rect)));
 }
 
 pub(super) unsafe extern "C" fn set_scissors(
@@ -156,17 +170,20 @@ pub(super) unsafe extern "C" fn set_scissors(
     count: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    check_count(count, encoder.command().gpu.max_viewports);
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    check_count(count, encoder.gpu().max_viewports);
     if rectangles.is_null() {
         objc::fail!("Metal: setScissorRects:count: received a null array");
     }
     // SAFETY: Metal requires count readable structures; the count is bounded above.
     let rectangles = unsafe { std::slice::from_raw_parts(rectangles, count as usize) };
-    encoder.viewports.scissors = match rectangles {
-        // Metal treats a one-element array like setScissorRect:.
-        [rectangle] => Scissors::Broadcast(scissor(*rectangle)),
-        _ => Scissors::Array(rectangles.iter().copied().map(scissor).collect()),
-    };
-    encoder.viewports.dirty = true;
+    // Metal treats a one-element array like setScissorRect:.
+    if let [rectangle] = rectangles {
+        return encoder.emit(Op::SetScissor(scissor(*rectangle)));
+    }
+    let rectangles: Vec<_> = rectangles.iter().copied().map(scissor).collect();
+    encoder.call(move |encoder| {
+        encoder.viewports.scissors = Scissors::Array(rectangles);
+        encoder.viewports.dirty = true;
+    });
 }

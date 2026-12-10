@@ -1,10 +1,5 @@
 use super::*;
 
-/// How many objects the last committed command buffer retained: a game's
-/// frames are alike, so the next one starts with room for as many rather than
-/// growing its list and set from nothing again.
-static RETAINED_LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a command queue of this crate's.
     let queue = unsafe { object::body_ref::<CommandQueue>(receiver) };
@@ -49,15 +44,14 @@ pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> I
     }
     let profile = crate::profile::Profile::begin(gpu, command_buffer);
     stats::count(Counter::CommandBuffers);
-    let retained_room = RETAINED_LAST.load(std::sync::atomic::Ordering::Relaxed);
     // `-commandBuffer` owns nothing it hands back: Metal vends an autoreleased
     // command buffer, and a guest which keeps one retains it itself.
     objc::arc::autorelease(object::make(
         c"RosemaryMTLCommandBuffer",
-        CommandBuffer {
+        CommandObject::new(CommandBuffer {
             gpu,
             timestamps,
-            queue: objc::arc::retain(receiver),
+            queue: receiver,
             pool,
             command_buffer,
             fence,
@@ -66,26 +60,22 @@ pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> I
             descriptor_pools: Vec::new(),
             written_sets: Default::default(),
             hazards: Hazards::default(),
-            retained: Vec::with_capacity(retained_room),
-            retained_set: AddressSet::with_capacity_and_hasher(retained_room, Default::default()),
-            uploads: Vec::new(),
-            upload_used: 0,
+            retained: Vec::new(),
+            retained_set: AddressSet::default(),
+            arena: UploadArena::default(),
             snapshots: Vec::new(),
-            staging: Vec::new(),
             surface_writes: Vec::new(),
             framebuffers: Vec::new(),
             secondaries: Vec::new(),
             secondary: false,
             secondary_closed: false,
             captures: Vec::new(),
-            scheduled_handlers: Vec::new(),
-            completed_handlers: Vec::new(),
-            presents: Vec::new(),
             completion: Arc::new(CommandCompletion::new()),
             recording: true,
+            encoder: None,
             profile,
             occlusion: Occlusion::default(),
-        },
+        }),
     ))
 }
 
@@ -95,8 +85,9 @@ pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> I
 /// which retires it; what is left here belongs to one which was never
 /// committed, and to the queue every command buffer retains.
 pub(super) unsafe extern "C" fn command_buffer_dealloc(receiver: Id, _sel: Sel) {
-    // SAFETY: a command buffer of this crate's.
-    let command = unsafe { object::body::<CommandBuffer>(receiver) };
+    // SAFETY: a command buffer of this crate's. Ops handed over hold a
+    // reference to it, so with none left both halves are this thread's.
+    let (handle, command) = unsafe { (CommandHandle::of(receiver), CommandBuffer::of(receiver)) };
     let gpu = command.gpu;
     if command.recording {
         command.recording = false;
@@ -111,13 +102,9 @@ pub(super) unsafe extern "C" fn command_buffer_dealloc(receiver: Id, _sel: Sel) 
         for pool in std::mem::take(&mut command.descriptor_pools) {
             gpu.release_descriptor_pool(pool);
         }
-        for chunk in std::mem::take(&mut command.uploads) {
-            gpu.release_upload_chunk(chunk);
-        }
         command.snapshots.clear();
-        for staging in std::mem::take(&mut command.staging) {
-            gpu.destroy_buffer(staging);
-        }
+        command.arena.release(gpu);
+        handle.arena.release(gpu);
         for secondary in std::mem::take(&mut command.secondaries) {
             gpu.release_secondary(secondary);
         }
@@ -153,28 +140,27 @@ pub(super) unsafe extern "C" fn command_buffer_dealloc(receiver: Id, _sel: Sel) 
             gpu.release_occlusion_pool(pool);
         }
         command.retained.clear();
-        for drawable in command.presents.drain(..) {
+        for drawable in handle.presents.drain(..) {
             crate::present::complete(drawable.as_id());
         }
-        command.scheduled_handlers.clear();
-        command.completed_handlers.clear();
+        handle.kept.clear();
+        handle.scheduled_handlers.clear();
+        handle.completed_handlers.clear();
     }
-    objc::arc::release(std::mem::replace(&mut command.queue, std::ptr::null_mut()));
+    objc::arc::release(std::mem::replace(&mut handle.queue, std::ptr::null_mut()));
     // The `Arc` in the body is Rust's, and nothing else here owns memory.
     // SAFETY: the body was established by `object::make` and is not read again.
-    unsafe { std::ptr::drop_in_place(command as *mut CommandBuffer) };
+    unsafe { std::ptr::drop_in_place(object::body_ptr::<CommandObject>(receiver)) };
     objc::arc::finalize(receiver);
 }
 
 pub(super) unsafe extern "C" fn command_buffer_queue(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a command buffer of this crate's.
-    unsafe { object::body::<CommandBuffer>(receiver) }.queue
+    unsafe { CommandHandle::of(receiver) }.queue
 }
 
 pub(super) unsafe extern "C" fn command_buffer_status(receiver: Id, _sel: Sel) -> u64 {
-    unsafe { object::body::<CommandBuffer>(receiver) }
-        .completion
-        .get()
+    unsafe { CommandHandle::of(receiver) }.completion.get()
 }
 
 /// `-error`: why a command buffer failed, or nil when it has not.
@@ -203,19 +189,19 @@ pub(super) unsafe extern "C" fn set_threadgroup_memory(
 }
 
 pub(super) unsafe extern "C" fn command_buffer_gpu_start_time(receiver: Id, _sel: Sel) -> f64 {
-    unsafe { object::body::<CommandBuffer>(receiver) }
+    unsafe { CommandHandle::of(receiver) }
         .completion
         .gpu_time(false)
 }
 
 pub(super) unsafe extern "C" fn command_buffer_gpu_end_time(receiver: Id, _sel: Sel) -> f64 {
-    unsafe { object::body::<CommandBuffer>(receiver) }
+    unsafe { CommandHandle::of(receiver) }
         .completion
         .gpu_time(true)
 }
 
 pub(super) unsafe extern "C" fn add_handler(receiver: Id, sel: Sel, block: Id) {
-    let command = unsafe { object::body::<CommandBuffer>(receiver) };
+    let command = unsafe { CommandHandle::of(receiver) };
     // SAFETY: the guest passed a block.
     let retained = unsafe { objc::shorthand::objc_retainBlock(block) };
     if retained.is_null() {
@@ -233,21 +219,27 @@ pub(super) unsafe extern "C" fn add_handler(receiver: Id, sel: Sel, block: Id) {
     }
 }
 
-/// Fill the upload memory of every snapshotted blit source. Where the device
-/// may have written the source since the copy was encoded, or an event wait
-/// queued since may hold this work until the CPU writes more, the device
-/// copies the bytes instead, in the command buffer this returns.
-fn resolve_snapshots(command: &mut CommandBuffer) -> Option<vk::CommandBuffer> {
-    // What the CPU wrote to managed buffers since the last commit, copied
-    // into upload memory now and carried to their device copies first.
+/// Bytes the CPU wrote to a managed buffer, on their way to its device copy.
+pub(super) struct Carried {
+    from: vk::Buffer,
+    at: u64,
+    to: vk::Buffer,
+    start: u64,
+    length: u64,
+}
+
+/// Copy what the CPU wrote to managed buffers since the last commit into
+/// upload memory. Taken as the guest commits: what it writes afterwards is for
+/// the next command buffer.
+fn carry_modified(handle: &mut CommandHandle) -> Vec<Carried> {
     let mut carried = Vec::new();
-    for object in crate::resource::take_modified(command.gpu) {
+    for object in crate::resource::take_modified(handle.gpu) {
         // SAFETY: the reference taken when the buffer was marked.
-        let body = unsafe { object::body::<Buffer>(object) };
-        let (device, stale) = body.take_stale().expect("only managed buffers are marked");
+        let body = unsafe { object::body_ref::<Buffer>(object) };
+        let (to, stale) = body.take_stale().expect("only managed buffers are marked");
         for &(start, end) in stale.as_slice() {
             let length = end - start;
-            let Some((buffer, at, target)) = command.reserve_snapshot(length) else {
+            let Some((from, at, target)) = handle.arena.reserve_snapshot(handle.gpu, length) else {
                 gpu::trace("managed buffer upload memory failed");
                 continue;
             };
@@ -260,11 +252,31 @@ fn resolve_snapshots(command: &mut CommandBuffer) -> Option<vk::CommandBuffer> {
                     length as usize,
                 )
             };
-            carried.push((buffer, at, device, start, length));
+            stats::add(Counter::CarriedBytes, length);
+            carried.push(Carried {
+                from,
+                at,
+                to,
+                start,
+                length,
+            });
         }
-        command.retain(object);
+        handle.keep(object);
         objc::arc::release(object);
     }
+    carried
+}
+
+/// Fill the upload memory of every snapshotted blit source. Where the device
+/// may have written the source since the copy was encoded, or an event wait
+/// queued since may hold this work until the CPU writes more, the device
+/// copies the bytes instead, in the command buffer this returns.
+/// What the guest's commit [`carried`](Carried) goes to the device copies
+/// first, in the same one.
+fn resolve_snapshots(
+    command: &mut CommandBuffer,
+    carried: Vec<Carried>,
+) -> Option<vk::CommandBuffer> {
     let snapshots = std::mem::take(&mut command.snapshots);
     if snapshots.is_empty() && carried.is_empty() {
         return None;
@@ -274,7 +286,7 @@ fn resolve_snapshots(command: &mut CommandBuffer) -> Option<vk::CommandBuffer> {
     let mut on_device = Vec::new();
     for snapshot in snapshots {
         // SAFETY: the command buffer retained the buffer with the copy.
-        let source = unsafe { object::body::<Buffer>(snapshot.source) };
+        let source = unsafe { object::body_ref::<Buffer>(snapshot.source) };
         let pages = source
             .host_pages()
             .expect("only host pages are snapshotted");
@@ -338,18 +350,21 @@ fn resolve_snapshots(command: &mut CommandBuffer) -> Option<vk::CommandBuffer> {
             )
         };
     }
-    for (from, at, to, start, length) in carried {
+    for carried in carried {
         let region = vk::BufferCopy::default()
-            .src_offset(at)
-            .dst_offset(start)
-            .size(length);
+            .src_offset(carried.at)
+            .dst_offset(carried.start)
+            .size(carried.length);
         // SAFETY: recording into the prelude; the command buffer holds the
         // upload memory and the managed buffer until the work completes.
-        unsafe { gpu.device.cmd_copy_buffer(prelude, from, to, &[region]) };
+        unsafe {
+            gpu.device
+                .cmd_copy_buffer(prelude, carried.from, carried.to, &[region])
+        };
     }
     for snapshot in on_device {
         // SAFETY: as above.
-        let source = unsafe { object::body::<Buffer>(snapshot.source) };
+        let source = unsafe { object::body_ref::<Buffer>(snapshot.source) };
         let (from, offset) = source.device_range(snapshot.offset, snapshot.length);
         let region = vk::BufferCopy::default()
             .src_offset(offset)
@@ -388,21 +403,49 @@ fn resolve_snapshots(command: &mut CommandBuffer) -> Option<vk::CommandBuffer> {
     Some(prelude)
 }
 
-/// `-[MTLCommandBuffer commit]`: end recording and submit asynchronously.
+/// `-[MTLCommandBuffer commit]`: settle what the guest is owed now, and leave
+/// the end of the recording and its submission to the recorder.
 pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
     // SAFETY: commit implicitly reserves a place if enqueue was not called.
     unsafe { enqueue(receiver, _sel) };
     // SAFETY: a command buffer of this crate's.
-    let command = unsafe { object::body::<CommandBuffer>(receiver) };
-    if !command.recording {
+    let handle = unsafe { CommandHandle::of(receiver) };
+    if !std::mem::take(&mut handle.recording) {
         return;
     }
+    // Before the recorder has it, which moves the status on from here.
+    handle.completion.set(2); // MTLCommandBufferStatusCommitted
+    let packet = CommitPacket {
+        carried: carry_modified(handle),
+        kept: std::mem::take(&mut handle.kept),
+        arena: std::mem::take(&mut handle.arena),
+        scheduled_handlers: std::mem::take(&mut handle.scheduled_handlers),
+        completed_handlers: std::mem::take(&mut handle.completed_handlers),
+        presents: std::mem::take(&mut handle.presents),
+    };
+    handle.commit(receiver, packet);
+}
+
+/// End the recording of a command buffer the guest committed, and submit it.
+pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
+    // SAFETY: the caller has this command buffer's recorder half.
+    let command = unsafe { CommandBuffer::of(receiver) };
+    let CommitPacket {
+        mut kept,
+        mut arena,
+        carried,
+        scheduled_handlers,
+        completed_handlers,
+        presents,
+    } = packet;
     command.recording = false;
+    // An encoder the guest never ended records nothing more.
+    command.encoder = None;
     let gpu = command.gpu;
     // Later submissions, and the presentation of what this one drew, see
     // everything it wrote.
     command.flush_hazards();
-    let surface_copies = command.synchronize_surfaces();
+    let surface_copies = command.synchronize_surfaces(&kept);
     command.make_writes_host_visible();
     if command.timestamps != vk::QueryPool::null() {
         // SAFETY: recording into this command buffer, which has not ended.
@@ -421,7 +464,9 @@ pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
     // is still recording, so a failure between the two would otherwise strand
     // the pool, the fence, the descriptor pools, the retained objects and
     // every handler for good.
-    let prelude = resolve_snapshots(command);
+    let prelude = resolve_snapshots(command, carried);
+    kept.append(&mut command.retained);
+    arena.adopt(&mut command.arena);
     let mut batches = std::mem::take(&mut command.batches);
     batches.push(gpu::Batch {
         waits: std::mem::take(&mut command.waits),
@@ -446,17 +491,16 @@ pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
         },
         retained: {
             command.retained_set.clear();
-            RETAINED_LAST.store(command.retained.len(), std::sync::atomic::Ordering::Relaxed);
-            std::mem::take(&mut command.retained)
+            kept
         },
-        uploads: std::mem::take(&mut command.uploads),
-        staging: std::mem::take(&mut command.staging),
+        uploads: arena.chunks,
+        staging: arena.staging,
         surface_copies,
         framebuffers: std::mem::take(&mut command.framebuffers),
         secondaries: std::mem::take(&mut command.secondaries),
         captures: std::mem::take(&mut command.captures),
-        completed_handlers: std::mem::take(&mut command.completed_handlers),
-        presents: std::mem::take(&mut command.presents),
+        completed_handlers,
+        presents,
         object: OwnedObjcRef::retain(receiver),
         serial: 0,
         completion: Arc::clone(&command.completion),
@@ -486,7 +530,7 @@ pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
     if let Err(error) = unsafe { gpu.device.end_command_buffer(command.command_buffer) } {
         gpu::trace(format!("vkEndCommandBuffer failed with {error:?}"));
         command.completion.set(5); // MTLCommandBufferStatusError
-        for block in std::mem::take(&mut command.scheduled_handlers) {
+        for block in scheduled_handlers {
             // SAFETY: the retained block reference is transferred to the
             // handler worker, and `receiver` is live during this call.
             unsafe { crate::completion::deliver(block.into_raw(), receiver) };
@@ -502,10 +546,8 @@ pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
         unsafe { object::body_ref::<CommandQueue>(command.queue) }.submit_ready(receiver, None);
         return;
     }
-    command.completion.set(2); // MTLCommandBufferStatusCommitted
     gpu.submissions.start(gpu);
     let mut submission = submission.take().expect("pending submission");
-    let scheduled_handlers = std::mem::take(&mut command.scheduled_handlers);
     let commit = gpu::Commit {
         batches,
         fence: command.fence,
@@ -543,14 +585,14 @@ pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
 
 pub(super) unsafe extern "C" fn wait_until_completed(receiver: Id, _sel: Sel) {
     // SAFETY: a command buffer of this crate's.
-    unsafe { object::body::<CommandBuffer>(receiver) }
+    unsafe { CommandHandle::of(receiver) }
         .completion
         .wait_for(|status| status >= 4);
 }
 
 pub(super) unsafe extern "C" fn wait_until_scheduled(receiver: Id, _sel: Sel) {
     // SAFETY: as above. Error is also terminal and must release the waiter.
-    unsafe { object::body::<CommandBuffer>(receiver) }
+    unsafe { CommandHandle::of(receiver) }
         .completion
         .wait_for(|status| status >= 3);
 }
@@ -560,7 +602,7 @@ pub(super) unsafe extern "C" fn present_drawable(receiver: Id, _sel: Sel, drawab
         return;
     }
     // SAFETY: a command buffer of this crate's.
-    let command = unsafe { object::body::<CommandBuffer>(receiver) };
+    let command = unsafe { CommandHandle::of(receiver) };
     if crate::present::submit(drawable) {
         command.presents.push(OwnedObjcRef::retain(drawable));
     }
@@ -571,7 +613,7 @@ fn present_drawable_timed(receiver: Id, drawable: Id, timing: crate::present::Ti
         return;
     }
     // SAFETY: a command buffer of this crate's.
-    let command = unsafe { object::body::<CommandBuffer>(receiver) };
+    let command = unsafe { CommandHandle::of(receiver) };
     if crate::present::submit_timed(drawable, timing) {
         command.presents.push(OwnedObjcRef::retain(drawable));
     }
@@ -608,7 +650,7 @@ pub(super) unsafe extern "C" fn encode_signal_event(
     value: u64,
 ) {
     // SAFETY: a command buffer of this crate's.
-    let command = unsafe { object::body::<CommandBuffer>(receiver) };
+    let command = unsafe { here(receiver) };
     if let Some(semaphore) = event_semaphore(command, event) {
         // SAFETY: event_semaphore checked the class and retained its live body.
         let submitted_value = unsafe { object::body_ref::<crate::event::Event>(event) }
@@ -635,10 +677,20 @@ pub(super) unsafe extern "C" fn encode_wait_for_event(
     value: u64,
 ) {
     // SAFETY: a command buffer of this crate's.
-    let command = unsafe { object::body::<CommandBuffer>(receiver) };
+    let command = unsafe { here(receiver) };
     if let Some(semaphore) = event_semaphore(command, event) {
         split(command, Vec::new(), vec![(semaphore, value)]);
     }
+}
+
+/// The command buffer itself, for an event which splits it.
+///
+/// # Safety
+/// `receiver` is a command buffer of this crate's, called by the guest.
+unsafe fn here<'a>(receiver: Id) -> &'a mut CommandBuffer {
+    record_here(receiver);
+    // SAFETY: the caller guarantees the class, and nothing is outstanding.
+    unsafe { CommandBuffer::of(receiver) }
 }
 
 /// The timeline behind `event`, which the command buffer keeps alive until

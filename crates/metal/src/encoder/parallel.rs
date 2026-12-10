@@ -27,10 +27,14 @@ pub(super) unsafe extern "C" fn new_parallel_encoder(
     if descriptor.is_null() {
         return std::ptr::null_mut();
     }
-    let inner = new_encoder(receiver, Kind::Render);
+    // Several guest threads record into this pass at once, each into a command
+    // buffer of its own, so none of it is left to the recorder thread.
+    record_here(receiver);
     // SAFETY: `MTLRenderPassDescriptor` is this crate's class.
-    let described = unsafe { object::body::<RenderPassDescriptor>(descriptor) };
-    begin_render_pass(inner, described, true);
+    let described = *unsafe { object::body_ref::<RenderPassDescriptor>(descriptor) };
+    // SAFETY: a command buffer of this crate's.
+    described.keep_resources(unsafe { CommandHandle::of(receiver) });
+    let inner = EncoderHandle::vend(receiver, Op::BeginParallel(Box::new(described)));
     objc::arc::autorelease(object::make(
         c"RosemaryMTLParallelRenderCommandEncoder",
         ParallelEncoder {
@@ -45,7 +49,7 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a parallel encoder of this crate's.
     let parallel = unsafe { object::body::<ParallelEncoder>(receiver) };
     // SAFETY: the inner encoder is a render encoder of this crate's.
-    let inner = unsafe { object::body::<Encoder>(parallel.inner) };
+    let inner = unsafe { EncoderHandle::of(parallel.inner) }.here();
     let Some((inheritance, area)) = &inner.inheritance else {
         // The pass never began: every sub-encoder records nothing.
         return std::ptr::null_mut();
@@ -70,10 +74,10 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
     }
     let child = object::make(
         c"RosemaryMTLCommandBuffer",
-        CommandBuffer {
+        CommandObject::new(CommandBuffer {
             gpu,
             timestamps: vk::QueryPool::null(),
-            queue: objc::arc::retain(parent.queue),
+            queue: parent.queue,
             pool: context.pool,
             command_buffer: context.command_buffer,
             fence: vk::Fence::null(),
@@ -84,28 +88,30 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
             hazards: Hazards::default(),
             retained: Vec::new(),
             retained_set: AddressSet::default(),
-            uploads: Vec::new(),
-            upload_used: 0,
+            arena: UploadArena::default(),
             snapshots: Vec::new(),
-            staging: Vec::new(),
             surface_writes: Vec::new(),
             framebuffers: Vec::new(),
             secondaries: Vec::new(),
             secondary: true,
             secondary_closed: false,
             captures: Vec::new(),
-            scheduled_handlers: Vec::new(),
-            completed_handlers: Vec::new(),
-            presents: Vec::new(),
             completion: Arc::new(CommandCompletion::new()),
             recording: true,
+            encoder: None,
             profile: parent.profile.clone(),
             occlusion: Occlusion::default(),
+        }),
+    );
+    let encoder = EncoderHandle::vend(
+        child,
+        Op::Begin {
+            kind: Kind::Render,
+            concurrent: false,
         },
     );
-    let encoder = new_encoder(child, Kind::Render);
     // SAFETY: the encoder just made.
-    let sub = unsafe { object::body::<Encoder>(encoder) };
+    let sub = unsafe { EncoderHandle::of(encoder) }.here();
     sub.sub_encoder = true;
     sub.in_render_pass = true;
     sub.resolve_mask = inner.resolve_mask;
@@ -149,7 +155,7 @@ pub(super) unsafe extern "C" fn end_parallel_encoding(receiver: Id, sel: Sel) {
     // SAFETY: a parallel encoder of this crate's.
     let parallel = unsafe { object::body::<ParallelEncoder>(receiver) };
     // SAFETY: the inner encoder is a render encoder of this crate's.
-    let inner = unsafe { object::body::<Encoder>(parallel.inner) };
+    let inner = unsafe { EncoderHandle::of(parallel.inner) }.here();
     let parent = inner.command();
     if !parent.recording {
         // Committed with this encoder still open, which Metal calls an error.
@@ -161,10 +167,14 @@ pub(super) unsafe extern "C" fn end_parallel_encoding(receiver: Id, sel: Sel) {
         inner.in_render_pass = false;
         return;
     }
+    // SAFETY: the command buffer the inner encoder was made by.
+    let parent_handle = unsafe { CommandHandle::of(inner.command_buffer) };
     let mut executed = Vec::with_capacity(parallel.children.len());
     for child in std::mem::take(&mut parallel.children) {
         // SAFETY: an internal command buffer this encoder made.
-        let command = unsafe { object::body::<CommandBuffer>(child) };
+        let command = unsafe { CommandBuffer::of(child) };
+        // SAFETY: as above.
+        let handle = unsafe { CommandHandle::of(child) };
         if !command.secondary_closed {
             // A sub-encoder the guest never ended. Metal calls that an error;
             // its recording so far is kept.
@@ -177,9 +187,10 @@ pub(super) unsafe extern "C" fn end_parallel_encoding(receiver: Id, sel: Sel) {
             parent
                 .descriptor_pools
                 .append(&mut command.descriptor_pools);
-            parent.uploads.append(&mut command.uploads);
             parent.snapshots.append(&mut command.snapshots);
-            parent.staging.append(&mut command.staging);
+            parent.arena.adopt(&mut command.arena);
+            parent.arena.adopt(&mut handle.arena);
+            parent_handle.kept.append(&mut handle.kept);
             parent.occlusion.adopt(&mut command.occlusion);
             command.retained_set.clear();
             parent.retained.append(&mut command.retained);

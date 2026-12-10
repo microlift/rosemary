@@ -34,7 +34,7 @@ impl CommandQueue {
 
 pub(super) unsafe extern "C" fn enqueue(receiver: Id, _sel: Sel) {
     // SAFETY: a live command buffer and the queue it retains.
-    let command = unsafe { object::body_ref::<CommandBuffer>(receiver) };
+    let command = unsafe { CommandHandle::of(receiver) };
     if command.completion.get() != 0 {
         return;
     }

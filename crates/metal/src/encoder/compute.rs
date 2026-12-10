@@ -2,29 +2,36 @@ use super::*;
 
 pub(super) unsafe extern "C" fn dispatch_threadgroups(
     receiver: Id,
-    sel: Sel,
+    _sel: Sel,
     groups: MtlSize,
     per_group: MtlSize,
 ) {
-    // `-dispatchThreads:` counts threads; `-dispatchThreadgroups:` counts
-    // groups. Metal rounds the thread form up to whole threadgroups.
-    // SAFETY: a selector the runtime owns.
-    let threads = unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes()
-        == b"dispatchThreads:threadsPerThreadgroup:";
-    let counts = if threads {
-        [
-            (groups.width.div_ceil(per_group.width.max(1))) as u32,
-            (groups.height.div_ceil(per_group.height.max(1))) as u32,
-            (groups.depth.div_ceil(per_group.depth.max(1))) as u32,
-        ]
-    } else {
-        [
-            groups.width as u32,
-            groups.height as u32,
-            groups.depth as u32,
-        ]
-    };
-    dispatch(receiver, per_group, Groups::Counted(counts));
+    let counts = [
+        groups.width as u32,
+        groups.height as u32,
+        groups.depth as u32,
+    ];
+    // SAFETY: an encoder of this crate's.
+    unsafe { EncoderHandle::of(receiver) }
+        .call(move |encoder| dispatch(encoder, per_group, Groups::Counted(counts)));
+}
+
+/// `-dispatchThreads:threadsPerThreadgroup:`, whose grid counts threads. Metal
+/// rounds it up to whole threadgroups.
+pub(super) unsafe extern "C" fn dispatch_threads(
+    receiver: Id,
+    _sel: Sel,
+    threads: MtlSize,
+    per_group: MtlSize,
+) {
+    let counts = [
+        threads.width.div_ceil(per_group.width.max(1)) as u32,
+        threads.height.div_ceil(per_group.height.max(1)) as u32,
+        threads.depth.div_ceil(per_group.depth.max(1)) as u32,
+    ];
+    // SAFETY: an encoder of this crate's.
+    unsafe { EncoderHandle::of(receiver) }
+        .call(move |encoder| dispatch(encoder, per_group, Groups::Counted(counts)));
 }
 
 /// `-dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:`.
@@ -40,13 +47,14 @@ pub(super) unsafe extern "C" fn dispatch_threadgroups_indirect(
     if indirect.is_null() {
         return;
     }
-    // SAFETY: only a buffer of this crate's is ever passed.
-    let buffer = unsafe { object::body::<Buffer>(indirect) }.device_buffer();
     // SAFETY: an encoder of this crate's.
-    unsafe { object::body::<Encoder>(receiver) }
-        .command()
-        .retain(indirect);
-    dispatch(receiver, per_group, Groups::Indirect(buffer, offset));
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(indirect);
+    encoder.call(move |encoder| {
+        // SAFETY: only a buffer of this crate's is ever passed.
+        let buffer = unsafe { object::body_ref::<Buffer>(indirect) }.device_buffer();
+        dispatch(encoder, per_group, Groups::Indirect(buffer, offset));
+    });
 }
 
 /// How many threadgroups a dispatch runs.
@@ -56,9 +64,7 @@ enum Groups {
     Indirect(vk::Buffer, u64),
 }
 
-fn dispatch(receiver: Id, per_group: MtlSize, groups: Groups) {
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+fn dispatch(encoder: &mut Encoder, per_group: MtlSize, groups: Groups) {
     if encoder.kind != Kind::Compute || encoder.compute_pipeline.is_null() {
         return;
     }
@@ -128,10 +134,11 @@ fn dispatch(receiver: Id, per_group: MtlSize, groups: Groups) {
 /// inside a Vulkan render pass, where this runtime records none.
 pub(super) unsafe extern "C" fn memory_barrier(receiver: Id, _sel: Sel) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    if encoder.kind == Kind::Compute && encoder.ordered.get() == Ordered::Not {
-        encoder.ordered.set(Ordered::DispatchesOwed);
-    }
+    unsafe { EncoderHandle::of(receiver) }.call(|encoder| {
+        if encoder.kind == Kind::Compute && encoder.ordered.get() == Ordered::Not {
+            encoder.ordered.set(Ordered::DispatchesOwed);
+        }
+    });
 }
 
 impl Encoder {

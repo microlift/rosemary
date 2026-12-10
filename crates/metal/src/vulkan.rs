@@ -73,14 +73,17 @@ impl Drop for State {
 
 static STATE: OnceLock<Result<State, String>> = OnceLock::new();
 
+/// Every device opened so far.
+pub(crate) fn opened_gpus() -> impl Iterator<Item = &'static Gpu> {
+    let state = STATE.get().and_then(|state| state.as_ref().ok());
+    state
+        .into_iter()
+        .flat_map(|state| state.adapters.iter().filter_map(Adapter::opened_gpu))
+}
+
 /// Write out the pipeline cache of every device opened so far.
 pub(crate) fn save_pipeline_caches() {
-    let Some(Ok(state)) = STATE.get() else {
-        return;
-    };
-    for gpu in state.adapters.iter().filter_map(Adapter::opened_gpu) {
-        gpu.save_pipeline_cache();
-    }
+    opened_gpus().for_each(Gpu::save_pipeline_cache);
 }
 
 pub fn adapters() -> Result<&'static [Adapter], &'static str> {

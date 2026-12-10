@@ -1,39 +1,36 @@
 use super::*;
 
-pub(super) unsafe extern "C" fn set_compute_pipeline(receiver: Id, _sel: Sel, pipeline: Id) {
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    encoder.command().retain(pipeline);
-    encoder.compute_pipeline = pipeline;
-}
-
-pub(super) unsafe extern "C" fn set_render_pipeline(receiver: Id, _sel: Sel, pipeline: Id) {
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    // Retained when it was set before.
-    if encoder.render_pipeline == pipeline {
-        return;
-    }
-    encoder.command().retain(pipeline);
-    encoder.render_pipeline = pipeline;
-    encoder.variant_stale = true;
-}
-
-pub(super) unsafe extern "C" fn set_depth_stencil_state(receiver: Id, _sel: Sel, state: Id) {
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    // Retained when it was set before.
-    if encoder.depth_state == state {
-        return;
-    }
-    encoder.command().retain(state);
-    encoder.depth_state = state;
-    encoder.variant_stale = true;
-}
+// Each setter below notes the call on the guest's thread; the methods of
+// [`Encoder`] under them are what the recorder runs.
 
 pub(super) const COMPUTE: usize = 0;
 
 pub(super) const VERTEX: usize = 1;
 
 pub(super) const FRAGMENT: usize = 2;
+
+pub(super) unsafe extern "C" fn set_compute_pipeline(receiver: Id, _sel: Sel, pipeline: Id) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(pipeline);
+    if !pipeline.is_null() {
+        // SAFETY: only a pipeline of this crate's is ever set.
+        encoder.record_indirect_here(
+            &unsafe { object::body_ref::<ComputePipeline>(pipeline) }.layouts,
+        );
+    }
+    encoder.call(move |encoder| encoder.compute_pipeline = pipeline);
+}
+
+pub(super) unsafe extern "C" fn set_render_pipeline(receiver: Id, _sel: Sel, pipeline: Id) {
+    // SAFETY: an encoder of this crate's.
+    unsafe { EncoderHandle::of(receiver) }.set_render_pipeline(pipeline);
+}
+
+pub(super) unsafe extern "C" fn set_depth_stencil_state(receiver: Id, _sel: Sel, state: Id) {
+    // SAFETY: an encoder of this crate's.
+    unsafe { EncoderHandle::of(receiver) }.set_depth_stencil(state);
+}
 
 pub(super) unsafe extern "C" fn set_buffer<const STAGE: usize>(
     receiver: Id,
@@ -43,37 +40,7 @@ pub(super) unsafe extern "C" fn set_buffer<const STAGE: usize>(
     index: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    encoder.dirty.insert(Table::Buffers, STAGE, index as usize);
-    let Some(slot) = encoder.buffers[STAGE].get_mut(index as usize) else {
-        // Metal retains what an encoder binds, and a guest is entitled to
-        // release its own reference the moment the call returns. The command
-        // buffer's reference outlives the work the binding is recorded into.
-        encoder.command().retain(buffer);
-        return;
-    };
-    // A guest rebinds the same buffer at a new offset far more often than it
-    // binds another; the command buffer retained it when it was first bound.
-    if slot.object == buffer && !buffer.is_null() {
-        slot.offset = offset;
-        slot.uploaded = false;
-        return;
-    }
-    *slot = if buffer.is_null() {
-        BufferBinding::default()
-    } else {
-        // SAFETY: only a buffer of this crate's is ever bound.
-        let body = unsafe { object::body::<Buffer>(buffer) };
-        BufferBinding {
-            buffer: body.device_buffer(),
-            offset,
-            end: body.inner.length,
-            range: vk::WHOLE_SIZE,
-            uploaded: false,
-            object: buffer,
-        }
-    };
-    encoder.command().retain(buffer);
+    unsafe { EncoderHandle::of(receiver) }.set_buffer(STAGE, index, buffer, offset);
 }
 
 /// `-setBytes:length:atIndex:` and its per-stage spellings.
@@ -96,7 +63,7 @@ pub(super) unsafe extern "C" fn set_bytes<const STAGE: usize>(
 ) {
     const LIMIT: u64 = 4096;
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { EncoderHandle::of(receiver) };
     if bytes.is_null() || length == 0 || length > LIMIT {
         gpu::trace(format!("setBytes:length:atIndex: refused {length} byte(s)"));
         return;
@@ -105,20 +72,17 @@ pub(super) unsafe extern "C" fn set_bytes<const STAGE: usize>(
     stats::add(Counter::SetBytesBytes, length);
     // SAFETY: the guest promised `length` readable bytes.
     let source = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
-    let Some((buffer, offset)) = encoder.command().upload(source) else {
+    let Some(copy) = encoder.upload(source) else {
         return;
     };
-    encoder.dirty.insert(Table::Buffers, STAGE, index as usize);
-    if let Some(slot) = encoder.buffers[STAGE].get_mut(index as usize) {
-        *slot = BufferBinding {
-            buffer,
-            offset,
-            end: offset + length,
-            range: length,
-            uploaded: true,
-            object: std::ptr::null_mut(),
-        };
-    }
+    encoder.forget_buffer(STAGE, index);
+    encoder.emit(Op::SetUpload {
+        stage: STAGE as u8,
+        index: index.min(u64::from(u32::MAX)) as u32,
+        buffer: copy.0,
+        offset: copy.1,
+        length: length as u32,
+    });
 }
 
 pub(super) unsafe extern "C" fn set_buffer_offset<const STAGE: usize>(
@@ -128,15 +92,7 @@ pub(super) unsafe extern "C" fn set_buffer_offset<const STAGE: usize>(
     index: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    encoder.dirty.insert(Table::Buffers, STAGE, index as usize);
-    if let Some(slot) = encoder.buffers[STAGE].get_mut(index as usize) {
-        slot.offset = offset;
-        // Metal allows this only on a buffer set with `-setBuffer:`. On a
-        // `-setBytes:` copy it would move a dynamic offset past the bytes the
-        // chunk was written with, so it stays an ordinary descriptor.
-        slot.uploaded = false;
-    }
+    unsafe { EncoderHandle::of(receiver) }.set_buffer_offset(STAGE, index, offset);
 }
 
 pub(super) unsafe extern "C" fn set_texture<const STAGE: usize>(
@@ -146,17 +102,7 @@ pub(super) unsafe extern "C" fn set_texture<const STAGE: usize>(
     index: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    if let Some(slot) = encoder.textures[STAGE].get_mut(index as usize) {
-        // Retained when it was bound here before.
-        if *slot == texture {
-            return;
-        }
-        *slot = texture;
-        encoder.dirty.insert(Table::Textures, STAGE, index as usize);
-    }
-    encoder.command().retain(texture);
-    encoder.note_read(texture);
+    unsafe { EncoderHandle::of(receiver) }.set_texture(STAGE, index, texture);
 }
 
 /// `-waitForFence:`, `-useResource:` and `-useHeap:` and their forms with
@@ -165,8 +111,7 @@ pub(super) unsafe extern "C" fn set_texture<const STAGE: usize>(
 /// already does.
 pub(super) unsafe extern "C" fn order_after_earlier_passes(receiver: Id, _sel: Sel) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    match encoder.kind {
+    unsafe { EncoderHandle::of(receiver) }.call(|encoder| match encoder.kind {
         // A blit's copies wait as they are recorded, so this one waits now.
         Kind::Blit => {
             if encoder.command().flush_hazards() {
@@ -174,7 +119,7 @@ pub(super) unsafe extern "C" fn order_after_earlier_passes(receiver: Id, _sel: S
             }
         }
         Kind::Compute | Kind::Render => encoder.writes_elsewhere = true,
-    }
+    });
 }
 
 pub(super) unsafe extern "C" fn set_sampler<const STAGE: usize>(
@@ -184,16 +129,7 @@ pub(super) unsafe extern "C" fn set_sampler<const STAGE: usize>(
     index: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    if let Some(slot) = encoder.samplers[STAGE].get_mut(index as usize) {
-        // Retained when it was bound here before.
-        if *slot == sampler {
-            return;
-        }
-        *slot = sampler;
-        encoder.dirty.insert(Table::Samplers, STAGE, index as usize);
-    }
-    encoder.command().retain(sampler);
+    unsafe { EncoderHandle::of(receiver) }.set_sampler(STAGE, index, sampler);
 }
 
 /// `-setSamplerState:lodMinClamp:lodMaxClamp:atIndex:` and its per-stage
@@ -219,39 +155,34 @@ pub(super) unsafe extern "C" fn set_sampler_clamped<const STAGE: usize>(
 
 pub(super) unsafe extern "C" fn set_stencil_reference(receiver: Id, _sel: Sel, value: u32) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    encoder.stencil_reference = value;
-    let command = encoder.command();
-    // SAFETY: recording into this command buffer.
-    unsafe {
-        command.gpu.device.cmd_set_stencil_reference(
-            command.command_buffer,
-            vk::StencilFaceFlags::FRONT_AND_BACK,
-            value,
-        )
-    };
+    unsafe { EncoderHandle::of(receiver) }.emit(Op::SetStencilReference(value));
 }
 
 /// The raster states a draw's pipeline variant is chosen by. One function
 /// each rather than one which reads the selector's name: a game sets them
 /// for nearly every draw.
 macro_rules! raster_setter {
-    ($name:ident, $field:ident) => {
+    ($name:ident, $op:ident, $field:ident) => {
         pub(super) unsafe extern "C" fn $name(receiver: Id, _sel: Sel, value: u64) {
             // SAFETY: an encoder of this crate's.
-            let encoder = unsafe { object::body::<Encoder>(receiver) };
-            if encoder.$field != value {
-                encoder.$field = value;
-                encoder.variant_stale = true;
+            unsafe { EncoderHandle::of(receiver) }.emit(Op::$op(value));
+        }
+
+        impl Encoder {
+            pub(super) fn $name(&mut self, value: u64) {
+                if self.$field != value {
+                    self.$field = value;
+                    self.variant_stale = true;
+                }
             }
         }
     };
 }
 
-raster_setter!(set_cull_mode, cull_mode);
-raster_setter!(set_front_facing_winding, winding);
-raster_setter!(set_triangle_fill_mode, fill_mode);
-raster_setter!(set_depth_clip_mode, depth_clip);
+raster_setter!(set_cull_mode, SetCullMode, cull_mode);
+raster_setter!(set_front_facing_winding, SetWinding, winding);
+raster_setter!(set_triangle_fill_mode, SetFillMode, fill_mode);
+raster_setter!(set_depth_clip_mode, SetDepthClip, depth_clip);
 
 pub(super) unsafe extern "C" fn set_depth_bias(
     receiver: Id,
@@ -261,17 +192,11 @@ pub(super) unsafe extern "C" fn set_depth_bias(
     clamp: f32,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    let command = encoder.command();
-    encoder.depth_bias.record(
-        &command.gpu.device,
-        command.command_buffer,
-        DepthBias {
-            bias,
-            slope_scale,
-            clamp,
-        },
-    );
+    unsafe { EncoderHandle::of(receiver) }.emit(Op::SetDepthBias(DepthBias {
+        bias,
+        slope_scale,
+        clamp,
+    }));
 }
 
 pub(super) unsafe extern "C" fn set_blend_color(
@@ -283,14 +208,16 @@ pub(super) unsafe extern "C" fn set_blend_color(
     alpha: f32,
 ) {
     // SAFETY: an encoder of this crate's.
-    let command = unsafe { object::body::<Encoder>(receiver) }.command();
-    // SAFETY: recording into this command buffer.
-    unsafe {
-        command
-            .gpu
-            .device
-            .cmd_set_blend_constants(command.command_buffer, &[red, green, blue, alpha])
-    };
+    unsafe { EncoderHandle::of(receiver) }.call(move |encoder| {
+        let command = encoder.command();
+        // SAFETY: recording into this command buffer.
+        unsafe {
+            command
+                .gpu
+                .device
+                .cmd_set_blend_constants(command.command_buffer, &[red, green, blue, alpha])
+        };
+    });
 }
 
 /// `-setBuffers:offsets:withRange:` and its per-stage spellings: one
@@ -354,17 +281,117 @@ pub(super) unsafe extern "C" fn set_stencil_references(
     back: u32,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    encoder.stencil_reference = front;
-    let command = encoder.command();
-    // SAFETY: recording into this command buffer.
-    unsafe {
+    unsafe { EncoderHandle::of(receiver) }
+        .call(move |encoder| encoder.set_stencil_references(front, back));
+}
+
+// The objects these name are kept by the command buffer's handle.
+impl Encoder {
+    pub(super) fn set_render_pipeline(&mut self, pipeline: Id) {
+        self.render_pipeline = pipeline;
+        self.variant_stale = true;
+    }
+
+    pub(super) fn set_depth_stencil(&mut self, state: Id) {
+        self.depth_state = state;
+        self.variant_stale = true;
+    }
+
+    pub(super) fn set_buffer(&mut self, stage: usize, index: usize, buffer: Id, offset: u64) {
+        self.dirty.insert(Table::Buffers, stage, index);
+        self.buffers[stage][index] = if buffer.is_null() {
+            BufferBinding::default()
+        } else {
+            // SAFETY: only a buffer of this crate's is ever bound.
+            let body = unsafe { object::body_ref::<Buffer>(buffer) };
+            BufferBinding {
+                buffer: body.device_buffer(),
+                offset,
+                end: body.inner.length,
+                range: vk::WHOLE_SIZE,
+                uploaded: false,
+                object: buffer,
+            }
+        };
+    }
+
+    pub(super) fn set_buffer_offset(&mut self, stage: usize, index: usize, offset: u64) {
+        self.dirty.insert(Table::Buffers, stage, index);
+        let slot = &mut self.buffers[stage][index];
+        slot.offset = offset;
+        // Metal allows this only on a buffer set with `-setBuffer:`. On a
+        // `-setBytes:` copy it would move a dynamic offset past the bytes the
+        // chunk was written with, so it stays an ordinary descriptor.
+        slot.uploaded = false;
+    }
+
+    /// Bind `length` bytes copied to `offset` of an upload chunk.
+    pub(super) fn set_upload(
+        &mut self,
+        stage: usize,
+        index: usize,
+        buffer: vk::Buffer,
+        offset: u64,
+        length: u64,
+    ) {
+        self.dirty.insert(Table::Buffers, stage, index);
+        if let Some(slot) = self.buffers[stage].get_mut(index) {
+            *slot = BufferBinding {
+                buffer,
+                offset,
+                end: offset + length,
+                range: length,
+                uploaded: true,
+                object: std::ptr::null_mut(),
+            };
+        }
+    }
+
+    pub(super) fn set_texture(&mut self, stage: usize, index: usize, texture: Id) {
+        if let Some(slot) = self.textures[stage].get_mut(index) {
+            *slot = texture;
+            self.dirty.insert(Table::Textures, stage, index);
+        }
+        self.note_read(texture);
+    }
+
+    pub(super) fn set_sampler(&mut self, stage: usize, index: usize, sampler: Id) {
+        if let Some(slot) = self.samplers[stage].get_mut(index) {
+            *slot = sampler;
+            self.dirty.insert(Table::Samplers, stage, index);
+        }
+    }
+
+    pub(super) fn set_depth_bias(&mut self, bias: DepthBias) {
+        let command = self.command();
+        self.depth_bias
+            .record(&command.gpu.device, command.command_buffer, bias);
+    }
+
+    pub(super) fn set_stencil_references(&mut self, front: u32, back: u32) {
+        self.stencil_reference = front;
+        let command = self.command();
         let device = &command.gpu.device;
-        device.cmd_set_stencil_reference(
-            command.command_buffer,
-            vk::StencilFaceFlags::FRONT,
-            front,
-        );
-        device.cmd_set_stencil_reference(command.command_buffer, vk::StencilFaceFlags::BACK, back);
-    };
+        // SAFETY: recording into this command buffer.
+        unsafe {
+            if front == back {
+                device.cmd_set_stencil_reference(
+                    command.command_buffer,
+                    vk::StencilFaceFlags::FRONT_AND_BACK,
+                    front,
+                );
+                return;
+            }
+            device.cmd_set_stencil_reference(
+                command.command_buffer,
+                vk::StencilFaceFlags::FRONT,
+                front,
+            );
+            device.cmd_set_stencil_reference(
+                command.command_buffer,
+                vk::StencilFaceFlags::BACK,
+                back,
+            );
+        };
+    }
 }
