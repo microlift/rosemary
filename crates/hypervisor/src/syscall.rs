@@ -115,6 +115,7 @@ fn vm_map_trap(k: &mut Kernel, addr_ptr: u64, size: u64, mask: u64, flags: u64, 
 /// Service the `svc #0x80` that trapped. `None` resumes the guest.
 pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
     let number = k.vcpu.reg(16);
+    crate::stacks::plant_probes(k);
     crate::stacks::note(k, Some(number));
     let stop = dispatch_inner(k);
     crate::stacks::note(k, None);

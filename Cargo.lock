@@ -1901,6 +1901,7 @@ dependencies = [
  "libc",
  "machish",
  "starnix",
+ "static_init",
 ]
 
 [[package]]

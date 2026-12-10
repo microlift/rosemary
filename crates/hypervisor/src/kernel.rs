@@ -112,6 +112,8 @@ pub struct Process {
     timebase_offset: u64,
     /// Syscalls guest threads are in, when `ROSEMARY_HV_STACKS` is set.
     pub pending: crate::stacks::Table,
+    /// Planted `ROSEMARY_HV_PROBE`s.
+    pub probes: crate::stacks::Probes,
     /// Guest threads alive, each one `Kernel`.
     pub threads: std::sync::atomic::AtomicUsize,
 }
@@ -170,6 +172,7 @@ impl Kernel {
             workloops: Default::default(),
             timebase_offset,
             pending: Default::default(),
+            probes: Default::default(),
             threads: Default::default(),
         });
         crate::stacks::start(&process);
@@ -331,6 +334,7 @@ impl Kernel {
                     ))),
                 }
             }
+            ec::BRK64 if crate::stacks::hit_probe(self, esr_iss(esr) & 0xffff) => None,
             class => Some(Stop::Crashed(format!(
                 "unhandled EL0 exception class {class:#x} (ESR {esr:#x})\n{}",
                 self.describe_state()

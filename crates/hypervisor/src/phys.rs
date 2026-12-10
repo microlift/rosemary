@@ -445,10 +445,19 @@ fn check_data_only(addr: u64, size: u64) -> Result<(), PhysError> {
 /// `insert_host`), and whether stage 2 may take them is unknown, so they are
 /// refused. IOKit tags the mappings it makes for drivers; wired memory is
 /// what drivers hand to devices.
+///
+/// `ROSEMARY_HV_GPU_MEMORY=1` lets GPU memory (`VM_MEMORY_IOACCELERATOR`)
+/// through, to find out whether stage 2 takes it. It may panic the host.
 fn maybe_device_memory(info: &RegionInfo) -> bool {
     const VM_MEMORY_IOKIT: u32 = 21;
     const VM_MEMORY_IOSURFACE: u32 = 88;
     const VM_MEMORY_IOACCELERATOR: u32 = 100;
+    #[static_init::dynamic]
+    static GPU_MEMORY: bool = std::env::var_os("ROSEMARY_HV_GPU_MEMORY").is_some_and(|v| v == "1");
+    if *GPU_MEMORY && info.user_tag == VM_MEMORY_IOACCELERATOR {
+        eprintln!("[hv] passing GPU memory to stage 2 (ROSEMARY_HV_GPU_MEMORY)");
+        return false;
+    }
     matches!(
         info.user_tag,
         VM_MEMORY_IOKIT | VM_MEMORY_IOSURFACE | VM_MEMORY_IOACCELERATOR
