@@ -150,10 +150,12 @@ Unity, Mono and browser processes run more threads than that. So vCPUs are poole
 N vCPUs). A guest thread keeps its host thread for life, but holds a vCPU only while it needs one. Moving guest
 threads between a few vCPU-owning host threads would lose the port identity above and cost two thread handoffs per
 syscall. Instead, a thread about to wait (any call routed through `workq::blocking`, an idle workqueue thread, a
-suspended thread) saves its registers and destroys its vCPU, if a thread is queued for one or fewer than 8 are
-free. It creates a new one when it next runs, which costs about 21 µs. Register reads and writes in between use the
-saved copy. Because a thread keeps its vCPU through a wait only while 8 are free, waiting threads never hold them
-all. Threads queue for a vCPU in order. While they do, the head of the queue asks holders that are not waiting and
+suspended thread) saves its registers and destroys its vCPU, once threads outnumber the vCPUs less a reserve of 8,
+and then only if a thread is queued for one, fewer than 8 are free, or its recent waits averaged 2 ms or more. It
+creates a new one when it next runs. Destroying and creating one costs about 21 µs on an idle VM but 50-300 µs
+while others run, so threads that wait briefly keep theirs and long sleepers make room. Register reads and writes in
+between use the saved copy. Because a thread keeps its vCPU through a wait only while 8 are free, waiting threads
+never hold them all. Threads queue for a vCPU in order. While they do, the head of the queue asks holders that are not waiting and
 have run a 10 ms quantum to yield (`hv_vcpus_exit`), longest holders first and one per queued thread. It repeats the
 kick every millisecond until they do, since a kick that lands just before a vCPU enters the guest is lost. A holder may stop anywhere in EL0. Its PC and PSTATE are folded
 into ELR_EL1/SPSR_EL1, as an exception would have left them, so it resumes through the same `eret`.

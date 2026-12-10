@@ -3,9 +3,10 @@
 //! Hypervisor.framework gives a VM a fixed number of vCPUs and binds each to
 //! the host thread that created it, while a guest may have any number of
 //! threads. Each guest thread keeps its own host thread, whose port and waits
-//! are the guest's, and holds a vCPU only while it needs one: one about to
-//! wait gives its vCPU back when others need one, and creates a new one when
-//! it runs again. While threads queue for one, a holder that still runs gets
+//! are the guest's, and holds a vCPU only while it needs one: once there are
+//! more threads than vCPUs to spare, one about to wait gives its vCPU back if
+//! its waits run long or others need one, and creates a new one when it runs
+//! again. While threads queue for one, a holder that still runs gets
 //! a quantum before it is asked to yield.
 //!
 //! `ROSEMARY_HV_VCPUS=<n>` caps the pool below what the host allows, to
@@ -22,6 +23,10 @@ use crate::hvf::{self, HvVcpu};
 /// thread keeps its vCPU through a wait only while this many are free, so
 /// waiting threads can never hold every vCPU.
 const RESERVE: usize = 8;
+/// A wait expected to last this long gives its vCPU back once threads
+/// outnumber spare vCPUs: destroying and creating one costs ~0.3 ms under
+/// load, so shorter waits keep theirs.
+pub const LONG_WAIT: Duration = Duration::from_millis(2);
 /// How long a holder runs while threads queue before it is asked to
 /// yield, as long as xnu's scheduling quantum.
 const QUANTUM: Duration = Duration::from_millis(10);
@@ -54,6 +59,7 @@ impl Seat {
         let mut state = POOL.lock();
         state.seats.retain(|s| s.strong_count() != 0);
         state.seats.push(Arc::downgrade(&seat));
+        POOL.threads.fetch_add(1, Ordering::AcqRel);
         seat
     }
 
@@ -78,6 +84,12 @@ impl Seat {
     }
 }
 
+impl Drop for Seat {
+    fn drop(&mut self) {
+        POOL.threads.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct State {
     free: usize,
     /// Tickets of threads waiting for a vCPU, served in order.
@@ -92,6 +104,9 @@ struct Pool {
     /// `state.free` and the queue's length, readable without the lock.
     free: AtomicUsize,
     waiters: AtomicUsize,
+    /// Live seats, against which `capacity` is spare.
+    threads: AtomicUsize,
+    capacity: usize,
     epoch: Instant,
 }
 
@@ -128,13 +143,26 @@ static POOL: Pool = {
         turn: Condvar::new(),
         free: AtomicUsize::new(capacity),
         waiters: AtomicUsize::new(0),
+        threads: AtomicUsize::new(0),
+        capacity,
         epoch: Instant::now(),
     }
 };
 
-/// Whether a thread entering a wait should give its vCPU back.
+/// Whether a holder asked to yield should give its vCPU back.
 pub fn contended() -> bool {
     POOL.waiters.load(Ordering::Acquire) != 0 || POOL.free.load(Ordering::Acquire) < RESERVE
+}
+
+/// Whether a thread entering a wait expected to last `expected` should give
+/// its vCPU back. Until threads outnumber what the reserve leaves, every one
+/// can hold a vCPU and none is ever queued.
+pub fn release_for_wait(expected: Duration) -> bool {
+    let pool = &*POOL;
+    if pool.threads.load(Ordering::Acquire) + RESERVE <= pool.capacity {
+        return false;
+    }
+    contended() || expected >= LONG_WAIT
 }
 
 /// Wait for the right to create a vCPU, in arrival order.

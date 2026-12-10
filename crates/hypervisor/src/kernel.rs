@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use machish::memory::Prot;
 
@@ -18,6 +19,10 @@ use crate::vectors;
 /// waits for them, since one may be for a change this vCPU made.
 static INVALIDATING: AtomicUsize = AtomicUsize::new(0);
 
+/// The most one wait counts toward a thread's typical wait.
+const TYPICAL_WAIT_CAP: Duration = Duration::from_millis(8);
+/// How many recent waits the typical wait roughly averages.
+const TYPICAL_WAIT_WEIGHT: u32 = 4;
 /// Guest RAM reserved up front; the host commits it lazily.
 const POOL_SIZE: u64 = 8 << 30;
 /// Where xnu puts the arm64 commpage, which libsystem reads without a syscall.
@@ -188,6 +193,9 @@ pub struct Kernel {
     pub signals: crate::signal::ThreadSignals,
     /// How other threads suspend this one and read its registers.
     pub(crate) control: Arc<crate::suspend::Control>,
+    /// How long this thread's waits have lately lasted, to decide whether
+    /// one is worth giving its vCPU up for.
+    typical_wait: Duration,
 }
 
 impl Kernel {
@@ -258,6 +266,8 @@ impl Kernel {
             workq: None,
             signals: Default::default(),
             control,
+            // Until it has waited, assume a thread mostly sleeps.
+            typical_wait: crate::pool::LONG_WAIT,
         }
     }
 
@@ -319,12 +329,17 @@ impl Kernel {
     /// Run `wait`, which may block for long, giving this thread's vCPU back
     /// first if other threads need one.
     pub fn wait<R>(&mut self, wait: impl FnOnce(&mut Self) -> R) -> R {
-        if crate::pool::contended() {
+        if crate::pool::release_for_wait(self.typical_wait) {
             self.vcpu.detach();
         }
         let seat = self.vcpu.seat().clone();
         let was_waiting = seat.set_waiting(true);
+        let started = Instant::now();
         let result = wait(self);
+        // Capped, so one long sleep sways only the next few waits.
+        let took = started.elapsed().min(TYPICAL_WAIT_CAP);
+        self.typical_wait =
+            (self.typical_wait * (TYPICAL_WAIT_WEIGHT - 1) + took) / TYPICAL_WAIT_WEIGHT;
         seat.set_waiting(was_waiting);
         result
     }
@@ -523,7 +538,11 @@ impl Kernel {
                 // not adopt was there: its limit, not the guest's bug.
                 let host = if far >= crate::space::GUEST_ZONE_END {
                     let host = crate::phys::describe_host_region(far);
-                    eprintln!("[hv] guest {access:?} fault at {far:#x} on host memory: {host}");
+                    let guest = self.space().vma_at(far);
+                    eprintln!(
+                        "[hv] guest {access:?} fault at {far:#x} on host memory: {host}; \
+                         {fault:?}, guest mapping {guest:?}"
+                    );
                     format!("\n  host: {host}")
                 } else {
                     String::new()

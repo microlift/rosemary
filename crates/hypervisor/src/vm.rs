@@ -604,6 +604,10 @@ pub fn adopt(k: &mut Kernel, va: u64) -> bool {
         return false;
     };
     let mut space = k.space();
+    // Another thread faulting on the same region adopted it first.
+    if space.vma_at(va).is_some() {
+        return true;
+    }
     // xnu merges a new mapping into the entry of an adjacent one of the same
     // object, so part of the host region may be in the guest already.
     let Some((start, end)) = space
