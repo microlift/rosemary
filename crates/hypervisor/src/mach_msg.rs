@@ -109,6 +109,7 @@ const MAX_KERNEL_REQUEST: usize = 4096;
 const MIG_REPLY_ID_OFFSET: u32 = 100;
 /// `MACH_MSG_TYPE_PORT_SEND_ONCE`, as a received reply's local disposition.
 const MACH_MSG_TYPE_PORT_SEND_ONCE: u32 = 18;
+const MACH_PORT_NULL: u32 = 0;
 /// `NDR_record` for a little-endian host.
 const NDR_RECORD: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
 /// `sizeof(mig_reply_error_t)`: header, NDR, return code.
@@ -139,7 +140,13 @@ fn kernel_routine(k: &mut Kernel, x: &[u64; 8]) -> Option<u64> {
             if k.space().copy_in(x[0], &mut req).is_err() {
                 return Some(u64::from(MACH_SEND_INVALID_DATA));
             }
-            if let Some(entry) = crate::vm::make_memory_entry(k, id, &req) {
+            if let Some(region) = crate::vm::region(k, id, &req) {
+                match region {
+                    // The object name is always the null port.
+                    Ok(args) => reply.with_port(MACH_PORT_NULL, &args),
+                    Err(kr) => reply.simple(kr, &[]),
+                }
+            } else if let Some(entry) = crate::vm::make_memory_entry(k, id, &req) {
                 match entry {
                     Ok((port, size)) => reply.with_port(port, &size.to_le_bytes()),
                     Err(kr) => reply.simple(kr, &[]),

@@ -24,6 +24,14 @@ const TIMESPEC_SIZE: u64 = size_of::<libc::timespec>() as u64;
 const OFF_SIZE: u64 = 8;
 const POLLFD_SIZE: u64 = size_of::<libc::pollfd>() as u64;
 const SOCKADDR_STORAGE: u64 = size_of::<libc::sockaddr_storage>() as u64;
+/// System V IPC structures, as the kernel copies them for 64-bit callers.
+const SEMBUF_SIZE: u64 = 6;
+const SHMID_DS_SIZE: u64 = 76;
+const MSQID_DS_SIZE: u64 = 116;
+/// `long mtype` heads a System V message, before its `msgsz` bytes of text.
+const MTYPE_SIZE: u64 = 8;
+/// `guardid_t`, the guard a guarded descriptor's calls must present.
+const GUARDID_SIZE: u64 = 8;
 
 /// `_IOC` encoding of an ioctl command: parameter length and direction.
 const IOCPARM_SHIFT: u64 = 16;
@@ -37,6 +45,8 @@ enum Len {
     Of(usize),
     /// Another argument times an element size.
     Times(usize, u64),
+    /// Another argument plus a fixed header.
+    Plus(usize, u64),
     /// The `socklen_t` another argument points to.
     Deref32(usize),
     /// The count another argument points to, times an element size.
@@ -114,6 +124,47 @@ fn table(number: u32) -> Option<Call> {
         bsd::SYS_chmod | bsd::SYS_truncate | bsd::SYS_mkfifo => call(&[Path, Scalar]),
         bsd::SYS_chown | bsd::SYS_lchown => call(&[Path, Scalar, Scalar]),
         bsd::SYS_shm_open => call(&[Path, Scalar, Scalar]),
+        // POSIX semaphores are named by handles the kernel never dereferences.
+        bsd::SYS_sem_open => call(&[Path, Scalar, Scalar, Scalar]),
+        bsd::SYS_sem_unlink => call(&[Path]),
+        bsd::SYS_sem_wait | bsd::SYS_sem_wait_nocancel => waits(&[Scalar]),
+        bsd::SYS_sem_close | bsd::SYS_sem_trywait | bsd::SYS_sem_post => call(&[Scalar]),
+        bsd::SYS_semop => waits(&[Scalar, In(Times(2, SEMBUF_SIZE)), Scalar]),
+        // `IPC_RMID` passes no buffer, and a null one passes through.
+        bsd::SYS_shmctl => call(&[Scalar, Scalar, InOut(Fixed(SHMID_DS_SIZE))]),
+        bsd::SYS_msgctl => call(&[Scalar, Scalar, InOut(Fixed(MSQID_DS_SIZE))]),
+        bsd::SYS_msgsnd | bsd::SYS_msgsnd_nocancel => {
+            waits(&[Scalar, In(Plus(2, MTYPE_SIZE)), Scalar, Scalar])
+        }
+        // Written in part (the return value counts text only, after the
+        // type), so the rest of the guest's buffer must come back unchanged.
+        bsd::SYS_msgrcv | bsd::SYS_msgrcv_nocancel => {
+            waits(&[Scalar, InOut(Plus(2, MTYPE_SIZE)), Scalar, Scalar, Scalar])
+        }
+        bsd::SYS_necp_client_action => {
+            call(&[Scalar, Scalar, InOut(Of(3)), Scalar, InOut(Of(5)), Scalar])
+        }
+        bsd::SYS_necp_session_action => {
+            call(&[Scalar, Scalar, In(Of(3)), Scalar, InOut(Of(5)), Scalar])
+        }
+        bsd::SYS_work_interval_ctl => call(&[Scalar, Scalar, InOut(Of(3)), Scalar]),
+        bsd::SYS_guarded_open_np => call(&[Path, In(Fixed(GUARDID_SIZE)), Scalar, Scalar, Scalar]),
+        bsd::SYS_guarded_close_np => call(&[Scalar, In(Fixed(GUARDID_SIZE))]),
+        bsd::SYS_guarded_kqueue_np => call(&[In(Fixed(GUARDID_SIZE)), Scalar]),
+        bsd::SYS_change_fdguard_np => call(&[
+            Scalar,
+            In(Fixed(GUARDID_SIZE)),
+            Scalar,
+            In(Fixed(GUARDID_SIZE)),
+            Scalar,
+            In(Fixed(INT_SIZE)),
+        ]),
+        bsd::SYS_guarded_write_np => call(&[Scalar, In(Fixed(GUARDID_SIZE)), In(Of(3)), Scalar]),
+        bsd::SYS_guarded_pwrite_np => {
+            call(&[Scalar, In(Fixed(GUARDID_SIZE)), In(Of(3)), Scalar, Scalar])
+        }
+        // A null string frees the id.
+        bsd::SYS_kdebug_trace_string => call(&[Scalar, Scalar, Path]),
         bsd::SYS_unlinkat | bsd::SYS_mkdirat => call(&[Scalar, Path, Scalar]),
         bsd::SYS_fchmodat => call(&[Scalar, Path, Scalar, Scalar]),
         bsd::SYS_fchownat => call(&[Scalar, Path, Scalar, Scalar, Scalar]),
@@ -209,7 +260,14 @@ fn table(number: u32) -> Option<Call> {
         | bsd::SYS_fileport_makefd
         | bsd::SYS___disable_threadsignal
         | bsd::SYS_getdtablesize
-        | bsd::SYS_iopolicysys => call(&[Scalar; 6]),
+        | bsd::SYS_iopolicysys
+        | bsd::SYS_semget
+        | bsd::SYS_shmget
+        | bsd::SYS_msgget
+        | bsd::SYS_necp_open
+        | bsd::SYS_necp_session_open
+        | bsd::SYS_kdebug_trace
+        | bsd::SYS_kdebug_trace64 => call(&[Scalar; 6]),
         _ => None,
     }
 }
@@ -235,6 +293,7 @@ fn length(k: &mut Kernel, len: Len, a: &Args) -> Result<u64, i32> {
         Fixed(n) => n,
         Of(i) => a.x[i],
         Times(i, size) => a.x[i].checked_mul(size).ok_or(libc::EINVAL)?,
+        Plus(i, n) => a.x[i].checked_add(n).ok_or(libc::EINVAL)?,
         Deref32(i) if a.x[i] == 0 => 0,
         Deref32(i) | Deref32Times(i, _) if a.x[i] == 0 => 0,
         Deref32(i) => read_u32(k, a.x[i])?,

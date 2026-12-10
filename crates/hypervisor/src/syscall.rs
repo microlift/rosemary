@@ -459,6 +459,14 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
             },
             bsd::SYS_madvise => Ok((0, 0)),
             bsd::SYS_mlock => wire(k, a.x[0], a.x[1], true),
+            bsd::SYS_semctl => crate::sysv::semctl(k, a),
+            bsd::SYS_shmat => crate::sysv::shmat(k, a),
+            bsd::SYS_shmdt => crate::sysv::shmdt(k, a),
+            bsd::SYS_persona => persona(k, a),
+            bsd::SYS_proc_rlimit_control => proc_rlimit_control(k, a),
+            bsd::SYS_kevent => kevent(k, a),
+            // Only processes Rosetta translates have it; the guest is native.
+            bsd::SYS_crossarch_trap => Err(libc::ENOTSUP),
             bsd::SYS_munlock => wire(k, a.x[0], a.x[1], false),
             // No mapping writes back to a file (writable MAP_SHARED is refused), so
             // there is nothing to flush; what is left is xnu's ENOMEM for a hole.
@@ -973,6 +981,121 @@ fn wire(k: &mut Kernel, addr: u64, len: u64, lock: bool) -> SysResult {
     Ok((0, 0))
 }
 
+fn host_call(number: u32, args: &[u64; 8]) -> SysResult {
+    // SAFETY: callers pass only scalars and pointers to live host buffers
+    // of the sizes the call uses.
+    unsafe { crate::sync::host_syscall(number, args) }.map(|r| (r, 0))
+}
+
+/// `persona(op, flags, info, ids, &idlen, path)`, for the operations that
+/// read the calling process's persona or a persona's info.
+fn persona(k: &mut Kernel, a: &Args) -> SysResult {
+    const PERSONA_OP_GET: u64 = 4;
+    const PERSONA_OP_INFO: u64 = 5;
+    const PERSONA_OP_PIDINFO: u64 = 6;
+    /// `struct kpersona_info` by version; v2 adds `persona_uid`.
+    const PERSONA_INFO_V1: u32 = 1;
+    const PERSONA_INFO_V2: u32 = 2;
+    const KPERSONA_INFO_V1_SIZE: usize = 344;
+    const KPERSONA_INFO_V2_SIZE: usize = 348;
+    const UID_SIZE: usize = 4;
+    /// More ids than any persona operation returns.
+    const MAX_IDS: u64 = 128;
+    let (op, info, ids, idlen_ptr) = (a.x[0], a.x[2], a.x[3], a.x[4]);
+    if !matches!(op, PERSONA_OP_GET | PERSONA_OP_INFO | PERSONA_OP_PIDINFO) {
+        eprintln!("[hv] unimplemented persona operation {op}");
+        return Err(libc::ENOTSUP);
+    }
+    let idlen = u64::from_le_bytes(copy_in(k, idlen_ptr, 8)?.try_into().unwrap());
+    if idlen == 0 || idlen > MAX_IDS {
+        return Err(libc::EINVAL);
+    }
+    let mut id_buf = copy_in(k, ids, idlen as usize * UID_SIZE)?;
+    let mut host_idlen = idlen;
+    let mut info_buf = Vec::new();
+    if op != PERSONA_OP_GET {
+        let version = u32::from_le_bytes(copy_in(k, info, 4)?.try_into().unwrap());
+        let size = match version {
+            PERSONA_INFO_V1 => KPERSONA_INFO_V1_SIZE,
+            PERSONA_INFO_V2 => KPERSONA_INFO_V2_SIZE,
+            _ => return Err(libc::EINVAL),
+        };
+        info_buf = copy_in(k, info, size)?;
+    }
+    let host = [
+        op,
+        a.x[1],
+        if info_buf.is_empty() {
+            0
+        } else {
+            info_buf.as_mut_ptr() as u64
+        },
+        id_buf.as_mut_ptr() as u64,
+        &raw mut host_idlen as u64,
+        0,
+        0,
+        0,
+    ];
+    let r = host_call(bsd::SYS_persona, &host)?;
+    let n = host_idlen.min(idlen) as usize * UID_SIZE;
+    copy_out(k, ids, &id_buf[..n])?;
+    copy_out(k, idlen_ptr, &host_idlen.to_le_bytes())?;
+    if !info_buf.is_empty() {
+        copy_out(k, info, &info_buf)?;
+    }
+    Ok(r)
+}
+
+/// `proc_rlimit_control(pid, flavor, arg)`: `arg` is a pointer only for the
+/// wakeups monitor, whose `{flags, rate}` goes both ways.
+fn proc_rlimit_control(k: &mut Kernel, a: &Args) -> SysResult {
+    const RLIMIT_WAKEUPS_MONITOR: u64 = 1;
+    const WAKEUPMON_SIZE: usize = 8;
+    if a.x[1] != RLIMIT_WAKEUPS_MONITOR {
+        return host_call(bsd::SYS_proc_rlimit_control, &a.x);
+    }
+    let mut monitor = copy_in(k, a.x[2], WAKEUPMON_SIZE)?;
+    let mut host = a.x;
+    host[2] = monitor.as_mut_ptr() as u64;
+    let r = host_call(bsd::SYS_proc_rlimit_control, &host)?;
+    copy_out(k, a.x[2], &monitor)?;
+    Ok(r)
+}
+
+/// `kevent(kq, changelist, nchanges, eventlist, nevents, timeout)` on a
+/// host kqueue. A `struct kevent` carries no pointer the kernel follows.
+fn kevent(k: &mut Kernel, a: &Args) -> SysResult {
+    const KEVENT_SIZE: usize = 32;
+    let (nchanges, nevents) = (a.int(2), a.int(4));
+    if !(0..=crate::kevent::MAX_EVENTS as i32).contains(&nchanges)
+        || !(0..=crate::kevent::MAX_EVENTS as i32).contains(&nevents)
+    {
+        return Err(libc::EINVAL);
+    }
+    let mut changes = copy_in(k, a.x[1], nchanges as usize * KEVENT_SIZE)?;
+    let mut events = vec![0u8; nevents as usize * KEVENT_SIZE];
+    let mut timeout = if a.x[5] != 0 {
+        copy_in(k, a.x[5], size_of::<libc::timespec>())?
+    } else {
+        Vec::new()
+    };
+    let mut host = a.x;
+    host[1] = changes.as_mut_ptr() as u64;
+    host[3] = events.as_mut_ptr() as u64;
+    host[5] = if timeout.is_empty() {
+        0
+    } else {
+        timeout.as_mut_ptr() as u64
+    };
+    let r = if nevents > 0 {
+        crate::workq::blocking(k, |_| host_call(bsd::SYS_kevent, &host))
+    } else {
+        host_call(bsd::SYS_kevent, &host)
+    }?;
+    copy_out(k, a.x[3], &events[..r.0 as usize * KEVENT_SIZE])?;
+    Ok(r)
+}
+
 fn is_regular_file(fd: i32) -> Result<bool, i32> {
     // SAFETY: valid out-pointer.
     let mut st: libc::stat = unsafe { core::mem::zeroed() };
@@ -1194,6 +1317,21 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
                 vm_map_trap(k, a.x[1], a.x[2], a.x[3], a.x[4], prot)
             }
             // (target, address, size, set_maximum, new_protection)
+            // (target, address, control, *state)
+            mach::_kernelrpc_mach_vm_purgable_control_trap => {
+                if a.x[0] != task_self {
+                    return KERN_INVALID_ARGUMENT;
+                }
+                let Ok(state) = copy_in(k, a.x[3], 4) else {
+                    return KERN_INVALID_ADDRESS;
+                };
+                let state = u32::from_le_bytes(state.try_into().unwrap());
+                match crate::vm::purgable_control(k, a.x[1], a.int(2) as u32, state) {
+                    Ok(state) if copy_out(k, a.x[3], &state.to_le_bytes()).is_ok() => KERN_SUCCESS,
+                    Ok(_) => KERN_INVALID_ADDRESS,
+                    Err(kr) => u64::from(kr),
+                }
+            }
             mach::_kernelrpc_mach_vm_protect_trap => {
                 if a.x[0] != task_self {
                     return KERN_INVALID_ARGUMENT;

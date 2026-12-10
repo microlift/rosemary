@@ -13,6 +13,7 @@ pub const KERN_INVALID_ARGUMENT: u32 = 4;
 pub const KERN_NOT_SUPPORTED: u32 = 46;
 pub const VM_FLAGS_ANYWHERE: u64 = 0x1;
 pub const VM_FLAGS_OVERWRITE: u64 = 0x4000;
+const VM_FLAGS_PURGABLE: u64 = 0x2;
 /// `MEMORY_OBJECT_NULL`: anonymous zero-fill memory.
 const MEMORY_OBJECT_NULL: u32 = 0;
 
@@ -154,6 +155,9 @@ pub fn map(
         at
     };
     space.insert(at, size, prot, Backing::Anon);
+    if flags & VM_FLAGS_PURGABLE != 0 {
+        space.set_purgeable(at, size);
+    }
     Ok(at)
 }
 
@@ -185,7 +189,10 @@ const MACH_VM_PROTECT: u32 = 4802;
 const MACH_VM_COPY: u32 = 4807;
 const MACH_VM_MAP: u32 = 4811;
 const MACH_VM_REMAP: u32 = 4813;
+const MACH_VM_REGION: u32 = 4816;
 const MACH_MAKE_MEMORY_ENTRY: u32 = 4817;
+const MACH_VM_PURGABLE_CONTROL: u32 = 4818;
+const MACH_VM_RANGE_CREATE: u32 = 4822;
 /// The `mach_vm` (4800) and older `vm_map` (3800) subsystems.
 const MACH_VM_SUBSYSTEM: core::ops::Range<u32> = 4800..4900;
 const VM_MAP_SUBSYSTEM: core::ops::Range<u32> = 3800..3900;
@@ -273,6 +280,17 @@ pub fn routine(k: &mut Kernel, id: u32, req: &[u8]) -> Option<(u32, Vec<u8>)> {
                     out
                 }),
             )
+        })(),
+        // (address, control, state) -> state
+        MACH_VM_PURGABLE_CONTROL => (|| {
+            let (at, control, state) = (u64_at(a)?, u32_at(a + 8)?, u32_at(a + 12)?);
+            Some(purgable_control(k, at, control, state).map(|s| s.to_le_bytes().to_vec()))
+        })(),
+        // (flavor, recipes: count, then bytes)
+        MACH_VM_RANGE_CREATE => (|| {
+            let (flavor, count) = (u32_at(a)?, u32_at(a + 4)? as usize);
+            let recipes = req.get(a + 8..a + 8 + count)?;
+            Some(range_create(k, flavor, recipes).map(|()| Vec::new()))
         })(),
         MACH_VM_MAP => (|| {
             let m = MAP_ARGS;
@@ -620,4 +638,190 @@ pub fn adopt(k: &mut Kernel, va: u64) -> bool {
         eprintln!("[hv] adopted host memory [{start:#x}, +{len:#x}) at {va:#x} ({how})");
     }
     true
+}
+
+/// `vm_purgable_t` controls and `VM_PURGABLE_*` states.
+const VM_PURGABLE_SET_STATE: u32 = 0;
+const VM_PURGABLE_GET_STATE: u32 = 1;
+const VM_PURGABLE_PURGE_ALL: u32 = 2;
+const VM_PURGABLE_STATE_MASK: u32 = 3;
+/// The state, volatile group, behavior and ordering bits a caller may set.
+const VM_PURGABLE_ALL_MASKS: u32 = 0x0000_1fff;
+
+/// `mach_vm_purgable_control` on the guest's task, returning the state the
+/// call reports: the old one when setting.
+///
+/// FIXME (ACCURACY): volatile memory is never purged, so no allocation is
+/// ever reported `VM_PURGABLE_EMPTY`; xnu may purge it under pressure.
+pub fn purgable_control(k: &mut Kernel, at: u64, control: u32, state: u32) -> Result<u32, u32> {
+    if control == VM_PURGABLE_PURGE_ALL {
+        return Ok(state);
+    }
+    let mut space = k.space();
+    let current = space.purgeable_state(at).ok_or(KERN_INVALID_ARGUMENT)?;
+    match control {
+        VM_PURGABLE_GET_STATE => Ok(*current),
+        VM_PURGABLE_SET_STATE if state & !VM_PURGABLE_ALL_MASKS == 0 => {
+            let old = *current;
+            *current = state & VM_PURGABLE_STATE_MASK;
+            Ok(old)
+        }
+        _ => Err(KERN_INVALID_ARGUMENT),
+    }
+}
+
+/// `MACH_VM_RANGE_FLAVOR_V1` and its 24-byte recipe: flags (48 bits), range
+/// tag and VM tag packed in one word, then the range's bounds.
+const MACH_VM_RANGE_FLAVOR_V1: u32 = 1;
+const RANGE_RECIPE_SIZE: usize = 24;
+const RANGE_FLAGS_MASK: u64 = (1 << 48) - 1;
+const RANGE_TAG_SHIFT: u64 = 48;
+const RANGE_TAG_MASK: u64 = 0xff;
+/// The only tag a task may create: VA for its own fixed allocations.
+const MACH_VM_RANGE_FIXED: u64 = 2;
+
+/// `mach_vm_range_create`: delegate ranges of the guest's VA to it, which
+/// anywhere placement then avoids.
+///
+/// FIXME (ACCURACY): a recipe's VM tag is not applied, as VM tags are not
+/// tracked.
+fn range_create(k: &mut Kernel, flavor: u32, recipes: &[u8]) -> Result<(), u32> {
+    use crate::arm::USER_PAGE_SIZE;
+    if flavor != MACH_VM_RANGE_FLAVOR_V1
+        || recipes.is_empty()
+        || !recipes.len().is_multiple_of(RANGE_RECIPE_SIZE)
+    {
+        return Err(KERN_INVALID_ARGUMENT);
+    }
+    let word = |r: &[u8], at: usize| u64::from_le_bytes(r[at..at + 8].try_into().unwrap());
+    let mut ranges = Vec::new();
+    for r in recipes.chunks(RANGE_RECIPE_SIZE) {
+        let packed = word(r, 0);
+        let (min, max) = (word(r, 8), word(r, 16));
+        let valid = packed & RANGE_FLAGS_MASK == 0
+            && (packed >> RANGE_TAG_SHIFT) & RANGE_TAG_MASK == MACH_VM_RANGE_FIXED
+            && min < max
+            && min.is_multiple_of(USER_PAGE_SIZE)
+            && max.is_multiple_of(USER_PAGE_SIZE)
+            && min >= ANYWHERE_MIN
+            && max <= GUEST_ZONE_END;
+        if !valid {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        ranges.push((min, max));
+    }
+    if !k.space().add_fixed_ranges(&ranges) {
+        return Err(KERN_INVALID_ARGUMENT);
+    }
+    Ok(())
+}
+
+/// `vm_region_flavor_t`s, and how many `int`s each one's info fills.
+const VM_REGION_BASIC_INFO_64: u32 = 9;
+const VM_REGION_BASIC_INFO: u32 = 10;
+const VM_REGION_TOP_INFO: u32 = 12;
+const VM_REGION_EXTENDED_INFO: u32 = 13;
+const BASIC_INFO_64_COUNT: u32 = 9;
+const BASIC_INFO_COUNT: u32 = 8;
+const TOP_INFO_COUNT: u32 = 5;
+const EXTENDED_INFO_COUNT: u32 = 9;
+/// Older callers ask for extended info without `pages_reusable`.
+const EXTENDED_INFO_COUNT_LEGACY: u32 = 8;
+const VM_INHERIT_COPY: u32 = 1;
+const VM_PROT_ALL: u32 = 7;
+/// `SM_*` share modes.
+const SM_COW: u8 = 1;
+const SM_PRIVATE: u8 = 2;
+const SM_EMPTY: u8 = 3;
+const SM_SHARED: u8 = 4;
+
+/// Answer `mach_vm_region`, whose reply carries a port (the null object
+/// name) and so is a complex message: the region's address and size, then
+/// the info count and info. `None` if `id` is another routine.
+///
+/// FIXME (ACCURACY): maximum protection, inheritance, wiring and VM tags are
+/// not tracked, so regions report `VM_PROT_ALL`, `VM_INHERIT_COPY`, no
+/// wiring and tag 0; resident counts are in 16 KiB pages any part of which
+/// is populated.
+pub fn region(k: &mut Kernel, id: u32, req: &[u8]) -> Option<Result<Vec<u8>, u32>> {
+    use crate::arm::USER_PAGE_SIZE;
+    if id != MACH_VM_REGION {
+        return None;
+    }
+    let a = SIMPLE_ARGS;
+    let (Some(at), Some(flavor), Some(count)) = (
+        req.get(a..a + 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+        req.get(a + 8..a + 12)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap())),
+        req.get(a + 12..a + 16)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap())),
+    ) else {
+        return Some(Err(KERN_INVALID_ARGUMENT));
+    };
+    let mut space = k.space();
+    let found = space.vma_at(at).or_else(|| space.vma_after(at));
+    let Some((start, vma)) = found else {
+        return Some(Err(KERN_INVALID_ADDRESS));
+    };
+    let size = vma.end - start;
+    let resident = (start..vma.end)
+        .step_by(USER_PAGE_SIZE as usize)
+        .filter(|&p| space.resident_pages(p, (p + USER_PAGE_SIZE).min(vma.end)) != 0)
+        .count() as u32;
+    let shared = matches!(vma.backing, Backing::Host { .. } | Backing::HostCopy { .. });
+    let (offset, share_mode) = match &vma.backing {
+        Backing::File { offset, .. } => (*offset, SM_COW),
+        _ if shared => (0, SM_SHARED),
+        _ if resident == 0 => (0, SM_EMPTY),
+        _ => (0, SM_PRIVATE),
+    };
+    let prot = prot_bits(vma.prot) as u32;
+    let mut words: Vec<u32> = match flavor {
+        VM_REGION_BASIC_INFO_64 if count >= BASIC_INFO_64_COUNT => vec![
+            prot,
+            VM_PROT_ALL,
+            VM_INHERIT_COPY,
+            u32::from(shared),
+            0,
+            offset as u32,
+            (offset >> 32) as u32,
+            0,
+            0,
+        ],
+        VM_REGION_BASIC_INFO if count >= BASIC_INFO_COUNT => vec![
+            prot,
+            VM_PROT_ALL,
+            VM_INHERIT_COPY,
+            u32::from(shared),
+            0,
+            offset as u32,
+            0,
+            0,
+        ],
+        VM_REGION_TOP_INFO if count >= TOP_INFO_COUNT => {
+            let (private, shared_resident) = if shared { (0, resident) } else { (resident, 0) };
+            // An object id only needs to tell objects apart.
+            let obj_id = (start / USER_PAGE_SIZE) as u32;
+            vec![obj_id, 1, private, shared_resident, u32::from(share_mode)]
+        }
+        VM_REGION_EXTENDED_INFO if count >= EXTENDED_INFO_COUNT_LEGACY => {
+            let external_pager = u8::from(matches!(vma.backing, Backing::File { .. }));
+            let packed = u32::from(external_pager) << 16 | u32::from(share_mode) << 24;
+            let mut w = vec![prot, 0, resident, 0, 0, 0, 1, packed];
+            if count >= EXTENDED_INFO_COUNT {
+                w.push(0);
+            }
+            w
+        }
+        _ => return Some(Err(KERN_INVALID_ARGUMENT)),
+    };
+    words.truncate(count as usize);
+    let mut out = start.to_le_bytes().to_vec();
+    out.extend(size.to_le_bytes());
+    out.extend((words.len() as u32).to_le_bytes());
+    for w in words {
+        out.extend(w.to_le_bytes());
+    }
+    Some(Ok(out))
 }

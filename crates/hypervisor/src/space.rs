@@ -119,6 +119,13 @@ pub struct GuestSpace {
     /// Whether any `HostCopy` mapping has been made, so the common case
     /// skips the walk in `drop_host_copies`.
     has_host_copies: bool,
+    /// `MACH_VM_RANGE_FIXED` ranges from `mach_vm_range_create`, which
+    /// anywhere placement never uses.
+    fixed_ranges: Vec<(u64, u64)>,
+    /// Purgeable allocations by start: their end and `VM_PURGABLE_*` state.
+    purgeable: BTreeMap<u64, (u64, u32)>,
+    /// System V shared memory attachments by address: their length.
+    shm_attachments: BTreeMap<u64, u64>,
 }
 
 fn page_down(v: u64) -> u64 {
@@ -140,6 +147,9 @@ impl GuestSpace {
             vmas: BTreeMap::new(),
             tlb_generation: 0,
             has_host_copies: false,
+            fixed_ranges: Vec::new(),
+            purgeable: BTreeMap::new(),
+            shm_attachments: BTreeMap::new(),
         })
     }
 
@@ -247,6 +257,14 @@ impl GuestSpace {
         self.vma_at(va).is_some_and(|(_, vma)| vma.prot.read)
     }
 
+    /// The first mapping starting above `va`.
+    pub fn vma_after(&self, va: u64) -> Option<(u64, Vma)> {
+        self.vmas
+            .range(va + 1..)
+            .next()
+            .map(|(&s, v)| (s, v.clone()))
+    }
+
     pub fn covers(&self, start: u64, end: u64) -> bool {
         let mut at = start;
         while at < end {
@@ -272,14 +290,20 @@ impl GuestSpace {
     pub fn find_free(&self, size: u64, align: u64, min: u64) -> Option<u64> {
         let align = align.max(USER_PAGE_SIZE);
         let mut cand = min.next_multiple_of(align);
-        for (&start, vma) in self.vmas.range(..) {
-            if vma.end <= cand {
-                continue;
+        loop {
+            for (&start, vma) in self.vmas.range(..) {
+                if vma.end <= cand {
+                    continue;
+                }
+                if start >= cand.checked_add(size)? {
+                    break;
+                }
+                cand = vma.end.next_multiple_of(align);
             }
-            if start >= cand.checked_add(size)? {
-                break;
+            match self.in_fixed_range(cand, cand.checked_add(size)?) {
+                Some(max) => cand = max.next_multiple_of(align),
+                None => break,
             }
-            cand = vma.end.next_multiple_of(align);
         }
         (cand.checked_add(size)? <= GUEST_ZONE_END).then_some(cand)
     }
@@ -291,6 +315,7 @@ impl GuestSpace {
                 .checked_add(size)
                 .is_some_and(|end| end <= GUEST_ZONE_END)
             && self.is_free(start, size)
+            && self.in_fixed_range(start, start + size).is_none()
     }
 
     pub fn is_free(&self, start: u64, size: u64) -> bool {
@@ -361,6 +386,8 @@ impl GuestSpace {
         for (start, size) in doomed {
             self.unmap(start, size);
         }
+        // A new image gets a new map, without the old one's ranges.
+        self.fixed_ranges.clear();
     }
 
     /// Remove every mapping in `[start, start+size)`.
@@ -377,6 +404,62 @@ impl GuestSpace {
             self.vmas.remove(&s);
             self.clear_leaves(s, vma.end, !matches!(vma.backing, Backing::Host { .. }));
         }
+        self.purgeable.retain(|&s, _| s < start || s >= end);
+        self.shm_attachments.retain(|&s, _| s < start || s >= end);
+    }
+
+    /// Reserve `MACH_VM_RANGE_FIXED` ranges, unless one overlaps another or
+    /// a range already reserved.
+    pub fn add_fixed_ranges(&mut self, ranges: &[(u64, u64)]) -> bool {
+        let all: Vec<_> = self.fixed_ranges.iter().chain(ranges).collect();
+        let disjoint = all
+            .iter()
+            .enumerate()
+            .all(|(i, a)| all[i + 1..].iter().all(|b| a.1 <= b.0 || b.1 <= a.0));
+        if disjoint {
+            self.fixed_ranges.extend_from_slice(ranges);
+        }
+        disjoint
+    }
+
+    fn in_fixed_range(&self, start: u64, end: u64) -> Option<u64> {
+        self.fixed_ranges
+            .iter()
+            .find(|&&(min, max)| start < max && min < end)
+            .map(|&(_, max)| max)
+    }
+
+    pub fn set_purgeable(&mut self, start: u64, size: u64) {
+        const VM_PURGABLE_NONVOLATILE: u32 = 0;
+        self.purgeable
+            .insert(start, (start + size, VM_PURGABLE_NONVOLATILE));
+    }
+
+    /// The state of the purgeable allocation holding `va`, if any.
+    pub fn purgeable_state(&mut self, va: u64) -> Option<&mut u32> {
+        let mapped = self.vma_at(va).is_some();
+        let (_, (end, state)) = self.purgeable.range_mut(..=va).next_back()?;
+        (mapped && va < *end).then_some(state)
+    }
+
+    /// How many of the 4 KiB pages in `[start, end)` are populated.
+    pub fn resident_pages(&mut self, start: u64, end: u64) -> u64 {
+        (start..end)
+            .step_by(PAGE_SIZE as usize)
+            .filter(|&va| {
+                // SAFETY: a live level-3 slot, only read.
+                matches!(self.walk(va, false), Ok(Some(slot)) if unsafe { slot.read() } & pte::VALID != 0)
+            })
+            .count() as u64
+    }
+
+    pub fn add_shm_attachment(&mut self, at: u64, len: u64) {
+        self.shm_attachments.insert(at, len);
+    }
+
+    /// Forget the System V attachment at `at`, returning its length.
+    pub fn take_shm_attachment(&mut self, at: u64) -> Option<u64> {
+        self.shm_attachments.remove(&at)
     }
 
     /// Remove the live translations in `[start, end)`, returning their pool
