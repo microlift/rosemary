@@ -139,11 +139,25 @@ while there is one vCPU).
 
 ### Threads
 
-Each guest thread is a host thread running its own vCPU. Hypervisor.framework binds a vCPU to the thread that
-created it, and this also makes the guest thread's port the host thread's port, so Mach calls on it reach the
-thread that really runs it. `bsdthread_register`, `bsdthread_create` and `bsdthread_terminate` follow
+Each guest thread is a host thread, which creates a vCPU when it runs guest code. Hypervisor.framework binds a
+vCPU to the thread that created it, and this also makes the guest thread's port the host thread's port, so Mach
+calls on it, and the owners `ulock` and `psynch` record, name the thread that really runs it. `bsdthread_register`, `bsdthread_create` and `bsdthread_terminate` follow
 libpthread's `kern/kern_support.c`. The address space sits behind a lock shared by all vCPUs. A placement and its
 insert happen under one lock, so two threads cannot claim the same range.
+
+A VM gets a fixed number of vCPUs (`hv_vm_get_max_vcpu_count`, 64 on current Macs, with no way to raise it), and
+Unity, Mono and browser processes run more threads than that. So vCPUs are pooled (`pool.rs`, M guest threads on
+N vCPUs). A guest thread keeps its host thread for life, but holds a vCPU only while it needs one. Moving guest
+threads between a few vCPU-owning host threads would lose the port identity above and cost two thread handoffs per
+syscall. Instead, a thread about to wait (any call routed through `workq::blocking`, an idle workqueue thread, a
+suspended thread) saves its registers and destroys its vCPU, if a thread is queued for one or fewer than 8 are
+free. It creates a new one when it next runs, which costs about 21 µs. Register reads and writes in between use the
+saved copy. Because a thread keeps its vCPU through a wait only while 8 are free, waiting threads never hold them
+all. Threads queue for a vCPU in order. While they do, the head of the queue asks holders that are not waiting and
+have run a 10 ms quantum to yield (`hv_vcpus_exit`), longest holders first and one per queued thread. It repeats the
+kick every millisecond until they do, since a kick that lands just before a vCPU enters the guest is lost. A holder may stop anywhere in EL0. Its PC and PSTATE are folded
+into ELR_EL1/SPSR_EL1, as an exception would have left them, so it resumes through the same `eret`.
+`ROSEMARY_HV_VCPUS=<n>` caps the pool below the host's limit, to exercise sharing with few threads.
 
 TLB maintenance is broadcast (`tlbi vmalle1is`). Every change to a live translation bumps a generation, and a
 vCPU flushes on its way back to EL0 if the generation moved since it last flushed. A terminating thread never
@@ -160,7 +174,9 @@ keeps `ULF_NO_ERRNO`'s negative returns apart from carry-flag errors.
 `workq_open`/`workq_kernreturn` follow xnu's `pthread_workqueue.c` and libpthread's `kern_support.c`. Each workqueue
 thread is a host thread with its own vCPU. Its stack, `pthread_t` and kevent area are laid out as
 `workq_create_threadstack` lays them out. A thread that returns from an item parks on the host and later re-enters
-`start_wqthread` with `WQ_FLAG_THREAD_REUSE`. Constrained items are limited to one per CPU. A constrained thread
+`start_wqthread` with `WQ_FLAG_THREAD_REUSE`. One parked for 5 s (`wq_reduce_pool_window`) is sent into
+`start_wqthread` with `WQ_EXIT_THREAD_NKEVENT`, which makes libpthread end it with `bsdthread_terminate`, as
+`workq_unpark_for_death_and_unlock` does. Constrained items are limited to one per CPU. A constrained thread
 that blocks in a forwarded wait (`ulock`, `psynch`, `mach_msg`, semaphores) stops counting against the limit, as xnu's
 scheduler callback arranges. `FIXME (ACCURACY)`: requests are served FIFO, not by QoS.
 

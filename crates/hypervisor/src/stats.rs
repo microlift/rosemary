@@ -30,9 +30,17 @@ pub enum Event {
     RetireFound,
     DropHostCopies,
     TlbInvalidate,
+    /// A guest thread created a vCPU to run again.
+    VcpuAttach,
+    /// A guest thread gave its vCPU back before a wait.
+    VcpuDetach,
+    /// A guest thread found every vCPU taken and queued for one.
+    VcpuWait,
+    /// A queued thread asked a running one to yield its vCPU.
+    VcpuPreempt,
 }
 
-const EVENTS: [&str; 15] = [
+const EVENTS: [&str; 19] = [
     "guest run",
     "other exit",
     "fault anon",
@@ -48,6 +56,10 @@ const EVENTS: [&str; 15] = [
     "retire: found stale",
     "drop host copies",
     "TLB invalidation broadcast",
+    "vcpu attach",
+    "vcpu detach",
+    "vcpu wait",
+    "vcpu preempt",
 ];
 
 const SLOTS: usize = EXTRA_BASE + EVENTS.len();

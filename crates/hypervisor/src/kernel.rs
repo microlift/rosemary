@@ -11,7 +11,7 @@ use crate::hvf::{self, HV_REG_CPSR, HV_REG_PC, HvError, sys};
 use crate::phys::{PhysError, PhysMemory};
 use crate::space::{Access, Backing, Fault, GuestSpace, KERNEL_BASE};
 use crate::syscall;
-use crate::vcpu::Vcpu;
+use crate::vcpu::{Setup, Vcpu};
 use crate::vectors;
 
 /// vCPUs broadcasting TLB invalidations right now. A vCPU returning to EL0
@@ -121,7 +121,8 @@ pub struct Process {
     /// The host kqueue standing in for the workqueue kqueue, once used.
     pub workq_kqueue: Mutex<Option<Arc<crate::kevent::WorkqKqueue>>>,
     pub workloops: crate::workloop::Workloops,
-    timebase_offset: u64,
+    /// What each new vCPU is configured from.
+    vcpu_setup: Setup,
     /// The host address of the guest's commpage copy.
     commpage: usize,
     /// Syscalls guest threads are in, when `ROSEMARY_HV_STACKS` is set.
@@ -214,6 +215,12 @@ impl Kernel {
         let mut space = GuestSpace::new(PhysMemory::new(POOL_SIZE)?)?;
         space.map_kernel_text(KERNEL_BASE, vectors::code())?;
         let (timebase_offset, commpage) = map_commpage(&mut space)?;
+        let vcpu_setup = Setup {
+            ttbr0: space.ttbr0(),
+            ttbr1: space.ttbr1(),
+            timebase_offset,
+            tso: options.tso,
+        };
         let process = Arc::new(Process {
             space: Mutex::new(space),
             options,
@@ -222,7 +229,7 @@ impl Kernel {
             workq: crate::workq::Workqueue::default(),
             workq_kqueue: Mutex::new(None),
             workloops: Default::default(),
-            timebase_offset,
+            vcpu_setup,
             commpage,
             pending: Default::default(),
             probes: Default::default(),
@@ -231,32 +238,27 @@ impl Kernel {
         });
         crate::stacks::start(&process);
         crate::stats::start_reporter();
-        let mut main = Self::new_thread(process)?;
+        let mut main = Self::new_thread(process);
         main.is_main = true;
         Ok(main)
     }
 
-    /// Create a vCPU for another guest thread. Hypervisor.framework binds a
-    /// vCPU to its creating thread, so call this on the host thread that will run it.
-    pub fn new_thread(process: Arc<Process>) -> Result<Self, HvError> {
-        let vcpu = Vcpu::new()?;
-        vcpu.configure(
-            &process.space(),
-            process.timebase_offset,
-            process.options.tso,
-        )?;
+    /// Another guest thread. Hypervisor.framework binds a vCPU to the thread
+    /// that creates it, so call this on the host thread that will run it.
+    pub fn new_thread(process: Arc<Process>) -> Self {
+        let vcpu = Vcpu::new(process.vcpu_setup);
         process
             .threads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let control = crate::suspend::Control::register(&vcpu);
-        Ok(Kernel {
+        Kernel {
             process,
             vcpu,
             is_main: false,
             workq: None,
             signals: Default::default(),
             control,
-        })
+        }
     }
 
     pub fn space(&self) -> MutexGuard<'_, GuestSpace> {
@@ -276,7 +278,6 @@ impl Kernel {
         self.vcpu.set_sys(sys::SP_EL0, sp);
         self.vcpu.set_sys(sys::ELR_EL1, pc);
         self.vcpu.set_sys(sys::SPSR_EL1, spsr::MODE_EL0T);
-        self.resume();
     }
 
     /// Start this thread over at `pc` with stack `sp`, as exec leaves it:
@@ -293,9 +294,16 @@ impl Kernel {
         self.space().invalidate_all();
     }
 
-    /// Return to EL0 through the vector page, once no vCPU can translate
-    /// through a mapping the guest has changed.
+    /// Return to EL0 through the vector page, which ERETs to ELR_EL1.
     fn resume(&mut self) {
+        self.vcpu
+            .set_reg(HV_REG_PC, KERNEL_BASE + vectors::RETURN_OFFSET);
+        self.vcpu.set_reg(HV_REG_CPSR, spsr::MODE_EL1H | spsr::DAIF);
+    }
+
+    /// Wait until no vCPU can translate through a mapping the guest has
+    /// changed, just before this one runs guest code.
+    fn settle_tlb(&mut self) {
         if crate::space::stale_tlb_pending()
             && let Err(why) = self.invalidate_stale_tlb()
         {
@@ -306,14 +314,27 @@ impl Kernel {
         while INVALIDATING.load(Ordering::Acquire) != 0 {
             std::hint::spin_loop();
         }
-        self.vcpu
-            .set_reg(HV_REG_PC, KERNEL_BASE + vectors::RETURN_OFFSET);
-        self.vcpu.set_reg(HV_REG_CPSR, spsr::MODE_EL1H | spsr::DAIF);
+    }
+
+    /// Run `wait`, which may block for long, giving this thread's vCPU back
+    /// first if other threads need one.
+    pub fn wait<R>(&mut self, wait: impl FnOnce(&mut Self) -> R) -> R {
+        if crate::pool::contended() {
+            self.vcpu.detach();
+        }
+        let seat = self.vcpu.seat().clone();
+        let was_waiting = seat.set_waiting(true);
+        let result = wait(self);
+        seat.set_waiting(was_waiting);
+        result
     }
 
     /// Broadcast the TLB invalidations the space owes to every vCPU and wait
     /// for them, from this vCPU at EL1. Guest registers x0-x7 survive.
     pub fn invalidate_stale_tlb(&mut self) -> Result<(), String> {
+        // Before announcing it: other vCPUs spin until it is done, and
+        // could not give a vCPU back meanwhile.
+        self.vcpu.attach().map_err(|e| e.to_string())?;
         let stale = {
             let mut space = self.space();
             INVALIDATING.fetch_add(1, Ordering::AcqRel);
@@ -379,6 +400,8 @@ impl Kernel {
     /// Invalidate every vCPU's TLB and wait for it, as before freeing what
     /// a translation may still reach.
     pub fn flush_tlb_now(&mut self) -> Result<(), String> {
+        // As in `invalidate_stale_tlb`.
+        self.vcpu.attach().map_err(|e| e.to_string())?;
         INVALIDATING.fetch_add(1, Ordering::AcqRel);
         // A full flush pays whatever page invalidations were owed.
         drop(self.space().take_stale_tlb());
@@ -388,8 +411,28 @@ impl Kernel {
     }
 
     pub fn run(&mut self) -> Stop {
+        // Whether the thread's user state is in ELR/SPSR/SP_EL0, to return
+        // to through the vector page's `eret`, or it stopped inside EL1 code
+        // that must run on from its own PC.
+        let mut at_return = true;
         loop {
+            if self.vcpu.seat().take_yield() && crate::pool::contended() {
+                self.control.publish(&self.vcpu);
+                self.vcpu.detach();
+            }
+            if let Err(e) = self.vcpu.attach() {
+                return Stop::Crashed(e.to_string());
+            }
             self.control.enter_guest(&self.vcpu);
+            if !self.vcpu.is_attached() {
+                // It gave its vCPU back while suspended.
+                self.control.leave_guest();
+                continue;
+            }
+            if at_return {
+                self.settle_tlb();
+                self.resume();
+            }
             let timer = crate::stats::start();
             let run = self.vcpu.run();
             self.control.leave_guest();
@@ -402,6 +445,7 @@ impl Kernel {
                 hvf::HV_EXIT_REASON_EXCEPTION => {}
                 hvf::HV_EXIT_REASON_CANCELED | hvf::HV_EXIT_REASON_VTIMER_ACTIVATED => {
                     crate::stats::count(crate::stats::Event::OtherExit);
+                    at_return = self.fold_interruption();
                     continue;
                 }
                 other => return Stop::Crashed(format!("unexpected exit reason {other}")),
@@ -422,13 +466,27 @@ impl Kernel {
                     self.describe_state()
                 ));
             }
+            at_return = true;
             if let Some(stop) = self.user_sync() {
                 return stop;
             }
             self.process.refresh_commpage_time();
             crate::vm::retire_stale_host(self);
-            self.resume();
         }
+    }
+
+    /// After an exit another thread asked for, put user state stopped
+    /// mid-EL0 where an exception would have left it. Returns whether the
+    /// thread can go back through the `eret`; it cannot while a vector's
+    /// `hvc` has yet to report the exception it took.
+    fn fold_interruption(&mut self) -> bool {
+        let cpsr = self.vcpu.reg(HV_REG_CPSR);
+        if cpsr & spsr::MODE_MASK == spsr::MODE_EL0T {
+            self.vcpu.set_sys(sys::ELR_EL1, self.vcpu.reg(HV_REG_PC));
+            self.vcpu.set_sys(sys::SPSR_EL1, cpsr);
+            return true;
+        }
+        self.vcpu.reg(HV_REG_PC) == KERNEL_BASE + vectors::RETURN_OFFSET
     }
 
     /// Service a synchronous exception from EL0.

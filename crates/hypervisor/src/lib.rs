@@ -22,6 +22,7 @@ mod mach_msg;
 #[path = "../../darwin/src/syscall/numbers.rs"]
 mod numbers;
 pub mod phys;
+mod pool;
 mod process;
 mod signal;
 mod slide;

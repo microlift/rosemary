@@ -161,14 +161,7 @@ pub fn create(k: &mut Kernel, a: &Args) -> SysResult {
     let spawn = std::thread::Builder::new()
         .name("guest thread".into())
         .spawn(move || {
-            let mut thread = match Kernel::new_thread(process) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("[hv] bsdthread_create: {e}");
-                    let _ = started.send(Err(libc::EAGAIN));
-                    return;
-                }
-            };
+            let mut thread = Kernel::new_thread(process);
             thread.signals = signals;
             // SAFETY: returns a send right to this host thread, which the
             // guest owns from here and releases in bsdthread_terminate.

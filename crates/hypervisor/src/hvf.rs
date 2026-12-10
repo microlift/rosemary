@@ -76,6 +76,7 @@ unsafe extern "C" {
     pub fn hv_vm_config_set_ipa_size(config: HvVmConfig, bits: u32) -> HvReturn;
     pub fn hv_vm_config_set_ipa_granule(config: HvVmConfig, granule: u32) -> HvReturn;
     pub fn hv_vm_create(config: HvVmConfig) -> HvReturn;
+    pub fn hv_vm_get_max_vcpu_count(count: *mut u32) -> HvReturn;
     pub fn hv_vm_destroy() -> HvReturn;
     pub fn hv_vm_map(addr: *mut c_void, ipa: HvIpa, size: usize, flags: u64) -> HvReturn;
     pub fn hv_vm_unmap(ipa: HvIpa, size: usize) -> HvReturn;

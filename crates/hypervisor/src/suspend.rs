@@ -13,9 +13,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::arm::spsr;
-use crate::hvf::{self, HV_REG_FPCR, HV_REG_FPSR, HV_SIMD_FP_REGS, HvVcpu, sys};
+use crate::hvf::{self, HV_REG_FPCR, HV_REG_FPSR, HV_SIMD_FP_REGS, sys};
 use crate::kernel::Kernel;
 use crate::numbers::{bsd, mach};
+use crate::pool::Seat;
 use crate::vcpu::Vcpu;
 
 /// `thread_act` MIG routines answered here.
@@ -152,7 +153,7 @@ impl UserState {
 
 /// What the holders of one guest thread share with it.
 pub struct Control {
-    vcpu: HvVcpu,
+    seat: Arc<Seat>,
     /// Suspensions plus the brief holds of state readers; nonzero parks it.
     holds: AtomicU32,
     phase: AtomicU8,
@@ -178,7 +179,7 @@ impl Control {
     /// Register the calling host thread, which runs `vcpu`, as a guest thread.
     pub fn register(vcpu: &Vcpu) -> Arc<Self> {
         let control = Arc::new(Control {
-            vcpu: vcpu.id(),
+            seat: vcpu.seat().clone(),
             holds: AtomicU32::new(0),
             phase: AtomicU8::new(IN_KERNEL),
             published: AtomicBool::new(false),
@@ -228,6 +229,10 @@ impl Control {
                 break;
             }
             inner.state = Some(UserState::capture(v));
+            // A suspension can last as long as the guest likes.
+            if crate::pool::contended() {
+                v.detach();
+            }
             self.changed.notify_all();
             inner = self.changed.wait(inner).unwrap();
         }
@@ -265,8 +270,11 @@ impl Control {
                 PARKED => return inner,
                 IN_KERNEL if !state || self.published.load(Ordering::Acquire) => return inner,
                 IN_GUEST => {
-                    // SAFETY: names a live vCPU; any thread may ask one to exit.
-                    unsafe { hvf::hv_vcpus_exit(&self.vcpu, 1) };
+                    if let Some(vcpu) = self.seat.vcpu() {
+                        // SAFETY: any thread may ask a vCPU to exit; one
+                        // given back since only fails the call.
+                        unsafe { hvf::hv_vcpus_exit(&vcpu, 1) };
+                    }
                 }
                 _ => {}
             }
@@ -354,7 +362,7 @@ pub fn routine(k: &mut Kernel, port: u32, id: u32, req: &[u8]) -> Option<(u32, V
                 target.holds.fetch_add(1, Ordering::SeqCst);
                 target.lock().suspends += 1;
             } else {
-                let mut inner = target.hold(false);
+                let mut inner = k.wait(|_| target.hold(false));
                 inner.suspends += 1;
                 // The hold taken is the suspension's own.
             }
@@ -382,7 +390,7 @@ pub fn routine(k: &mut Kernel, port: u32, id: u32, req: &[u8]) -> Option<(u32, V
                 }
                 result
             } else {
-                let mut inner = target.hold(true);
+                let mut inner = k.wait(|_| target.hold(true));
                 let state = inner.state.as_mut().unwrap();
                 let result = access(state, id, flavor, count, req);
                 if id == THREAD_SET_STATE && result.0 == KERN_SUCCESS {

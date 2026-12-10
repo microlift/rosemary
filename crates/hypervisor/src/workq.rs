@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use machish::memory::Prot;
 
@@ -39,6 +40,12 @@ const WQ_FLAG_THREAD_KEVENT: u64 = 0x0008_0000;
 const WQ_FLAG_THREAD_EVENT_MANAGER: u64 = 0x0010_0000;
 const WQ_FLAG_THREAD_TSD_BASE_SET: u64 = 0x0020_0000;
 const WQ_FLAG_THREAD_WORKLOOP: u64 = 0x0040_0000;
+
+/// `WQ_EXIT_THREAD_NKEVENT`: an upcall with this event count makes
+/// libpthread end the thread.
+const WQ_EXIT_THREAD_NKEVENT: u64 = u64::MAX;
+/// How long a thread stays parked before it ends (`wq_reduce_pool_window`).
+const WQ_REDUCE_POOL_WINDOW: Duration = Duration::from_secs(5);
 
 /// `pthread_priority_t`: QoS is one bit, `1 << (thread_qos - 1)`, at bit 8.
 const PTHREAD_PRIORITY_QOS_CLASS_SHIFT: u32 = 8;
@@ -171,6 +178,10 @@ pub struct WorkqThread {
     kport: u32,
     /// The item it runs, while it runs one.
     item: Option<Request>,
+    /// The QoS of the last item it ran, which it keeps while parked.
+    qos: u64,
+    /// Whether it has entered `start_wqthread` yet.
+    started: bool,
 }
 
 unsafe extern "C" {
@@ -256,20 +267,14 @@ fn spawn_all(process: &Arc<Process>, requests: Vec<Request>) {
 }
 
 fn worker(process: Arc<Process>, request: Request) {
-    let mut k = match Kernel::new_thread(process) {
-        Ok(k) => k,
-        Err(e) => {
-            eprintln!("rosemary-hv: workqueue thread: {e}");
-            std::process::exit(134);
-        }
-    };
+    let mut k = Kernel::new_thread(process);
     let layout = *k.process.pthread.lock().unwrap();
     let Some(thread) = allocate_thread(&k, &layout) else {
         eprintln!("rosemary-hv: no room for a workqueue thread's stack");
         std::process::exit(134);
     };
     k.workq = Some(thread);
-    if !start_item(&mut k, request, true) {
+    if !start_item(&mut k, request) {
         park_and_run(&mut k);
     }
     match k.run() {
@@ -299,13 +304,14 @@ fn allocate_thread(k: &Kernel, layout: &PthreadLayout) -> Option<WorkqThread> {
         stack_bottom: base + guard,
         kport,
         item: None,
+        qos: THREAD_QOS_LEGACY,
+        started: false,
     })
 }
 
 /// Enter `start_wqthread` to run `request`, as `workq_setup_thread` does.
 /// A kevent request whose bucket has no events left is dropped, returning false.
-fn start_item(k: &mut Kernel, request: Request, first_use: bool) -> bool {
-    let layout = *k.process.pthread.lock().unwrap();
+fn start_item(k: &mut Kernel, request: Request) -> bool {
     let mut thread = k.workq.expect("a workqueue thread");
     let mut flags = WQ_FLAG_THREAD_NEWSPI;
     let (mut kevent_list, mut nkevents, mut stack_top) = (0, 0, thread.pthread);
@@ -343,21 +349,39 @@ fn start_item(k: &mut Kernel, request: Request, first_use: bool) -> bool {
         flags |= WQ_FLAG_THREAD_PRIO_QOS | request.qos;
     }
     thread.item = Some(request);
+    thread.qos = request.qos;
     k.workq = Some(thread);
     if request.overcommit {
         flags |= WQ_FLAG_THREAD_OVERCOMMIT;
     }
-    if !first_use {
+    upcall(k, flags, kevent_list, nkevents, stack_top);
+    true
+}
+
+/// Have a thread parked too long end itself, as `workq_unpark_for_death_and_unlock` does.
+fn start_exit(k: &mut Kernel) {
+    let thread = k.workq.expect("a workqueue thread");
+    let flags = WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_PRIO_QOS | thread.qos;
+    upcall(k, flags, 0, WQ_EXIT_THREAD_NKEVENT, thread.pthread);
+}
+
+/// Enter `start_wqthread(self, kport, stackaddr, keventlist, upcall_flags, nkevents)`.
+fn upcall(k: &mut Kernel, mut flags: u64, kevent_list: u64, nkevents: u64, stack_top: u64) {
+    let layout = *k.process.pthread.lock().unwrap();
+    let thread = k.workq.as_mut().expect("a workqueue thread");
+    if thread.started {
         flags |= WQ_FLAG_THREAD_REUSE;
     } else if layout.tsd_offset != 0 {
+        flags |= WQ_FLAG_THREAD_TSD_BASE_SET;
+    }
+    thread.started = true;
+    let thread = *thread;
+    if flags & WQ_FLAG_THREAD_TSD_BASE_SET != 0 {
         k.vcpu.set_sys(
             sys::TPIDRRO_EL0,
             thread.pthread + u64::from(layout.tsd_offset),
         );
-        flags |= WQ_FLAG_THREAD_TSD_BASE_SET;
     }
-    let stack_top = stack_top & !(STACK_ALIGN - 1);
-    // (self, kport, stackaddr, keventlist, upcall_flags, nkevents)
     let args = [
         thread.pthread,
         u64::from(thread.kport),
@@ -366,8 +390,7 @@ fn start_item(k: &mut Kernel, request: Request, first_use: bool) -> bool {
         flags,
         nkevents,
     ];
-    k.enter_user(layout.wq_thread, stack_top, &args);
-    true
+    k.enter_user(layout.wq_thread, stack_top & !(STACK_ALIGN - 1), &args);
 }
 
 /// `workq_open()`.
@@ -484,7 +507,7 @@ fn kevent_return(k: &mut Kernel, changelist: u64, count: i32) -> Option<SysResul
     if let Err(errno) = crate::kevent::apply_workq_changes(k, changelist, count) {
         eprintln!("[hv] kevent thread's changes failed: errno {errno}");
     }
-    if !start_item(k, item, false) {
+    if !start_item(k, item) {
         k.workq.as_mut().unwrap().item = None;
         park_and_run(k);
     }
@@ -508,7 +531,7 @@ fn workloop_return(k: &mut Kernel, changelist: u64, count: i32) -> Option<SysRes
         usize::try_from(count).unwrap_or(0),
         thread,
     );
-    if !start_item(k, item, false) {
+    if !start_item(k, item) {
         k.workq.as_mut().unwrap().item = None;
         park_and_run(k);
     }
@@ -527,23 +550,34 @@ fn finish_item(k: &Kernel, item: Request) {
     }
 }
 
-/// Park until a request needs this thread, then set it up to run it.
+/// Park until a request needs this thread, then set it up to run it, or
+/// to end itself if none comes for [`WQ_REDUCE_POOL_WINDOW`].
 fn park_and_run(k: &mut Kernel) {
     let process = k.process.clone();
     let workq = &process.workq;
     loop {
-        let mut state = workq.lock();
-        state.idle += 1;
-        let spawn = workq.grant(&mut state);
-        let mut state = workq
-            .ready
-            .wait_while(state, |s| s.ready.is_empty())
-            .unwrap();
-        let next = state.ready.pop_front().unwrap();
-        state.idle -= 1;
-        drop(state);
+        let (next, spawn) = k.wait(|_| {
+            let mut state = workq.lock();
+            state.idle += 1;
+            let spawn = workq.grant(&mut state);
+            let deadline = Instant::now() + WQ_REDUCE_POOL_WINDOW;
+            while state.ready.is_empty() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                state = workq.ready.wait_timeout(state, left).unwrap().0;
+            }
+            let next = state.ready.pop_front();
+            state.idle -= 1;
+            (next, spawn)
+        });
         spawn_all(&process, spawn);
-        if start_item(k, next, false) {
+        let Some(next) = next else {
+            start_exit(k);
+            return;
+        };
+        if start_item(k, next) {
             return;
         }
     }
@@ -560,7 +594,7 @@ pub(crate) fn blocking<R>(k: &mut Kernel, f: impl FnOnce(&mut Kernel) -> R) -> R
         .and_then(|t| t.item)
         .is_some_and(|i| i.constrained());
     if !constrained {
-        return f(k);
+        return k.wait(f);
     }
     let process = k.process.clone();
     let spawn = {
@@ -569,7 +603,7 @@ pub(crate) fn blocking<R>(k: &mut Kernel, f: impl FnOnce(&mut Kernel) -> R) -> R
         process.workq.grant(&mut state)
     };
     spawn_all(&process, spawn);
-    let result = f(k);
+    let result = k.wait(f);
     process.workq.lock().constrained_running += 1;
     result
 }
