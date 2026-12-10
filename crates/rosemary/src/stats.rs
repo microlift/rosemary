@@ -74,6 +74,33 @@ pub fn frames() -> u64 {
     FRAMES.load(Relaxed)
 }
 
+/// `ROSEMARY_FPS=<seconds>`: print the frame rate that often. Unlike
+/// `ROSEMARY_PROFILE`, it never suspends a thread, so it also works where
+/// suspending one can stall the process (under `rosemary-hv`).
+pub fn start_fps_reporter() {
+    let Some(secs) = std::env::var("ROSEMARY_FPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+    else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let (mut last, mut at) = (frames(), Instant::now());
+        loop {
+            std::thread::sleep(Duration::from_secs(secs));
+            let (now, now_at) = (frames(), Instant::now());
+            let elapsed = now_at.duration_since(at).as_secs_f64();
+            eprintln!(
+                "rosemary: fps {:.1} ({} frame(s) in {elapsed:.1}s)",
+                (now - last) as f64 / elapsed,
+                now - last
+            );
+            (last, at) = (now, now_at);
+        }
+    });
+}
+
 /// Add what a finished entry's regions counted; see `SideStackConfig::count_returns`.
 pub fn record_returns(ctx: &microlift::arch::x86_64::context::RegisterContext) {
     if enabled() {

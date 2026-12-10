@@ -1735,6 +1735,7 @@ impl crate::exec::Execution for Vm {
         #[cfg(target_os = "macos")]
         {
             crate::profile::start();
+            crate::stats::start_fps_reporter();
             crate::gui::install();
             crate::shims::machthread::warm();
         }
