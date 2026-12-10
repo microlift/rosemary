@@ -6,7 +6,10 @@
 //! can call a block once it reaches a value, which one worker thread watches
 //! for on behalf of every listener.
 
-use std::sync::{Arc, Mutex, atomic::AtomicU64};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 use ash::vk;
 
@@ -182,6 +185,41 @@ struct Watch {
 }
 
 static WATCHES: Mutex<Vec<Watch>> = Mutex::new(Vec::new());
+/// Set, with [`WATCHES`] held, once the process is exiting.
+static EXITING: AtomicBool = AtomicBool::new(false);
+/// Notified with [`WATCHES`] held as a worker leaves the driver for good.
+static WORKER_LEFT: Condvar = Condvar::new();
+/// How long exit waits for the workers, which only have to wake up.
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Bring the workers out of the driver before its own exit handlers unload
+/// what they wait in. Those were registered when it was loaded, so they run
+/// after this one.
+extern "C" fn stop_workers_at_exit() {
+    let mut watches = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+    EXITING.store(true, Ordering::Relaxed);
+    for watch in watches.iter_mut().filter(|watch| watch.worker) {
+        watch.wake_worker();
+    }
+    let _ = WORKER_LEFT.wait_timeout_while(watches, EXIT_WAIT, |watches| {
+        watches.iter().any(|watch| watch.worker)
+    });
+}
+
+impl Watch {
+    /// Have the worker's wait return. Called with [`WATCHES`] held, so the
+    /// values arrive in order.
+    fn wake_worker(&mut self) {
+        self.woken += 1;
+        let info = vk::SemaphoreSignalInfo::default()
+            .semaphore(self.wake)
+            .value(self.woken);
+        // SAFETY: a timeline semaphore of this device's.
+        if let Err(error) = unsafe { self.gpu.device.signal_semaphore(&info) } {
+            gpu::trace(format!("vkSignalSemaphore failed with {error:?}"));
+        }
+    }
+}
 
 /// `-notifyListener:atValue:block:`.
 unsafe extern "C" fn notify_listener(receiver: Id, _sel: Sel, listener: Id, value: u64, block: Id) {
@@ -235,18 +273,19 @@ unsafe extern "C" fn notify_listener(receiver: Id, _sel: Sel, listener: Id, valu
     };
     let watch = &mut watches[position];
     watch.pending.push(notification);
-    watch.woken += 1;
-    let info = vk::SemaphoreSignalInfo::default()
-        .semaphore(watch.wake)
-        .value(watch.woken);
-    // SAFETY: a timeline semaphore of this device's, raised under the lock
-    // so the values arrive in order.
-    if let Err(error) = unsafe { watch.gpu.device.signal_semaphore(&info) } {
-        gpu::trace(format!("vkSignalSemaphore failed with {error:?}"));
-    }
-    let start_worker = !watch.worker;
-    watch.worker = true;
+    watch.wake_worker();
+    let start_worker = !watch.worker && !EXITING.load(Ordering::Relaxed);
+    watch.worker |= start_worker;
     drop(watches);
+    if start_worker {
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            // SAFETY: registers a function which lives as long as the process.
+            if unsafe { libc::atexit(stop_workers_at_exit) } != 0 {
+                gpu::trace("shared event notifications: atexit registration failed");
+            }
+        });
+    }
     if start_worker
         && let Err(error) = std::thread::Builder::new()
             .name(format!("metal:events:{gpu_address:x}"))
@@ -285,11 +324,16 @@ unsafe fn deliver_never(notification: Notification) {
 fn watch_events(gpu_address: usize) {
     loop {
         let (gpu, semaphores, values) = {
-            let watches = WATCHES.lock().expect("event notifications");
+            let mut watches = WATCHES.lock().expect("event notifications");
             let watch = watches
-                .iter()
+                .iter_mut()
                 .find(|watch| watch.gpu as *const Gpu as usize == gpu_address)
                 .expect("a notification watch was registered");
+            if EXITING.load(Ordering::Relaxed) {
+                watch.worker = false;
+                WORKER_LEFT.notify_all();
+                return;
+            }
             let mut semaphores = vec![watch.wake];
             let mut values = vec![watch.woken + 1];
             for notification in &watch.pending {
@@ -317,6 +361,7 @@ fn watch_events(gpu_address: usize) {
                 .find(|watch| watch.gpu as *const Gpu as usize == gpu_address)
                 .map(|watch| {
                     watch.worker = false;
+                    WORKER_LEFT.notify_all();
                     std::mem::take(&mut watch.pending)
                 })
                 .unwrap_or_default();
@@ -393,6 +438,16 @@ unsafe extern "C" fn deliver(context: u64) {
     }
     objc::block::release(block);
     objc::arc::release(event);
+}
+
+#[cfg(test)]
+pub(crate) fn stop_workers_for_test() -> bool {
+    stop_workers_at_exit();
+    WATCHES
+        .lock()
+        .expect("event notifications")
+        .iter()
+        .all(|watch| !watch.worker)
 }
 
 pub(super) fn install() {

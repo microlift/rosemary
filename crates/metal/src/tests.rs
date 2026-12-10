@@ -2219,6 +2219,31 @@ fn a_shared_event_notification_runs_on_its_listener() {
     }
 }
 
+/// The driver frees what the worker waits in as the process exits.
+#[test]
+fn exit_brings_the_shared_event_worker_out_of_the_driver() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let block = GlobalBlock::new(record_event_notification as *const std::ffi::c_void);
+    // SAFETY: live Metal objects and a global notification block.
+    unsafe {
+        let event = send(device, "newSharedEvent");
+        let listener = send(
+            objc::class::ptr(objc::class::lookup(c"MTLSharedEventListener").unwrap()) as Id,
+            "new",
+        );
+        let (notify, sel) = method::<unsafe extern "C" fn(Id, Sel, Id, u64, Id)>(
+            event,
+            "notifyListener:atValue:block:",
+        );
+        // Never signalled, so the worker is left waiting for it.
+        notify(event, sel, listener, 7, block.id());
+        assert!(crate::event::stop_workers_for_test());
+    }
+}
+
 #[test]
 fn shared_event_notifications_are_watched_per_device() {
     isolate_metal_fixture!();
