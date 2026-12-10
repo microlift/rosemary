@@ -22,6 +22,13 @@ const MAXPATHLEN: usize = 1024;
 const F_ADDFILESIGS: i32 = 61;
 const F_ADDFILESIGS_RETURN: i32 = 97;
 const F_CHECK_LV: i32 = 98;
+/// `struct radvisory`: an offset and a count, read-ahead advice.
+const F_RDADVISE: i32 = 44;
+const RADVISORY_SIZE: usize = 16;
+const F_GETPROTECTIONCLASS: i32 = 63;
+/// `IOV_MAX`: the most `iovec`s one call takes.
+const IOV_MAX: usize = 1024;
+const IOVEC_SIZE: usize = 16;
 /// Upper bound on one bounced buffer, so a bogus length cannot exhaust the host.
 const MAX_BOUNCE: usize = 64 << 20;
 
@@ -272,6 +279,7 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
                 let buf = copy_in(k, a.x[1], a.x[2] as usize)?;
                 host(libc::write(a.int(0), buf.as_ptr().cast(), buf.len()) as i64)
             }
+            bsd::SYS_writev | bsd::SYS_writev_nocancel => writev(k, a.int(0), a.x[1], a.x[2]),
             bsd::SYS_pwrite => {
                 let buf = copy_in(k, a.x[1], a.x[2] as usize)?;
                 host(libc::pwrite(a.int(0), buf.as_ptr().cast(), buf.len(), a.x[3] as i64) as i64)
@@ -512,6 +520,23 @@ fn fcntl(k: &mut Kernel, a: &Args) -> SysResult {
                 copy_out(k, a.x[2], &s)?;
                 Ok(r)
             }
+            libc::F_GETLK | libc::F_SETLK => {
+                let mut lock = copy_in(k, a.x[2], size_of::<libc::flock>())?;
+                let r = host(i64::from(libc::fcntl(fd, cmd, lock.as_mut_ptr())))?;
+                copy_out(k, a.x[2], &lock)?;
+                Ok(r)
+            }
+            // Waits for the lock: the workqueue may need another thread meanwhile.
+            libc::F_SETLKW => {
+                let mut lock = copy_in(k, a.x[2], size_of::<libc::flock>())?;
+                crate::workq::blocking(k, |_| {
+                    host(i64::from(libc::fcntl(fd, cmd, lock.as_mut_ptr())))
+                })
+            }
+            F_RDADVISE => {
+                let mut advice = copy_in(k, a.x[2], RADVISORY_SIZE)?;
+                host(i64::from(libc::fcntl(fd, cmd, advice.as_mut_ptr())))
+            }
             F_CHECK_LV => {
                 let mut s = copy_in(k, a.x[2], FCHECKLV_SIZE)?;
                 s[FCHECKLV_MESSAGE..].fill(0);
@@ -526,13 +551,44 @@ fn fcntl(k: &mut Kernel, a: &Args) -> SysResult {
             | libc::F_NOCACHE
             | libc::F_FULLFSYNC
             | libc::F_SETNOSIGPIPE
-            | libc::F_GETNOSIGPIPE => host(i64::from(libc::fcntl(fd, cmd, a.x[2] as libc::c_int))),
+            | libc::F_GETNOSIGPIPE
+            | F_GETPROTECTIONCLASS => host(i64::from(libc::fcntl(fd, cmd, a.x[2] as libc::c_int))),
             _ => {
                 eprintln!("[hv] unimplemented fcntl command {cmd}");
                 Err(libc::EINVAL)
             }
         }
     }
+}
+
+/// `writev(fd, iov, count)`: the guest's buffers are bounced, and the host
+/// call made with an `iovec` array naming them, so the write stays one call.
+fn writev(k: &mut Kernel, fd: i32, iov: u64, count: u64) -> SysResult {
+    let count = usize::try_from(count).map_err(|_| libc::EINVAL)?;
+    if count == 0 || count > IOV_MAX {
+        return Err(libc::EINVAL);
+    }
+    let raw = copy_in(k, iov, count * IOVEC_SIZE)?;
+    let mut total = 0usize;
+    let mut buffers = Vec::with_capacity(count);
+    for entry in raw.chunks(IOVEC_SIZE) {
+        let base = u64::from_le_bytes(entry[..8].try_into().unwrap());
+        let len = u64::from_le_bytes(entry[8..].try_into().unwrap()) as usize;
+        total = total.checked_add(len).ok_or(libc::EINVAL)?;
+        if total > MAX_BOUNCE {
+            return Err(libc::E2BIG);
+        }
+        buffers.push(copy_in(k, base, len)?);
+    }
+    let host_iov: Vec<libc::iovec> = buffers
+        .iter()
+        .map(|b| libc::iovec {
+            iov_base: b.as_ptr().cast_mut().cast(),
+            iov_len: b.len(),
+        })
+        .collect();
+    // SAFETY: every iovec names a live bounce buffer of its length.
+    host(unsafe { libc::writev(fd, host_iov.as_ptr(), count as i32) } as i64)
 }
 
 /// Run a host sysctl with bounced old/new buffers and the guest's `oldlenp`.
