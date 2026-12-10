@@ -450,6 +450,8 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
                 Err(_) => Err(libc::EINVAL),
             },
             bsd::SYS_madvise => Ok((0, 0)),
+            bsd::SYS_mlock => wire(k, a.x[0], a.x[1], true),
+            bsd::SYS_munlock => wire(k, a.x[0], a.x[1], false),
             // No mapping writes back to a file (writable MAP_SHARED is refused), so
             // there is nothing to flush; what is left is xnu's ENOMEM for a hole.
             bsd::SYS_msync | bsd::SYS_msync_nocancel => {
@@ -881,6 +883,38 @@ fn map_shared_file(
         eprintln!("[hv] shared file mapping {fd} +{off:#x}, {size:#x} bytes at {at:#x}");
     }
     Ok((at, 0))
+}
+
+/// `mlock` and `munlock`: populate the guest's pages and wire, or unwire,
+/// the host pages behind them, which is what keeps them resident.
+fn wire(k: &mut Kernel, addr: u64, len: u64, lock: bool) -> SysResult {
+    use crate::arm::PAGE_SIZE;
+    let start = addr & !(PAGE_SIZE - 1);
+    let end = addr
+        .checked_add(len)
+        .ok_or(libc::EINVAL)?
+        .next_multiple_of(PAGE_SIZE);
+    let mut space = k.space();
+    if !space.covers(start, end) {
+        return Err(libc::ENOMEM);
+    }
+    for page in (start..end).step_by(PAGE_SIZE as usize) {
+        let ipa = space.touch(page, Access::Load).map_err(|_| libc::ENOMEM)?;
+        let host = space.phys.host_ptr(ipa).ok_or(libc::ENOMEM)?;
+        // SAFETY: one live pool or shared host page.
+        let r = unsafe {
+            if lock {
+                libc::mlock(host.cast(), PAGE_SIZE as usize)
+            } else {
+                libc::munlock(host.cast(), PAGE_SIZE as usize)
+            }
+        };
+        // Unwiring a page this range never wired is not the guest's error.
+        if r != 0 && lock {
+            return Err(host_errno());
+        }
+    }
+    Ok((0, 0))
 }
 
 fn is_regular_file(fd: i32) -> Result<bool, i32> {
