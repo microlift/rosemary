@@ -381,7 +381,13 @@ pub fn deliver(k: &mut Kernel, bucket: usize, kevent_list: u64) -> Option<Delive
 /// the free part of the data buffer, and fill the event as libdispatch reads
 /// it: `ext[0]` buffer, `ext[1]` size, `fflags` the `mach_msg_return_t`,
 /// `data` the port. Returns the bytes still free.
-fn receive(k: &mut Kernel, e: &mut Event, options: u32, data_buf: u64, available: u64) -> u64 {
+pub(crate) fn receive(
+    k: &mut Kernel,
+    e: &mut Event,
+    options: u32,
+    data_buf: u64,
+    available: u64,
+) -> u64 {
     let port = u64_at(e, KEV_IDENT);
     // (data, options, bits|send_size, ports, voucher|id, descs|rcv_name, rcv_size, timeout)
     let x = [

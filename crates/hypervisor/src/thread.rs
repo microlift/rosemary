@@ -47,7 +47,17 @@ const PTHREAD_FEATURE_SUPPORTED: u64 = PTHREAD_FEATURE_DISPATCHFUNC
 
 /// `bsdthread_create` flags.
 /// `bsdthread_ctl` commands.
+const BSDTHREAD_CTL_QOS_OVERRIDE_START: u64 = 0x40;
+const BSDTHREAD_CTL_QOS_OVERRIDE_END: u64 = 0x80;
+const BSDTHREAD_CTL_SET_SELF: u64 = 0x100;
+const BSDTHREAD_CTL_QOS_OVERRIDE_RESET: u64 = 0x200;
+const BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH: u64 = 0x400;
+const BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_ADD: u64 = 0x401;
+const BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_RESET: u64 = 0x402;
+const BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_REMOVE: u64 = 0x403;
 const BSDTHREAD_CTL_QOS_MAX_PARALLELISM: u64 = 0x800;
+const BSDTHREAD_CTL_WORKQ_ALLOW_KILL: u64 = 0x1000;
+const BSDTHREAD_CTL_WORKQ_ALLOW_SIGMASK: u64 = 0x4000;
 
 const PTHREAD_START_CUSTOM: u64 = 0x0100_0000;
 const PTHREAD_START_SETSCHED: u64 = 0x0200_0000;
@@ -240,13 +250,32 @@ pub fn terminate(k: &mut Kernel, a: &Args) -> Stop {
 
 /// `bsdthread_ctl(cmd, arg1, arg2, arg3)`.
 pub(crate) fn ctl(a: &Args) -> SysResult {
+    let forward = |args: &[u64; 8]| {
+        // SAFETY: these commands take scalars and port names only, and the
+        // guest thread is the host thread making the call.
+        unsafe { crate::sync::host_syscall(crate::numbers::bsd::SYS_bsdthread_ctl, args) }
+            .map(|n| (n, 0))
+    };
     match a.x[0] {
-        // (cmd, qos, flags, 0): a query on the host's CPUs, all scalars.
-        // SAFETY: no argument is a pointer.
-        BSDTHREAD_CTL_QOS_MAX_PARALLELISM => {
-            unsafe { crate::sync::host_syscall(crate::numbers::bsd::SYS_bsdthread_ctl, &a.x) }
-                .map(|n| (n, 0))
-        }
+        // (cmd, qos, flags, 0): a query on the host's CPUs.
+        // (cmd, qos, flags, 0): a query on the host's CPUs.
+        BSDTHREAD_CTL_QOS_MAX_PARALLELISM => forward(&a.x),
+        // FIXME (ACCURACY): QoS, overrides and vouchers a thread adopts are
+        // accepted and not applied, so guest threads run at the companion's
+        // own priority. Applying them means forwarding workqueue-flavoured
+        // thread controls to host threads xnu does not see as workqueue
+        // threads, which is left until it is shown to be safe.
+        BSDTHREAD_CTL_QOS_OVERRIDE_START
+        | BSDTHREAD_CTL_QOS_OVERRIDE_END
+        | BSDTHREAD_CTL_QOS_OVERRIDE_RESET
+        | BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH
+        | BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_ADD
+        | BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_RESET
+        | BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_REMOVE
+        | BSDTHREAD_CTL_SET_SELF => Ok((0, 0)),
+        // FIXME (ACCURACY): workqueue threads may always be signalled; no
+        // signal reaches a guest thread yet.
+        BSDTHREAD_CTL_WORKQ_ALLOW_KILL | BSDTHREAD_CTL_WORKQ_ALLOW_SIGMASK => Ok((0, 0)),
         cmd => {
             eprintln!("[hv] unimplemented bsdthread_ctl command {cmd:#x}");
             Err(libc::ENOTSUP)

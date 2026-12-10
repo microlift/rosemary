@@ -9,7 +9,7 @@ use machish::memory::Prot;
 use crate::hvf::sys;
 use crate::kernel::{Kernel, Stop};
 use crate::numbers::{bsd, mach};
-use crate::space::{ANYWHERE_MIN, Access, Backing, GuestSpace};
+use crate::space::{ANYWHERE_MIN, Access, Backing, Fault, GuestSpace};
 
 /// arm64 xnu's platform syscall: `x16` holds this and `x3` the call.
 const PLATFORM_SYSCALL: u64 = 0x8000_0000;
@@ -27,13 +27,14 @@ const MAX_BOUNCE: usize = 64 << 20;
 
 const KERN_SUCCESS: u64 = 0;
 const KERN_INVALID_ADDRESS: u64 = 1;
-const KERN_NO_SPACE: u64 = 3;
 const KERN_INVALID_ARGUMENT: u64 = 4;
 const MACH_SEND_INVALID_DEST: u64 = 0x1000_0003;
-const VM_FLAGS_ANYWHERE: u64 = 0x1;
-const VM_FLAGS_OVERWRITE: u64 = 0x4000;
 
 pub(crate) type SysResult = Result<(u64, u64), i32>;
+
+/// xnu's `EJUSTRETURN`: the call already set the thread's registers, so no
+/// result is written back.
+pub(crate) const EJUSTRETURN: i32 = -2;
 
 pub(crate) struct Args {
     pub x: [u64; 8],
@@ -91,16 +92,55 @@ fn out_buffer(len: u64) -> Result<Vec<u8>, i32> {
     Ok(vec![0; len])
 }
 
-fn prot_from_bits(bits: i32) -> Prot {
-    Prot {
-        read: bits & libc::PROT_READ != 0,
-        write: bits & libc::PROT_WRITE != 0,
-        exec: bits & libc::PROT_EXEC != 0,
+use crate::vm::prot_from_bits;
+
+/// A `mach_vm_map`-style trap: the address is read from and written back to
+/// guest memory at `addr_ptr`.
+fn vm_map_trap(k: &mut Kernel, addr_ptr: u64, size: u64, mask: u64, flags: u64, prot: Prot) -> u64 {
+    let at = if flags & crate::vm::VM_FLAGS_ANYWHERE != 0 {
+        0
+    } else {
+        match k.space().read_u64(addr_ptr) {
+            Ok(at) => at,
+            Err(_) => return KERN_INVALID_ADDRESS,
+        }
+    };
+    match crate::vm::map(k, at, size, mask, flags, prot) {
+        Ok(at) if copy_out(k, addr_ptr, &at.to_le_bytes()).is_ok() => KERN_SUCCESS,
+        Ok(_) => KERN_INVALID_ADDRESS,
+        Err(kr) => u64::from(kr),
     }
 }
 
 /// Service the `svc #0x80` that trapped. `None` resumes the guest.
 pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
+    let number = k.vcpu.reg(16);
+    crate::stacks::note(k, Some(number));
+    let stop = dispatch_inner(k);
+    crate::stacks::note(k, None);
+    if delivers_messages(number) {
+        k.space().drop_host_copies();
+    }
+    stop
+}
+
+/// xnu's `MADV_ZERO`: zero the range, as libmalloc does before reusing it.
+const MADV_ZERO: i32 = 11;
+
+/// Whether call `number` can hand the guest a Mach message or event, after
+/// which shared memory its sender updated must be read afresh.
+fn delivers_messages(number: u64) -> bool {
+    let signed = number as i32;
+    if signed < 0 {
+        return signed.unsigned_abs() == mach::mach_msg2_trap;
+    }
+    matches!(
+        signed as u32,
+        bsd::SYS_kevent_qos | bsd::SYS_kevent_id | bsd::SYS_workq_kernreturn
+    )
+}
+
+fn dispatch_inner(k: &mut Kernel) -> Option<Stop> {
     let mut a = Args {
         x: core::array::from_fn(|i| k.vcpu.reg(i as u32)),
     };
@@ -113,9 +153,13 @@ pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
     let signed = number as i32;
     if signed < 0 {
         let trap = signed.unsigned_abs();
+        crate::stacks::backtrace_if_asked(k, || names::mach(trap));
         let kr = match crate::sync::forward_mach(k, trap, &a) {
             Some(kr) => kr,
-            None => mach_trap(k, trap, &a),
+            None => match crate::forward::forward_mach(k, trap, &a) {
+                Some(kr) => kr,
+                None => mach_trap(k, trap, &a),
+            },
         };
         if k.options().trace_syscalls {
             eprintln!("[hv] mach {} -> {kr:#x}", names::mach(trap));
@@ -129,6 +173,7 @@ pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
         number = a.x[0] as u32;
         a.x.copy_within(1.., 0);
     }
+    crate::stacks::backtrace_if_asked(k, || names::bsd(number));
     if number == bsd::SYS_exit {
         return Some(Stop::Exited(a.int(0)));
     }
@@ -146,6 +191,16 @@ pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
         bsd::SYS_bsdthread_create => crate::thread::create(k, &a),
         bsd::SYS_bsdthread_ctl => crate::thread::ctl(&a),
         bsd::SYS_workq_open => crate::workq::open(k),
+        bsd::SYS_execve => crate::process::execve(k, &a),
+        // Guests cannot start processes: see "Processes" in
+        // docs/design/hypervisor-companion.md for why the host never forks.
+        bsd::SYS_fork | bsd::SYS_vfork | bsd::SYS_posix_spawn => {
+            eprintln!(
+                "[hv] refusing {}: guests cannot start processes",
+                names::bsd(number)
+            );
+            Err(libc::ENOTSUP)
+        }
         bsd::SYS_kevent_qos => crate::kevent::kevent_qos_call(k, &a),
         bsd::SYS_kevent_id => crate::workloop::kevent_id(k, &a),
         // `None`: the thread was handed new work and its registers are already set.
@@ -155,7 +210,10 @@ pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
         }
         _ => match crate::sync::forward(k, number, &a) {
             Some(result) => result,
-            None => bsd_call(k, number, &a),
+            None => match crate::forward::forward(k, number, &a) {
+                Some(result) => result,
+                None => bsd_call(k, number, &a),
+            },
         },
     };
     if k.options().trace_syscalls {
@@ -168,7 +226,9 @@ pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
             a.x[3]
         );
     }
-    k.set_syscall_result(result);
+    if result != Err(EJUSTRETURN) {
+        k.set_syscall_result(result);
+    }
     None
 }
 
@@ -329,14 +389,24 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
                 libc::pthread_threadid_np(0 as libc::pthread_t, &mut tid);
                 Ok((tid, 0))
             }
+            // (tv, tz, mach_absolute_time out): the guest's mach time is the
+            // host's, so both are read together as xnu does.
             bsd::SYS_gettimeofday => {
                 let mut tv: libc::timeval = core::mem::zeroed();
-                host(i64::from(libc::gettimeofday(
+                let mut mach_time = 0u64;
+                // The raw call fills both out-pointers from one clock read.
+                #[allow(deprecated)]
+                host(i64::from(libc::syscall(
+                    bsd::SYS_gettimeofday as i32,
                     &mut tv,
-                    core::ptr::null_mut(),
+                    core::ptr::null_mut::<libc::c_void>(),
+                    &mut mach_time,
                 )))?;
                 if a.x[0] != 0 {
                     copy_out(k, a.x[0], as_bytes(&tv))?;
+                }
+                if a.x[2] != 0 {
+                    copy_out(k, a.x[2], &mach_time.to_le_bytes())?;
                 }
                 // xnu also returns the time in x0/x1, which libsystem's wrapper reads.
                 Ok((tv.tv_sec as u64, tv.tv_usec as u64))
@@ -359,7 +429,6 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
             bsd::SYS_sysctl => sysctl(k, a),
             bsd::SYS_sysctlbyname => sysctlbyname(k, a),
             bsd::SYS_csops | bsd::SYS_csops_audittoken => forward_csops(k, number, a),
-            bsd::SYS_proc_info => proc_info(k, a),
             bsd::SYS_mmap => mmap(k, a),
             bsd::SYS_munmap => {
                 k.space().unmap(a.x[0], a.x[1]);
@@ -371,6 +440,13 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
                     .map_err(|_| libc::ENOMEM)?;
                 Ok((0, 0))
             }
+            // Other advice only lets the kernel discard contents, which
+            // keeping them satisfies.
+            bsd::SYS_madvise if a.int(2) == MADV_ZERO => match k.space().zero(a.x[0], a.x[1]) {
+                Ok(()) => Ok((0, 0)),
+                Err(Fault::Unmapped(_)) => Err(libc::ENOMEM),
+                Err(_) => Err(libc::EINVAL),
+            },
             bsd::SYS_madvise => Ok((0, 0)),
             // No mapping writes back to a file (writable MAP_SHARED is refused), so
             // there is nothing to flush; what is left is xnu's ENOMEM for a hole.
@@ -388,7 +464,11 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
             }
             // FIXME (ACCURACY): signal state is accepted and discarded until
             // the kernel delivers signals into the guest.
-            bsd::SYS_sigprocmask | bsd::SYS_sigaction | bsd::SYS_sigaltstack => Ok((0, 0)),
+            bsd::SYS_sigprocmask
+            | bsd::SYS___pthread_sigmask
+            | bsd::SYS_sigaction
+            | bsd::SYS_sigaltstack => Ok((0, 0)),
+            bsd::SYS___mac_syscall => crate::mac::dispatch(k, a),
             bsd::SYS_kdebug_typefilter | bsd::SYS_kdebug_trace_string | bsd::SYS_kdebug_trace64 => {
                 Err(libc::ENOTSUP)
             }
@@ -611,13 +691,6 @@ unsafe extern "C" {
         usersize: usize,
         token: *mut libc::c_void,
     ) -> libc::c_int;
-    fn proc_pidinfo(
-        pid: libc::c_int,
-        flavor: libc::c_int,
-        arg: u64,
-        buffer: *mut libc::c_void,
-        size: libc::c_int,
-    ) -> libc::c_int;
 }
 
 fn forward_csops(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
@@ -654,31 +727,6 @@ fn forward_csops(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
     errno.map_or(Ok((r as u64, 0)), Err)
 }
 
-fn proc_info(k: &mut Kernel, a: &Args) -> SysResult {
-    /// `PROC_INFO_CALL_PIDINFO`, the only call routed so far.
-    const PROC_INFO_CALL_PIDINFO: u64 = 2;
-    if a.x[0] != PROC_INFO_CALL_PIDINFO {
-        eprintln!("[hv] unimplemented proc_info call {}", a.x[0]);
-        return Err(libc::ENOTSUP);
-    }
-    let mut buf = out_buffer(a.x[5])?;
-    // SAFETY: bounce buffer sized as passed.
-    let n = unsafe {
-        proc_pidinfo(
-            a.int(1),
-            a.int(2),
-            a.x[3],
-            buf.as_mut_ptr().cast(),
-            buf.len() as i32,
-        )
-    };
-    if n <= 0 {
-        return Err(host_errno());
-    }
-    copy_out(k, a.x[4], &buf[..n as usize])?;
-    Ok((n as u64, 0))
-}
-
 /// Choose where a new mapping of `size` bytes goes. The caller inserts it
 /// under the same lock, so no other thread can take the range in between.
 /// Where a new mapping of `size` bytes goes, and its size there. A fixed one keeps
@@ -692,7 +740,7 @@ fn place(space: &mut GuestSpace, hint: u64, size: u64, fixed: bool) -> Result<(u
         return Ok((hint, size));
     }
     let size = size.next_multiple_of(crate::arm::USER_PAGE_SIZE);
-    if hint != 0 && hint.is_multiple_of(crate::arm::USER_PAGE_SIZE) && space.is_free(hint, size) {
+    if hint != 0 && hint.is_multiple_of(crate::arm::USER_PAGE_SIZE) && space.hint_ok(hint, size) {
         return Ok((hint, size));
     }
     let at = space
@@ -721,6 +769,9 @@ fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
         eprintln!("[hv] refusing writable MAP_SHARED file mapping");
         return Err(libc::ENOTSUP);
     }
+    if !is_regular_file(fd)? {
+        return map_copy(k, addr, size, prot, flags, fd, off);
+    }
     // FIXME (ACCURACY): a read-only MAP_SHARED mapping does not see later
     // changes to the file, since its pages are copied on first touch.
     let file = dup_file(fd)?;
@@ -737,6 +788,57 @@ fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
         },
     );
     Ok((at, 0))
+}
+
+fn is_regular_file(fd: i32) -> Result<bool, i32> {
+    // SAFETY: valid out-pointer.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    host(i64::from(unsafe { libc::fstat(fd, &mut st) }))?;
+    Ok(st.st_mode & libc::S_IFMT == libc::S_IFREG)
+}
+
+/// Map what a descriptor that cannot be read at an offset (a POSIX shared
+/// memory object) holds, as a copy taken now.
+///
+/// FIXME (ACCURACY): a read-only `MAP_SHARED` mapping does not see later
+/// writes through other mappings of the object.
+fn map_copy(
+    k: &mut Kernel,
+    addr: u64,
+    size: u64,
+    prot: Prot,
+    flags: i32,
+    fd: i32,
+    off: u64,
+) -> SysResult {
+    // SAFETY: a new read-only host mapping, unmapped below.
+    let host_map = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            size as usize,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            off as i64,
+        )
+    };
+    if host_map == libc::MAP_FAILED {
+        return Err(host_errno());
+    }
+    // SAFETY: the mapping holds `size` readable bytes.
+    let data = unsafe { core::slice::from_raw_parts(host_map.cast::<u8>(), size as usize) };
+    let mut space = k.space();
+    let placed = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0);
+    let result = placed.and_then(|(at, mapped)| {
+        space.insert(at, mapped, prot, Backing::Anon);
+        space
+            .copy_out(at, data, Access::Load)
+            .map(|()| (at, 0))
+            .map_err(|_| libc::ENOMEM)
+    });
+    // SAFETY: unmapping the mapping made above.
+    unsafe { libc::munmap(host_map, size as usize) };
+    result
 }
 
 /// `shared_region_map_and_slide_2_np`: map the shared cache's files where
@@ -877,43 +979,18 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
             mach::thread_self_trap => u64::from(mach_thread_self()),
             mach::host_self_trap => u64::from(mach_host_self()),
             mach::mach_reply_port => u64::from(mach_reply_port()),
+            // (target, *address, size, flags)
             mach::_kernelrpc_mach_vm_allocate_trap => {
                 if a.x[0] != task_self {
                     return KERN_INVALID_ARGUMENT;
                 }
-                let anywhere = a.x[3] & VM_FLAGS_ANYWHERE != 0;
-                let size = a.x[2].next_multiple_of(if anywhere {
-                    crate::arm::USER_PAGE_SIZE
-                } else {
-                    crate::arm::PAGE_SIZE
-                });
-                let mut space = k.space();
-                let at = if anywhere {
-                    match space.find_free(size, crate::arm::PAGE_SIZE, ANYWHERE_MIN) {
-                        Some(at) => at,
-                        None => return KERN_NO_SPACE,
-                    }
-                } else {
-                    let Ok(at) = space.read_u64(a.x[1]) else {
-                        return KERN_INVALID_ADDRESS;
-                    };
-                    if !space.is_free(at, size) {
-                        return KERN_NO_SPACE;
-                    }
-                    at
-                };
-                space.insert(at, size, Prot::RW, Backing::Anon);
-                drop(space);
-                if copy_out(k, a.x[1], &at.to_le_bytes()).is_err() {
-                    return KERN_INVALID_ADDRESS;
-                }
-                KERN_SUCCESS
+                vm_map_trap(k, a.x[1], a.x[2], 0, a.x[3], Prot::RW)
             }
             mach::_kernelrpc_mach_vm_deallocate_trap => {
                 if a.x[0] != task_self {
                     return KERN_INVALID_ARGUMENT;
                 }
-                k.space().unmap(a.x[1], a.x[2]);
+                crate::vm::deallocate(k, a.x[1], a.x[2]);
                 KERN_SUCCESS
             }
             mach::_kernelrpc_mach_port_deallocate_trap => {
@@ -925,54 +1002,22 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
                 a.x[2] as u32,
                 a.x[3] as i32,
             ) as u32),
+            // (target, *address, size, mask, flags, cur_protection)
             mach::_kernelrpc_mach_vm_map_trap => {
-                // (target, *address, size, mask, flags, cur_protection)
                 if a.x[0] != task_self {
                     return KERN_INVALID_ARGUMENT;
                 }
-                let (mask, flags) = (a.x[3], a.x[4]);
-                let size = a.x[2].next_multiple_of(if flags & VM_FLAGS_ANYWHERE != 0 {
-                    crate::arm::USER_PAGE_SIZE
-                } else {
-                    crate::arm::PAGE_SIZE
-                });
-                let mut space = k.space();
-                let at = if flags & VM_FLAGS_ANYWHERE != 0 {
-                    let align = (mask + 1).max(crate::arm::PAGE_SIZE);
-                    match space.find_free(size, align, ANYWHERE_MIN) {
-                        Some(at) => at,
-                        None => return KERN_NO_SPACE,
-                    }
-                } else {
-                    let Ok(at) = space.read_u64(a.x[1]) else {
-                        return KERN_INVALID_ADDRESS;
-                    };
-                    if flags & VM_FLAGS_OVERWRITE != 0 {
-                        space.unmap(at, size);
-                    } else if !space.is_free(at, size) {
-                        return KERN_NO_SPACE;
-                    }
-                    at
-                };
-                space.insert(at, size, prot_from_bits(a.int(5)), Backing::Anon);
-                drop(space);
-                if copy_out(k, a.x[1], &at.to_le_bytes()).is_err() {
-                    return KERN_INVALID_ADDRESS;
-                }
-                KERN_SUCCESS
+                let prot = crate::vm::prot_from_bits(a.int(5));
+                vm_map_trap(k, a.x[1], a.x[2], a.x[3], a.x[4], prot)
             }
+            // (target, address, size, set_maximum, new_protection)
             mach::_kernelrpc_mach_vm_protect_trap => {
                 if a.x[0] != task_self {
                     return KERN_INVALID_ARGUMENT;
                 }
-                // FIXME (ACCURACY): maximum protection is not tracked, so
-                // lowering it is accepted without effect.
-                if a.x[3] != 0 {
-                    return KERN_SUCCESS;
-                }
-                match k.space().protect(a.x[1], a.x[2], prot_from_bits(a.int(4))) {
+                match crate::vm::protect(k, a.x[1], a.x[2], a.x[3] != 0, a.int(4)) {
                     Ok(()) => KERN_SUCCESS,
-                    Err(_) => KERN_INVALID_ADDRESS,
+                    Err(kr) => u64::from(kr),
                 }
             }
             mach::_kernelrpc_mach_port_construct_trap => port_construct(k, a),
@@ -1077,7 +1122,7 @@ fn abort_reason(k: &mut Kernel, number: u32, a: &Args) -> String {
 }
 
 /// Names for diagnostics, read from the generated table rather than repeated here.
-mod names {
+pub(crate) mod names {
     const TABLE: &str = include_str!("../../darwin/src/syscall/numbers.rs");
 
     fn find(module: &str, prefix: &str, number: u32) -> String {

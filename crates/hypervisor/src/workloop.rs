@@ -27,15 +27,21 @@ use crate::kevent::{
     EV_ADD, EV_CLEAR, EV_DELETE, EV_DISABLE, EV_DISPATCH2, EV_ENABLE, EV_ERROR, EV_ONESHOT,
     EV_UDATA_SPECIFIC, EVFILT_MACHPORT, EVFILT_WORKLOOP, Event, KEV_DATA, KEV_EXT, KEV_FFLAGS,
     KEV_FILTER, KEV_FLAGS, KEV_IDENT, KEV_QOS, KEV_UDATA, KEVENT_FLAG_ERROR_EVENTS,
-    KEVENT_FLAG_IMMEDIATE, KEVENT_QOS_SIZE, MACH_RCV_MSG, MAX_EVENTS, WQ_KEVENT_LIST_LEN,
-    host_kevent, put, u16_at, u32_at, u64_at,
+    KEVENT_FLAG_IMMEDIATE, KEVENT_QOS_SIZE, MACH_RCV_MSG, MAX_EVENTS, WQ_KEVENT_DATA_SIZE,
+    WQ_KEVENT_LIST_LEN, host_kevent, put, u16_at, u32_at, u64_at,
 };
 use crate::syscall::{Args, SysResult, copy_in, copy_out};
 
 /// `kevent_id`'s flag naming a workloop.
 const KEVENT_FLAG_WORKLOOP: u32 = 0x400;
-const KEVENT_ID_FLAGS: u32 =
-    KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS | KEVENT_FLAG_WORKLOOP;
+/// The workloop must already exist, or must not.
+const KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST: u32 = 0x20000;
+const KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST: u32 = 0x40000;
+const KEVENT_ID_FLAGS: u32 = KEVENT_FLAG_IMMEDIATE
+    | KEVENT_FLAG_ERROR_EVENTS
+    | KEVENT_FLAG_WORKLOOP
+    | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST
+    | KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST;
 
 /// `EVFILT_WORKLOOP` commands, one per knote.
 const NOTE_WL_THREAD_REQUEST: u32 = 0x1;
@@ -89,6 +95,8 @@ struct Route {
     /// The guest's udata, and whether it registered `EV_UDATA_SPECIFIC`.
     udata: u64,
     specific: bool,
+    /// `EVFILT_MACHPORT` receive options, when it receives on delivery.
+    receive: Option<u32>,
 }
 
 /// The host kqueue holding every workloop's other knotes, by token.
@@ -155,8 +163,9 @@ struct State {
     errors: Vec<Event>,
     /// Host knotes, by the token they are registered under.
     host_knotes: HashMap<HostKey, u64>,
-    /// Their fired events, with the token each fired for.
-    events: VecDeque<(u64, Event)>,
+    /// Their fired events, with the token each fired for and the receive
+    /// options of a Mach port knote that receives on delivery.
+    events: VecDeque<(u64, Event, Option<u32>)>,
     /// Removed from the table; a caller holding it must look again.
     dead: bool,
 }
@@ -183,7 +192,7 @@ impl State {
             .or_else(|| {
                 self.events
                     .front()
-                    .map(|(_, e)| u64::from(u32_at(e, KEV_QOS)))
+                    .map(|(_, e, _)| u64::from(u32_at(e, KEV_QOS)))
             })
     }
 }
@@ -294,12 +303,13 @@ fn host_kqueue(process: &Arc<Process>) -> Result<Arc<HostKqueue>, i32> {
 /// Register, change or delete a knote of another filter on workloop `id`.
 fn apply_host(process: &Arc<Process>, id: u64, state: &mut State, c: &Event) -> Result<(), i32> {
     let (flags, filter) = (u16_at(c, KEV_FLAGS), u16_at(c, KEV_FILTER) as i16);
-    if filter == EVFILT_MACHPORT
-        && (u32_at(c, KEV_FFLAGS) & MACH_RCV_MSG != 0 || u64_at(c, KEV_EXT) != 0)
-    {
-        eprintln!("[hv] unimplemented EVFILT_MACHPORT receive on a workloop");
+    if filter == EVFILT_MACHPORT && u64_at(c, KEV_EXT) != 0 {
+        eprintln!("[hv] unimplemented EVFILT_MACHPORT receive into a caller's buffer");
         return Err(libc::ENOTSUP);
     }
+    // The host only reports that the port has a message; it is received at delivery.
+    let receive = (filter == EVFILT_MACHPORT && u32_at(c, KEV_FFLAGS) & MACH_RCV_MSG != 0)
+        .then(|| u32_at(c, KEV_FFLAGS));
     let specific = flags & EV_UDATA_SPECIFIC != 0;
     let udata = u64_at(c, KEV_UDATA);
     let key = (
@@ -320,6 +330,9 @@ fn apply_host(process: &Arc<Process>, id: u64, state: &mut State, c: &Event) -> 
         &(flags | EV_UDATA_SPECIFIC).to_le_bytes(),
     );
     put(&mut change, KEV_UDATA, &token.to_le_bytes());
+    if receive.is_some() {
+        put(&mut change, KEV_FFLAGS, &0u32.to_le_bytes());
+    }
     let mut error = [0; KEVENT_QOS_SIZE];
     let n = host_kevent(
         kq.fd.as_raw_fd(),
@@ -335,7 +348,7 @@ fn apply_host(process: &Arc<Process>, id: u64, state: &mut State, c: &Event) -> 
         state.host_knotes.remove(&key);
         routes.remove(&token);
         // A deleted knote's events are never delivered.
-        state.events.retain(|&(t, _)| t != token);
+        state.events.retain(|&(t, _, _)| t != token);
     } else if flags & EV_ADD != 0 {
         state.host_knotes.insert(key, token);
         let route = Route {
@@ -343,6 +356,7 @@ fn apply_host(process: &Arc<Process>, id: u64, state: &mut State, c: &Event) -> 
             key,
             udata,
             specific,
+            receive,
         };
         routes.insert(token, route);
     }
@@ -388,7 +402,7 @@ fn watch(process: Arc<Process>, kq: Arc<HostKqueue>) {
             };
             put(&mut e, KEV_FLAGS, &flags.to_le_bytes());
             put(&mut e, KEV_UDATA, &route.udata.to_le_bytes());
-            state.events.push_back((token, e));
+            state.events.push_back((token, e, route.receive));
             kick(&process, &wl, state);
         }
     }
@@ -612,17 +626,28 @@ fn set_error(c: &mut Event, errno: i32) {
 /// `kevent_id(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags)`.
 pub(crate) fn kevent_id(k: &mut Kernel, a: &Args) -> SysResult {
     let (id, nchanges, nevents, flags) = (a.x[0], a.x[2] as usize, a.x[4] as usize, a.x[7] as u32);
-    if flags & KEVENT_FLAG_WORKLOOP == 0 || a.x[5] != 0 {
+    // A data buffer (x5, x6) is accepted and left alone: only change errors
+    // come back from a workloop outside its servicing thread, so no message
+    // is ever received into it.
+    if flags & KEVENT_FLAG_WORKLOOP == 0 {
         eprintln!("[hv] unimplemented kevent_id flags {flags:#x}");
         return Err(libc::ENOTSUP);
     }
-    if flags & !KEVENT_ID_FLAGS != 0 || nevents != 0 && flags & KEVENT_FLAG_ERROR_EVENTS == 0 {
+    let waits = nevents != 0 && flags & (KEVENT_FLAG_ERROR_EVENTS | KEVENT_FLAG_IMMEDIATE) == 0;
+    if flags & !KEVENT_ID_FLAGS != 0 || waits {
         // Waiting for a workloop's events outside a servicing thread.
         eprintln!("[hv] unimplemented kevent_id flags {flags:#x} with {nevents} events");
         return Err(libc::ENOTSUP);
     }
     if nchanges > MAX_EVENTS || nevents > MAX_EVENTS {
         return Err(libc::EINVAL);
+    }
+    let exists = k.process.workloops.get(id).is_some();
+    if flags & KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST != 0 && !exists {
+        return Err(libc::ENOENT);
+    }
+    if flags & KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST != 0 && exists {
+        return Err(libc::EEXIST);
     }
     let mut changes = copy_in(k, a.x[1], nchanges * KEVENT_QOS_SIZE)?;
     let process = k.process.clone();
@@ -655,14 +680,11 @@ pub(crate) fn kevent_id(k: &mut Kernel, a: &Args) -> SysResult {
             }
         }
     }
-    if flags & KEVENT_FLAG_ERROR_EVENTS == 0 {
-        // FIXME (ACCURACY): xnu reports these as events when there is room.
-        return match errors.first() {
-            Some(e) => Err(u64_at(e, KEV_DATA) as i32),
-            None => Ok((0, 0)),
-        };
+    // Errors are events while there is room for them, as `kevent_register`'s
+    // caller reports them; one that does not fit fails the call.
+    if errors.len() > nevents {
+        return Err(u64_at(&errors[nevents], KEV_DATA) as i32);
     }
-    errors.truncate(nevents);
     copy_out(k, a.x[3], &errors.concat())?;
     Ok((errors.len() as u64, 0))
 }
@@ -718,17 +740,20 @@ pub fn deliver(
     let process = k.process.clone();
     let wl = process.workloops.get(id)?;
     let mut state = wl.lock();
-    let mut events = std::mem::take(&mut state.errors);
+    let mut events: Vec<(Event, Option<u32>)> = std::mem::take(&mut state.errors)
+        .into_iter()
+        .map(|e| (e, None))
+        .collect();
     if events.is_empty() && state.owner.is_none() {
         for (&(ident, _), kn) in state.knotes.iter_mut() {
             if kn.active && events.len() < WQ_KEVENT_LIST_LEN {
                 kn.active = false;
-                events.push(kn.event(ident));
+                events.push((kn.event(ident), None));
             }
         }
         let room = WQ_KEVENT_LIST_LEN - events.len();
         let take = state.events.len().min(room);
-        events.extend(state.events.drain(..take).map(|(_, e)| e));
+        events.extend(state.events.drain(..take).map(|(_, e, r)| (e, r)));
     }
     if events.is_empty() {
         if matches!(state.servicer, Servicer::Requested)
@@ -740,17 +765,25 @@ pub fn deliver(
         return None;
     }
     state.servicer = Servicer::Bound(thread);
+    drop(state);
     let id_slot = kevent_list - WORKLOOP_ID_SIZE;
-    if copy_out(k, id_slot, &id.to_le_bytes()).is_err()
-        || copy_out(k, kevent_list, &events.concat()).is_err()
+    let data_buf = id_slot - WQ_KEVENT_DATA_SIZE;
+    let mut available = WQ_KEVENT_DATA_SIZE;
+    let mut list = Vec::with_capacity(events.len() * KEVENT_QOS_SIZE);
+    for (mut e, receive) in events.iter().copied() {
+        if let Some(options) = receive {
+            available = crate::kevent::receive(k, &mut e, options, data_buf, available);
+        }
+        list.extend_from_slice(&e);
+    }
+    if copy_out(k, id_slot, &id.to_le_bytes()).is_err() || copy_out(k, kevent_list, &list).is_err()
     {
         eprintln!("[hv] could not deliver workloop events");
     }
     Some(crate::kevent::Delivery {
         kevent_list,
         count: events.len(),
-        // No messages are received for workloops yet: the buffer is all free.
-        data_top: id_slot,
+        data_top: data_buf + available,
     })
 }
 

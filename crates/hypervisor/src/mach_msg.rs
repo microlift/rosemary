@@ -42,6 +42,9 @@ const TRAILER_SIZE_FIELD: usize = 4;
 
 const MACH_SEND_INVALID_MEMORY: u32 = 0x1000_000c;
 const MACH_SEND_INVALID_TYPE: u32 = 0x1000_000f;
+const MACH_SEND_INVALID_DATA: u32 = 0x1000_0002;
+/// Upper bound on one bounced message buffer.
+const MAX_MESSAGE: usize = 64 << 20;
 const MACH_RCV_INVALID_DATA: u32 = 0x1000_4008;
 const MACH_MSG_SUCCESS: u32 = 0;
 
@@ -98,6 +101,10 @@ fn ool_unit(ty: u8) -> Option<u64> {
 /// guest cannot share with the host process.
 const TASK_RESTARTABLE_RANGES_REGISTER: u32 = 8000;
 const TASK_RESTARTABLE_RANGES_SYNCHRONIZE: u32 = 8001;
+/// A send right as a received port descriptor's disposition.
+const MACH_MSG_TYPE_PORT_SEND: u8 = 17;
+/// Larger than any request the kernel answers itself.
+const MAX_KERNEL_REQUEST: usize = 4096;
 /// A MIG reply's id is the request's plus this.
 const MIG_REPLY_ID_OFFSET: u32 = 100;
 /// `MACH_MSG_TYPE_PORT_SEND_ONCE`, as a received reply's local disposition.
@@ -118,27 +125,32 @@ fn kernel_routine(k: &mut Kernel, x: &[u64; 8]) -> Option<u64> {
     if remote != unsafe { mach_task_self_ } {
         return None;
     }
+    let mut reply = Reply::new(local, id);
     match id {
         // FIXME (ACCURACY): ranges are accepted and never enforced. With one
         // vCPU no thread can be interrupted inside a range, so this only
         // becomes wrong once guest threads run concurrently.
-        TASK_RESTARTABLE_RANGES_REGISTER | TASK_RESTARTABLE_RANGES_SYNCHRONIZE => {}
-        _ => return None,
+        TASK_RESTARTABLE_RANGES_REGISTER | TASK_RESTARTABLE_RANGES_SYNCHRONIZE => {
+            reply.simple(crate::vm::KERN_SUCCESS, &[]);
+        }
+        _ => {
+            let size = (x[2] >> 32) as usize;
+            let mut req = vec![0u8; size.min(MAX_KERNEL_REQUEST)];
+            if k.space().copy_in(x[0], &mut req).is_err() {
+                return Some(u64::from(MACH_SEND_INVALID_DATA));
+            }
+            if let Some(entry) = crate::vm::make_memory_entry(k, id, &req) {
+                match entry {
+                    Ok((port, size)) => reply.with_port(port, &size.to_le_bytes()),
+                    Err(kr) => reply.simple(kr, &[]),
+                }
+            } else {
+                let (kr, args) = crate::vm::routine(k, id, &req)?;
+                reply.simple(kr, &args);
+            }
+        }
     }
-    let mut reply = Vec::with_capacity(MIG_REPLY_SIZE as usize + MIN_TRAILER.len());
-    for v in [
-        MACH_MSG_TYPE_PORT_SEND_ONCE << 8,
-        MIG_REPLY_SIZE,
-        0,
-        local,
-        0,
-        id + MIG_REPLY_ID_OFFSET,
-    ] {
-        reply.extend(v.to_le_bytes());
-    }
-    reply.extend(NDR_RECORD);
-    reply.extend(0u32.to_le_bytes());
-    reply.extend(MIN_TRAILER);
+    let reply = reply.0;
     if (x[6] as u32 as usize) < reply.len()
         || k.space().copy_out(x[0], &reply, Access::Write).is_err()
     {
@@ -147,64 +159,153 @@ fn kernel_routine(k: &mut Kernel, x: &[u64; 8]) -> Option<u64> {
     Some(u64::from(MACH_MSG_SUCCESS))
 }
 
+/// A MIG reply the kernel makes, with its trailer.
+struct Reply(Vec<u8>, u32, u32);
+
+impl Reply {
+    fn new(local: u32, id: u32) -> Self {
+        Reply(Vec::new(), local, id + MIG_REPLY_ID_OFFSET)
+    }
+
+    fn header(&mut self, bits: u32, size: u32) {
+        for v in [bits, size, 0, self.1, 0, self.2] {
+            self.0.extend(v.to_le_bytes());
+        }
+    }
+
+    /// A return code, then the routine's out arguments if it succeeded.
+    fn simple(&mut self, kr: u32, args: &[u8]) {
+        let args = if kr == crate::vm::KERN_SUCCESS {
+            args
+        } else {
+            &[]
+        };
+        self.header(
+            MACH_MSG_TYPE_PORT_SEND_ONCE << 8,
+            MIG_REPLY_SIZE + args.len() as u32,
+        );
+        self.0.extend(NDR_RECORD);
+        self.0.extend(kr.to_le_bytes());
+        self.0.extend(args);
+        self.0.extend(MIN_TRAILER);
+    }
+
+    /// One send right moved to the caller, then the out arguments.
+    fn with_port(&mut self, port: u32, args: &[u8]) {
+        let size = HEADER_SIZE + BODY_SIZE + PORT_DESCRIPTOR_SIZE + NDR_RECORD.len() + args.len();
+        self.header(
+            MACH_MSGH_BITS_COMPLEX | MACH_MSG_TYPE_PORT_SEND_ONCE << 8,
+            size as u32,
+        );
+        self.0.extend(1u32.to_le_bytes());
+        self.0.extend(port.to_le_bytes());
+        self.0.extend(0u32.to_le_bytes());
+        self.0.extend(0u16.to_le_bytes());
+        self.0
+            .extend([MACH_MSG_TYPE_PORT_SEND, MACH_MSG_PORT_DESCRIPTOR]);
+        self.0.extend(NDR_RECORD);
+        self.0.extend(args);
+        self.0.extend(MIN_TRAILER);
+    }
+}
+
+/// Out-of-line regions copied out of guest memory for one outgoing message,
+/// kept alive until the host has sent it, and the guest regions the message
+/// asked to deallocate once it is sent.
+#[derive(Default)]
+struct Outgoing {
+    regions: Vec<Vec<u8>>,
+    release: Vec<(u64, u64)>,
+}
+
+/// Point the out-of-line descriptors of the outgoing message in `msg` at host
+/// copies of their guest regions.
+fn prepare_send(k: &mut Kernel, msg: &mut [u8], out: &mut Outgoing) -> Result<(), u32> {
+    if msg.len() < HEADER_SIZE || u32_at(msg, 0) & MACH_MSGH_BITS_COMPLEX == 0 {
+        return Ok(());
+    }
+    let descs = descriptors(msg).ok_or(MACH_SEND_INVALID_MEMORY)?;
+    for (at, ty) in descs {
+        if matches!(
+            ty,
+            MACH_MSG_PORT_DESCRIPTOR | MACH_MSG_GUARDED_PORT_DESCRIPTOR
+        ) {
+            continue;
+        }
+        let unit = ool_unit(ty).ok_or(MACH_SEND_INVALID_TYPE)?;
+        let (addr, count) = (u64_at(msg, at), u64::from(u32_at(msg, at + OOL_SIZE)));
+        let mut copy = vec![0u8; (count * unit) as usize];
+        k.space()
+            .copy_in(addr, &mut copy)
+            .map_err(|_| MACH_SEND_INVALID_MEMORY)?;
+        if msg[at + OOL_DEALLOCATE] != 0 {
+            out.release.push((addr, copy.len() as u64));
+            msg[at + OOL_DEALLOCATE] = 0;
+        }
+        msg[at..at + 8].copy_from_slice(&(copy.as_ptr() as u64).to_le_bytes());
+        out.regions.push(copy);
+    }
+    Ok(())
+}
+
+/// Move the out-of-line regions of the message the host received into `msg`
+/// into guest memory, and return the bytes to copy out: header, body and trailer.
+fn finish_receive(k: &mut Kernel, msg: &mut [u8], rcv_size: usize) -> Result<usize, u32> {
+    let msgh_size = u32_at(msg, 4) as usize;
+    if u32_at(msg, 0) & MACH_MSGH_BITS_COMPLEX != 0 {
+        let descs = descriptors(&msg[..msgh_size.min(msg.len())]).ok_or(MACH_RCV_INVALID_DATA)?;
+        for (at, ty) in descs {
+            let Some(unit) = ool_unit(ty) else { continue };
+            let (host, count) = (u64_at(msg, at), u64::from(u32_at(msg, at + OOL_SIZE)));
+            let size = count * unit;
+            let guest = if size == 0 {
+                0
+            } else {
+                receive_region(k, host, size).ok_or(MACH_RCV_INVALID_DATA)?
+            };
+            msg[at..at + 8].copy_from_slice(&guest.to_le_bytes());
+        }
+    }
+    let trailer = msg
+        .get(msgh_size + TRAILER_SIZE_FIELD..msgh_size + TRAILER_SIZE_FIELD + 4)
+        .map_or(0, |t| u32_at(t, 0) as usize);
+    Ok((msgh_size + trailer).min(rcv_size).min(msg.len()))
+}
+
 /// Service `mach_msg2_trap`, returning its `mach_msg_return_t`.
 pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
     if let Some(kr) = kernel_routine(k, x) {
         return kr;
     }
+    if x[1] & MACH64_MSG_VECTOR != 0 {
+        return vector_trap(k, x);
+    }
     let data = x[0];
     let options = x[1];
-    let (bits, send_size) = (x[2] as u32, (x[2] >> 32) as u32);
+    let send_size = (x[2] >> 32) as u32;
     let rcv_size = x[6] as u32;
-
-    if options & MACH64_MSG_VECTOR != 0 {
-        eprintln!("[hv] unimplemented mach_msg2 vector form");
-        return u64::from(MACH_SEND_INVALID_TYPE);
-    }
     let sending = options & MACH_SEND_MSG != 0;
     let receiving = options & MACH_RCV_MSG != 0;
 
     let len =
         (if sending { send_size } else { 0 }).max(if receiving { rcv_size } else { 0 }) as usize;
     let mut buf = vec![0u8; len.max(HEADER_SIZE)];
-    // Keeps outgoing out-of-line copies alive until the host has sent them.
-    let mut outgoing: Vec<Vec<u8>> = Vec::new();
-    let mut release = Vec::new();
+    let mut outgoing = Outgoing::default();
     if sending {
-        if k.space()
-            .copy_in(data, &mut buf[..send_size as usize])
-            .is_err()
-        {
+        let msg = &mut buf[..send_size as usize];
+        if k.space().copy_in(data, msg).is_err() {
             return u64::from(MACH_SEND_INVALID_MEMORY);
         }
-        if bits & MACH_MSGH_BITS_COMPLEX != 0 {
-            let Some(descs) = descriptors(&buf[..send_size as usize]) else {
-                return u64::from(MACH_SEND_INVALID_MEMORY);
-            };
-            for (at, ty) in descs {
-                match ty {
-                    MACH_MSG_PORT_DESCRIPTOR | MACH_MSG_GUARDED_PORT_DESCRIPTOR => {}
-                    _ => {
-                        let Some(unit) = ool_unit(ty) else {
-                            return u64::from(MACH_SEND_INVALID_TYPE);
-                        };
-                        let (addr, count) =
-                            (u64_at(&buf, at), u64::from(u32_at(&buf, at + OOL_SIZE)));
-                        let mut copy = vec![0u8; (count * unit) as usize];
-                        if k.space().copy_in(addr, &mut copy).is_err() {
-                            return u64::from(MACH_SEND_INVALID_MEMORY);
-                        }
-                        if buf[at + OOL_DEALLOCATE] != 0 {
-                            release.push((addr, copy.len() as u64));
-                            buf[at + OOL_DEALLOCATE] = 0;
-                        }
-                        buf[at..at + 8].copy_from_slice(&(copy.as_ptr() as u64).to_le_bytes());
-                        outgoing.push(copy);
-                    }
-                }
-            }
+        if let Err(kr) = prepare_send(k, msg, &mut outgoing) {
+            return u64::from(kr);
         }
     }
+    let id = (x[4] >> 32) as u32;
+    let bounce = if sending {
+        crate::iokit::prepare(k, id, &mut buf[..send_size as usize])
+    } else {
+        None
+    };
 
     // The header travels in registers, so only the buffer address changes.
     // SAFETY: `buf` holds `len` bytes, at least both sizes passed.
@@ -220,11 +321,11 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
             x[7],
         )
     } as u32;
-    drop(outgoing);
-    if sending && kr == MACH_MSG_SUCCESS {
-        for (addr, size) in release {
-            k.space().unmap(addr, size);
-        }
+    sent(k, outgoing, sending, kr);
+    if let Some(bounce) = bounce
+        && !is_send_error(kr)
+    {
+        bounce.finish(k);
     }
     if receiving && kr == MACH_RCV_TOO_LARGE && options & MACH_RCV_LARGE != 0 {
         // The message stays queued; the header tells the caller its size.
@@ -239,31 +340,10 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
     if !receiving || kr != MACH_MSG_SUCCESS {
         return u64::from(kr);
     }
-
-    let msgh_size = u32_at(&buf, 4) as usize;
-    if u32_at(&buf, 0) & MACH_MSGH_BITS_COMPLEX != 0 {
-        let Some(descs) = descriptors(&buf[..msgh_size.min(buf.len())]) else {
-            return u64::from(MACH_RCV_INVALID_DATA);
-        };
-        for (at, ty) in descs {
-            let Some(unit) = ool_unit(ty) else { continue };
-            let (host, count) = (u64_at(&buf, at), u64::from(u32_at(&buf, at + OOL_SIZE)));
-            let size = count * unit;
-            let guest = if size == 0 {
-                0
-            } else {
-                match receive_region(k, host, size) {
-                    Some(g) => g,
-                    None => return u64::from(MACH_RCV_INVALID_DATA),
-                }
-            };
-            buf[at..at + 8].copy_from_slice(&guest.to_le_bytes());
-        }
-    }
-    let trailer = buf
-        .get(msgh_size + TRAILER_SIZE_FIELD..msgh_size + TRAILER_SIZE_FIELD + 4)
-        .map_or(0, |t| u32_at(t, 0) as usize);
-    let total = (msgh_size + trailer).min(rcv_size as usize).min(buf.len());
+    let total = match finish_receive(k, &mut buf, rcv_size as usize) {
+        Ok(total) => total,
+        Err(kr) => return u64::from(kr),
+    };
     if k.space()
         .copy_out(data, &buf[..total], Access::Write)
         .is_err()
@@ -271,6 +351,166 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
         return u64::from(MACH_RCV_INVALID_DATA);
     }
     u64::from(MACH_MSG_SUCCESS)
+}
+
+/// Whether `kr` says the message was not sent (`MACH_SEND_*`); receive
+/// errors come after a successful send.
+fn is_send_error(kr: u32) -> bool {
+    const MACH_SEND_ERROR_BASE: u32 = 0x1000_0000;
+    const MACH_RCV_ERROR_BASE: u32 = 0x1000_4000;
+    (MACH_SEND_ERROR_BASE..MACH_RCV_ERROR_BASE).contains(&kr)
+}
+
+/// Release what a sent message asked to deallocate, once the host took it.
+fn sent(k: &mut Kernel, outgoing: Outgoing, sending: bool, kr: u32) {
+    let Outgoing { regions, release } = outgoing;
+    drop(regions);
+    if sending && kr == MACH_MSG_SUCCESS {
+        for (addr, size) in release {
+            k.space().unmap(addr, size);
+        }
+    }
+}
+
+/// `mach_msg_vector_t`: data, receive address, send size, receive size.
+const MSGV_SIZE: usize = 24;
+const MSGV_DATA: usize = 0;
+const MSGV_RCV_ADDR: usize = 8;
+const MSGV_SEND_SIZE: usize = 16;
+const MSGV_RCV_SIZE: usize = 20;
+/// `MACH_MSGV_MAX_COUNT`: the message and its auxiliary data.
+const MACH_MSGV_MAX_COUNT: usize = 2;
+const MACH_MSGV_IDX_MSG: usize = 0;
+/// `mach_msg_aux_header_t.msgdh_size` opens the auxiliary data.
+const AUX_SIZE_FIELD: usize = 0;
+
+/// The vector form of `mach_msg2_trap`: `data` is an array of
+/// `mach_msg_vector_t`, and the send and receive sizes are vector counts.
+fn vector_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
+    let options = x[1];
+    let sending = options & MACH_SEND_MSG != 0;
+    let receiving = options & MACH_RCV_MSG != 0;
+    let send_count = if sending { (x[2] >> 32) as usize } else { 0 };
+    let rcv_count = if receiving { x[6] as u32 as usize } else { 0 };
+    let count = send_count.max(rcv_count);
+    if count == 0 || count > MACH_MSGV_MAX_COUNT {
+        return u64::from(if sending {
+            MACH_SEND_INVALID_DATA
+        } else {
+            MACH_RCV_INVALID_DATA
+        });
+    }
+    let mut vectors = vec![0u8; count * MSGV_SIZE];
+    if k.space().copy_in(x[0], &mut vectors).is_err() {
+        return u64::from(MACH_SEND_INVALID_MEMORY);
+    }
+    let field = |v: &[u8], i: usize, o: usize| -> u64 {
+        if o >= MSGV_SEND_SIZE {
+            u64::from(u32_at(v, i * MSGV_SIZE + o))
+        } else {
+            u64_at(v, i * MSGV_SIZE + o)
+        }
+    };
+    let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(count);
+    let mut outgoing = Outgoing::default();
+    let mut host_vectors = vectors.clone();
+    for i in 0..count {
+        let send = if i < send_count {
+            field(&vectors, i, MSGV_SEND_SIZE)
+        } else {
+            0
+        };
+        let rcv = if i < rcv_count {
+            field(&vectors, i, MSGV_RCV_SIZE)
+        } else {
+            0
+        };
+        let len = send.max(rcv) as usize;
+        if len > MAX_MESSAGE {
+            return u64::from(MACH_SEND_INVALID_MEMORY);
+        }
+        let mut buf = vec![0u8; len.max(HEADER_SIZE)];
+        if send != 0 {
+            let msg = &mut buf[..send as usize];
+            if k.space()
+                .copy_in(field(&vectors, i, MSGV_DATA), msg)
+                .is_err()
+            {
+                return u64::from(MACH_SEND_INVALID_MEMORY);
+            }
+            if i == MACH_MSGV_IDX_MSG
+                && let Err(kr) = prepare_send(k, msg, &mut outgoing)
+            {
+                return u64::from(kr);
+            }
+        }
+        let host = buf.as_mut_ptr() as u64;
+        let at = i * MSGV_SIZE;
+        host_vectors[at + MSGV_DATA..at + MSGV_DATA + 8].copy_from_slice(&host.to_le_bytes());
+        // Send and receive share one buffer: the send is copied in first.
+        let rcv_addr = if field(&vectors, i, MSGV_RCV_ADDR) != 0 {
+            host
+        } else {
+            0
+        };
+        host_vectors[at + MSGV_RCV_ADDR..at + MSGV_RCV_ADDR + 8]
+            .copy_from_slice(&rcv_addr.to_le_bytes());
+        buffers.push(buf);
+    }
+    // SAFETY: every vector names a live buffer of at least its sizes.
+    let kr = unsafe {
+        mach_msg2_trap(
+            host_vectors.as_mut_ptr(),
+            options,
+            x[2],
+            x[3],
+            x[4],
+            x[5],
+            x[6],
+            x[7],
+        )
+    } as u32;
+    sent(k, outgoing, sending, kr);
+    if !receiving || (kr != MACH_MSG_SUCCESS && kr != MACH_RCV_TOO_LARGE) {
+        return u64::from(kr);
+    }
+    // The kernel reports received sizes in the vectors.
+    for i in 0..count {
+        let at = i * MSGV_SIZE;
+        vectors[at + MSGV_RCV_SIZE..at + MSGV_RCV_SIZE + 4]
+            .copy_from_slice(&host_vectors[at + MSGV_RCV_SIZE..at + MSGV_RCV_SIZE + 4]);
+    }
+    if k.space().copy_out(x[0], &vectors, Access::Write).is_err() {
+        return u64::from(MACH_RCV_INVALID_DATA);
+    }
+    for (i, buf) in buffers.iter_mut().enumerate().take(rcv_count) {
+        let to = match field(&vectors, i, MSGV_RCV_ADDR) {
+            0 => field(&vectors, i, MSGV_DATA),
+            addr => addr,
+        };
+        let cap = buf.len();
+        let total = if kr == MACH_RCV_TOO_LARGE {
+            HEADER_SIZE.min(buf.len())
+        } else if i == MACH_MSGV_IDX_MSG {
+            match finish_receive(k, buf, cap) {
+                Ok(total) => total,
+                Err(kr) => return u64::from(kr),
+            }
+        } else {
+            (u32_at(buf, AUX_SIZE_FIELD) as usize).min(cap)
+        };
+        if total != 0
+            && k.space()
+                .copy_out(to, &buf[..total], Access::Write)
+                .is_err()
+        {
+            return u64::from(MACH_RCV_INVALID_DATA);
+        }
+        if kr == MACH_RCV_TOO_LARGE {
+            break;
+        }
+    }
+    u64::from(kr)
 }
 
 /// Copy an out-of-line region the host kernel mapped at `host` into a new

@@ -11,20 +11,26 @@
 
 pub mod arm;
 pub mod exec;
+mod forward;
 pub mod hvf;
+mod iokit;
 pub mod kernel;
 mod kevent;
+mod mac;
 mod mach_msg;
 #[allow(dead_code)]
 #[path = "../../darwin/src/syscall/numbers.rs"]
 mod numbers;
 pub mod phys;
+mod process;
 mod slide;
 pub mod space;
+mod stacks;
 mod sync;
 mod syscall;
 mod thread;
 pub mod vcpu;
 mod vectors;
+mod vm;
 mod workloop;
 pub mod workq;

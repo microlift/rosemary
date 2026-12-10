@@ -18,7 +18,7 @@ const POOL_SIZE: u64 = 8 << 30;
 /// Where xnu puts the arm64 commpage, which libsystem reads without a syscall.
 pub const COMMPAGE_BASE: u64 = 0x0000_000f_ffff_c000;
 /// xnu's read-only commpage, a separate page of data dyld reads.
-const COMMPAGE_RO_BASE: u64 = 0x0000_000f_ffff_4000;
+pub const COMMPAGE_RO_BASE: u64 = 0x0000_000f_ffff_4000;
 const COMMPAGE_SIZE: u64 = 0x4000;
 /// `_COMM_PAGE_TIMEBASE_OFFSET`: added to the counter to get mach_absolute_time().
 const COMMPAGE_TIMEBASE_OFFSET: u64 = 0x88;
@@ -110,6 +110,10 @@ pub struct Process {
     pub workq_kqueue: Mutex<Option<Arc<crate::kevent::WorkqKqueue>>>,
     pub workloops: crate::workloop::Workloops,
     timebase_offset: u64,
+    /// Syscalls guest threads are in, when `ROSEMARY_HV_STACKS` is set.
+    pub pending: crate::stacks::Table,
+    /// Guest threads alive, each one `Kernel`.
+    pub threads: std::sync::atomic::AtomicUsize,
 }
 
 impl Process {
@@ -134,6 +138,8 @@ pub struct Kernel {
 impl Kernel {
     /// Create the VM and its first thread. Only one VM may exist per process.
     pub fn boot(options: Options) -> Result<Self, BootError> {
+        // Before the pool or any thread exists, so they land above the zone.
+        crate::vm::reserve_guest_zone();
         let config = hvf::VmConfig::new();
         let mut max_ipa = 0;
         // SAFETY: valid out-pointer.
@@ -163,7 +169,10 @@ impl Kernel {
             workq_kqueue: Mutex::new(None),
             workloops: Default::default(),
             timebase_offset,
+            pending: Default::default(),
+            threads: Default::default(),
         });
+        crate::stacks::start(&process);
         let mut main = Self::new_thread(process)?;
         main.is_main = true;
         Ok(main)
@@ -178,6 +187,9 @@ impl Kernel {
             process.timebase_offset,
             process.options.tso,
         )?;
+        process
+            .threads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Kernel {
             process,
             vcpu,
@@ -205,6 +217,21 @@ impl Kernel {
         self.vcpu.set_sys(sys::ELR_EL1, pc);
         self.vcpu.set_sys(sys::SPSR_EL1, spsr::MODE_EL0T);
         self.resume(true);
+    }
+
+    /// Start this thread over at `pc` with stack `sp`, as exec leaves it:
+    /// every register zero and the TLB flushed on the way back to EL0.
+    pub fn restart_user(&mut self, pc: u64, sp: u64) {
+        for r in 0..31 {
+            self.vcpu.set_reg(r, 0);
+        }
+        self.vcpu.set_sys(sys::TPIDR_EL0, 0);
+        self.vcpu.set_sys(sys::TPIDRRO_EL0, 0);
+        self.vcpu.set_sys(sys::SP_EL0, sp);
+        self.vcpu.set_sys(sys::ELR_EL1, pc);
+        self.vcpu.set_sys(sys::SPSR_EL1, spsr::MODE_EL0T);
+        // No generation matches, so the next resume flushes.
+        self.tlb_generation = u64::MAX;
     }
 
     /// Return to EL0 through the vector page, flushing the TLB if any vCPU
@@ -288,7 +315,15 @@ impl Kernel {
                 } else {
                     Access::Read
                 };
-                match self.space().touch(far, access) {
+                // Bound first: the space lock must be released before
+                // describing a fault, which takes it again.
+                let mut touched = self.space().touch(far, access);
+                if let Err(Fault::Unmapped(va)) = touched
+                    && crate::vm::adopt(self, va)
+                {
+                    touched = self.space().touch(far, access);
+                }
+                match touched {
                     Ok(_) => None,
                     Err(fault) => Some(Stop::Crashed(format!(
                         "guest {access:?} fault: {fault:?} (ESR {esr:#x})\n{}",
@@ -324,42 +359,43 @@ impl Kernel {
                 s += &format!("\n  {name} is {symbol}");
             }
         }
+        // The innermost and outermost frames, which say where a deep
+        // recursion is and what started it.
+        const SHOWN: usize = 24;
+        let frames = self.frame_returns();
+        s += &format!("\n  frames ({}):", frames.len());
+        for (i, &ret) in frames.iter().enumerate() {
+            if i == SHOWN && frames.len() > 2 * SHOWN {
+                s += "\n    ...";
+            }
+            if i >= SHOWN && i + SHOWN < frames.len() {
+                continue;
+            }
+            let symbol = self.shared_cache_symbol(ret).unwrap_or_default();
+            s += &format!("\n    {ret:#018x} {symbol}");
+        }
         s
     }
 
-    /// Name the shared cache function containing guest address `va`, from
-    /// the host's copy of the same cache.
+    /// The guest's link register and frame chain, symbolized, one per line.
+    pub fn guest_backtrace(&self) -> String {
+        let lr = self.vcpu.reg(30);
+        std::iter::once(lr)
+            .chain(self.frame_returns())
+            .map(|ret| {
+                let symbol = self.shared_cache_symbol(ret).unwrap_or_default();
+                format!("\n    {ret:#018x} {symbol}")
+            })
+            .collect()
+    }
+
+    /// Return addresses along the guest's frame-pointer chain.
+    fn frame_returns(&self) -> Vec<u64> {
+        frame_chain(&mut self.space(), self.vcpu.reg(29))
+    }
+
     fn shared_cache_symbol(&self, va: u64) -> Option<String> {
-        unsafe extern "C" {
-            fn _dyld_get_shared_cache_range(length: *mut usize) -> *const u8;
-        }
-        let guest_base = (*self.process.shared_region.lock().unwrap())?;
-        let mut length = 0;
-        // SAFETY: valid out-pointer; returns the host's mapped cache.
-        let host_base = unsafe { _dyld_get_shared_cache_range(&mut length) } as u64;
-        let offset = va.checked_sub(guest_base)?;
-        if host_base == 0 || offset >= length as u64 {
-            return None;
-        }
-        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-        // SAFETY: dladdr only reads the host's loaded image list.
-        if unsafe { libc::dladdr((host_base + offset) as *const _, &mut info) } == 0
-            || info.dli_sname.is_null()
-        {
-            return None;
-        }
-        // SAFETY: dladdr returned NUL-terminated names.
-        let (symbol, image) = unsafe {
-            (
-                std::ffi::CStr::from_ptr(info.dli_sname).to_string_lossy(),
-                std::ffi::CStr::from_ptr(info.dli_fname).to_string_lossy(),
-            )
-        };
-        let image = image.rsplit('/').next().unwrap_or_default().to_owned();
-        Some(format!(
-            "{image}`{symbol}+{:#x}",
-            host_base + offset - info.dli_saddr as u64
-        ))
+        shared_cache_symbol(&self.process, va)
     }
 
     /// Set the syscall result registers and xnu's carry-flag error convention.
@@ -377,6 +413,14 @@ impl Kernel {
             }
         }
         self.vcpu.set_sys(sys::SPSR_EL1, spsr);
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        self.process
+            .threads
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -423,4 +467,56 @@ fn map_commpage(space: &mut GuestSpace) -> Result<u64, BootError> {
 /// Whether the vCPU accepted the TSO bit; reported by the CLI.
 pub fn tso_enabled(kernel: &Kernel) -> bool {
     kernel.vcpu.sys(sys::ACTLR_EL1) & arm::ACTLR_ENTSO != 0
+}
+
+/// Name the shared cache function containing guest address `va`, from
+/// the host's copy of the same cache.
+pub fn shared_cache_symbol(process: &Process, va: u64) -> Option<String> {
+    unsafe extern "C" {
+        fn _dyld_get_shared_cache_range(length: *mut usize) -> *const u8;
+    }
+    let guest_base = (*process.shared_region.lock().unwrap())?;
+    let mut length = 0;
+    // SAFETY: valid out-pointer; returns the host's mapped cache.
+    let host_base = unsafe { _dyld_get_shared_cache_range(&mut length) } as u64;
+    let offset = va.checked_sub(guest_base)?;
+    if host_base == 0 || offset >= length as u64 {
+        return None;
+    }
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: dladdr only reads the host's loaded image list.
+    if unsafe { libc::dladdr((host_base + offset) as *const _, &mut info) } == 0
+        || info.dli_sname.is_null()
+    {
+        return None;
+    }
+    // SAFETY: dladdr returned NUL-terminated names.
+    let (symbol, image) = unsafe {
+        (
+            std::ffi::CStr::from_ptr(info.dli_sname).to_string_lossy(),
+            std::ffi::CStr::from_ptr(info.dli_fname).to_string_lossy(),
+        )
+    };
+    let image = image.rsplit('/').next().unwrap_or_default().to_owned();
+    Some(format!(
+        "{image}`{symbol}+{:#x}",
+        host_base + offset - info.dli_saddr as u64
+    ))
+}
+
+/// Return addresses along a guest frame-pointer chain starting at `fp`.
+pub fn frame_chain(space: &mut GuestSpace, mut fp: u64) -> Vec<u64> {
+    const MAX_FRAMES: usize = 1 << 16;
+    let mut out = Vec::new();
+    while fp != 0 && fp.is_multiple_of(16) && out.len() < MAX_FRAMES {
+        let (Ok(next), Ok(ret)) = (space.read_u64(fp), space.read_u64(fp + 8)) else {
+            break;
+        };
+        out.push(ret);
+        if next <= fp {
+            break;
+        }
+        fp = next;
+    }
+    out
 }

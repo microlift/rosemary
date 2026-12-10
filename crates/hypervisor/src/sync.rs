@@ -118,7 +118,7 @@ pub fn forward_mach(k: &mut Kernel, trap: u32, a: &Args) -> Option<u64> {
 ///
 /// # Safety
 /// Pointer arguments must be valid for what the trap does with them.
-unsafe fn host_mach_trap(trap: u32, args: &[u64; 8]) -> u64 {
+pub(crate) unsafe fn host_mach_trap(trap: u32, args: &[u64; 8]) -> u64 {
     let x0: u64;
     // SAFETY: Mach traps are `svc #0x80` with a negative x16; the caller
     // vouches for the arguments.

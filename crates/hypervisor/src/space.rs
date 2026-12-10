@@ -20,8 +20,15 @@ pub const KERNEL_BASE: u64 = 0xffff_ff80_0000_0000;
 pub const ANYWHERE_MIN: u64 = 0x1_0000_0000;
 /// One past the highest user address TTBR0 translates.
 pub const USER_END: u64 = 1 << crate::arm::VA_BITS;
+/// One past the guest's own allocations. The companion reserves everything
+/// free below this before it allocates anything, so memory the host maps
+/// into this task later (the RAM pool, or a service mapping memory into us)
+/// lands above it, never on a guest mapping. See [`crate::vm::adopt`].
+pub const GUEST_ZONE_END: u64 = 0x7000_0000_0000;
 
 const LEVEL_SHIFTS: [u32; 4] = [39, 30, 21, 12];
+
+static ZERO_PAGE: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
 
 #[derive(Clone, Debug)]
 pub enum Backing {
@@ -41,6 +48,14 @@ pub enum Backing {
     /// Host memory already in guest physical space; the region's first page is at `ipa`.
     /// Only for anonymous host memory, for the reason given on `File`.
     Host { ipa: HvIpa },
+    /// Read-only host shared memory, which Hypervisor.framework will not map:
+    /// pool pages copied from the region's first byte at `host` on touch.
+    /// [`GuestSpace::drop_host_copies`] invalidates them whenever the guest
+    /// may have been told the memory changed, so the next touch copies it
+    /// afresh. An invalidated leaf keeps its page's address, and the page
+    /// stays this mapping's until it is unmapped: a vCPU still reading it
+    /// through a stale TLB entry then sees old contents, never reused memory.
+    HostCopy { host: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +95,9 @@ pub struct GuestSpace {
     /// Bumped whenever a live translation is changed or removed; a vCPU
     /// that last flushed at an older generation must flush before resuming.
     tlb_generation: u64,
+    /// Whether any `HostCopy` mapping has been made, so the common case
+    /// skips the walk in `drop_host_copies`.
+    has_host_copies: bool,
 }
 
 fn page_down(v: u64) -> u64 {
@@ -100,6 +118,7 @@ impl GuestSpace {
             ttbr1,
             vmas: BTreeMap::new(),
             tlb_generation: 0,
+            has_host_copies: false,
         })
     }
 
@@ -221,8 +240,8 @@ impl GuestSpace {
         self.vmas.range(start..end).next().is_some()
     }
 
-    /// The lowest free range of `size` bytes at or above `min`, aligned to `align`
-    /// and at least to [`USER_PAGE_SIZE`].
+    /// The lowest free range of `size` bytes at or above `min` and in the
+    /// guest's zone, aligned to `align` and at least to [`USER_PAGE_SIZE`].
     pub fn find_free(&self, size: u64, align: u64, min: u64) -> Option<u64> {
         let align = align.max(USER_PAGE_SIZE);
         let mut cand = min.next_multiple_of(align);
@@ -235,7 +254,16 @@ impl GuestSpace {
             }
             cand = vma.end.next_multiple_of(align);
         }
-        (cand.checked_add(size)? <= USER_END).then_some(cand)
+        (cand.checked_add(size)? <= GUEST_ZONE_END).then_some(cand)
+    }
+
+    /// Whether a hinted allocation may go at `start`: in the guest's zone.
+    pub fn hint_ok(&self, start: u64, size: u64) -> bool {
+        start >= ANYWHERE_MIN
+            && start
+                .checked_add(size)
+                .is_some_and(|end| end <= GUEST_ZONE_END)
+            && self.is_free(start, size)
     }
 
     pub fn is_free(&self, start: u64, size: u64) -> bool {
@@ -265,6 +293,9 @@ impl GuestSpace {
             Backing::Host { ipa } => Backing::Host {
                 ipa: ipa + (at - start),
             },
+            Backing::HostCopy { host } => Backing::HostCopy {
+                host: host + (at - start),
+            },
         };
         self.vmas.get_mut(&start).unwrap().end = at;
         self.vmas.insert(
@@ -280,6 +311,7 @@ impl GuestSpace {
     /// Insert a mapping over a range the caller has checked or cleared.
     pub fn insert(&mut self, start: u64, size: u64, prot: Prot, backing: Backing) {
         debug_assert!(!self.overlaps(start, start + size));
+        self.has_host_copies |= matches!(backing, Backing::HostCopy { .. });
         self.vmas.insert(
             start,
             Vma {
@@ -288,6 +320,20 @@ impl GuestSpace {
                 backing,
             },
         );
+    }
+
+    /// Remove every user mapping except those starting in `keep`, as exec
+    /// replaces an image.
+    pub fn unmap_all_except(&mut self, keep: &[u64]) {
+        let doomed: Vec<(u64, u64)> = self
+            .vmas
+            .iter()
+            .filter(|(start, _)| !keep.contains(start))
+            .map(|(&start, vma)| (start, vma.end - start))
+            .collect();
+        for (start, size) in doomed {
+            self.unmap(start, size);
+        }
     }
 
     /// Remove every mapping in `[start, start+size)`.
@@ -302,21 +348,64 @@ impl GuestSpace {
             .collect();
         for (s, vma) in doomed {
             self.vmas.remove(&s);
-            let mut va = s;
-            while va < vma.end {
+            self.clear_leaves(s, vma.end, !matches!(vma.backing, Backing::Host { .. }));
+        }
+    }
+
+    /// Remove the live translations in `[start, end)`, returning their pool
+    /// pages to the pool if `free` (they are not borrowed host memory).
+    fn clear_leaves(&mut self, start: u64, end: u64, free: bool) {
+        let mut va = start;
+        while va < end {
+            if let Ok(Some(slot)) = self.walk(va, false) {
+                // SAFETY: live level-3 slot.
+                let entry = unsafe { slot.read() };
+                // A nonzero invalid leaf is a host copy's retained page.
+                if entry != 0 {
+                    // FIXME (ACCURACY): the page is reusable before other
+                    // vCPUs flush, so a thread still touching the old
+                    // address through a stale TLB entry can see its reuse.
+                    // xnu frees only after the shootdown completes.
+                    if free {
+                        self.phys.free_page(entry & pte::ADDR_MASK);
+                    }
+                    // SAFETY: as above.
+                    unsafe { slot.write(0) };
+                    if entry & pte::VALID != 0 {
+                        self.tlb_generation += 1;
+                    }
+                }
+            }
+            va += PAGE_SIZE;
+        }
+    }
+
+    /// Discard every page copied from read-only host shared memory, so the
+    /// guest's next touch sees the memory as it is now.
+    ///
+    /// FIXME (ACCURACY): called when a Mach message or event reaches the
+    /// guest, which is when a service answering a request has updated such
+    /// memory; a change made with no message to this process is seen only
+    /// after the next one.
+    pub fn drop_host_copies(&mut self) {
+        if !self.has_host_copies {
+            return;
+        }
+        let copies: Vec<(u64, u64)> = self
+            .vmas
+            .iter()
+            .filter(|(_, vma)| matches!(vma.backing, Backing::HostCopy { .. }))
+            .map(|(&start, vma)| (start, vma.end))
+            .collect();
+        for (start, end) in copies {
+            let mut va = start;
+            while va < end {
                 if let Ok(Some(slot)) = self.walk(va, false) {
                     // SAFETY: live level-3 slot.
                     let entry = unsafe { slot.read() };
                     if entry & pte::VALID != 0 {
-                        // FIXME (ACCURACY): the page is reusable before other
-                        // vCPUs flush, so a thread still touching the old
-                        // address through a stale TLB entry can see its reuse.
-                        // xnu frees only after the shootdown completes.
-                        if !matches!(vma.backing, Backing::Host { .. }) {
-                            self.phys.free_page(entry & pte::ADDR_MASK);
-                        }
                         // SAFETY: as above.
-                        unsafe { slot.write(0) };
+                        unsafe { slot.write(entry & !pte::VALID) };
                         self.tlb_generation += 1;
                     }
                 }
@@ -409,9 +498,45 @@ impl GuestSpace {
                 slide: Some(info),
             } => return self.populate_slid(page, start, &vma, file, offset + (page - start), info),
             Backing::Host { ipa } => ipa + (page - start),
+            Backing::HostCopy { host } => {
+                let ipa = if entry != 0 {
+                    entry & pte::ADDR_MASK
+                } else {
+                    self.phys.alloc_page().map_err(|_| Fault::OutOfMemory)?
+                };
+                // SAFETY: a fresh pool page of PAGE_SIZE bytes.
+                let buf = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        self.phys.host_ptr(ipa).unwrap(),
+                        PAGE_SIZE as usize,
+                    )
+                };
+                if crate::phys::read_host(host + (page - start), buf).is_err() {
+                    self.phys.free_page(ipa);
+                    // SAFETY: as above; the page is no longer this leaf's.
+                    unsafe { slot.write(0) };
+                    return Err(Fault::Io(va));
+                }
+                ipa
+            }
+        };
+        // Host memory is shared data: never executable, whatever the guest
+        // asked; a copy of read-only memory is read-only too, since writes
+        // to it would be silently lost at the next refresh.
+        let prot = match vma.backing {
+            Backing::Host { .. } => Prot {
+                exec: false,
+                ..vma.prot
+            },
+            Backing::HostCopy { .. } => Prot {
+                exec: false,
+                write: false,
+                ..vma.prot
+            },
+            _ => vma.prot,
         };
         // SAFETY: as above.
-        unsafe { slot.write(Self::leaf(ipa, vma.prot)) };
+        unsafe { slot.write(Self::leaf(ipa, prot)) };
         Ok(ipa)
     }
 
@@ -470,6 +595,31 @@ impl GuestSpace {
             // SAFETY: `host` points at `len` bytes of one guest page.
             unsafe { core::ptr::copy_nonoverlapping(host, out[off..].as_mut_ptr(), len) }
         })
+    }
+
+    /// Zero `[va, va + len)` as `MADV_ZERO` does: the guest must be able to
+    /// write it, and anonymous pages never touched are left alone since they
+    /// read as zero already.
+    pub fn zero(&mut self, va: u64, len: u64) -> Result<(), Fault> {
+        let end = va.checked_add(len).ok_or(Fault::Unmapped(va))?;
+        let mut at = va;
+        while at < end {
+            let n = (PAGE_SIZE - (at & (PAGE_SIZE - 1))).min(end - at);
+            let (_, vma) = self.vma_at(at).ok_or(Fault::Unmapped(at))?;
+            if !vma.prot.write {
+                return Err(Fault::Protection(at));
+            }
+            let untouched = match self.walk(page_down(at), false)? {
+                // SAFETY: live level-3 slot.
+                Some(slot) => (unsafe { slot.read() } & pte::VALID) == 0,
+                None => true,
+            };
+            if !(untouched && matches!(vma.backing, Backing::Anon)) {
+                self.copy_out(at, &ZERO_PAGE[..n as usize], Access::Write)?;
+            }
+            at += n;
+        }
+        Ok(())
     }
 
     /// Copy `data` into guest memory at `va` under `access` rules.
@@ -550,7 +700,7 @@ impl AddressSpace for GuestSpace {
         let at = match placement {
             Placement::Fixed(a) if self.is_free(a, size) => a,
             Placement::Fixed(_) => return Err(machish::Error::Memory("fixed range is occupied")),
-            Placement::Preferred(a) if a >= ANYWHERE_MIN && self.is_free(a, size) => a,
+            Placement::Preferred(a) if self.hint_ok(a, size) => a,
             _ => self
                 .find_free(size, align as u64, ANYWHERE_MIN)
                 .ok_or(machish::Error::Memory("guest address space exhausted"))?,
