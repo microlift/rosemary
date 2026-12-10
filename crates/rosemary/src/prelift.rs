@@ -147,9 +147,14 @@ impl ForkHold {
 }
 
 /// How many workers to run: one CPU is left to the thread realizing classes.
+/// Asked once: every push checks it, and each ask is a syscall.
 fn wanted() -> usize {
-    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    cpus.saturating_sub(1).clamp(1, MAX_WORKERS)
+    #[dynamic]
+    static WANTED: usize = {
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        cpus.saturating_sub(1).clamp(1, MAX_WORKERS)
+    };
+    *WANTED
 }
 
 /// Start workers up to [`wanted`]. Returns whether there is at least one.
