@@ -1,7 +1,7 @@
-//! IOKit MIG routines whose requests carry an address in the caller's
-//! address space for the kernel to copy a result to. The kernel resolves it
-//! in the companion's host task, where guest addresses mean nothing, so the
-//! address is swapped for a host buffer and the result copied back after
+//! IOKit MIG routines and user client traps that carry an address in the
+//! caller's address space for the kernel to read or write. The kernel
+//! resolves it in the companion's host task, where guest addresses mean
+//! nothing, so the address is swapped for a host buffer, copied back after
 //! the call.
 
 use crate::kernel::Kernel;
@@ -69,6 +69,9 @@ impl Bounce {
 /// most `MAX_SUBMISSION` bytes in and a 32-bit result out.
 const IOGPU_SUBMIT_TRAP: u64 = 0;
 const MAX_SUBMISSION: u64 = 0x40;
+/// `IOGPUResourceSetPurgeable`: `(connect, 3, resource id, new state,
+/// old state)`, the old state a 64-bit word written back.
+const IOGPU_SET_PURGEABLE_TRAP: u64 = 3;
 const IOGPU_CLASS: &core::ffi::CStr = c"IOGPU";
 const KIO_RETURN_BAD_ARGUMENT: u64 = 0xe000_02c2;
 
@@ -164,7 +167,18 @@ pub fn user_client_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
         }
         return kr;
     }
-    if x[2..].iter().any(|&p| k.space().vma_at(p).is_some()) {
+    if index == IOGPU_SET_PURGEABLE_TRAP && is_iogpu(connect) && x[4] != 0 {
+        let mut old = 0u64;
+        let mut args = *x;
+        args[4] = &raw mut old as u64;
+        // SAFETY: the one pointer names a live host word.
+        let kr = unsafe {
+            crate::sync::host_mach_trap(crate::numbers::mach::iokit_user_client_trap, &args)
+        };
+        let _ = k.space().copy_out(x[4], &old.to_le_bytes(), Access::Write);
+        return kr;
+    }
+    if x[2..].iter().any(|&p| k.space().is_guest_pointer(p)) {
         eprintln!("[hv] refusing iokit_user_client_trap {index} with guest memory arguments");
         return KIO_RETURN_BAD_ARGUMENT;
     }

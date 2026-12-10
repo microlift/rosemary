@@ -468,15 +468,20 @@ fn check_data_only(addr: u64, size: u64, file: bool) -> Result<(), PhysError> {
 /// what drivers hand to devices.
 ///
 /// `ROSEMARY_HV_GPU_MEMORY=1` lets GPU memory (`VM_MEMORY_IOACCELERATOR`)
-/// through, to find out whether stage 2 takes it. It may panic the host.
+/// and the IOKit memory GPU drivers map for notification queues
+/// (`VM_MEMORY_IOKIT`) through, to find out whether stage 2 takes it. It
+/// may panic the host.
 fn maybe_device_memory(info: &RegionInfo) -> bool {
     const VM_MEMORY_IOKIT: u32 = 21;
     const VM_MEMORY_IOSURFACE: u32 = 88;
     const VM_MEMORY_IOACCELERATOR: u32 = 100;
     #[static_init::dynamic]
     static GPU_MEMORY: bool = std::env::var_os("ROSEMARY_HV_GPU_MEMORY").is_some_and(|v| v == "1");
-    if *GPU_MEMORY && info.user_tag == VM_MEMORY_IOACCELERATOR {
-        eprintln!("[hv] passing GPU memory to stage 2 (ROSEMARY_HV_GPU_MEMORY)");
+    if *GPU_MEMORY && matches!(info.user_tag, VM_MEMORY_IOACCELERATOR | VM_MEMORY_IOKIT) {
+        eprintln!(
+            "[hv] passing driver memory (tag {}) to stage 2 (ROSEMARY_HV_GPU_MEMORY)",
+            info.user_tag
+        );
         return false;
     }
     matches!(

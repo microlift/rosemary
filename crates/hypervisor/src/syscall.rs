@@ -204,6 +204,7 @@ fn dispatch_inner(k: &mut Kernel) -> Option<Stop> {
         }
         bsd::SYS_kevent_qos => crate::kevent::kevent_qos_call(k, &a),
         bsd::SYS_kevent_id => crate::workloop::kevent_id(k, &a),
+        bsd::SYS_kqueue_workloop_ctl => crate::workloop::workloop_ctl(k, &a),
         // `None`: the thread was handed new work and its registers are already set.
         bsd::SYS_workq_kernreturn => crate::workq::kernreturn(k, &a)?,
         _ if crate::sync::waits(number) => {

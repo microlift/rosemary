@@ -166,13 +166,16 @@ struct State {
     /// Their fired events, with the token each fired for and the receive
     /// options of a Mach port knote that receives on delivery.
     events: VecDeque<(u64, Event, Option<u32>)>,
+    /// Made by `KQ_WORKLOOP_CREATE`, so kept until `KQ_WORKLOOP_DESTROY`.
+    created: bool,
     /// Removed from the table; a caller holding it must look again.
     dead: bool,
 }
 
 impl State {
     fn idle(&self) -> bool {
-        self.knotes.is_empty()
+        !self.created
+            && self.knotes.is_empty()
             && self.host_knotes.is_empty()
             && self.events.is_empty()
             && self.owner.is_none()
@@ -797,4 +800,60 @@ pub fn release(process: &Arc<Process>, id: u64, thread: u32) {
         state.servicer = Servicer::None;
     }
     kick(process, &wl, state);
+}
+
+/// `kqueue_workloop_ctl` commands.
+const KQ_WORKLOOP_CREATE: u64 = 1;
+const KQ_WORKLOOP_DESTROY: u64 = 2;
+/// `kqueue_workloop_params` flags, and its layout: version and flags
+/// words, the id, then the scheduling words.
+const KQ_WORKLOOP_CREATE_SCHED_PRI: u32 = 0x01;
+const KQ_WORKLOOP_CREATE_SCHED_POL: u32 = 0x02;
+const KQ_WORKLOOP_CREATE_CPU_PERCENT: u32 = 0x04;
+const KQ_WORKLOOP_SCHED_FLAGS: u32 =
+    KQ_WORKLOOP_CREATE_SCHED_PRI | KQ_WORKLOOP_CREATE_SCHED_POL | KQ_WORKLOOP_CREATE_CPU_PERCENT;
+const PARAMS_FLAGS: usize = 4;
+const PARAMS_ID: usize = 8;
+const PARAMS_SIZE: usize = 32;
+
+/// `kqueue_workloop_ctl(cmd, options, params, size)`: make a workloop that
+/// lives until destroyed, with scheduling parameters, as libdispatch does
+/// for workloops given scheduler attributes.
+pub(crate) fn workloop_ctl(k: &mut Kernel, a: &Args) -> SysResult {
+    let (cmd, options, params, size) = (a.x[0], a.x[1], a.x[2], a.x[3] as usize);
+    if options != 0 || size < PARAMS_ID + 8 {
+        return Err(libc::EINVAL);
+    }
+    let params = copy_in(k, params, size.min(PARAMS_SIZE))?;
+    let flags = u32_at(&params, PARAMS_FLAGS);
+    let id = u64_at(&params, PARAMS_ID);
+    let process = k.process.clone();
+    let exists = process.workloops.get(id).is_some();
+    match cmd {
+        KQ_WORKLOOP_CREATE => {
+            if flags & !KQ_WORKLOOP_SCHED_FLAGS != 0 {
+                eprintln!("[hv] unimplemented kqueue_workloop_ctl flags {flags:#x}");
+                return Err(libc::ENOTSUP);
+            }
+            if exists {
+                return Err(libc::EEXIST);
+            }
+            // FIXME (ACCURACY): the scheduling priority, policy and CPU
+            // limit are not applied to the threads servicing the workloop.
+            process
+                .workloops
+                .with_live(id, |_, mut state| state.created = true);
+            Ok((0, 0))
+        }
+        KQ_WORKLOOP_DESTROY => process.workloops.with_live(id, |wl, mut state| {
+            if !state.created {
+                process.workloops.release_if_idle(wl, &mut state);
+                return Err(libc::EINVAL);
+            }
+            state.created = false;
+            process.workloops.release_if_idle(wl, &mut state);
+            Ok((0, 0))
+        }),
+        _ => Err(libc::EINVAL),
+    }
 }

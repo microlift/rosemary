@@ -65,6 +65,27 @@ pub struct Vma {
     pub backing: Backing,
 }
 
+impl Backing {
+    /// What a leaf of this backing may allow of `prot`. Host memory is
+    /// shared data: never executable, whatever the guest asked. A copy of
+    /// read-only memory lives in pool pages, so it may be code (another
+    /// process's compiler output), but is read-only, since writes to it
+    /// would be silently lost at the next refresh.
+    fn leaf_prot(&self, prot: Prot) -> Prot {
+        match self {
+            Backing::Host { .. } => Prot {
+                exec: false,
+                ..prot
+            },
+            Backing::HostCopy { .. } => Prot {
+                write: false,
+                ..prot
+            },
+            _ => prot,
+        }
+    }
+}
+
 /// Why a guest access could not be satisfied.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -220,6 +241,12 @@ impl GuestSpace {
     }
 
     /// Whether VMAs cover every byte of `[start, end)`, with no gap.
+    /// Whether `va` is an address the guest could read, as opposed to an
+    /// integer: `__PAGEZERO` maps the low 4 GiB with no access.
+    pub fn is_guest_pointer(&self, va: u64) -> bool {
+        self.vma_at(va).is_some_and(|(_, vma)| vma.prot.read)
+    }
+
     pub fn covers(&self, start: u64, end: u64) -> bool {
         let mut at = start;
         while at < end {
@@ -437,7 +464,8 @@ impl GuestSpace {
                     // SAFETY: live level-3 slot.
                     let entry = unsafe { slot.read() };
                     if entry & pte::VALID != 0 {
-                        let new = Self::leaf(entry & pte::ADDR_MASK, prot);
+                        let leaf_prot = self.vmas[&s].backing.leaf_prot(prot);
+                        let new = Self::leaf(entry & pte::ADDR_MASK, leaf_prot);
                         if new != entry {
                             // SAFETY: as above.
                             unsafe { slot.write(new) };
@@ -456,10 +484,11 @@ impl GuestSpace {
     pub fn touch(&mut self, va: u64, access: Access) -> Result<HvIpa, Fault> {
         let page = page_down(va);
         let (start, vma) = self.vma_at(page).ok_or(Fault::Unmapped(va))?;
+        let prot = vma.backing.leaf_prot(vma.prot);
         let allowed = match access {
-            Access::Read => vma.prot.read || vma.prot.write || vma.prot.exec,
-            Access::Write => vma.prot.write,
-            Access::Execute => vma.prot.exec,
+            Access::Read => prot.read || prot.write || prot.exec,
+            Access::Write => prot.write,
+            Access::Execute => prot.exec,
             Access::Load => true,
         };
         if !allowed {
@@ -519,21 +548,6 @@ impl GuestSpace {
                 }
                 ipa
             }
-        };
-        // Host memory is shared data: never executable, whatever the guest
-        // asked; a copy of read-only memory is read-only too, since writes
-        // to it would be silently lost at the next refresh.
-        let prot = match vma.backing {
-            Backing::Host { .. } => Prot {
-                exec: false,
-                ..vma.prot
-            },
-            Backing::HostCopy { .. } => Prot {
-                exec: false,
-                write: false,
-                ..vma.prot
-            },
-            _ => vma.prot,
         };
         // SAFETY: as above.
         unsafe { slot.write(Self::leaf(ipa, prot)) };

@@ -120,3 +120,6 @@ pub fn esr_iss(esr: u64) -> u32 {
 
 /// Data/instruction abort ISS: write-not-read.
 pub const ISS_WNR: u32 = 1 << 6;
+/// Data abort ISS: the fault came from a cache maintenance instruction,
+/// which reports WnR set but needs only read permission.
+pub const ISS_CM: u32 = 1 << 8;

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use machish::memory::Prot;
 
-use crate::arm::{self, ISS_WNR, ec, esr_class, esr_iss, spsr};
+use crate::arm::{self, ISS_CM, ISS_WNR, ec, esr_class, esr_iss, spsr};
 use crate::hvf::{self, HV_REG_CPSR, HV_REG_PC, HvError, sys};
 use crate::phys::{PhysError, PhysMemory};
 use crate::space::{Access, Backing, Fault, GuestSpace, KERNEL_BASE};
@@ -313,7 +313,7 @@ impl Kernel {
                 let far = self.vcpu.sys(sys::FAR_EL1) & 0x00ff_ffff_ffff_ffff;
                 let access = if class == ec::IABT_LOWER {
                     Access::Execute
-                } else if esr_iss(esr) & ISS_WNR != 0 {
+                } else if esr_iss(esr) & (ISS_WNR | ISS_CM) == ISS_WNR {
                     Access::Write
                 } else {
                     Access::Read

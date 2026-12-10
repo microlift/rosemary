@@ -480,10 +480,6 @@ fn map_entry(
     let inserted = k.space().phys.insert_host(host, host_len, max.write);
     let at = map(k, at, size, mask, flags, prot)?;
     let len = size.next_multiple_of(crate::arm::PAGE_SIZE);
-    let prot = Prot {
-        exec: false,
-        ..prot
-    };
     if k.options().trace_syscalls {
         eprintln!(
             "[hv] memory entry {object:#x} +{offset:#x}, {size:#x} bytes at {at:#x} {prot:?}/{max:?}: {}",
