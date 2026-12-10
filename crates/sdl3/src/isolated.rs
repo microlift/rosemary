@@ -36,7 +36,7 @@ pub fn run_here() -> bool {
 /// contents, which it keeps local to the subprocess, or one that must have a
 /// window, which Cocoa makes only on the main thread and libtest is not on it.
 pub fn run_here_with_dummy_video() -> bool {
-    run_here_with_env(&[("SDL_VIDEODRIVER", "dummy")])
+    run_here_with_env(&[("SDL_VIDEO_DRIVER", "dummy")])
 }
 
 /// As [`run_here_with_dummy_video`], with every window made on a virtual

@@ -160,7 +160,11 @@ fn no_raw_hid_input_works_without_a_scheduled_manager_and_from_a_worker() {
             "registry filters must use the published compatibility identity"
         );
         assert_eq!(
-            registry::IOServiceGetMatchingService(0, numbers(&[(b"DeviceUsage", 4)])),
+            registry::IOServiceGetMatchingService(
+                0,
+                // The host may have a joystick of its own.
+                numbers(&[(b"DeviceUsage", 4), (b"ProductID", 0x5678)])
+            ),
             stick
         );
         assert_eq!(
@@ -349,7 +353,7 @@ fn no_raw_hid_input_works_without_a_scheduled_manager_and_from_a_worker() {
     sdl3::video::quit_video();
 
     let enumeration = unsafe { api::IOHIDManagerCreate(std::ptr::null(), 0) };
-    let manager_matching = numbers(&[(b"DeviceUsage", 4)]);
+    let manager_matching = numbers(&[(b"DeviceUsage", 4), (b"ProductID", 0x5678)]);
     unsafe {
         assert_eq!(api::IOHIDManagerOpen(enumeration, 0), 0);
         api::IOHIDManagerSetDeviceMatching(enumeration, manager_matching);
@@ -361,7 +365,9 @@ fn no_raw_hid_input_works_without_a_scheduled_manager_and_from_a_worker() {
         cf::CFRelease(devices);
         api::IOHIDManagerSetDeviceMatching(enumeration, std::ptr::null());
         let devices = api::IOHIDManagerCopyDevices(enumeration);
-        assert_eq!(cf::CFSetGetCount(devices), 3);
+        for attached in [device, second, generic] {
+            assert_eq!(cf::CFSetContainsValue(devices, attached), 1);
+        }
         cf::CFRelease(devices);
         api::IOHIDManagerClose(enumeration, 0);
         cf::CFRelease(manager_matching);
