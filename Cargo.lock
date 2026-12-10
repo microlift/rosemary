@@ -3340,6 +3340,7 @@ version = "0.5.0"
 dependencies = [
  "libc",
  "rustix 1.1.5",
+ "tempfile",
 ]
 
 [[package]]
