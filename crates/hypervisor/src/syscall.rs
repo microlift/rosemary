@@ -25,6 +25,7 @@ const F_CHECK_LV: i32 = 98;
 /// `struct radvisory`: an offset and a count, read-ahead advice.
 const F_RDADVISE: i32 = 44;
 const RADVISORY_SIZE: usize = 16;
+const F_ADDSIGS: i32 = 59;
 const F_GETPROTECTIONCLASS: i32 = 63;
 /// `IOV_MAX`: the most `iovec`s one call takes.
 const IOV_MAX: usize = 1024;
@@ -584,6 +585,7 @@ fn fcntl(k: &mut Kernel, a: &Args) -> SysResult {
             | libc::F_DUPFD_CLOEXEC
             | libc::F_NOCACHE
             | libc::F_FULLFSYNC
+            | F_ADDSIGS
             | libc::F_SETNOSIGPIPE
             | libc::F_GETNOSIGPIPE
             | F_GETPROTECTIONCLASS => host(i64::from(libc::fcntl(fd, cmd, a.x[2] as libc::c_int))),
