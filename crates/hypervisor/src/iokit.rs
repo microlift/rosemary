@@ -63,3 +63,111 @@ impl Bounce {
         let _ = k.space().copy_out(self.guest, &self.host, Access::Write);
     }
 }
+
+/// `IOGPUCommandQueueSubmitCommandBuffers`' fast path: `(connect, 0,
+/// queue id, record size, record, result)`, one submission record of at
+/// most `MAX_SUBMISSION` bytes in and a 32-bit result out.
+const IOGPU_SUBMIT_TRAP: u64 = 0;
+const MAX_SUBMISSION: u64 = 0x40;
+const IOGPU_CLASS: &core::ffi::CStr = c"IOGPU";
+const KIO_RETURN_BAD_ARGUMENT: u64 = 0xe000_02c2;
+
+/// `io_service_open_extended` and `io_service_close`.
+const IO_SERVICE_OPEN_EXTENDED: u32 = 2862;
+const IO_SERVICE_CLOSE: u32 = 2816;
+/// The open reply: header, descriptor count, the connection's port
+/// descriptor (name first), NDR record, then the `kern_return_t`.
+const OPEN_REPLY_CONNECTION: usize = 24 + 4;
+const OPEN_REPLY_RESULT: usize = OPEN_REPLY_CONNECTION + 12 + 8;
+const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
+
+/// Connections to IOGPU accelerators. A connection's port cannot name its
+/// service (`IOConnectGetService` is unsupported there), so they are noted
+/// as they are opened.
+static IOGPU_CONNECTIONS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOObjectConformsTo(object: u32, class: *const core::ffi::c_char) -> u32;
+}
+
+/// An `io_service_open_extended` on an IOGPU service, whose reply names a
+/// connection to note.
+pub struct IogpuOpen;
+
+/// Watch the IOKit message `id` to `remote` for connections opening and
+/// closing.
+pub fn watch_connections(id: u32, remote: u32) -> Option<IogpuOpen> {
+    match id {
+        // SAFETY: a bad name only makes the call return false.
+        IO_SERVICE_OPEN_EXTENDED
+            if unsafe { IOObjectConformsTo(remote, IOGPU_CLASS.as_ptr()) } != 0 =>
+        {
+            Some(IogpuOpen)
+        }
+        IO_SERVICE_CLOSE => {
+            IOGPU_CONNECTIONS.lock().unwrap().retain(|&c| c != remote);
+            None
+        }
+        _ => None,
+    }
+}
+
+impl IogpuOpen {
+    /// Note the connection a successful reply `msg` carries.
+    pub fn finish(self, msg: &[u8]) {
+        let word = |at: usize| {
+            msg.get(at..at + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        };
+        if word(0).is_some_and(|bits| bits & MACH_MSGH_BITS_COMPLEX != 0)
+            && word(OPEN_REPLY_RESULT) == Some(0)
+            && let Some(connection) = word(OPEN_REPLY_CONNECTION)
+        {
+            IOGPU_CONNECTIONS.lock().unwrap().push(connection);
+        }
+    }
+}
+
+fn is_iogpu(connect: u32) -> bool {
+    IOGPU_CONNECTIONS.lock().unwrap().contains(&connect)
+}
+
+/// Service `iokit_user_client_trap`. Its arguments mean what the user
+/// client says, so pointer arguments, which the kernel resolves in the
+/// companion's host task, are only bounced for traps whose layout is known;
+/// any other trap with arguments in guest memory is refused.
+pub fn user_client_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
+    let (connect, index) = (x[0] as u32, x[1]);
+    if index == IOGPU_SUBMIT_TRAP && is_iogpu(connect) {
+        let (size, record, result) = (x[3], x[4], x[5]);
+        if size > MAX_SUBMISSION {
+            return KIO_RETURN_BAD_ARGUMENT;
+        }
+        let mut submission = [0u8; MAX_SUBMISSION as usize];
+        let submission = &mut submission[..size as usize];
+        if k.space().copy_in(record, submission).is_err() {
+            return KIO_RETURN_BAD_ARGUMENT;
+        }
+        let mut out = 0u32;
+        let mut args = *x;
+        args[4] = submission.as_ptr() as u64;
+        args[5] = if result == 0 { 0 } else { &raw mut out as u64 };
+        // SAFETY: both pointers name live host buffers of the sizes the trap uses.
+        let kr = unsafe {
+            crate::sync::host_mach_trap(crate::numbers::mach::iokit_user_client_trap, &args)
+        };
+        if result != 0 {
+            let _ = k
+                .space()
+                .copy_out(result, &out.to_le_bytes(), Access::Write);
+        }
+        return kr;
+    }
+    if x[2..].iter().any(|&p| k.space().vma_at(p).is_some()) {
+        eprintln!("[hv] refusing iokit_user_client_trap {index} with guest memory arguments");
+        return KIO_RETURN_BAD_ARGUMENT;
+    }
+    // SAFETY: no argument names guest memory, so none is a guest pointer.
+    unsafe { crate::sync::host_mach_trap(crate::numbers::mach::iokit_user_client_trap, x) }
+}

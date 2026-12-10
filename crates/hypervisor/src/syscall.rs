@@ -766,6 +766,9 @@ fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
     }
 
     if flags & libc::MAP_SHARED != 0 && prot.write {
+        if shared_files_allowed() {
+            return map_shared_file(k, addr, size, prot, flags, fd, off);
+        }
         // Pages are copies (see `Backing::File`), so writes would never reach the file.
         eprintln!("[hv] refusing writable MAP_SHARED file mapping");
         return Err(libc::ENOTSUP);
@@ -788,6 +791,94 @@ fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
             slide: None,
         },
     );
+    Ok((at, 0))
+}
+
+/// `ROSEMARY_HV_SHARED_FILES=1`: map writable `MAP_SHARED` data files into
+/// stage 2 (see `PhysMemory::insert_host_file`) instead of refusing them.
+fn shared_files_allowed() -> bool {
+    #[static_init::dynamic]
+    static ALLOWED: bool = std::env::var_os("ROSEMARY_HV_SHARED_FILES").is_some_and(|v| v == "1");
+    *ALLOWED
+}
+
+/// A writable shared mapping of a data file: the host maps the file and
+/// stage 2 maps the host's pages, so writes reach the file and other
+/// processes mapping it.
+fn map_shared_file(
+    k: &mut Kernel,
+    addr: u64,
+    size: u64,
+    prot: Prot,
+    flags: i32,
+    fd: i32,
+    off: u64,
+) -> SysResult {
+    use crate::phys::HOST_PAGE;
+    const MACHO_MAGICS: [u32; 6] = [
+        0xfeed_face,
+        0xfeed_facf,
+        0xcefa_edfe,
+        0xcffa_edfe,
+        0xcafe_babe,
+        0xbeba_feca,
+    ];
+    let refuse = |why: &str| {
+        eprintln!("[hv] refusing writable MAP_SHARED file mapping: {why}");
+        Err(libc::ENOTSUP)
+    };
+    // SAFETY: valid out-pointer.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    host(i64::from(unsafe { libc::fstat(fd, &mut st) }))?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return refuse("not a regular file");
+    }
+    if st.st_mode & (libc::S_IXUSR | libc::S_IXGRP | libc::S_IXOTH) != 0 {
+        return refuse("the file is executable");
+    }
+    let mut magic = [0u8; 4];
+    // SAFETY: four writable bytes.
+    let n = unsafe { libc::pread(fd, magic.as_mut_ptr().cast(), 4, 0) };
+    if n == 4 && MACHO_MAGICS.contains(&u32::from_be_bytes(magic)) {
+        return refuse("the file is a Mach-O image");
+    }
+    if !off.is_multiple_of(HOST_PAGE) {
+        return refuse("offset is not host-page aligned");
+    }
+    let host_size = size.next_multiple_of(HOST_PAGE);
+    // SAFETY: a new shared mapping in our own task, kept for the guest's use.
+    let host_addr = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            host_size as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            off as libc::off_t,
+        )
+    };
+    if host_addr == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EINVAL));
+    }
+    let host_ptr = core::ptr::NonNull::new(host_addr.cast::<u8>()).unwrap();
+    let mut space = k.space();
+    let ipa = match space.phys.insert_host_file(host_ptr, host_size) {
+        Ok(ipa) => ipa,
+        Err(e) => {
+            // SAFETY: the mapping made above, unused.
+            unsafe { libc::munmap(host_addr, host_size as usize) };
+            return refuse(&e.to_string());
+        }
+    };
+    let (at, size) = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0)?;
+    // FIXME (ACCURACY): the host mapping and its stage-2 region are kept
+    // after the guest unmaps it, as for other host regions.
+    space.insert(at, size, prot, Backing::Host { ipa });
+    if k.options().trace_syscalls {
+        eprintln!("[hv] shared file mapping {fd} +{off:#x}, {size:#x} bytes at {at:#x}");
+    }
     Ok((at, 0))
 }
 
@@ -1058,6 +1149,7 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
                 }
                 KERN_SUCCESS
             }
+            mach::iokit_user_client_trap => crate::iokit::user_client_trap(k, &a.x),
             _ => {
                 eprintln!("[hv] unimplemented mach trap {}", names::mach(trap));
                 MACH_SEND_INVALID_DEST

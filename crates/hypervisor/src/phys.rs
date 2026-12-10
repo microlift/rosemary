@@ -142,7 +142,27 @@ impl PhysMemory {
         writable: bool,
     ) -> Result<HvIpa, PhysError> {
         forbid_exec(host.as_ptr() as u64, size, writable)?;
-        check_data_only(host.as_ptr() as u64, size)?;
+        check_data_only(host.as_ptr() as u64, size, false)?;
+        self.map_region(host, size, writable)
+    }
+
+    /// Make a writable shared mapping of a data file at `host` guest-visible,
+    /// as `insert_host` does anonymous memory. Opt-in only: it relies on the
+    /// file's pages never being typed executable by SPTM, which holds for a
+    /// file no process maps executable, and the caller refuses Mach-O files
+    /// and files with an execute bit for that reason.
+    pub fn insert_host_file(&mut self, host: NonNull<u8>, size: u64) -> Result<HvIpa, PhysError> {
+        forbid_exec(host.as_ptr() as u64, size, true)?;
+        check_data_only(host.as_ptr() as u64, size, true)?;
+        self.map_region(host, size, true)
+    }
+
+    fn map_region(
+        &mut self,
+        host: NonNull<u8>,
+        size: u64,
+        writable: bool,
+    ) -> Result<HvIpa, PhysError> {
         let ipa = self.next_region_ipa;
         // SAFETY: the caller keeps `host` mapped until `remove_host`.
         hvf::check("hv_vm_map(region)", unsafe {
@@ -385,7 +405,8 @@ pub fn describe_host_region(addr: u64) -> String {
 
 /// Refuse host memory in `[addr, addr + size)` unless every region of it is
 /// mapped, anonymous (no external pager), and can never be made executable.
-fn check_data_only(addr: u64, size: u64) -> Result<(), PhysError> {
+/// `file`: whether memory a file backs (shared, not copy-on-write) is allowed.
+fn check_data_only(addr: u64, size: u64, file: bool) -> Result<(), PhysError> {
     const VM_REGION_SUBMAP_SHORT_INFO_COUNT_64: u32 =
         (size_of::<RegionInfo>() / size_of::<u32>()) as u32;
     /// `SM_*` share modes. Copy-on-write is refused: its pages may still be
@@ -415,7 +436,7 @@ fn check_data_only(addr: u64, size: u64) -> Result<(), PhysError> {
                 &mut count,
             )
         };
-        let anonymous = info.external_pager == 0
+        let anonymous = (info.external_pager == 0 || file)
             && matches!(
                 info.share_mode,
                 SM_PRIVATE
@@ -488,11 +509,11 @@ mod tests {
     fn accepts_anonymous_data_once_exec_is_forbidden() {
         let addr = map(-1, libc::MAP_ANON | libc::MAP_PRIVATE);
         assert!(
-            check_data_only(addr, HOST_PAGE).is_err(),
+            check_data_only(addr, HOST_PAGE, false).is_err(),
             "max protection still allows exec"
         );
         forbid_exec(addr, HOST_PAGE, true).unwrap();
-        check_data_only(addr, HOST_PAGE).unwrap();
+        check_data_only(addr, HOST_PAGE, false).unwrap();
         // SAFETY: our own mapping; the call must fail.
         let r = unsafe {
             libc::mprotect(
@@ -509,6 +530,6 @@ mod tests {
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
         let addr = map(std::os::fd::AsRawFd::as_raw_fd(&file), libc::MAP_PRIVATE);
         forbid_exec(addr, HOST_PAGE, true).unwrap();
-        assert!(check_data_only(addr, HOST_PAGE).is_err());
+        assert!(check_data_only(addr, HOST_PAGE, false).is_err());
     }
 }

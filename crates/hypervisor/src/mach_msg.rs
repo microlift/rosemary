@@ -306,6 +306,11 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
     } else {
         None
     };
+    let opening = if sending {
+        crate::iokit::watch_connections(id, x[3] as u32)
+    } else {
+        None
+    };
 
     // The header travels in registers, so only the buffer address changes.
     // SAFETY: `buf` holds `len` bytes, at least both sizes passed.
@@ -344,6 +349,9 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
         Ok(total) => total,
         Err(kr) => return u64::from(kr),
     };
+    if let Some(opening) = opening {
+        opening.finish(&buf[..total]);
+    }
     if k.space()
         .copy_out(data, &buf[..total], Access::Write)
         .is_err()
