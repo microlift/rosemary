@@ -698,8 +698,15 @@ unsafe extern "C" fn perform_key_equivalent(receiver: Id, _sel: Sel, event: Id) 
     // SAFETY: an `NSString`.
     let characters =
         String::from_utf8_lossy(&unsafe { foundation::string::bytes(characters) }).into_owned();
-    let Some(item) = find_key_equivalent(receiver, &characters, modifiers, 0) else {
-        return 0;
+    let item = match find_key_equivalent(receiver, event, &characters, modifiers, 0) {
+        Some(Equivalent::Item(item)) => item,
+        // A nil action is the delegate taking the key itself, as Qt does for a
+        // shortcut the focused widget wants.
+        Some(Equivalent::Delegated(menu, target, action)) => {
+            send_action(action, target, menu);
+            return 1;
+        }
+        None => return 0,
     };
     if !is_item_enabled(item) {
         return 0;
@@ -1193,26 +1200,31 @@ pub(crate) fn perform(item: Id) {
         menu,
         std::ptr::null_mut(),
     );
-    let app = crate::application::shared();
-    if !app.is_null() {
-        // SAFETY: `-sendAction:to:from:` is `BOOL (id, SEL, SEL, id, id)`.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Sel, Id, Id) -> u8 =
-                std::mem::transmute(objc::msg::entry());
-            f(
-                app,
-                objc::sel::get("sendAction:to:from:"),
-                action,
-                target,
-                item,
-            );
-        }
-    }
+    send_action(action, target, item);
     foundation::notification::post(
         "NSMenuDidSendActionNotification",
         menu,
         std::ptr::null_mut(),
     );
+}
+
+fn send_action(action: Sel, target: Id, sender: Id) {
+    let app = crate::application::shared();
+    if action.is_null() || app.is_null() {
+        return;
+    }
+    // SAFETY: `-sendAction:to:from:` is `BOOL (id, SEL, SEL, id, id)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Sel, Id, Id) -> u8 =
+            std::mem::transmute(objc::msg::entry());
+        f(
+            app,
+            objc::sel::get("sendAction:to:from:"),
+            action,
+            target,
+            sender,
+        );
+    }
 }
 
 // The item AppKit adds for full screen, which a program's own menus never
@@ -1391,15 +1403,50 @@ pub(crate) fn matches_key_equivalent(
     same_key && modifiers & EQUIVALENT_MODIFIERS == required
 }
 
+enum Equivalent {
+    Item(Id),
+    /// The menu whose delegate named a target and action for the key.
+    Delegated(Id, Id, Sel),
+}
+
+/// `-menuHasKeyEquivalent:forEvent:target:action:`, asked before the menu's
+/// own items. NO leaves the search to the items; Qt relies on that.
+fn delegated_key_equivalent(menu: Id, event: Id) -> Option<Equivalent> {
+    let delegate = menu_of(menu).delegate;
+    let sel = objc::sel::get("menuHasKeyEquivalent:forEvent:target:action:");
+    if delegate.is_null() || !implements(delegate, sel) {
+        return None;
+    }
+    let mut target: Id = std::ptr::null_mut();
+    let mut action: Sel = std::ptr::null();
+    // SAFETY: `BOOL (id, SEL, NSMenu *, NSEvent *, id *, SEL *)`.
+    let has = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Id, Id, *mut Id, *mut Sel) -> u8 =
+            std::mem::transmute(objc::msg::entry());
+        f(delegate, sel, menu, event, &raw mut target, &raw mut action)
+    };
+    (has != 0).then_some(Equivalent::Delegated(menu, target, action))
+}
+
 /// The first item, depth first, whose key equivalent is this key press.
-fn find_key_equivalent(menu: Id, characters: &str, modifiers: u64, depth: usize) -> Option<Id> {
+fn find_key_equivalent(
+    menu: Id,
+    event: Id,
+    characters: &str,
+    modifiers: u64,
+    depth: usize,
+) -> Option<Equivalent> {
     if depth > 16 {
         return None;
+    }
+    if let Some(delegated) = delegated_key_equivalent(menu, event) {
+        return Some(delegated);
     }
     for item in shown_items(menu) {
         let body = item_of(item);
         if !body.submenu.is_null() {
-            if let Some(found) = find_key_equivalent(body.submenu, characters, modifiers, depth + 1)
+            if let Some(found) =
+                find_key_equivalent(body.submenu, event, characters, modifiers, depth + 1)
             {
                 return Some(found);
             }
@@ -1407,7 +1454,7 @@ fn find_key_equivalent(menu: Id, characters: &str, modifiers: u64, depth: usize)
         }
         let key = string_of(body.key_equivalent);
         if matches_key_equivalent(&key, body.modifier_mask as u64, characters, modifiers) {
-            return Some(item);
+            return Some(Equivalent::Item(item));
         }
     }
     None
@@ -1587,6 +1634,79 @@ mod tests {
         unsafe { set_autoenables_items(file, objc::sel::get("setAutoenablesItems:"), 0) };
         assert!(is_item_enabled(save_item));
         ALLOWED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    static PASTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "C" fn paste(_receiver: Id, _sel: Sel, _sender: Id) {
+        PASTES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// As Qt answers for a shortcut the focused widget wants: taken, no action.
+    unsafe extern "C" fn take_key(_: Id, _: Sel, _: Id, _: Id, _: *mut Id, _: *mut Sel) -> u8 {
+        1
+    }
+
+    #[test]
+    fn a_delegate_that_takes_a_key_equivalent_keeps_the_item_from_firing() {
+        crate::bootstrap();
+        let app = objc::class::ptr(objc::class::lookup(c"NSApplication").expect("NSApplication"));
+        let class = objc::class::allocate_pair(
+            objc::class::lookup(c"NSObject"),
+            c"RosemaryTestKeyTaker",
+            0,
+        )
+        .expect("a class of this name is not declared elsewhere");
+        class.add_method(
+            objc::sel::get("rosemaryTestPaste:"),
+            paste as objc::class::Imp,
+            c"v24@0:8@16",
+        );
+        class.add_method(
+            objc::sel::get("menuHasKeyEquivalent:forEvent:target:action:"),
+            take_key as objc::class::Imp,
+            c"c48@0:8@16@24^@32^:40",
+        );
+        objc::class::register_pair(class);
+        let taker = objc::object::create_instance(class, 0);
+        let root = menu("Main");
+        let paste_item = item(4);
+        // SAFETY: each prototype is the one its selector declares.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            f(app as Id, objc::sel::get("sharedApplication"));
+            init_plain_item(paste_item, objc::sel::get("init"));
+            set_item_action(
+                paste_item,
+                objc::sel::get("setAction:"),
+                objc::sel::get("rosemaryTestPaste:"),
+            );
+            set_item_target(paste_item, objc::sel::get("setTarget:"), taker);
+            set_key_equivalent(
+                paste_item,
+                objc::sel::get("setKeyEquivalent:"),
+                foundation::string::from_str("v"),
+            );
+            add_item(root, objc::sel::get("addItem:"), paste_item);
+        }
+        let press = || {
+            let event = crate::nsevent::make(crate::nsevent::Fields {
+                kind: crate::nsevent::kind::KEY_DOWN,
+                modifiers: crate::keymap::flags::COMMAND,
+                characters: objc::arc::autorelease(foundation::string::from_str("v")),
+                ..crate::nsevent::Fields::default()
+            });
+            // SAFETY: `-performKeyEquivalent:` is `BOOL (id, SEL, NSEvent *)`.
+            unsafe { perform_key_equivalent(root, objc::sel::get("performKeyEquivalent:"), event) }
+        };
+        let order = std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(press(), 1);
+        assert_eq!(PASTES.load(order), 1);
+
+        // SAFETY: `-setDelegate:` is `void (id, SEL, id)`.
+        unsafe { set_menu_delegate(root, objc::sel::get("setDelegate:"), taker) };
+        assert_eq!(press(), 1);
+        assert_eq!(PASTES.load(order), 1);
     }
 
     /// An item nothing can take the action of is disabled, as AppKit greys
