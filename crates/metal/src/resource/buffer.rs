@@ -18,8 +18,67 @@ pub(super) fn tracing_buffers() -> bool {
 /// from its own memory rather than across the bus on every use.
 pub(crate) struct Mirror {
     buffer: GpuBuffer,
-    /// What of `buffer` is older than the CPU's copy, as `start..end`.
-    stale: Mutex<Option<(u64, u64)>>,
+    /// What of `buffer` is older than the CPU's copy.
+    stale: Mutex<StaleRanges>,
+}
+
+/// How many separate ranges of one buffer are told apart. A game writes a
+/// buffer front to back or in a few places, and the list is searched for
+/// every `-didModifyRange:`.
+const STALE_RANGES: usize = 8;
+
+/// Byte ranges as `start..end`, none of which touch, in no order.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StaleRanges {
+    len: usize,
+    ranges: [(u64, u64); STALE_RANGES],
+}
+
+impl StaleRanges {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn as_slice(&self) -> &[(u64, u64)] {
+        &self.ranges[..self.len]
+    }
+
+    /// Add `start..end`, joined with every range it touches.
+    fn add(&mut self, mut start: u64, mut end: u64) {
+        let mut at = 0;
+        while at < self.len {
+            let (from, to) = self.ranges[at];
+            if start <= to && from <= end {
+                // Grown, it may touch a range already passed over.
+                (start, end) = (start.min(from), end.max(to));
+                self.remove(at);
+                at = 0;
+            } else {
+                at += 1;
+            }
+        }
+        if self.len == STALE_RANGES {
+            // FIXME (ACCURACY): the bytes between two joined ranges were not
+            // named, and lose what the device wrote to them since the last
+            // `-synchronizeResource:`.
+            let gap =
+                |&(from, to): &(u64, u64)| start.saturating_sub(to).max(from.saturating_sub(end));
+            let nearest = (0..self.len)
+                .min_by_key(|at| gap(&self.ranges[*at]))
+                .expect("a full list");
+            let (from, to) = self.ranges[nearest];
+            self.remove(nearest);
+            // Joined, it may touch another.
+            return self.add(start.min(from), end.max(to));
+        }
+        self.ranges[self.len] = (start, end);
+        self.len += 1;
+    }
+
+    fn remove(&mut self, at: usize) {
+        self.len -= 1;
+        self.ranges[at] = self.ranges[self.len];
+    }
 }
 
 /// Managed buffers with a stale range, keyed by their device, each retained
@@ -38,15 +97,13 @@ fn mark_modified(receiver: Id, start: u64, end: u64) {
         return;
     }
     let mut stale = mirror.stale.lock().unwrap_or_else(|e| e.into_inner());
-    match stale.as_mut() {
-        Some(range) => *range = (range.0.min(start), range.1.max(end)),
-        None => {
-            *stale = Some((start, end));
-            MODIFIED.lock().unwrap_or_else(|e| e.into_inner()).push((
-                std::ptr::from_ref(body.gpu) as usize,
-                objc::arc::retain(receiver) as usize,
-            ));
-        }
+    let first = stale.is_empty();
+    stale.add(start, end);
+    if first {
+        MODIFIED.lock().unwrap_or_else(|e| e.into_inner()).push((
+            std::ptr::from_ref(body.gpu) as usize,
+            objc::arc::retain(receiver) as usize,
+        ));
     }
 }
 
@@ -123,7 +180,7 @@ pub(crate) fn new_buffer(gpu: &'static Gpu, length: usize, options: u64, fill: g
                 // SAFETY: a buffer this call just made.
                 unsafe { object::body::<Buffer>(buffer) }.mirror = Some(Mirror {
                     buffer: copy,
-                    stale: Mutex::new(None),
+                    stale: Mutex::default(),
                 });
                 // The device's copy starts out as the CPU's, which the
                 // guest may still fill before it first commits.
@@ -239,16 +296,12 @@ impl Buffer {
             .map(|mirror| (mirror.buffer.buffer, self.inner.length))
     }
 
-    /// A managed buffer's device copy and its stale range, which is cleared:
-    /// the caller carries it over.
-    pub(crate) fn take_stale(&self) -> Option<(vk::Buffer, u64, u64)> {
+    /// A managed buffer's device copy and its stale ranges, which are cleared:
+    /// the caller carries them over.
+    pub(crate) fn take_stale(&self) -> Option<(vk::Buffer, StaleRanges)> {
         let mirror = self.mirror.as_ref()?;
-        let (start, end) = mirror
-            .stale
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()?;
-        Some((mirror.buffer.buffer, start, end))
+        let stale = std::mem::take(&mut *mirror.stale.lock().unwrap_or_else(|e| e.into_inner()));
+        Some((mirror.buffer.buffer, stale))
     }
 }
 
@@ -317,4 +370,42 @@ pub(super) unsafe extern "C" fn buffer_dealloc(receiver: Id, _sel: Sel) {
         }
     }
     objc::arc::finalize(receiver);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{STALE_RANGES, StaleRanges};
+
+    fn ranges(added: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut stale = StaleRanges::default();
+        for &(start, end) in added {
+            stale.add(start, end);
+        }
+        let mut ranges = stale.as_slice().to_vec();
+        ranges.sort_unstable();
+        ranges
+    }
+
+    #[test]
+    fn distant_stale_ranges_leave_out_what_lies_between() {
+        assert_eq!(ranges(&[(0, 64), (4096, 4160)]), [(0, 64), (4096, 4160)]);
+    }
+
+    #[test]
+    fn touching_stale_ranges_join() {
+        assert_eq!(ranges(&[(0, 64), (64, 128)]), [(0, 128)]);
+        assert_eq!(ranges(&[(0, 10), (20, 30), (5, 25)]), [(0, 30)]);
+        assert_eq!(ranges(&[(20, 30), (0, 10), (10, 20)]), [(0, 30)]);
+    }
+
+    #[test]
+    fn one_stale_range_too_many_joins_the_nearest() {
+        let mut added: Vec<_> = (0..STALE_RANGES as u64)
+            .map(|at| (at * 1000, at * 1000 + 10))
+            .collect();
+        added.push((3020, 3030));
+        let joined = ranges(&added);
+        assert_eq!(joined.len(), STALE_RANGES);
+        assert!(joined.contains(&(3000, 3030)));
+    }
 }

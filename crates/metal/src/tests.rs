@@ -6086,6 +6086,46 @@ fn a_managed_buffer_carries_modified_ranges_between_its_copies() {
     }
 }
 
+/// What the device wrote between two ranges the CPU modified is not named by
+/// either `-didModifyRange:`, so the device's copy keeps it.
+#[test]
+fn separately_modified_ranges_leave_what_the_device_wrote_between_them() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device_without_unified_memory() else {
+        return;
+    };
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let managed = new_buffer(device, std::ptr::null(), 16, MANAGED);
+        let shared = new_buffer(device, std::ptr::null(), 16, 0);
+        let queue = new_command_queue(device, std::ptr::null());
+        let copy = |from: Id, to: Id| {
+            let command = send(queue, "commandBuffer");
+            let blit = send(command, "blitCommandEncoder");
+            copy_buffer(blit, from, to, 16);
+            send_void(blit, "endEncoding");
+            send_void(command, "commit");
+            send_void(command, "waitUntilCompleted");
+        };
+        let words_of = |buffer: Id| {
+            let contents = object::body::<resource::Buffer>(buffer).inner.contents as *mut u32;
+            std::slice::from_raw_parts_mut(contents, 4)
+        };
+        words_of(shared).copy_from_slice(&[9, 9, 9, 9]);
+        copy(shared, managed);
+
+        words_of(managed).copy_from_slice(&[1, 2, 3, 4]);
+        did_modify_range(managed, 0, 4);
+        did_modify_range(managed, 12, 4);
+        copy(managed, shared);
+        assert_eq!(words_of(shared), [1, 9, 9, 4]);
+
+        for buffer in [managed, shared] {
+            objc::arc::release(buffer);
+        }
+    }
+}
+
 fn check_remembered_sets_keep_their_textures(device: Id) {
     let kernel = kernel_from_source(
         device,
