@@ -44,6 +44,9 @@ pub const HV_REG_FPCR: u32 = 32;
 pub const HV_REG_FPSR: u32 = 33;
 pub const HV_REG_CPSR: u32 = 34;
 
+/// `hv_simd_fp_reg_t`: Q0-Q31 are 0-31.
+pub const HV_SIMD_FP_REGS: u32 = 32;
+
 /// `hv_sys_reg_t`.
 pub mod sys {
     pub const ID_AA64MMFR0_EL1: u16 = 0xc038;
@@ -89,6 +92,23 @@ unsafe extern "C" {
     pub fn hv_vcpu_get_sys_reg(vcpu: HvVcpu, reg: u16, value: *mut u64) -> HvReturn;
     pub fn hv_vcpu_set_sys_reg(vcpu: HvVcpu, reg: u16, value: u64) -> HvReturn;
     pub fn hv_vcpu_set_vtimer_offset(vcpu: HvVcpu, offset: u64) -> HvReturn;
+    pub fn hv_vcpu_get_simd_fp_reg(vcpu: HvVcpu, reg: u32, value: *mut [u8; 16]) -> HvReturn;
+}
+
+// `hv_vcpu_set_simd_fp_reg` takes its vector by value, in q0, which Rust's
+// stable FFI cannot pass; this loads it from memory and tail-calls.
+core::arch::global_asm!(
+    ".section __TEXT,__text,regular,pure_instructions",
+    ".p2align 2",
+    ".globl _rosemary_hv_set_simd_fp_reg",
+    "_rosemary_hv_set_simd_fp_reg:",
+    "ldr q0, [x2]",
+    "b _hv_vcpu_set_simd_fp_reg",
+);
+
+unsafe extern "C" {
+    #[link_name = "rosemary_hv_set_simd_fp_reg"]
+    pub fn hv_vcpu_set_simd_fp_reg(vcpu: HvVcpu, reg: u32, value: *const [u8; 16]) -> HvReturn;
 }
 
 unsafe extern "C" {

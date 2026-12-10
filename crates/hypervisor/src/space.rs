@@ -257,6 +257,17 @@ impl GuestSpace {
         self.vma_at(va).is_some_and(|(_, vma)| vma.prot.read)
     }
 
+    /// Clip `[start, end)` to the unmapped gap around `va`, or `None` if a
+    /// mapping covers `va`.
+    pub fn gap_around(&self, va: u64, start: u64, end: u64) -> Option<(u64, u64)> {
+        if self.vma_at(va).is_some() {
+            return None;
+        }
+        let below = self.vmas.range(..=va).next_back().map_or(0, |(_, v)| v.end);
+        let above = self.vma_after(va).map_or(u64::MAX, |(s, _)| s);
+        Some((start.max(below), end.min(above)))
+    }
+
     /// The first mapping starting above `va`.
     pub fn vma_after(&self, va: u64) -> Option<(u64, Vma)> {
         self.vmas
@@ -406,6 +417,32 @@ impl GuestSpace {
         }
         self.purgeable.retain(|&s, _| s < start || s >= end);
         self.shm_attachments.retain(|&s, _| s < start || s >= end);
+    }
+
+    /// Unmap guest mappings of host memory the host has since unmapped or
+    /// replaced, so the next touch faults and adopts what is there now.
+    /// Returns the retired regions' IPAs, still in stage 2.
+    pub fn retire_stale_host(&mut self) -> Vec<HvIpa> {
+        let retired = self.phys.retire_stale();
+        if retired.is_empty() {
+            return Vec::new();
+        }
+        let doomed: Vec<(u64, u64)> = self
+            .vmas
+            .iter()
+            .filter_map(|(&start, vma)| match vma.backing {
+                Backing::Host { ipa }
+                    if retired.iter().any(|&(at, len)| ipa >= at && ipa < at + len) =>
+                {
+                    Some((start, vma.end - start))
+                }
+                _ => None,
+            })
+            .collect();
+        for (start, len) in doomed {
+            self.unmap(start, len);
+        }
+        retired.into_iter().map(|(ipa, _)| ipa).collect()
     }
 
     /// Reserve `MACH_VM_RANGE_FIXED` ranges, unless one overlaps another or

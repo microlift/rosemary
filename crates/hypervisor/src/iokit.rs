@@ -16,51 +16,112 @@ const STRING_WORDS: usize = 8;
 const OPTIONS_SIZE: usize = 4;
 /// `buf` and `bufsize`, both 64-bit, end the request.
 const BUF_ARGS_SIZE: usize = 16;
-/// Largest property buffer bounced; IOKit asks with a few KiB and falls back
-/// to out-of-line data for larger properties.
+/// Largest buffer bounced, so a bogus size cannot exhaust the host.
 const MAX_BUF: u64 = 16 << 20;
 
-/// A guest buffer the kernel writes through a host stand-in.
-pub struct Bounce {
+/// The IOKit MIG subsystem, whose routines can map driver memory into
+/// this task or unmap it.
+const IOKIT_SUBSYSTEM: core::ops::Range<u32> = 2800..3000;
+
+pub fn is_iokit(id: u32) -> bool {
+    IOKIT_SUBSYSTEM.contains(&id)
+}
+
+/// `io_connect_method`: after the selector come the scalar and inband
+/// inputs (each a count then that many elements, packed), then the
+/// out-of-line input's address and size, the inband and scalar output
+/// counts, and the out-of-line output's address and size.
+const IO_CONNECT_METHOD: u32 = 2865;
+const MAX_SCALARS: usize = 16;
+const MAX_INBAND: usize = 4096;
+const SCALAR_SIZE: usize = 8;
+
+/// Guest buffers the kernel reads or writes through host stand-ins.
+#[derive(Default)]
+pub struct Bounce(Vec<Buffer>);
+
+struct Buffer {
     guest: u64,
     host: Vec<u8>,
+    /// Whether the kernel writes it, so it is copied back.
+    output: bool,
 }
 
 /// Rewrite request `msg` (message id `id`) to use host buffers, returning
 /// what to copy back once the kernel has handled it.
 pub fn prepare(k: &mut Kernel, id: u32, msg: &mut [u8]) -> Option<Bounce> {
-    if id != IO_REGISTRY_ENTRY_GET_PROPERTY_BIN_BUF {
-        return None;
+    let fields = match id {
+        IO_REGISTRY_ENTRY_GET_PROPERTY_BIN_BUF => property_bin_buf_fields(msg)?,
+        IO_CONNECT_METHOD => connect_method_fields(msg)?,
+        _ => return None,
+    };
+    let mut bounce = Bounce::default();
+    for (at, output) in fields {
+        let guest = u64::from_le_bytes(msg[at..at + 8].try_into().unwrap());
+        let size = u64::from_le_bytes(msg[at + 8..at + 16].try_into().unwrap());
+        if guest == 0 || size == 0 {
+            continue;
+        }
+        if size > MAX_BUF {
+            return None;
+        }
+        // Start from the guest's bytes, so those the kernel does not write
+        // are left as they were when copied back.
+        let mut host = vec![0u8; size as usize];
+        k.space().copy_in(guest, &mut host).ok()?;
+        msg[at..at + 8].copy_from_slice(&(host.as_ptr() as u64).to_le_bytes());
+        bounce.0.push(Buffer {
+            guest,
+            host,
+            output,
+        });
     }
+    Some(bounce)
+}
+
+fn u32_at(msg: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(msg.get(at..at + 4)?.try_into().ok()?) as usize)
+}
+
+/// Where `buf` and `bufsize` sit: after two inline strings and the options.
+fn property_bin_buf_fields(msg: &[u8]) -> Option<Vec<(usize, bool)>> {
     let mut at = ARGS;
     for _ in 0..2 {
-        let count = u32::from_le_bytes(msg.get(at + 4..at + 8)?.try_into().ok()?) as usize;
-        at += STRING_WORDS + count.next_multiple_of(4);
+        at += STRING_WORDS + u32_at(msg, at + 4)?.next_multiple_of(4);
     }
     at += OPTIONS_SIZE;
     // Only the exact layout: anything else is some other service's message
     // that happens to share the id.
-    if msg.len() != at + BUF_ARGS_SIZE {
-        return None;
-    }
-    let guest = u64::from_le_bytes(msg[at..at + 8].try_into().unwrap());
-    let size = u64::from_le_bytes(msg[at + 8..at + 16].try_into().unwrap());
-    if guest == 0 || size == 0 || size > MAX_BUF {
-        return None;
-    }
-    // Start from the guest's bytes, so those the kernel does not write are
-    // left as they were when copied back.
-    let mut host = vec![0u8; size as usize];
-    k.space().copy_in(guest, &mut host).ok()?;
-    msg[at..at + 8].copy_from_slice(&(host.as_ptr() as u64).to_le_bytes());
-    Some(Bounce { guest, host })
+    (msg.len() == at + BUF_ARGS_SIZE).then(|| vec![(at, true)])
+}
+
+/// Where the out-of-line input and output address/size pairs sit.
+fn connect_method_fields(msg: &[u8]) -> Option<Vec<(usize, bool)>> {
+    const SELECTOR: usize = 4;
+    const COUNT: usize = 4;
+    const ADDRESS_AND_SIZE: usize = 16;
+    let mut at = ARGS + SELECTOR;
+    let scalars = u32_at(msg, at)?;
+    at += COUNT + scalars.checked_mul(SCALAR_SIZE)?;
+    let inband = u32_at(msg, at)?;
+    at += COUNT + inband.next_multiple_of(4);
+    let input = at;
+    at += ADDRESS_AND_SIZE + 2 * COUNT;
+    let output = at;
+    at += ADDRESS_AND_SIZE;
+    (scalars <= MAX_SCALARS && inband <= MAX_INBAND && msg.len() == at)
+        .then(|| vec![(input, false), (output, true)])
 }
 
 impl Bounce {
     /// The kernel handles a kobject call while sending, so its writes are
     /// done once the send succeeds.
     pub fn finish(self, k: &mut Kernel) {
-        let _ = k.space().copy_out(self.guest, &self.host, Access::Write);
+        for buffer in self.0.into_iter().filter(|b| b.output) {
+            let _ = k
+                .space()
+                .copy_out(buffer.guest, &buffer.host, Access::Write);
+        }
     }
 }
 
@@ -141,6 +202,13 @@ fn is_iogpu(connect: u32) -> bool {
 /// companion's host task, are only bounced for traps whose layout is known;
 /// any other trap with arguments in guest memory is refused.
 pub fn user_client_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
+    let kr = user_client_trap_inner(k, x);
+    // A trap can free driver memory mapped into this task.
+    crate::vm::retire_stale_host(k);
+    kr
+}
+
+fn user_client_trap_inner(k: &mut Kernel, x: &[u64; 8]) -> u64 {
     let (connect, index) = (x[0] as u32, x[1]);
     if index == IOGPU_SUBMIT_TRAP && is_iogpu(connect) {
         let (size, record, result) = (x[3], x[4], x[5]);

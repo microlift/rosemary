@@ -156,6 +156,7 @@ pub fn create(k: &mut Kernel, a: &Args) -> SysResult {
     }
 
     let process = k.process.clone();
+    let signals = k.signals.inherited();
     let (started, port) = mpsc::channel::<Result<u32, i32>>();
     let spawn = std::thread::Builder::new()
         .name("guest thread".into())
@@ -168,6 +169,7 @@ pub fn create(k: &mut Kernel, a: &Args) -> SysResult {
                     return;
                 }
             };
+            thread.signals = signals;
             // SAFETY: returns a send right to this host thread, which the
             // guest owns from here and releases in bsdthread_terminate.
             let kport = unsafe { mach_thread_self() };

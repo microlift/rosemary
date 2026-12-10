@@ -93,6 +93,8 @@ pub mod spsr {
     pub const DAIF: u64 = 0b1111 << 6;
     /// NZCV carry, which xnu uses as the syscall error flag.
     pub const C: u64 = 1 << 29;
+    /// NZCV, the only PSTATE bits a signal context may set on return.
+    pub const NZCV: u64 = 0b1111 << 28;
 }
 
 /// ESR_ELx exception classes.

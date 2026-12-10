@@ -116,6 +116,7 @@ pub struct Process {
     pub probes: crate::stacks::Probes,
     /// Guest threads alive, each one `Kernel`.
     pub threads: std::sync::atomic::AtomicUsize,
+    pub signals: crate::signal::Actions,
 }
 
 impl Process {
@@ -135,6 +136,7 @@ pub struct Kernel {
     pub is_main: bool,
     /// Set for a workqueue thread.
     pub workq: Option<crate::workq::WorkqThread>,
+    pub signals: crate::signal::ThreadSignals,
 }
 
 impl Kernel {
@@ -174,6 +176,7 @@ impl Kernel {
             pending: Default::default(),
             probes: Default::default(),
             threads: Default::default(),
+            signals: Default::default(),
         });
         crate::stacks::start(&process);
         let mut main = Self::new_thread(process)?;
@@ -199,6 +202,7 @@ impl Kernel {
             tlb_generation: 0,
             is_main: false,
             workq: None,
+            signals: Default::default(),
         })
     }
 
@@ -326,10 +330,22 @@ impl Kernel {
                 {
                     touched = self.space().touch(far, access);
                 }
-                match touched {
-                    Ok(_) => None,
-                    Err(fault) => Some(Stop::Crashed(format!(
-                        "guest {access:?} fault: {fault:?} (ESR {esr:#x})\n{}",
+                let Err(fault) = touched else {
+                    return None;
+                };
+                // Above the zone, only a host mapping the companion could
+                // not adopt was there: its limit, not the guest's bug.
+                let host = if far >= crate::space::GUEST_ZONE_END {
+                    let host = crate::phys::describe_host_region(far);
+                    eprintln!("[hv] guest {access:?} fault at {far:#x} on host memory: {host}");
+                    format!("\n  host: {host}")
+                } else {
+                    String::new()
+                };
+                match fault {
+                    _ if crate::signal::raise_fault(self, fault, far, esr) => None,
+                    fault => Some(Stop::Crashed(format!(
+                        "guest {access:?} fault: {fault:?} (ESR {esr:#x}){host}\n{}",
                         self.describe_state()
                     ))),
                 }

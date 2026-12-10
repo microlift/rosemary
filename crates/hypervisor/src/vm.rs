@@ -604,9 +604,15 @@ pub fn adopt(k: &mut Kernel, va: u64) -> bool {
         return false;
     };
     let mut space = k.space();
-    if space.phys.holds_host(start, len) || !space.is_free(start, len) {
+    // xnu merges a new mapping into the entry of an adjacent one of the same
+    // object, so part of the host region may be in the guest already.
+    let Some((start, end)) = space
+        .gap_around(va, start, start + len)
+        .and_then(|(s, e)| space.phys.unheld_around(va, s, e))
+    else {
         return false;
-    }
+    };
+    let len = end - start;
     let host = core::ptr::NonNull::new(start as *mut u8).unwrap();
     let prot = Prot {
         read: true,
@@ -620,7 +626,10 @@ pub fn adopt(k: &mut Kernel, va: u64) -> bool {
         "copied on touch"
     };
     match shared {
-        Ok(ipa) => space.insert(start, len, prot, Backing::Host { ipa }),
+        Ok(ipa) => {
+            space.phys.watch_host(ipa);
+            space.insert(start, len, prot, Backing::Host { ipa });
+        }
         // As in `map_entry`, read-only memory stage 2 cannot take is copied
         // on touch.
         Err(_) if !max_writable => {
@@ -638,6 +647,30 @@ pub fn adopt(k: &mut Kernel, va: u64) -> bool {
         eprintln!("[hv] adopted host memory [{start:#x}, +{len:#x}) at {va:#x} ({how})");
     }
     true
+}
+
+/// Drop host memory the host kernel has unmapped or replaced behind the
+/// guest's back from the guest and from stage 2. Every vCPU's TLB is flushed
+/// between the two, so none can still reach the old pages.
+pub fn retire_stale_host(k: &mut Kernel) {
+    let retired = k.space().retire_stale_host();
+    if retired.is_empty() {
+        return;
+    }
+    if let Err(why) = k.flush_tlb_now() {
+        // Left in stage 2: leaked, but nothing can reach it.
+        eprintln!(
+            "[hv] keeping {} stale host regions in stage 2: {why}",
+            retired.len()
+        );
+        return;
+    }
+    let mut space = k.space();
+    for ipa in retired {
+        if let Err(e) = space.phys.remove_host(ipa) {
+            eprintln!("[hv] could not remove stale host region at IPA {ipa:#x}: {e}");
+        }
+    }
 }
 
 /// `vm_purgable_t` controls and `VM_PURGABLE_*` states.

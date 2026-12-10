@@ -65,6 +65,7 @@ pub(crate) fn execve(k: &mut Kernel, a: &Args) -> SysResult {
         space.unmap_all_except(&[COMMPAGE_BASE, COMMPAGE_RO_BASE]);
         *k.process.shared_region.lock().unwrap() = None;
         *k.process.pthread.lock().unwrap() = PthreadLayout::default();
+        k.process.signals.reset_caught();
         crate::exec::exec(&mut space, &path, &argv, &envp)
     };
     let image = match image {
@@ -78,6 +79,7 @@ pub(crate) fn execve(k: &mut Kernel, a: &Args) -> SysResult {
     if k.options().trace_syscalls {
         eprintln!("[hv] exec {path}: pc {:#x}, sp {:#x}", image.pc, image.sp);
     }
+    k.signals.reset_for_exec();
     k.restart_user(image.pc, image.sp);
     Err(crate::syscall::EJUSTRETURN)
 }

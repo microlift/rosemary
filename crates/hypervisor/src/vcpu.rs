@@ -61,6 +61,26 @@ impl Vcpu {
             .expect("vcpu system register write");
     }
 
+    /// SIMD/FP register Qn, `n` in `0..HV_SIMD_FP_REGS`.
+    pub fn simd(&self, reg: u32) -> u128 {
+        let mut v = [0u8; 16];
+        // SAFETY: valid out-pointer to 16 bytes; called on the owning thread.
+        hvf::check("hv_vcpu_get_simd_fp_reg", unsafe {
+            hvf::hv_vcpu_get_simd_fp_reg(self.id, reg, &mut v)
+        })
+        .expect("vcpu SIMD register read");
+        u128::from_le_bytes(v)
+    }
+
+    pub fn set_simd(&self, reg: u32, value: u128) {
+        let v = value.to_le_bytes();
+        // SAFETY: valid pointer to 16 bytes; called on the owning thread.
+        hvf::check("hv_vcpu_set_simd_fp_reg", unsafe {
+            hvf::hv_vcpu_set_simd_fp_reg(self.id, reg, &v)
+        })
+        .expect("vcpu SIMD register write");
+    }
+
     pub fn run(&self) -> Result<HvVcpuExit, HvError> {
         // SAFETY: called on the owning thread.
         hvf::check("hv_vcpu_run", unsafe { hvf::hv_vcpu_run(self.id) })?;

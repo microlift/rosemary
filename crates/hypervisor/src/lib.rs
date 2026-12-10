@@ -23,6 +23,7 @@ mod mach_msg;
 mod numbers;
 pub mod phys;
 mod process;
+mod signal;
 mod slide;
 pub mod space;
 mod stacks;

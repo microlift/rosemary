@@ -17,6 +17,12 @@ struct Region {
     ipa: HvIpa,
     host: NonNull<u8>,
     size: u64,
+    /// For memory the host kernel placed in this task on its own, which it
+    /// can unmap without the companion's say: the VM object mapped at `host`
+    /// when it entered stage 2. See [`PhysMemory::retire_stale`].
+    watched_object: Option<u32>,
+    /// Whether the host has since unmapped or replaced `host`.
+    dead: bool,
 }
 
 // SAFETY: the pool and regions are host mappings this value owns outright;
@@ -92,6 +98,8 @@ impl PhysMemory {
                 ipa: POOL_IPA,
                 host: NonNull::new(host.cast()).expect("mmap returned null"),
                 size: pool_size,
+                watched_object: None,
+                dead: false,
             },
             pool_used: 0,
             free_pages: Vec::new(),
@@ -178,8 +186,47 @@ impl PhysMemory {
             )
         })?;
         self.next_region_ipa += size.next_multiple_of(HOST_PAGE);
-        self.regions.push(Region { ipa, host, size });
+        self.regions.push(Region {
+            ipa,
+            host,
+            size,
+            watched_object: None,
+            dead: false,
+        });
         Ok(ipa)
+    }
+
+    /// Watch region `ipa`, host memory the host kernel mapped into this task
+    /// itself, for the host unmapping or replacing it.
+    pub fn watch_host(&mut self, ipa: HvIpa) {
+        if let Some(r) = self.regions.iter_mut().find(|r| r.ipa == ipa) {
+            let at = r.host.as_ptr() as u64;
+            r.watched_object = host_region(at)
+                .filter(|&(start, _, _)| start <= at)
+                .map(|(_, _, info)| info.object_id);
+        }
+    }
+
+    /// Retire regions whose host memory the host kernel has unmapped or
+    /// replaced since they entered stage 2, as IOKit does when a driver frees
+    /// memory it mapped into this task. Returns their IPA ranges, which no
+    /// guest mapping may use from now on; they stay in stage 2 until
+    /// [`remove_host`](Self::remove_host), once no TLB can still reach them.
+    pub fn retire_stale(&mut self) -> Vec<(HvIpa, u64)> {
+        let mut retired = Vec::new();
+        for r in self.regions.iter_mut().filter(|r| !r.dead) {
+            let Some(object) = r.watched_object else {
+                continue;
+            };
+            let at = r.host.as_ptr() as u64;
+            let same = host_region(at)
+                .is_some_and(|(start, _, info)| start <= at && info.object_id == object);
+            if !same {
+                r.dead = true;
+                retired.push((r.ipa, r.size));
+            }
+        }
+        retired
     }
 
     /// New zeroed host memory of `size` bytes (a host page multiple) to share
@@ -196,9 +243,26 @@ impl PhysMemory {
         Ok(NonNull::new(addr as *mut u8).unwrap())
     }
 
+    /// Clip `[start, end)` to the part around `addr` that no stage-2 region
+    /// holds, or `None` if one holds `addr` itself.
+    pub fn unheld_around(&self, addr: u64, mut start: u64, mut end: u64) -> Option<(u64, u64)> {
+        for r in core::iter::once(&self.pool).chain(self.regions.iter().filter(|r| !r.dead)) {
+            let (lo, hi) = (r.host.as_ptr() as u64, r.host.as_ptr() as u64 + r.size);
+            if lo <= addr && addr < hi {
+                return None;
+            }
+            if hi <= addr {
+                start = start.max(hi);
+            } else {
+                end = end.min(lo);
+            }
+        }
+        Some((start, end))
+    }
+
     /// Whether host memory in `[addr, addr + size)` is already in stage 2.
     pub fn holds_host(&self, addr: u64, size: u64) -> bool {
-        let pool = core::iter::once(&self.pool).chain(self.regions.iter());
+        let pool = core::iter::once(&self.pool).chain(self.regions.iter().filter(|r| !r.dead));
         pool.into_iter().any(|r| {
             let host = r.host.as_ptr() as u64;
             host < addr + size && addr < host + r.size
@@ -218,10 +282,11 @@ impl PhysMemory {
         Ok(())
     }
 
-    /// The host address backing `ipa`.
+    /// The host address backing `ipa`. None for a retired region, whose host
+    /// address may now hold memory that is not the guest's.
     pub fn host_ptr(&self, ipa: HvIpa) -> Option<*mut u8> {
         let region = core::iter::once(&self.pool)
-            .chain(self.regions.iter())
+            .chain(self.regions.iter().filter(|r| !r.dead))
             .find(|r| ipa >= r.ipa && ipa < r.ipa + r.size)?;
         // SAFETY: in bounds of the region's host mapping.
         Some(unsafe { region.host.as_ptr().add((ipa - region.ipa) as usize) })

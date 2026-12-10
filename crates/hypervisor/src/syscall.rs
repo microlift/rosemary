@@ -132,6 +132,11 @@ pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
     stop
 }
 
+/// `__pthread_canceled` actions.
+const PTHREAD_CANCEL_TEST: i32 = 0;
+const PTHREAD_CANCEL_ENABLE: i32 = 1;
+const PTHREAD_CANCEL_DISABLE: i32 = 2;
+
 /// xnu's `MADV_ZERO`: zero the range, as libmalloc does before reusing it.
 const MADV_ZERO: i32 = 11;
 
@@ -214,6 +219,12 @@ fn dispatch_inner(k: &mut Kernel) -> Option<Stop> {
         bsd::SYS_kqueue_workloop_ctl => crate::workloop::workloop_ctl(k, &a),
         // `None`: the thread was handed new work and its registers are already set.
         bsd::SYS_workq_kernreturn => crate::workq::kernreturn(k, &a)?,
+        bsd::SYS_sendmsg | bsd::SYS_sendmsg_nocancel => {
+            crate::workq::blocking(k, |k| message(k, a.int(0), a.x[1], a.int(2), false))
+        }
+        bsd::SYS_recvmsg | bsd::SYS_recvmsg_nocancel => {
+            crate::workq::blocking(k, |k| message(k, a.int(0), a.x[1], a.int(2), true))
+        }
         _ if crate::sync::waits(number) => {
             crate::workq::blocking(k, |k| crate::sync::forward(k, number, &a).unwrap())
         }
@@ -482,12 +493,17 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
                     Err(libc::ENOMEM)
                 }
             }
-            // FIXME (ACCURACY): signal state is accepted and discarded until
-            // the kernel delivers signals into the guest.
-            bsd::SYS_sigprocmask
-            | bsd::SYS___pthread_sigmask
-            | bsd::SYS_sigaction
-            | bsd::SYS_sigaltstack => Ok((0, 0)),
+            bsd::SYS_sigaction => crate::signal::sigaction(k, a),
+            bsd::SYS_sigprocmask | bsd::SYS___pthread_sigmask => crate::signal::sigprocmask(k, a),
+            bsd::SYS_sigaltstack => crate::signal::sigaltstack(k, a),
+            bsd::SYS_sigreturn => crate::signal::sigreturn(k, a),
+            // Nothing marks a thread canceled (`__pthread_markcancel` is not
+            // implemented), so the test finds no cancellation pending.
+            bsd::SYS___pthread_canceled => match a.int(0) {
+                PTHREAD_CANCEL_TEST => Err(libc::EINVAL),
+                PTHREAD_CANCEL_ENABLE | PTHREAD_CANCEL_DISABLE => Ok((0, 0)),
+                _ => Err(libc::EINVAL),
+            },
             bsd::SYS___mac_syscall => crate::mac::dispatch(k, a),
             bsd::SYS_kdebug_typefilter | bsd::SYS_kdebug_trace_string | bsd::SYS_kdebug_trace64 => {
                 Err(libc::ENOTSUP)
@@ -597,6 +613,107 @@ fn writev(k: &mut Kernel, fd: i32, iov: u64, count: u64) -> SysResult {
         .collect();
     // SAFETY: every iovec names a live bounce buffer of its length.
     host(unsafe { libc::writev(fd, host_iov.as_ptr(), count as i32) } as i64)
+}
+
+/// `struct msghdr` for 64-bit callers: name, namelen, iov, iovlen,
+/// control, controllen, flags.
+const MSGHDR_SIZE: usize = 48;
+const MSG_NAMELEN: usize = 8;
+const MSG_IOV: usize = 16;
+const MSG_IOVLEN: usize = 24;
+const MSG_CONTROL: usize = 32;
+const MSG_CONTROLLEN: usize = 40;
+const MSG_FLAGS: usize = 44;
+
+/// `sendmsg`/`recvmsg(fd, msg, flags)`: the name, every iovec and the
+/// control buffer are bounced. Descriptors in `SCM_RIGHTS` need no
+/// translation, since guest descriptors are the host's.
+fn message(k: &mut Kernel, fd: i32, msg: u64, flags: i32, receive: bool) -> SysResult {
+    let hdr = copy_in(k, msg, MSGHDR_SIZE)?;
+    let u64_at = |at: usize| u64::from_le_bytes(hdr[at..at + 8].try_into().unwrap());
+    let u32_at = |at: usize| u32::from_le_bytes(hdr[at..at + 4].try_into().unwrap());
+    let (name, control) = (u64_at(0), u64_at(MSG_CONTROL));
+    let (iov, count) = (u64_at(MSG_IOV), u32_at(MSG_IOVLEN) as usize);
+    if count > IOV_MAX {
+        return Err(libc::EMSGSIZE);
+    }
+    let bounce = |k: &mut Kernel, at: u64, len: usize| -> Result<Vec<u8>, i32> {
+        if at == 0 || len == 0 {
+            Ok(Vec::new())
+        } else if receive {
+            out_buffer(len as u64)
+        } else {
+            copy_in(k, at, len)
+        }
+    };
+    let mut name_buf = bounce(k, name, u32_at(MSG_NAMELEN) as usize)?;
+    let mut control_buf = bounce(k, control, u32_at(MSG_CONTROLLEN) as usize)?;
+    let raw = copy_in(k, iov, count * IOVEC_SIZE)?;
+    let mut guest_iov = Vec::with_capacity(count);
+    let mut buffers = Vec::with_capacity(count);
+    let mut total = 0usize;
+    for entry in raw.chunks(IOVEC_SIZE) {
+        let base = u64::from_le_bytes(entry[..8].try_into().unwrap());
+        let len = u64::from_le_bytes(entry[8..].try_into().unwrap()) as usize;
+        total = total.checked_add(len).ok_or(libc::EINVAL)?;
+        if total > MAX_BOUNCE {
+            return Err(libc::E2BIG);
+        }
+        guest_iov.push((base, len));
+        buffers.push(bounce(k, base, len)?);
+    }
+    let mut host_iov: Vec<libc::iovec> = buffers
+        .iter_mut()
+        .map(|b| libc::iovec {
+            iov_base: b.as_mut_ptr().cast(),
+            iov_len: b.len(),
+        })
+        .collect();
+    let ptr_or_null = |b: &mut Vec<u8>| {
+        if b.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            b.as_mut_ptr().cast()
+        }
+    };
+    // SAFETY: zero is a valid `msghdr`; every field is set below.
+    let mut host_msg: libc::msghdr = unsafe { core::mem::zeroed() };
+    host_msg.msg_name = ptr_or_null(&mut name_buf);
+    host_msg.msg_namelen = name_buf.len() as libc::socklen_t;
+    host_msg.msg_iov = host_iov.as_mut_ptr();
+    host_msg.msg_iovlen = count as i32;
+    host_msg.msg_control = ptr_or_null(&mut control_buf);
+    host_msg.msg_controllen = control_buf.len() as libc::socklen_t;
+    if !receive {
+        // SAFETY: every pointer in `host_msg` names a live bounce buffer.
+        return host(unsafe { libc::sendmsg(fd, &host_msg, flags) } as i64);
+    }
+    // SAFETY: as above.
+    let n = host(unsafe { libc::recvmsg(fd, &mut host_msg, flags) } as i64)?;
+    let mut left = n.0 as usize;
+    for ((base, len), buf) in guest_iov.iter().zip(&buffers) {
+        let done = left.min(*len);
+        if done > 0 {
+            copy_out(k, *base, &buf[..done])?;
+        }
+        left -= done;
+    }
+    let namelen = (host_msg.msg_namelen as usize).min(name_buf.len());
+    let controllen = (host_msg.msg_controllen as usize).min(control_buf.len());
+    if namelen > 0 {
+        copy_out(k, name, &name_buf[..namelen])?;
+    }
+    if controllen > 0 {
+        copy_out(k, control, &control_buf[..controllen])?;
+    }
+    copy_out(k, msg + MSG_NAMELEN as u64, &(namelen as u32).to_le_bytes())?;
+    copy_out(
+        k,
+        msg + MSG_CONTROLLEN as u64,
+        &(controllen as u32).to_le_bytes(),
+    )?;
+    copy_out(k, msg + MSG_FLAGS as u64, &host_msg.msg_flags.to_le_bytes())?;
+    Ok(n)
 }
 
 /// Run a host sysctl with bounced old/new buffers and the guest's `oldlenp`.
@@ -890,27 +1007,31 @@ fn map_shared_file(
         0xcafe_babe,
         0xbeba_feca,
     ];
-    let refuse = |why: &str| {
-        eprintln!("[hv] refusing writable MAP_SHARED file mapping: {why}");
+    let refuse = |k: &Kernel, why: &str| {
+        eprintln!(
+            "[hv] refusing writable MAP_SHARED file mapping: {why}; from:{}",
+            k.guest_backtrace()
+        );
         Err(libc::ENOTSUP)
     };
     // SAFETY: valid out-pointer.
     let mut st: libc::stat = unsafe { core::mem::zeroed() };
     host(i64::from(unsafe { libc::fstat(fd, &mut st) }))?;
     if st.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return refuse("not a regular file");
+        let kind = format!("not a regular file (mode {:#o})", st.st_mode & libc::S_IFMT);
+        return refuse(k, &kind);
     }
     if st.st_mode & (libc::S_IXUSR | libc::S_IXGRP | libc::S_IXOTH) != 0 {
-        return refuse("the file is executable");
+        return refuse(k, "the file is executable");
     }
     let mut magic = [0u8; 4];
     // SAFETY: four writable bytes.
     let n = unsafe { libc::pread(fd, magic.as_mut_ptr().cast(), 4, 0) };
     if n == 4 && MACHO_MAGICS.contains(&u32::from_be_bytes(magic)) {
-        return refuse("the file is a Mach-O image");
+        return refuse(k, "the file is a Mach-O image");
     }
     if !off.is_multiple_of(HOST_PAGE) {
-        return refuse("offset is not host-page aligned");
+        return refuse(k, "offset is not host-page aligned");
     }
     let host_size = size.next_multiple_of(HOST_PAGE);
     // SAFETY: a new shared mapping in our own task, kept for the guest's use.
@@ -936,7 +1057,7 @@ fn map_shared_file(
         Err(e) => {
             // SAFETY: the mapping made above, unused.
             unsafe { libc::munmap(host_addr, host_size as usize) };
-            return refuse(&e.to_string());
+            return refuse(k, &e.to_string());
         }
     };
     let (at, size) = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0)?;

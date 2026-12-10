@@ -334,6 +334,9 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
         )
     } as u32;
     sent(k, outgoing, sending, kr);
+    if sending && crate::iokit::is_iokit(id) {
+        crate::vm::retire_stale_host(k);
+    }
     if let Some(bounce) = bounce
         && !is_send_error(kr)
     {
