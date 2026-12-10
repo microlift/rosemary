@@ -265,3 +265,8 @@ with a host stub per process for pid, identity and host IPC.
 7. GPU memory. OpenGL and Metal get as far as IOGPU resource creation, which maps `VM_MEMORY_IOACCELERATOR`
    memory into the companion; the guest cannot reach it while such memory is kept out of stage 2. Either
    stage 2 is shown to take it safely, or GPU-facing libraries run on the host side of a call bridge.
+8. Paravirtualized graphics, worth doing even if GPU memory passthrough works. Apple's
+   `ParavirtualizedGraphics` framework is a virtual GPU device built for Hypervisor.framework guests: the host
+   side services a guest Metal driver. If the companion owns the guest's Metal stack, Apple's OpenGL-on-Metal
+   could run unmodified on top of it, with no IOKit user clients or device memory crossing into the guest.
+   <https://developer.apple.com/documentation/paravirtualizedgraphics>
