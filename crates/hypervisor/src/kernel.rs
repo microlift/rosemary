@@ -357,6 +357,10 @@ impl Kernel {
         };
         let result = self.broadcast(&stale);
         INVALIDATING.fetch_sub(1, Ordering::AcqRel);
+        // After a failure the pages stay out of the pool: a TLB may still reach them.
+        if result.is_ok() {
+            self.space().reclaim(stale.freed);
+        }
         result
     }
 
@@ -419,9 +423,12 @@ impl Kernel {
         self.vcpu.attach().map_err(|e| e.to_string())?;
         INVALIDATING.fetch_add(1, Ordering::AcqRel);
         // A full flush pays whatever page invalidations were owed.
-        drop(self.space().take_stale_tlb());
+        let stale = self.space().take_stale_tlb();
         let result = self.run_el1_stub(vectors::FLUSH_OFFSET, vectors::FLUSHED);
         INVALIDATING.fetch_sub(1, Ordering::AcqRel);
+        if result.is_ok() {
+            self.space().reclaim(stale.freed);
+        }
         result
     }
 

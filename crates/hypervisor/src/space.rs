@@ -142,6 +142,10 @@ pub fn stale_tlb_pending() -> bool {
 pub struct StaleTlb {
     pub pages: Vec<u64>,
     pub all: bool,
+    /// Pool pages these translations reached, which go back to the pool
+    /// only once every vCPU has dropped them, as xnu frees after the
+    /// shootdown. Each one's page is in `pages`, or `all` is set.
+    pub freed: Vec<HvIpa>,
 }
 
 impl StaleTlb {
@@ -233,10 +237,26 @@ impl GuestSpace {
         STALE_TLB_PENDING.store(true, Ordering::Release);
     }
 
-    /// Take the invalidations owed, for the caller to broadcast.
+    /// Take the invalidations owed, for the caller to broadcast and then
+    /// [`reclaim`](Self::reclaim) the pages they free.
     pub fn take_stale_tlb(&mut self) -> StaleTlb {
         STALE_TLB_PENDING.store(false, Ordering::Release);
         std::mem::take(&mut self.stale_tlb)
+    }
+
+    /// Return pages a completed broadcast of their invalidations freed.
+    pub fn reclaim(&mut self, freed: Vec<HvIpa>) {
+        for ipa in freed {
+            self.phys.free_page(ipa);
+        }
+    }
+
+    /// Free the pool page `ipa` the leaf at `va` held, once no TLB can reach
+    /// it. An invalid leaf is invalidated again too: its own invalidation
+    /// may still be owed, or in flight on a vCPU that has not finished.
+    fn release_page(&mut self, va: u64, ipa: HvIpa) {
+        self.invalidate(va);
+        self.stale_tlb.freed.push(ipa);
     }
 
     /// Map one EL1-only page of kernel text at `va` in the kernel half.
@@ -585,16 +605,11 @@ impl GuestSpace {
                 let entry = unsafe { slot.read() };
                 // A nonzero invalid leaf is a host copy's retained page.
                 if entry != 0 {
-                    // FIXME (ACCURACY): the page is reusable before other
-                    // vCPUs flush, so a thread still touching the old
-                    // address through a stale TLB entry can see its reuse.
-                    // xnu frees only after the shootdown completes.
-                    if free {
-                        self.phys.free_page(entry & pte::ADDR_MASK);
-                    }
                     // SAFETY: as above.
                     unsafe { slot.write(0) };
-                    if entry & pte::VALID != 0 {
+                    if free {
+                        self.release_page(va, entry & pte::ADDR_MASK);
+                    } else if entry & pte::VALID != 0 {
                         self.invalidate(va);
                     }
                 }
@@ -764,9 +779,13 @@ impl GuestSpace {
                     )
                 };
                 if crate::phys::read_host(host + (page - start), buf).is_err() {
-                    self.phys.free_page(ipa);
                     // SAFETY: as above; the page is no longer this leaf's.
                     unsafe { slot.write(0) };
+                    if entry != 0 {
+                        self.release_page(page, ipa);
+                    } else {
+                        self.phys.free_page(ipa);
+                    }
                     return Err(Fault::Io(va));
                 }
                 self.note_host_copy(page, ipa, host + (page - start), entry != 0);
