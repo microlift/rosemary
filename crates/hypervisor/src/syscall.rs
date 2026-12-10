@@ -122,12 +122,17 @@ fn vm_map_trap(k: &mut Kernel, addr_ptr: u64, size: u64, mask: u64, flags: u64, 
 /// Service the `svc #0x80` that trapped. `None` resumes the guest.
 pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
     let number = k.vcpu.reg(16);
+    let delivers = delivers_messages(number, k.vcpu.reg(1));
+    let timer = crate::stats::start();
     crate::stacks::plant_probes(k);
     crate::stacks::note(k, Some(number));
     let stop = dispatch_inner(k);
     crate::stacks::note(k, None);
-    if delivers_messages(number) {
+    crate::stats::syscall(number, timer);
+    if delivers {
+        let timer = crate::stats::start();
         k.space().drop_host_copies();
+        crate::stats::event(crate::stats::Event::DropHostCopies, timer);
     }
     stop
 }
@@ -140,12 +145,14 @@ const PTHREAD_CANCEL_DISABLE: i32 = 2;
 /// xnu's `MADV_ZERO`: zero the range, as libmalloc does before reusing it.
 const MADV_ZERO: i32 = 11;
 
-/// Whether call `number` can hand the guest a Mach message or event, after
-/// which shared memory its sender updated must be read afresh.
-fn delivers_messages(number: u64) -> bool {
+/// Whether call `number`, with `x1` as its second argument, can hand the
+/// guest a Mach message or event, after which shared memory its sender
+/// updated must be read afresh. A `mach_msg2_trap` that only sends cannot.
+fn delivers_messages(number: u64, x1: u64) -> bool {
     let signed = number as i32;
     if signed < 0 {
-        return signed.unsigned_abs() == mach::mach_msg2_trap;
+        return signed.unsigned_abs() == mach::mach_msg2_trap
+            && x1 & crate::mach_msg::MACH_RCV_MSG != 0;
     }
     matches!(
         signed as u32,
@@ -158,6 +165,9 @@ fn dispatch_inner(k: &mut Kernel) -> Option<Stop> {
         x: core::array::from_fn(|i| k.vcpu.reg(i as u32)),
     };
     let number = k.vcpu.reg(16);
+    if crate::suspend::may_block(number) {
+        k.control.publish(&k.vcpu);
+    }
     if number == PLATFORM_SYSCALL {
         let result = platform(k, &a);
         k.set_syscall_result(result);
@@ -483,7 +493,7 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
             // there is nothing to flush; what is left is xnu's ENOMEM for a hole.
             bsd::SYS_msync | bsd::SYS_msync_nocancel => {
                 let (start, len) = (a.x[0], a.x[1]);
-                if start % crate::arm::PAGE_SIZE != 0 {
+                if start % crate::arm::page_size() != 0 {
                     return Err(libc::EINVAL);
                 }
                 let end = start.checked_add(len).ok_or(libc::EINVAL)?;
@@ -918,7 +928,7 @@ fn forward_csops(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
 /// the translation granule; one the kernel places is in user space's pages.
 fn place(space: &mut GuestSpace, hint: u64, size: u64, fixed: bool) -> Result<(u64, u64), i32> {
     if fixed {
-        if !hint.is_multiple_of(crate::arm::PAGE_SIZE) {
+        if !hint.is_multiple_of(crate::arm::page_size()) {
             return Err(libc::EINVAL);
         }
         space.unmap(hint, size);
@@ -937,10 +947,10 @@ fn place(space: &mut GuestSpace, hint: u64, size: u64, fixed: bool) -> Result<(u
 fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
     let (addr, len, prot_bits, flags, fd, off) =
         (a.x[0], a.x[1], a.int(2), a.int(3), a.int(4), a.x[5]);
-    if len == 0 || off % crate::arm::PAGE_SIZE != 0 {
+    if len == 0 || off % crate::arm::page_size() != 0 {
         return Err(libc::EINVAL);
     }
-    let size = len.next_multiple_of(crate::arm::PAGE_SIZE);
+    let size = len.next_multiple_of(crate::arm::page_size());
     let prot = prot_from_bits(prot_bits);
     if flags & libc::MAP_ANON != 0 {
         let mut space = k.space();
@@ -1073,25 +1083,25 @@ fn map_shared_file(
 /// `mlock` and `munlock`: populate the guest's pages and wire, or unwire,
 /// the host pages behind them, which is what keeps them resident.
 fn wire(k: &mut Kernel, addr: u64, len: u64, lock: bool) -> SysResult {
-    use crate::arm::PAGE_SIZE;
-    let start = addr & !(PAGE_SIZE - 1);
+    use crate::arm::page_size;
+    let start = addr & !(page_size() - 1);
     let end = addr
         .checked_add(len)
         .ok_or(libc::EINVAL)?
-        .next_multiple_of(PAGE_SIZE);
+        .next_multiple_of(page_size());
     let mut space = k.space();
     if !space.covers(start, end) {
         return Err(libc::ENOMEM);
     }
-    for page in (start..end).step_by(PAGE_SIZE as usize) {
+    for page in (start..end).step_by(page_size() as usize) {
         let ipa = space.touch(page, Access::Load).map_err(|_| libc::ENOMEM)?;
         let host = space.phys.host_ptr(ipa).ok_or(libc::ENOMEM)?;
         // SAFETY: one live pool or shared host page.
         let r = unsafe {
             if lock {
-                libc::mlock(host.cast(), PAGE_SIZE as usize)
+                libc::mlock(host.cast(), page_size() as usize)
             } else {
-                libc::munlock(host.cast(), PAGE_SIZE as usize)
+                libc::munlock(host.cast(), page_size() as usize)
             }
         };
         // Unwiring a page this range never wired is not the guest's error.

@@ -170,7 +170,7 @@ fn write_instruction(k: &Kernel, va: u64, insn: u32) {
     if let Ok(ipa) = space.touch(va, crate::space::Access::Load)
         && let Some(host) = space
             .phys
-            .host_ptr(ipa + (va & (crate::arm::PAGE_SIZE - 1)))
+            .host_ptr(ipa + (va & (crate::arm::page_size() - 1)))
     {
         // SAFETY: four bytes of a live pool page.
         unsafe { sys_icache_invalidate(host.cast(), 4) };

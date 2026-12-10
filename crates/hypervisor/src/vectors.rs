@@ -8,14 +8,17 @@
 
 /// Offset of `eret` within the vector page.
 pub const RETURN_OFFSET: u64 = 0x800;
-/// Offset of a TLB flush, broadcast to every vCPU, followed by `eret`.
-pub const RETURN_FLUSH_OFFSET: u64 = 0x880;
 /// `hvc` immediate for a synchronous exception from lower-EL AArch64 code.
 pub const VECTOR_LOWER_SYNC: u16 = 8;
-/// Offset of a broadcast TLB flush that reports completion with
-/// `hvc #FLUSHED`, for a vCPU that will not return to EL0.
+/// Offset of a TLB flush, broadcast to every vCPU, that reports completion
+/// with `hvc #FLUSHED`.
 pub const FLUSH_OFFSET: u64 = 0x900;
 pub const FLUSHED: u16 = 16;
+/// Offset of a broadcast invalidation of the pages whose numbers (VA >> 12)
+/// are in x0-x7, all ASIDs, that reports completion with `hvc #INVALIDATED`.
+pub const INVALIDATE_OFFSET: u64 = 0x980;
+pub const INVALIDATE_PAGES: usize = 8;
+pub const INVALIDATED: u16 = 17;
 
 core::arch::global_asm!(
     ".section __TEXT,__text,regular,pure_instructions",
@@ -29,16 +32,24 @@ core::arch::global_asm!(
     ".endr",
     ".p2align 7",
     "eret",
-    ".p2align 7",
-    "tlbi vmalle1is",
-    "dsb ish",
-    "isb",
-    "eret",
-    ".p2align 7",
+    ".p2align 8",
     "tlbi vmalle1is",
     "dsb ish",
     "isb",
     "hvc #16",
+    "b .",
+    ".p2align 7",
+    "tlbi vaae1is, x0",
+    "tlbi vaae1is, x1",
+    "tlbi vaae1is, x2",
+    "tlbi vaae1is, x3",
+    "tlbi vaae1is, x4",
+    "tlbi vaae1is, x5",
+    "tlbi vaae1is, x6",
+    "tlbi vaae1is, x7",
+    "dsb ish",
+    "isb",
+    "hvc #17",
     "b .",
     ".globl _rosemary_hv_vectors_end",
     "_rosemary_hv_vectors_end:",
@@ -71,9 +82,11 @@ mod tests {
         const ERET: u32 = 0xd69f_03e0;
         const HVC_8: u32 = 0xd400_0002 | (8 << 5);
         assert_eq!(word(RETURN_OFFSET), ERET);
-        assert_eq!(word(RETURN_FLUSH_OFFSET + 12), ERET);
         assert_eq!(word(u64::from(VECTOR_LOWER_SYNC) * 0x80), HVC_8);
         const HVC_FLUSHED: u32 = 0xd400_0002 | ((FLUSHED as u32) << 5);
         assert_eq!(word(FLUSH_OFFSET + 12), HVC_FLUSHED);
+        const HVC_INVALIDATED: u32 = 0xd400_0002 | ((INVALIDATED as u32) << 5);
+        let after_tlbis = INVALIDATE_OFFSET + 4 * (INVALIDATE_PAGES as u64 + 2);
+        assert_eq!(word(after_tlbis), HVC_INVALIDATED);
     }
 }

@@ -1,16 +1,87 @@
 //! AArch64 architectural constants the kernel programs into the vCPU.
 
-/// 4 KiB translation granule: the guest's page size, independent of the host's 16 KiB.
-pub const PAGE_SIZE: u64 = 0x1000;
-pub const PAGE_SHIFT: u32 = 12;
+/// The stage-1 translation granule: the guest's page size as the kernel
+/// maps, protects and faults it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Granule {
+    shift: u32,
+    /// Virtual address bits for each of TTBR0 and TTBR1.
+    va_bits: u32,
+    tg0: u64,
+    tg1: u64,
+}
+
+/// 4 KiB pages over a 48-bit space, four levels: x86-64's own protection
+/// granularity, so the default.
+pub const GRANULE_4K: Granule = Granule {
+    shift: 12,
+    va_bits: 48,
+    tg0: tcr::TG0_4K,
+    tg1: tcr::TG1_4K,
+};
+
+/// 16 KiB pages over a 47-bit space, three levels: the host's own pages, with
+/// a shorter table walk and four times the reach per TLB entry. For guests
+/// that cope with 16 KiB protection, as on the host itself.
+pub const GRANULE_16K: Granule = Granule {
+    shift: 14,
+    va_bits: 47,
+    tg0: tcr::TG0_16K,
+    tg1: tcr::TG1_16K,
+};
+
+/// The largest page any granule has, for buffers sized before one is chosen.
+pub const MAX_PAGE_SIZE: u64 = 0x4000;
+
+#[static_init::dynamic]
+static GRANULE: Granule = if std::env::var_os("ROSEMARY_HV_16K_PAGES").is_some_and(|v| v == "1") {
+    GRANULE_16K
+} else {
+    GRANULE_4K
+};
+
+pub fn granule() -> Granule {
+    *GRANULE
+}
+
+pub fn page_shift() -> u32 {
+    GRANULE.shift
+}
+
+pub fn page_size() -> u64 {
+    1 << GRANULE.shift
+}
+
+/// Entries per translation table, which is one page of 8-byte descriptors.
+pub fn table_entries() -> usize {
+    1 << (GRANULE.shift - 3)
+}
+
+pub fn va_bits() -> u32 {
+    GRANULE.va_bits
+}
+
+impl Granule {
+    pub fn tg(self) -> u64 {
+        self.tg0 | self.tg1
+    }
+
+    /// The VA shift each table level indexes by, from the first level the
+    /// address size needs down to the leaf.
+    pub fn level_shifts(self) -> impl Iterator<Item = u32> {
+        let per_level = self.shift - 3;
+        let levels = (self.va_bits - self.shift).div_ceil(per_level);
+        (0..levels).rev().map(move |l| self.shift + l * per_level)
+    }
+}
+
+/// `tlbi` by VA takes VA[55:12] whatever the granule.
+pub const TLBI_VA_SHIFT: u32 = 12;
+
 /// The page size user space is told it has (`hw.pagesize`, the commpage), the host's.
 /// Code rounds its own ranges to it, so whatever the kernel places for user space
 /// must be aligned and sized in these units, or a rounded range reaches a hole.
 pub const USER_PAGE_SIZE: u64 = 0x4000;
-/// Entries per translation table at a 4 KiB granule.
-pub const TABLE_ENTRIES: usize = 512;
-/// Virtual address bits for each of TTBR0 and TTBR1.
-pub const VA_BITS: u32 = 48;
 
 pub mod pte {
     pub const VALID: u64 = 1 << 0;
@@ -39,11 +110,13 @@ pub mod tcr {
     pub const ORGN0_WBWA: u64 = 1 << 10;
     pub const SH0_INNER: u64 = 0b11 << 12;
     pub const TG0_4K: u64 = 0b00 << 14;
+    pub const TG0_16K: u64 = 0b10 << 14;
     pub const T1SZ_SHIFT: u32 = 16;
     pub const IRGN1_WBWA: u64 = 1 << 24;
     pub const ORGN1_WBWA: u64 = 1 << 26;
     pub const SH1_INNER: u64 = 0b11 << 28;
     pub const TG1_4K: u64 = 0b10 << 30;
+    pub const TG1_16K: u64 = 0b01 << 30;
     pub const IPS_SHIFT: u32 = 32;
     /// Top byte ignored for EL0 addresses, as xnu configures user space.
     pub const TBI0: u64 = 1 << 37;
@@ -125,3 +198,16 @@ pub const ISS_WNR: u32 = 1 << 6;
 /// Data abort ISS: the fault came from a cache maintenance instruction,
 /// which reports WnR set but needs only read permission.
 pub const ISS_CM: u32 = 1 << 8;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn granules_walk_from_the_first_level_their_address_size_needs() {
+        let four: Vec<u32> = GRANULE_4K.level_shifts().collect();
+        assert_eq!(four, [39, 30, 21, 12]);
+        let sixteen: Vec<u32> = GRANULE_16K.level_shifts().collect();
+        assert_eq!(sixteen, [36, 25, 14]);
+    }
+}

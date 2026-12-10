@@ -10,14 +10,14 @@
 
 use machish::memory::Prot;
 
-use crate::arm::PAGE_SIZE;
+use crate::arm::page_size;
 use crate::kernel::Kernel;
 use crate::space::{ANYWHERE_MIN, Access, Backing};
 
 /// `MACH64_MSG_VECTOR`: `data` is an array of message vectors, not a message.
 const MACH64_MSG_VECTOR: u64 = 1 << 32;
 const MACH_SEND_MSG: u64 = 0x1;
-const MACH_RCV_MSG: u64 = 0x2;
+pub(crate) const MACH_RCV_MSG: u64 = 0x2;
 pub const MACH_RCV_LARGE: u64 = 0x4;
 pub const MACH_RCV_TIMEOUT: u64 = 0x100;
 pub const MACH_RCV_TOO_LARGE: u32 = 0x1000_4004;
@@ -122,11 +122,21 @@ const MIN_TRAILER: [u8; 8] = [0, 0, 0, 0, 8, 0, 0, 0];
 fn kernel_routine(k: &mut Kernel, x: &[u64; 8]) -> Option<u64> {
     let (remote, local) = (x[3] as u32, (x[3] >> 32) as u32);
     let id = (x[4] >> 32) as u32;
+    let mut reply = Reply::new(local, id);
     // SAFETY: reads a process-global constant.
     if remote != unsafe { mach_task_self_ } {
-        return None;
+        if !crate::suspend::answers(id) {
+            return None;
+        }
+        let size = (x[2] >> 32) as usize;
+        let mut req = vec![0u8; size.min(MAX_KERNEL_REQUEST)];
+        if x[1] & MACH64_MSG_VECTOR != 0 || k.space().copy_in(x[0], &mut req).is_err() {
+            return None;
+        }
+        let (kr, args) = crate::suspend::routine(k, remote, id, &req)?;
+        reply.simple(kr, &args);
+        return Some(write_reply(k, x, &reply.0));
     }
-    let mut reply = Reply::new(local, id);
     match id {
         // FIXME (ACCURACY): ranges are accepted and never enforced. With one
         // vCPU no thread can be interrupted inside a range, so this only
@@ -157,13 +167,17 @@ fn kernel_routine(k: &mut Kernel, x: &[u64; 8]) -> Option<u64> {
             }
         }
     }
-    let reply = reply.0;
+    Some(write_reply(k, x, &reply.0))
+}
+
+/// Copy a reply the kernel made into the guest's receive buffer.
+fn write_reply(k: &mut Kernel, x: &[u64; 8], reply: &[u8]) -> u64 {
     if (x[6] as u32 as usize) < reply.len()
-        || k.space().copy_out(x[0], &reply, Access::Write).is_err()
+        || k.space().copy_out(x[0], reply, Access::Write).is_err()
     {
-        return Some(u64::from(MACH_RCV_INVALID_DATA));
+        return u64::from(MACH_RCV_INVALID_DATA);
     }
-    Some(u64::from(MACH_MSG_SUCCESS))
+    u64::from(MACH_MSG_SUCCESS)
 }
 
 /// A MIG reply the kernel makes, with its trailer.
@@ -334,7 +348,16 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
         )
     } as u32;
     sent(k, outgoing, sending, kr);
-    if sending && crate::iokit::is_iokit(id) {
+    // A driver may have mapped memory where it freed memory still in stage
+    // 2, and the reply is how the guest would learn the address.
+    if sending && crate::iokit::is_iokit(id) && !is_send_error(kr) {
+        if receiving && kr == MACH_MSG_SUCCESS {
+            let size = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+            crate::watch::check_addresses_in(&buf[..size.min(buf.len())]);
+        }
+        for output in bounce.iter().flat_map(|b| b.outputs()) {
+            crate::watch::check_addresses_in(output);
+        }
         crate::vm::retire_stale_host(k);
     }
     if let Some(bounce) = bounce
@@ -535,7 +558,7 @@ fn vector_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
 /// guest mapping, and release the host's.
 fn receive_region(k: &mut Kernel, host: u64, size: u64) -> Option<u64> {
     let mapped = size.next_multiple_of(crate::arm::USER_PAGE_SIZE);
-    let guest = k.space().find_free(mapped, PAGE_SIZE, ANYWHERE_MIN)?;
+    let guest = k.space().find_free(mapped, page_size(), ANYWHERE_MIN)?;
     k.space().insert(guest, mapped, Prot::RW, Backing::Anon);
     // SAFETY: the host kernel mapped `size` readable bytes at `host` for this message.
     let bytes = unsafe { core::slice::from_raw_parts(host as *const u8, size as usize) };

@@ -114,6 +114,14 @@ fn connect_method_fields(msg: &[u8]) -> Option<Vec<(usize, bool)>> {
 }
 
 impl Bounce {
+    /// The output buffers the kernel wrote.
+    pub fn outputs(&self) -> impl Iterator<Item = &[u8]> {
+        self.0
+            .iter()
+            .filter(|b| b.output)
+            .map(|b| b.host.as_slice())
+    }
+
     /// The kernel handles a kobject call while sending, so its writes are
     /// done once the send succeeds.
     pub fn finish(self, k: &mut Kernel) {
@@ -201,14 +209,11 @@ fn is_iogpu(connect: u32) -> bool {
 /// client says, so pointer arguments, which the kernel resolves in the
 /// companion's host task, are only bounced for traps whose layout is known;
 /// any other trap with arguments in guest memory is refused.
+///
+/// A trap's only output is a status or a scalar, never an address, so no
+/// trap can show the guest memory the driver mapped where it freed other
+/// memory; [`crate::watch`] retires what it frees.
 pub fn user_client_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
-    let kr = user_client_trap_inner(k, x);
-    // A trap can free driver memory mapped into this task.
-    crate::vm::retire_stale_host(k);
-    kr
-}
-
-fn user_client_trap_inner(k: &mut Kernel, x: &[u64; 8]) -> u64 {
     let (connect, index) = (x[0] as u32, x[1]);
     if index == IOGPU_SUBMIT_TRAP && is_iogpu(connect) {
         let (size, record, result) = (x[3], x[4], x[5]);

@@ -87,6 +87,7 @@ unsafe extern "C" {
     ) -> HvReturn;
     pub fn hv_vcpu_destroy(vcpu: HvVcpu) -> HvReturn;
     pub fn hv_vcpu_run(vcpu: HvVcpu) -> HvReturn;
+    pub fn hv_vcpus_exit(vcpus: *const HvVcpu, count: u32) -> HvReturn;
     pub fn hv_vcpu_get_reg(vcpu: HvVcpu, reg: u32, value: *mut u64) -> HvReturn;
     pub fn hv_vcpu_set_reg(vcpu: HvVcpu, reg: u32, value: u64) -> HvReturn;
     pub fn hv_vcpu_get_sys_reg(vcpu: HvVcpu, reg: u16, value: *mut u64) -> HvReturn;

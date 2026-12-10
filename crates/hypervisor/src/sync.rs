@@ -145,7 +145,7 @@ pub(crate) fn host_address(k: &Kernel, va: u64) -> Result<u64, Fault> {
     let mut space = k.space();
     let page = space.touch(va, Access::Read)?;
     let host = space.phys.host_ptr(page).ok_or(Fault::Unmapped(va))?;
-    Ok(host as u64 + (va & (crate::arm::PAGE_SIZE - 1)))
+    Ok(host as u64 + (va & (crate::arm::page_size() - 1)))
 }
 
 /// Make BSD syscall `number` on the host exactly as the guest made it,

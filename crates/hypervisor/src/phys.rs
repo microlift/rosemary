@@ -3,7 +3,7 @@
 
 use core::ptr::NonNull;
 
-use crate::arm::PAGE_SIZE;
+use crate::arm::page_size;
 use crate::hvf::{self, HvError, HvIpa};
 
 /// Where the RAM pool starts in guest physical space. Nonzero so a stray IPA of
@@ -17,10 +17,6 @@ struct Region {
     ipa: HvIpa,
     host: NonNull<u8>,
     size: u64,
-    /// For memory the host kernel placed in this task on its own, which it
-    /// can unmap without the companion's say: the VM object mapped at `host`
-    /// when it entered stage 2. See [`PhysMemory::retire_stale`].
-    watched_object: Option<u32>,
     /// Whether the host has since unmapped or replaced `host`.
     dead: bool,
 }
@@ -98,7 +94,6 @@ impl PhysMemory {
                 ipa: POOL_IPA,
                 host: NonNull::new(host.cast()).expect("mmap returned null"),
                 size: pool_size,
-                watched_object: None,
                 dead: false,
             },
             pool_used: 0,
@@ -111,15 +106,15 @@ impl PhysMemory {
     /// A zeroed 4 KiB page from the pool.
     pub fn alloc_page(&mut self) -> Result<HvIpa, PhysError> {
         if let Some(ipa) = self.free_pages.pop() {
-            // SAFETY: a pool page is PAGE_SIZE bytes of our own mapping.
-            unsafe { core::ptr::write_bytes(self.host_ptr(ipa).unwrap(), 0, PAGE_SIZE as usize) };
+            // SAFETY: a pool page is page_size() bytes of our own mapping.
+            unsafe { core::ptr::write_bytes(self.host_ptr(ipa).unwrap(), 0, page_size() as usize) };
             return Ok(ipa);
         }
-        if self.pool_used + PAGE_SIZE > self.pool.size {
+        if self.pool_used + page_size() > self.pool.size {
             return Err(PhysError::OutOfMemory);
         }
         let ipa = self.pool.ipa + self.pool_used;
-        self.pool_used += PAGE_SIZE;
+        self.pool_used += page_size();
         Ok(ipa)
     }
 
@@ -190,41 +185,36 @@ impl PhysMemory {
             ipa,
             host,
             size,
-            watched_object: None,
             dead: false,
         });
         Ok(ipa)
     }
 
     /// Watch region `ipa`, host memory the host kernel mapped into this task
-    /// itself, for the host unmapping or replacing it.
+    /// itself, for the host unmapping or replacing it. See [`crate::watch`].
     pub fn watch_host(&mut self, ipa: HvIpa) {
-        if let Some(r) = self.regions.iter_mut().find(|r| r.ipa == ipa) {
+        if let Some(r) = self.regions.iter().find(|r| r.ipa == ipa) {
             let at = r.host.as_ptr() as u64;
-            r.watched_object = host_region(at)
-                .filter(|&(start, _, _)| start <= at)
-                .map(|(_, _, info)| info.object_id);
+            if let Some(object) = host_object_at(at) {
+                crate::watch::add(ipa, at, r.size, object);
+            }
         }
     }
 
-    /// Retire regions whose host memory the host kernel has unmapped or
-    /// replaced since they entered stage 2, as IOKit does when a driver frees
-    /// memory it mapped into this task. Returns their IPA ranges, which no
+    /// Retire regions [`crate::watch`] found the host kernel has unmapped or
+    /// replaced since they entered stage 2. Returns their IPA ranges, which no
     /// guest mapping may use from now on; they stay in stage 2 until
     /// [`remove_host`](Self::remove_host), once no TLB can still reach them.
     pub fn retire_stale(&mut self) -> Vec<(HvIpa, u64)> {
+        let stale = crate::watch::take_stale();
         let mut retired = Vec::new();
-        for r in self.regions.iter_mut().filter(|r| !r.dead) {
-            let Some(object) = r.watched_object else {
-                continue;
-            };
-            let at = r.host.as_ptr() as u64;
-            let same = host_region(at)
-                .is_some_and(|(start, _, info)| start <= at && info.object_id == object);
-            if !same {
-                r.dead = true;
-                retired.push((r.ipa, r.size));
-            }
+        for r in self
+            .regions
+            .iter_mut()
+            .filter(|r| !r.dead && stale.contains(&r.ipa))
+        {
+            r.dead = true;
+            retired.push((r.ipa, r.size));
         }
         retired
     }
@@ -388,6 +378,20 @@ fn host_region(addr: u64) -> Option<(u64, u64, RegionInfo)> {
         )
     };
     (kr == KERN_SUCCESS).then_some((start, len, info))
+}
+
+/// The VM object mapped at `addr` in this task, if any.
+pub fn host_object_at(addr: u64) -> Option<u32> {
+    host_region(addr)
+        .filter(|&(start, _, _)| start <= addr)
+        .map(|(_, _, info)| info.object_id)
+}
+
+/// The bounds of the host mapping holding `addr`, if any.
+pub fn host_extent_at(addr: u64) -> Option<(u64, u64)> {
+    host_region(addr)
+        .filter(|&(start, _, _)| start <= addr)
+        .map(|(start, len, _)| (start, start + len))
 }
 
 /// Free ranges of this task's address space within `[from, to)`.

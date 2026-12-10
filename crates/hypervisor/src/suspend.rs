@@ -1,0 +1,492 @@
+//! `thread_suspend`, `thread_resume`, `thread_get_state` and `thread_set_state`
+//! on the guest's own threads.
+//!
+//! A guest thread's port names the host thread running it, so the host kernel
+//! would stop the companion wherever it is, holding whatever lock it holds,
+//! and report the companion's registers. Here, as in xnu, a held thread runs
+//! no more guest code: it parks before its next return to EL0. One blocked in
+//! a syscall stays blocked, and its user state is the one it published on
+//! entering the kernel, since only a vCPU's own thread can read it.
+
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+use crate::arm::spsr;
+use crate::hvf::{self, HV_REG_FPCR, HV_REG_FPSR, HV_SIMD_FP_REGS, HvVcpu, sys};
+use crate::kernel::Kernel;
+use crate::numbers::{bsd, mach};
+use crate::vcpu::Vcpu;
+
+/// `thread_act` MIG routines answered here.
+const THREAD_GET_STATE: u32 = 3603;
+const THREAD_SET_STATE: u32 = 3604;
+const THREAD_SUSPEND: u32 = 3605;
+const THREAD_RESUME: u32 = 3606;
+
+const KERN_SUCCESS: u32 = 0;
+const KERN_INVALID_ARGUMENT: u32 = 4;
+const KERN_FAILURE: u32 = 5;
+
+/// Flavors from `<mach/arm/thread_status.h>`, and their sizes in words.
+const ARM_THREAD_STATE: u32 = 1;
+const ARM_THREAD_STATE64: u32 = 6;
+const ARM_NEON_STATE64: u32 = 17;
+const ARM_THREAD_STATE64_COUNT: u32 = 68;
+const ARM_UNIFIED_THREAD_STATE_COUNT: u32 = 70;
+const ARM_NEON_STATE64_COUNT: u32 = 132;
+/// `arm_unified_thread_state`: a flavor and count header before the state.
+const UNIFIED_HEADER: usize = 8;
+/// `__DARWIN_ARM_THREAD_STATE64_FLAGS_NO_PTRAUTH`.
+const THREAD_STATE64_NO_PTRAUTH: u32 = 0x1;
+
+/// `arm_thread_state64_t`: x0-x28, fp, lr, sp, pc, cpsr, flags.
+const TS_SP: usize = 31 * 8;
+const TS_PC: usize = TS_SP + 8;
+const TS_CPSR: usize = TS_PC + 8;
+const TS_FLAGS: usize = TS_CPSR + 4;
+/// `arm_neon_state64_t`: q0-q31, fpsr, fpcr.
+const NS_FPSR: usize = 32 * 16;
+const NS_FPCR: usize = NS_FPSR + 4;
+
+/// Request offsets past the header and NDR record: flavor, then a count.
+const REQ_FLAVOR: usize = 32;
+const REQ_COUNT: usize = 36;
+const REQ_STATE: usize = 40;
+
+/// How often a waiter asks a vCPU still in guest code to exit again, in
+/// case the request reached it just before it entered.
+const KICK_PERIOD: Duration = Duration::from_millis(1);
+
+/// Where a thread is, as its holders see it.
+const IN_KERNEL: u8 = 0;
+const IN_GUEST: u8 = 1;
+const PARKED: u8 = 2;
+
+/// A thread's EL0 register state.
+#[derive(Clone)]
+pub struct UserState {
+    x: [u64; 31],
+    sp: u64,
+    pc: u64,
+    cpsr: u64,
+    q: [u128; HV_SIMD_FP_REGS as usize],
+    fpsr: u64,
+    fpcr: u64,
+}
+
+impl UserState {
+    /// Read from the calling thread's own vCPU, outside guest code.
+    fn capture(v: &Vcpu) -> Self {
+        UserState {
+            x: core::array::from_fn(|r| v.reg(r as u32)),
+            sp: v.sys(sys::SP_EL0),
+            pc: v.sys(sys::ELR_EL1),
+            cpsr: v.sys(sys::SPSR_EL1),
+            q: core::array::from_fn(|r| v.simd(r as u32)),
+            fpsr: v.reg(HV_REG_FPSR),
+            fpcr: v.reg(HV_REG_FPCR),
+        }
+    }
+
+    fn restore(&self, v: &Vcpu) {
+        for (r, &value) in self.x.iter().enumerate() {
+            v.set_reg(r as u32, value);
+        }
+        v.set_sys(sys::SP_EL0, self.sp);
+        v.set_sys(sys::ELR_EL1, self.pc);
+        v.set_sys(sys::SPSR_EL1, (self.cpsr & spsr::NZCV) | spsr::MODE_EL0T);
+        for (r, &value) in self.q.iter().enumerate() {
+            v.set_simd(r as u32, value);
+        }
+        v.set_reg(HV_REG_FPSR, self.fpsr);
+        v.set_reg(HV_REG_FPCR, self.fpcr);
+    }
+
+    fn thread_state64(&self) -> Vec<u8> {
+        let mut b = vec![0u8; ARM_THREAD_STATE64_COUNT as usize * 4];
+        for (r, value) in self.x.iter().enumerate() {
+            b[r * 8..r * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        b[TS_SP..TS_SP + 8].copy_from_slice(&self.sp.to_le_bytes());
+        b[TS_PC..TS_PC + 8].copy_from_slice(&self.pc.to_le_bytes());
+        b[TS_CPSR..TS_CPSR + 4].copy_from_slice(&(self.cpsr as u32).to_le_bytes());
+        b[TS_FLAGS..TS_FLAGS + 4].copy_from_slice(&THREAD_STATE64_NO_PTRAUTH.to_le_bytes());
+        b
+    }
+
+    fn set_thread_state64(&mut self, b: &[u8]) {
+        let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        for r in 0..self.x.len() {
+            self.x[r] = u64_at(r * 8);
+        }
+        self.sp = u64_at(TS_SP);
+        self.pc = u64_at(TS_PC);
+        // Only the flags are the guest's to set; the mode stays EL0.
+        let cpsr = u32::from_le_bytes(b[TS_CPSR..TS_CPSR + 4].try_into().unwrap());
+        self.cpsr = u64::from(cpsr) & spsr::NZCV;
+    }
+
+    fn neon_state64(&self) -> Vec<u8> {
+        let mut b = vec![0u8; ARM_NEON_STATE64_COUNT as usize * 4];
+        for (r, value) in self.q.iter().enumerate() {
+            b[r * 16..r * 16 + 16].copy_from_slice(&value.to_le_bytes());
+        }
+        b[NS_FPSR..NS_FPSR + 4].copy_from_slice(&(self.fpsr as u32).to_le_bytes());
+        b[NS_FPCR..NS_FPCR + 4].copy_from_slice(&(self.fpcr as u32).to_le_bytes());
+        b
+    }
+
+    fn set_neon_state64(&mut self, b: &[u8]) {
+        for r in 0..self.q.len() {
+            self.q[r] = u128::from_le_bytes(b[r * 16..r * 16 + 16].try_into().unwrap());
+        }
+        self.fpsr = u64::from(u32::from_le_bytes(
+            b[NS_FPSR..NS_FPSR + 4].try_into().unwrap(),
+        ));
+        self.fpcr = u64::from(u32::from_le_bytes(
+            b[NS_FPCR..NS_FPCR + 4].try_into().unwrap(),
+        ));
+    }
+}
+
+/// What the holders of one guest thread share with it.
+pub struct Control {
+    vcpu: HvVcpu,
+    /// Suspensions plus the brief holds of state readers; nonzero parks it.
+    holds: AtomicU32,
+    phase: AtomicU8,
+    /// `inner.state` is its user state as of entering the kernel.
+    published: AtomicBool,
+    /// `inner.state` was changed by a holder and must be loaded on resuming.
+    pending: AtomicBool,
+    inner: Mutex<Inner>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// `thread_suspend`s not yet resumed.
+    suspends: u32,
+    state: Option<UserState>,
+}
+
+/// The guest's threads, by the port name the guest knows each by.
+static THREADS: Mutex<Vec<(u32, Arc<Control>)>> = Mutex::new(Vec::new());
+
+impl Control {
+    /// Register the calling host thread, which runs `vcpu`, as a guest thread.
+    pub fn register(vcpu: &Vcpu) -> Arc<Self> {
+        let control = Arc::new(Control {
+            vcpu: vcpu.id(),
+            holds: AtomicU32::new(0),
+            phase: AtomicU8::new(IN_KERNEL),
+            published: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+            inner: Mutex::new(Inner::default()),
+            changed: Condvar::new(),
+        });
+        THREADS.lock().unwrap().push((own_port(), control.clone()));
+        control
+    }
+
+    /// Forget the calling host thread, which is leaving the guest.
+    pub fn unregister(self: &Arc<Self>) {
+        THREADS
+            .lock()
+            .unwrap()
+            .retain(|(_, c)| !Arc::ptr_eq(c, self));
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap()
+    }
+
+    /// Called by the thread itself just before running guest code: parks
+    /// while held, and loads any state a holder set.
+    pub fn enter_guest(&self, v: &Vcpu) {
+        self.phase.store(IN_GUEST, Ordering::SeqCst);
+        if self.holds.load(Ordering::SeqCst) != 0 || self.pending.load(Ordering::Acquire) {
+            self.park(v);
+        }
+        if self.published.load(Ordering::Relaxed) {
+            self.published.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn park(&self, v: &Vcpu) {
+        let mut inner = self.lock();
+        self.phase.store(PARKED, Ordering::SeqCst);
+        loop {
+            if self.pending.swap(false, Ordering::AcqRel) {
+                // FIXME (ACCURACY): state set while the thread was in a
+                // syscall replaces that syscall's results too, where xnu
+                // writes the results over it.
+                inner.state.as_ref().unwrap().restore(v);
+            }
+            if self.holds.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            inner.state = Some(UserState::capture(v));
+            self.changed.notify_all();
+            inner = self.changed.wait(inner).unwrap();
+        }
+        self.phase.store(IN_GUEST, Ordering::SeqCst);
+    }
+
+    /// Called by the thread itself on every exit from guest code.
+    pub fn leave_guest(&self) {
+        self.phase.store(IN_KERNEL, Ordering::SeqCst);
+        if self.holds.load(Ordering::SeqCst) != 0 {
+            let _inner = self.lock();
+            self.changed.notify_all();
+        }
+    }
+
+    /// Called by the thread itself entering a syscall that may block, so
+    /// holders can read its user state while it waits.
+    pub fn publish(&self, v: &Vcpu) {
+        let state = UserState::capture(v);
+        let mut inner = self.lock();
+        inner.state = Some(state);
+        self.published.store(true, Ordering::Release);
+        if self.holds.load(Ordering::SeqCst) != 0 {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Hold the thread and wait until it runs no guest code, and with
+    /// `state`, until its user state is readable.
+    fn hold(&self, state: bool) -> MutexGuard<'_, Inner> {
+        self.holds.fetch_add(1, Ordering::SeqCst);
+        let mut inner = self.lock();
+        loop {
+            match self.phase.load(Ordering::SeqCst) {
+                PARKED => return inner,
+                IN_KERNEL if !state || self.published.load(Ordering::Acquire) => return inner,
+                IN_GUEST => {
+                    // SAFETY: names a live vCPU; any thread may ask one to exit.
+                    unsafe { hvf::hv_vcpus_exit(&self.vcpu, 1) };
+                }
+                _ => {}
+            }
+            inner = self.changed.wait_timeout(inner, KICK_PERIOD).unwrap().0;
+        }
+    }
+
+    fn release(&self, _inner: MutexGuard<'_, Inner>) {
+        self.holds.fetch_sub(1, Ordering::SeqCst);
+        self.changed.notify_all();
+    }
+}
+
+fn own_port() -> u32 {
+    // SAFETY: reads this thread's port name without taking a reference.
+    unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) }
+}
+
+fn lookup(port: u32) -> Option<Arc<Control>> {
+    THREADS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, _)| *p == port)
+        .map(|(_, c)| c.clone())
+}
+
+/// Whether a syscall can wait indefinitely, so its caller must publish its
+/// user state first. Only frequent calls that never wait are listed.
+pub fn may_block(number: u64) -> bool {
+    let signed = number as i32;
+    if signed < 0 {
+        return !matches!(
+            signed.unsigned_abs(),
+            mach::semaphore_signal_trap
+                | mach::semaphore_signal_all_trap
+                | mach::mach_reply_port
+                | mach::thread_self_trap
+                | mach::task_self_trap
+                | mach::host_self_trap
+                | mach::_kernelrpc_mach_vm_allocate_trap
+                | mach::_kernelrpc_mach_vm_deallocate_trap
+                | mach::_kernelrpc_mach_vm_protect_trap
+                | mach::_kernelrpc_mach_port_deallocate_trap
+                | mach::_kernelrpc_mach_port_mod_refs_trap
+        );
+    }
+    !matches!(
+        signed as u32,
+        bsd::SYS_madvise
+            | bsd::SYS_mprotect
+            | bsd::SYS_mmap
+            | bsd::SYS_munmap
+            | bsd::SYS_sigreturn
+            | bsd::SYS_sigprocmask
+            | bsd::SYS_getpid
+            | bsd::SYS_gettimeofday
+            | bsd::SYS_psynch_cvsignal
+            | bsd::SYS_psynch_cvbroad
+            | bsd::SYS_psynch_mutexdrop
+            | bsd::SYS_ulock_wake
+            | bsd::SYS_getattrlist
+            | bsd::SYS_sysctl
+            | bsd::SYS_sysctlbyname
+    )
+}
+
+/// Whether [`routine`] may answer a request with this id.
+pub fn answers(id: u32) -> bool {
+    (THREAD_GET_STATE..=THREAD_RESUME).contains(&id)
+}
+
+/// Answer a `thread_act` request addressed to a guest thread's port,
+/// returning the reply's code and out arguments. `None` leaves it to the host.
+pub fn routine(k: &mut Kernel, port: u32, id: u32, req: &[u8]) -> Option<(u32, Vec<u8>)> {
+    if !answers(id) {
+        return None;
+    }
+    let target = lookup(port)?;
+    let own = Arc::ptr_eq(&target, &k.control);
+    Some(match id {
+        THREAD_SUSPEND => {
+            if own {
+                // It stops on its way back to EL0, after this reply.
+                target.holds.fetch_add(1, Ordering::SeqCst);
+                target.lock().suspends += 1;
+            } else {
+                let mut inner = target.hold(false);
+                inner.suspends += 1;
+                // The hold taken is the suspension's own.
+            }
+            (KERN_SUCCESS, Vec::new())
+        }
+        THREAD_RESUME => {
+            let mut inner = target.lock();
+            if inner.suspends == 0 {
+                return Some((KERN_FAILURE, Vec::new()));
+            }
+            inner.suspends -= 1;
+            target.release(inner);
+            (KERN_SUCCESS, Vec::new())
+        }
+        THREAD_GET_STATE | THREAD_SET_STATE => {
+            let (Some(flavor), Some(count)) = (field(req, REQ_FLAVOR), field(req, REQ_COUNT))
+            else {
+                return Some((KERN_INVALID_ARGUMENT, Vec::new()));
+            };
+            if own {
+                let mut state = UserState::capture(&k.vcpu);
+                let result = access(&mut state, id, flavor, count, req);
+                if id == THREAD_SET_STATE && result.0 == KERN_SUCCESS {
+                    state.restore(&k.vcpu);
+                }
+                result
+            } else {
+                let mut inner = target.hold(true);
+                let state = inner.state.as_mut().unwrap();
+                let result = access(state, id, flavor, count, req);
+                if id == THREAD_SET_STATE && result.0 == KERN_SUCCESS {
+                    target.pending.store(true, Ordering::Release);
+                }
+                target.release(inner);
+                result
+            }
+        }
+        _ => unreachable!(),
+    })
+}
+
+fn field(req: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(req.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Read or write one flavor of `state`; a get's reply is the count, then the state.
+fn access(state: &mut UserState, id: u32, flavor: u32, count: u32, req: &[u8]) -> (u32, Vec<u8>) {
+    let want = match flavor {
+        ARM_THREAD_STATE64 => ARM_THREAD_STATE64_COUNT,
+        ARM_THREAD_STATE => ARM_UNIFIED_THREAD_STATE_COUNT,
+        ARM_NEON_STATE64 => ARM_NEON_STATE64_COUNT,
+        _ => return (KERN_INVALID_ARGUMENT, Vec::new()),
+    };
+    if count < want {
+        return (KERN_INVALID_ARGUMENT, Vec::new());
+    }
+    if id == THREAD_GET_STATE {
+        let bytes = match flavor {
+            ARM_THREAD_STATE64 => state.thread_state64(),
+            ARM_THREAD_STATE => {
+                let mut b = Vec::with_capacity(want as usize * 4);
+                b.extend(ARM_THREAD_STATE64.to_le_bytes());
+                b.extend(ARM_THREAD_STATE64_COUNT.to_le_bytes());
+                b.extend(state.thread_state64());
+                b
+            }
+            _ => state.neon_state64(),
+        };
+        let mut reply = want.to_le_bytes().to_vec();
+        reply.extend(bytes);
+        return (KERN_SUCCESS, reply);
+    }
+    let Some(new) = req.get(REQ_STATE..REQ_STATE + want as usize * 4) else {
+        return (KERN_INVALID_ARGUMENT, Vec::new());
+    };
+    match flavor {
+        ARM_THREAD_STATE64 => state.set_thread_state64(new),
+        ARM_THREAD_STATE => {
+            if field(new, 0) != Some(ARM_THREAD_STATE64) {
+                return (KERN_INVALID_ARGUMENT, Vec::new());
+            }
+            state.set_thread_state64(&new[UNIFIED_HEADER..]);
+        }
+        _ => state.set_neon_state64(new),
+    }
+    (KERN_SUCCESS, Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> UserState {
+        UserState {
+            x: core::array::from_fn(|r| r as u64 * 3 + 1),
+            sp: 0x7000,
+            pc: 0x1_0000,
+            cpsr: spsr::NZCV,
+            q: core::array::from_fn(|r| r as u128 * 5 + 2),
+            fpsr: 0x10,
+            fpcr: 0x400_0000,
+        }
+    }
+
+    #[test]
+    fn thread_state_round_trips_through_unified_flavor() {
+        let mut state = sample();
+        let (kr, reply) = access(&mut state, THREAD_GET_STATE, ARM_THREAD_STATE, 70, &[]);
+        assert_eq!(kr, KERN_SUCCESS);
+        assert_eq!(field(&reply, 0), Some(ARM_UNIFIED_THREAD_STATE_COUNT));
+        assert_eq!(field(&reply, 4), Some(ARM_THREAD_STATE64));
+        assert_eq!(field(&reply, 8), Some(ARM_THREAD_STATE64_COUNT));
+
+        let mut req = vec![0u8; REQ_STATE];
+        req.extend(&reply[4..]);
+        let mut other = sample();
+        other.x = [0; 31];
+        other.pc = 0;
+        assert_eq!(
+            access(&mut other, THREAD_SET_STATE, ARM_THREAD_STATE, 70, &req).0,
+            KERN_SUCCESS
+        );
+        assert_eq!(other.x, state.x);
+        assert_eq!((other.sp, other.pc), (state.sp, state.pc));
+    }
+
+    #[test]
+    fn rejects_short_count_and_unknown_flavor() {
+        let mut state = sample();
+        let short = access(&mut state, THREAD_GET_STATE, ARM_NEON_STATE64, 130, &[]);
+        assert_eq!(short.0, KERN_INVALID_ARGUMENT);
+        let unknown = access(&mut state, THREAD_GET_STATE, 7, 1296, &[]);
+        assert_eq!(unknown.0, KERN_INVALID_ARGUMENT);
+    }
+}

@@ -43,10 +43,10 @@ fn remap(
     src: u64,
     copy: bool,
 ) -> Result<(u64, Prot), u32> {
-    use crate::arm::PAGE_SIZE;
+    use crate::arm::page_size;
     let (src, end) = (
-        src & !(PAGE_SIZE - 1),
-        (src + size).next_multiple_of(PAGE_SIZE),
+        src & !(page_size() - 1),
+        (src + size).next_multiple_of(page_size()),
     );
     let pieces = |k: &Kernel| -> Result<Vec<(u64, u64, u64, crate::space::Vma)>, u32> {
         let space = k.space();
@@ -138,11 +138,11 @@ pub fn map(
     let size = size.next_multiple_of(if anywhere {
         crate::arm::USER_PAGE_SIZE
     } else {
-        crate::arm::PAGE_SIZE
+        crate::arm::page_size()
     });
     let mut space = k.space();
     let at = if anywhere {
-        let align = (mask + 1).max(crate::arm::PAGE_SIZE);
+        let align = (mask + 1).max(crate::arm::page_size());
         space
             .find_free(size, align, ANYWHERE_MIN)
             .ok_or(KERN_NO_SPACE)?
@@ -406,9 +406,9 @@ fn host_entry(size: u64, offset: u64, permission: u32, parent: u32) -> Result<(u
 /// host memory first if it is still in the RAM pool, so another process can
 /// share it.
 fn share(k: &mut Kernel, at: u64, size: u64) -> Result<u64, u32> {
-    use crate::arm::PAGE_SIZE;
-    let start = at & !(PAGE_SIZE - 1);
-    let end = (at + size).next_multiple_of(PAGE_SIZE);
+    use crate::arm::page_size;
+    let start = at & !(page_size() - 1);
+    let end = (at + size).next_multiple_of(page_size());
     let mut space = k.space();
     let Some((vma_start, vma)) = space.vma_at(start) else {
         return Err(KERN_INVALID_ADDRESS);
@@ -497,7 +497,7 @@ fn map_entry(
     let host = core::ptr::NonNull::new(host as *mut u8).unwrap();
     let inserted = k.space().phys.insert_host(host, host_len, max.write);
     let at = map(k, at, size, mask, flags, prot)?;
-    let len = size.next_multiple_of(crate::arm::PAGE_SIZE);
+    let len = size.next_multiple_of(crate::arm::page_size());
     if k.options().trace_syscalls {
         eprintln!(
             "[hv] memory entry {object:#x} +{offset:#x}, {size:#x} bytes at {at:#x} {prot:?}/{max:?}: {}",
@@ -649,11 +649,16 @@ pub fn adopt(k: &mut Kernel, va: u64) -> bool {
     true
 }
 
-/// Drop host memory the host kernel has unmapped or replaced behind the
-/// guest's back from the guest and from stage 2. Every vCPU's TLB is flushed
-/// between the two, so none can still reach the old pages.
+/// Drop host memory [`crate::watch`] found the host kernel has unmapped or
+/// replaced behind the guest's back from the guest and from stage 2. Every
+/// vCPU's TLB is flushed between the two, so none can still reach the old pages.
 pub fn retire_stale_host(k: &mut Kernel) {
+    if !crate::watch::stale_pending() {
+        return;
+    }
+    let timer = crate::stats::start();
     let retired = k.space().retire_stale_host();
+    crate::stats::event(crate::stats::Event::RetireStale, timer);
     if retired.is_empty() {
         return;
     }

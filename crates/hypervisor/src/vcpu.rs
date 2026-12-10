@@ -20,6 +20,11 @@ impl Vcpu {
         Ok(Vcpu { id, exit })
     }
 
+    /// The handle other threads name this vCPU by, as for [`hvf::hv_vcpus_exit`].
+    pub fn id(&self) -> HvVcpu {
+        self.id
+    }
+
     /// A general register; X0-X30 are 0-30.
     pub fn reg(&self, reg: u32) -> u64 {
         let mut v = 0;
@@ -89,7 +94,7 @@ impl Vcpu {
         Ok(unsafe { *self.exit })
     }
 
-    /// Program EL1 as a minimal kernel would: MMU on at a 4 KiB granule over
+    /// Program EL1 as a minimal kernel would: MMU on at the chosen granule over
     /// `space`, vectors at [`KERNEL_BASE`], FP and timers usable from EL0.
     pub fn configure(
         &self,
@@ -98,17 +103,17 @@ impl Vcpu {
         tso: bool,
     ) -> Result<(), HvError> {
         let pa_range = self.sys(sys::ID_AA64MMFR0_EL1) & 0xf;
-        let t0sz = 64 - u64::from(arm::VA_BITS);
+        let granule = arm::granule();
+        let t0sz = 64 - u64::from(arm::va_bits());
         let tcr = (t0sz << tcr::T0SZ_SHIFT)
             | tcr::IRGN0_WBWA
             | tcr::ORGN0_WBWA
             | tcr::SH0_INNER
-            | tcr::TG0_4K
+            | granule.tg()
             | (t0sz << tcr::T1SZ_SHIFT)
             | tcr::IRGN1_WBWA
             | tcr::ORGN1_WBWA
             | tcr::SH1_INNER
-            | tcr::TG1_4K
             | (pa_range << tcr::IPS_SHIFT)
             | tcr::TBI0
             | tcr::TBID0;

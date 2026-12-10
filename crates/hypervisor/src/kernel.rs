@@ -1,6 +1,7 @@
 //! The thin kernel: owns the VM, runs the guest at EL0 and services every
 //! exception it takes.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use machish::memory::Prot;
@@ -12,6 +13,10 @@ use crate::space::{Access, Backing, Fault, GuestSpace, KERNEL_BASE};
 use crate::syscall;
 use crate::vcpu::Vcpu;
 use crate::vectors;
+
+/// vCPUs broadcasting TLB invalidations right now. A vCPU returning to EL0
+/// waits for them, since one may be for a change this vCPU made.
+static INVALIDATING: AtomicUsize = AtomicUsize::new(0);
 
 /// Guest RAM reserved up front; the host commits it lazily.
 const POOL_SIZE: u64 = 8 << 30;
@@ -33,6 +38,13 @@ const USER_TIMEBASE_NOSPEC_APPLE: u8 = 3;
 /// to EL0. Reporting none leaves `MAP_JIT` memory read/write/execute.
 const COMMPAGE_APRR_SUPPORT: u64 = 0x10c;
 const APRR_SUPPORT_NONE: u8 = 0;
+/// `_COMM_PAGE_APPROX_TIME`: `mach_approximate_time()`, kept by the kernel.
+const COMMPAGE_APPROX_TIME: usize = 0xc0;
+/// `_COMM_PAGE_NEWTIMEOFDAY_DATA`: `TimeStamp_tick`, then the seconds,
+/// fraction, scale and ticks per second `gettimeofday` derives the time from.
+/// User space falls back to the syscall once the tick is a second old.
+const COMMPAGE_TIMEOFDAY: usize = 0x120;
+const TIMEOFDAY_FIELDS: usize = 4;
 
 pub struct Options {
     pub tso: bool,
@@ -110,6 +122,8 @@ pub struct Process {
     pub workq_kqueue: Mutex<Option<Arc<crate::kevent::WorkqKqueue>>>,
     pub workloops: crate::workloop::Workloops,
     timebase_offset: u64,
+    /// The host address of the guest's commpage copy.
+    commpage: usize,
     /// Syscalls guest threads are in, when `ROSEMARY_HV_STACKS` is set.
     pub pending: crate::stacks::Table,
     /// Planted `ROSEMARY_HV_PROBE`s.
@@ -124,19 +138,55 @@ impl Process {
         // A thread that panicked holding the lock has already ended the process.
         self.space.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Bring the guest commpage's clocks up to the host's, which the host
+    /// kernel keeps current. Without it, `mach_approximate_time()` stays at
+    /// its boot value and every `gettimeofday` a second after boot traps.
+    pub fn refresh_commpage_time(&self) {
+        use std::sync::atomic::{AtomicU64, Ordering, fence};
+        let word = |base: usize, offset: usize| {
+            // SAFETY: both commpages are live, 8-byte aligned and never
+            // unmapped; others update them only with whole-word stores.
+            unsafe { &*((base + offset) as *const AtomicU64) }
+        };
+        let (host, guest) = (COMMPAGE_BASE as usize, self.commpage);
+        let approx = word(host, COMMPAGE_APPROX_TIME).load(Ordering::Relaxed);
+        word(guest, COMMPAGE_APPROX_TIME).store(approx, Ordering::Relaxed);
+
+        let tick = word(host, COMMPAGE_TIMEOFDAY).load(Ordering::Acquire);
+        if tick == 0 || tick == word(guest, COMMPAGE_TIMEOFDAY).load(Ordering::Relaxed) {
+            return;
+        }
+        let fields: [u64; TIMEOFDAY_FIELDS] = core::array::from_fn(|i| {
+            word(host, COMMPAGE_TIMEOFDAY + 8 * (i + 1)).load(Ordering::Relaxed)
+        });
+        fence(Ordering::Acquire);
+        // The host changed it while we read; the next exit tries again.
+        if word(host, COMMPAGE_TIMEOFDAY).load(Ordering::Relaxed) != tick {
+            return;
+        }
+        // xnu's protocol: a zero tick tells readers the rest is changing.
+        let guest_tick = word(guest, COMMPAGE_TIMEOFDAY);
+        guest_tick.store(0, Ordering::Relaxed);
+        fence(Ordering::Release);
+        for (i, field) in fields.into_iter().enumerate() {
+            word(guest, COMMPAGE_TIMEOFDAY + 8 * (i + 1)).store(field, Ordering::Relaxed);
+        }
+        guest_tick.store(tick, Ordering::Release);
+    }
 }
 
 /// One guest thread: a vCPU, run by the host thread that created it.
 pub struct Kernel {
     pub process: Arc<Process>,
     pub vcpu: Vcpu,
-    /// The space's TLB generation when this vCPU last flushed.
-    tlb_generation: u64,
     /// Whether this is the thread exec started, whose stack the kernel made.
     pub is_main: bool,
     /// Set for a workqueue thread.
     pub workq: Option<crate::workq::WorkqThread>,
     pub signals: crate::signal::ThreadSignals,
+    /// How other threads suspend this one and read its registers.
+    pub(crate) control: Arc<crate::suspend::Control>,
 }
 
 impl Kernel {
@@ -163,7 +213,7 @@ impl Kernel {
 
         let mut space = GuestSpace::new(PhysMemory::new(POOL_SIZE)?)?;
         space.map_kernel_text(KERNEL_BASE, vectors::code())?;
-        let timebase_offset = map_commpage(&mut space)?;
+        let (timebase_offset, commpage) = map_commpage(&mut space)?;
         let process = Arc::new(Process {
             space: Mutex::new(space),
             options,
@@ -173,12 +223,14 @@ impl Kernel {
             workq_kqueue: Mutex::new(None),
             workloops: Default::default(),
             timebase_offset,
+            commpage,
             pending: Default::default(),
             probes: Default::default(),
             threads: Default::default(),
             signals: Default::default(),
         });
         crate::stacks::start(&process);
+        crate::stats::start_reporter();
         let mut main = Self::new_thread(process)?;
         main.is_main = true;
         Ok(main)
@@ -196,13 +248,14 @@ impl Kernel {
         process
             .threads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let control = crate::suspend::Control::register(&vcpu);
         Ok(Kernel {
             process,
             vcpu,
-            tlb_generation: 0,
             is_main: false,
             workq: None,
             signals: Default::default(),
+            control,
         })
     }
 
@@ -223,7 +276,7 @@ impl Kernel {
         self.vcpu.set_sys(sys::SP_EL0, sp);
         self.vcpu.set_sys(sys::ELR_EL1, pc);
         self.vcpu.set_sys(sys::SPSR_EL1, spsr::MODE_EL0T);
-        self.resume(true);
+        self.resume();
     }
 
     /// Start this thread over at `pc` with stack `sp`, as exec leaves it:
@@ -237,51 +290,120 @@ impl Kernel {
         self.vcpu.set_sys(sys::SP_EL0, sp);
         self.vcpu.set_sys(sys::ELR_EL1, pc);
         self.vcpu.set_sys(sys::SPSR_EL1, spsr::MODE_EL0T);
-        // No generation matches, so the next resume flushes.
-        self.tlb_generation = u64::MAX;
+        self.space().invalidate_all();
     }
 
-    /// Return to EL0 through the vector page, flushing the TLB if any vCPU
-    /// changed a live translation since this one last flushed.
-    fn resume(&mut self, flush: bool) {
-        let generation = self.space().tlb_generation();
-        let stale = generation != self.tlb_generation;
-        self.tlb_generation = generation;
-        let offset = if flush || stale {
-            vectors::RETURN_FLUSH_OFFSET
-        } else {
-            vectors::RETURN_OFFSET
+    /// Return to EL0 through the vector page, once no vCPU can translate
+    /// through a mapping the guest has changed.
+    fn resume(&mut self) {
+        if crate::space::stale_tlb_pending()
+            && let Err(why) = self.invalidate_stale_tlb()
+        {
+            // Nothing safe is left to run: the guest could reach freed pages.
+            panic!("{why}");
+        }
+        // Another vCPU may be broadcasting a change this thread made or saw.
+        while INVALIDATING.load(Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
+        }
+        self.vcpu
+            .set_reg(HV_REG_PC, KERNEL_BASE + vectors::RETURN_OFFSET);
+        self.vcpu.set_reg(HV_REG_CPSR, spsr::MODE_EL1H | spsr::DAIF);
+    }
+
+    /// Broadcast the TLB invalidations the space owes to every vCPU and wait
+    /// for them, from this vCPU at EL1. Guest registers x0-x7 survive.
+    pub fn invalidate_stale_tlb(&mut self) -> Result<(), String> {
+        let stale = {
+            let mut space = self.space();
+            INVALIDATING.fetch_add(1, Ordering::AcqRel);
+            space.take_stale_tlb()
         };
+        let result = self.broadcast(&stale);
+        INVALIDATING.fetch_sub(1, Ordering::AcqRel);
+        result
+    }
+
+    fn broadcast(&mut self, stale: &crate::space::StaleTlb) -> Result<(), String> {
+        if stale.is_empty() {
+            return Ok(());
+        }
+        crate::stats::count(crate::stats::Event::TlbInvalidate);
+        if stale.all {
+            return self.run_el1_stub(vectors::FLUSH_OFFSET, vectors::FLUSHED);
+        }
+        let saved: [u64; vectors::INVALIDATE_PAGES] =
+            core::array::from_fn(|r| self.vcpu.reg(r as u32));
+        let mut result = Ok(());
+        for chunk in stale.pages.chunks(vectors::INVALIDATE_PAGES) {
+            // Short chunks repeat their last page, which is harmless.
+            for r in 0..vectors::INVALIDATE_PAGES {
+                self.vcpu.set_reg(r as u32, chunk[r.min(chunk.len() - 1)]);
+            }
+            result = self.run_el1_stub(vectors::INVALIDATE_OFFSET, vectors::INVALIDATED);
+            if result.is_err() {
+                break;
+            }
+        }
+        for (r, value) in saved.into_iter().enumerate() {
+            self.vcpu.set_reg(r as u32, value);
+        }
+        result
+    }
+
+    /// Run the EL1 stub at `offset` in the vector page to its `hvc #done`.
+    fn run_el1_stub(&mut self, offset: u64, done: u16) -> Result<(), String> {
         self.vcpu.set_reg(HV_REG_PC, KERNEL_BASE + offset);
         self.vcpu.set_reg(HV_REG_CPSR, spsr::MODE_EL1H | spsr::DAIF);
-    }
-
-    /// Invalidate every vCPU's TLB and wait for it, for a vCPU that will
-    /// never resume and so never flushes on its way back to EL0.
-    pub fn flush_tlb_now(&mut self) -> Result<(), String> {
-        self.vcpu
-            .set_reg(HV_REG_PC, KERNEL_BASE + vectors::FLUSH_OFFSET);
-        self.vcpu.set_reg(HV_REG_CPSR, spsr::MODE_EL1H | spsr::DAIF);
-        let exit = self.vcpu.run().map_err(|e| e.to_string())?;
+        // An exit another thread asked for lands wherever it lands; the
+        // stub carries on from there.
+        let exit = loop {
+            let exit = self.vcpu.run().map_err(|e| e.to_string())?;
+            if !matches!(
+                exit.reason,
+                hvf::HV_EXIT_REASON_CANCELED | hvf::HV_EXIT_REASON_VTIMER_ACTIVATED
+            ) {
+                break exit;
+            }
+        };
         let esr2 = exit.exception.syndrome;
         if exit.reason != hvf::HV_EXIT_REASON_EXCEPTION
             || esr_class(esr2) != ec::HVC64
-            || (esr_iss(esr2) & 0xffff) as u16 != vectors::FLUSHED
+            || (esr_iss(esr2) & 0xffff) as u16 != done
         {
-            return Err(format!("TLB flush stub exited with ESR {esr2:#x}"));
+            return Err(format!("EL1 stub at {offset:#x} exited with ESR {esr2:#x}"));
         }
         Ok(())
     }
 
+    /// Invalidate every vCPU's TLB and wait for it, as before freeing what
+    /// a translation may still reach.
+    pub fn flush_tlb_now(&mut self) -> Result<(), String> {
+        INVALIDATING.fetch_add(1, Ordering::AcqRel);
+        // A full flush pays whatever page invalidations were owed.
+        drop(self.space().take_stale_tlb());
+        let result = self.run_el1_stub(vectors::FLUSH_OFFSET, vectors::FLUSHED);
+        INVALIDATING.fetch_sub(1, Ordering::AcqRel);
+        result
+    }
+
     pub fn run(&mut self) -> Stop {
         loop {
-            let exit = match self.vcpu.run() {
+            self.control.enter_guest(&self.vcpu);
+            let timer = crate::stats::start();
+            let run = self.vcpu.run();
+            self.control.leave_guest();
+            let exit = match run {
                 Ok(e) => e,
                 Err(e) => return Stop::Crashed(e.to_string()),
             };
+            crate::stats::event(crate::stats::Event::Run, timer);
             match exit.reason {
                 hvf::HV_EXIT_REASON_EXCEPTION => {}
-                hvf::HV_EXIT_REASON_CANCELED | hvf::HV_EXIT_REASON_VTIMER_ACTIVATED => continue,
+                hvf::HV_EXIT_REASON_CANCELED | hvf::HV_EXIT_REASON_VTIMER_ACTIVATED => {
+                    crate::stats::count(crate::stats::Event::OtherExit);
+                    continue;
+                }
                 other => return Stop::Crashed(format!("unexpected exit reason {other}")),
             }
             let esr2 = exit.exception.syndrome;
@@ -303,7 +425,9 @@ impl Kernel {
             if let Some(stop) = self.user_sync() {
                 return stop;
             }
-            self.resume(false);
+            self.process.refresh_commpage_time();
+            crate::vm::retire_stale_host(self);
+            self.resume();
         }
     }
 
@@ -324,15 +448,19 @@ impl Kernel {
                 };
                 // Bound first: the space lock must be released before
                 // describing a fault, which takes it again.
+                let timer = crate::stats::start();
                 let mut touched = self.space().touch(far, access);
                 if let Err(Fault::Unmapped(va)) = touched
                     && crate::vm::adopt(self, va)
                 {
+                    crate::stats::count(crate::stats::Event::FaultAdopt);
                     touched = self.space().touch(far, access);
                 }
                 let Err(fault) = touched else {
+                    crate::stats::event(self.space().last_touch(), timer);
                     return None;
                 };
+                crate::stats::event(crate::stats::Event::FaultSignal, timer);
                 // Above the zone, only a host mapping the companion could
                 // not adopt was there: its limit, not the guest's bug.
                 let host = if far >= crate::space::GUEST_ZONE_END {
@@ -438,6 +566,7 @@ impl Kernel {
 
 impl Drop for Kernel {
     fn drop(&mut self) {
+        self.control.unregister();
         self.process
             .threads
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -459,9 +588,12 @@ fn describe_vector(vector: u16) -> String {
 /// return the timebase offset the guest's counter must be biased by.
 ///
 /// FIXME (ACCURACY): a snapshot. Hypervisor.framework refuses to map the
-/// kernel-owned page itself, so fields the kernel updates later (the
-/// gettimeofday base, memory pressure, CPU state) stay as they were at boot.
-fn map_commpage(space: &mut GuestSpace) -> Result<u64, BootError> {
+/// kernel-owned page itself, so fields the kernel updates later stay as they
+/// were at boot (memory pressure, CPU state), except for the clocks
+/// [`Process::refresh_commpage_time`] copies.
+///
+/// Returns the timebase offset and the host address of the guest's copy.
+fn map_commpage(space: &mut GuestSpace) -> Result<(u64, usize), BootError> {
     // SAFETY: the commpage is mapped readable in every macOS process.
     let mut page =
         unsafe { core::slice::from_raw_parts(COMMPAGE_BASE as *const u8, COMMPAGE_SIZE as usize) }
@@ -475,13 +607,15 @@ fn map_commpage(space: &mut GuestSpace) -> Result<u64, BootError> {
     let offset = u64::from_le_bytes(page[at..at + 8].try_into().unwrap());
     space.insert(COMMPAGE_BASE, COMMPAGE_SIZE, Prot::RO, Backing::Anon);
     space.copy_out(COMMPAGE_BASE, &page, Access::Load)?;
+    let ipa = space.touch(COMMPAGE_BASE, Access::Load)?;
+    let copy = space.phys.host_ptr(ipa).ok_or(Fault::OutOfMemory)? as usize;
     // SAFETY: as above.
     let ro = unsafe {
         core::slice::from_raw_parts(COMMPAGE_RO_BASE as *const u8, COMMPAGE_SIZE as usize)
     };
     space.insert(COMMPAGE_RO_BASE, COMMPAGE_SIZE, Prot::RO, Backing::Anon);
     space.copy_out(COMMPAGE_RO_BASE, ro, Access::Load)?;
-    Ok(offset)
+    Ok((offset, copy))
 }
 
 /// Whether the vCPU accepted the TSO bit; reported by the CLI.
