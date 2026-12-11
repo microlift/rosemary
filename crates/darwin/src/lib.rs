@@ -136,7 +136,7 @@ pub mod vis;
 pub mod vmmap;
 #[cfg(not(target_os = "macos"))]
 pub mod wait;
-mod wait_word;
+pub mod wait_word;
 pub mod xattr;
 pub mod xlocale;
 pub mod xpc;

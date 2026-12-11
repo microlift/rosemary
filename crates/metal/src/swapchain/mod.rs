@@ -576,6 +576,7 @@ fn wake_compositor_worker(entry: &WindowSwapchain) {
 /// AppKit only transfers value snapshots. It never waits for an in-flight
 /// Vulkan frame or calls into the renderer with an Objective-C object alive.
 pub(crate) fn scene_changed(window: sdl3::Window, visible: Vec<appkit::view::MetalSceneLayer>) {
+    crate::overlay::release_gone_surface_buffers();
     let entry = SWAPCHAINS
         .lock()
         .expect("window swapchains")
@@ -2150,21 +2151,16 @@ fn linear_dmabuf_cpu_fallback(layer: &ScenePlacement) -> Option<ScenePlacement> 
         crop_x: 0,
         crop_y: 0,
     });
-    if picture.modifier != 0
+    if picture.modifier != appkit::backing::DRM_FORMAT_MOD_LINEAR
         || picture.planes.len() != 1
         || picture.width != sample.full_width
         || picture.height != sample.full_height
     {
         return None;
     }
-    let format = picture.fourcc;
-    let ar24 = format == u32::from_le_bytes(*b"AR24");
-    let xr24 = format == u32::from_le_bytes(*b"XR24");
-    let ab24 = format == u32::from_le_bytes(*b"AB24");
-    let xb24 = format == u32::from_le_bytes(*b"XB24");
-    if !(ar24 || xr24 || ab24 || xb24) {
-        return None;
-    }
+    let (format, components) = crate::overlay::sampled_as(picture.fourcc)?;
+    let bgra = format == vk::Format::B8G8R8A8_UNORM;
+    let opaque = components.a == vk::ComponentSwizzle::ONE;
     let stride = u64::from(picture.planes[0].stride);
     let source_bytes = u64::from(sample.full_width).checked_mul(4)?;
     if stride < source_bytes {
@@ -2304,12 +2300,12 @@ fn linear_dmabuf_cpu_fallback(layer: &ScenePlacement) -> Option<ScenePlacement> 
         for col in 0..width_usize {
             let base = pos + col * 4;
             let src = &bytes[base..base + 4];
-            let (b, g, r) = if ar24 || xr24 {
+            let (b, g, r) = if bgra {
                 (src[0], src[1], src[2])
             } else {
                 (src[2], src[1], src[0])
             };
-            let alpha = if xr24 || xb24 { 255u8 } else { src[3] };
+            let alpha = if opaque { 255u8 } else { src[3] };
             let dst = (row * width_usize + col) * 4;
             let result = &mut pixels[dst..dst + 4];
             result.copy_from_slice(&[b, g, r, alpha]);
@@ -2369,8 +2365,23 @@ fn native_image_matches_placement(image: &scene::SceneLayer, proposed: &ScenePla
         && image.ready
         && image.native_revision == Some(native.revision)
         && image.native_dma_sample == native.dma_sample
+        && image
+            .snapshot
+            .image
+            .viewed_through(staged_components(native))
         && image.snapshot.image.width == proposed.frame.width
         && image.snapshot.image.height == proposed.frame.height
+}
+
+/// The swizzle a native source's image is staged with: an IOSurface's bytes
+/// are copied in raw and shown as its dma-buf import shows them.
+fn staged_components(native: &scene::NativeCpuSceneSource) -> vk::ComponentMapping {
+    native
+        .dmabuf
+        .as_ref()
+        .filter(|picture| picture.surface.is_some())
+        .and_then(|picture| crate::overlay::sampled_as(picture.fourcc))
+        .map_or_else(vk::ComponentMapping::default, |(_, components)| components)
 }
 
 // The producer attests to each changed rectangle relative to an exact CPU
@@ -2514,6 +2525,183 @@ fn accept_staged_native_image(
     Ok(())
 }
 
+/// Whether `incoming` more bytes of native staging fit the scene and window
+/// budgets now, shedding spare images to make room; `false` defers the scene.
+fn native_stage_fits(state: &mut Swapchain, window: usize, incoming: u64) -> Result<bool, String> {
+    state.retire_copied();
+    if !scene::fits_scene_budget(state.budgeted_scene_bytes(), incoming) {
+        state.shed_scene_spares();
+        if !scene::fits_scene_budget(state.budgeted_scene_bytes(), incoming) {
+            return if scene::fits_scene_budget(state.projected_committed_scene_bytes(), incoming) {
+                Ok(false)
+            } else {
+                Err(NATIVE_SCENE_GPU_BUDGET_EXHAUSTED.into())
+            };
+        }
+    }
+    if !window_gpu_capacity_available(window, incoming) {
+        // A flat CPU/DMA base is an optional performance cache, even when
+        // the next source is tiled. Its lease can prevent an independent
+        // image plus upload buffer from fitting the physical window ledger.
+        state.shed_scene_spares();
+    }
+    if !window_gpu_capacity_available(window, incoming) {
+        // Pinned/committed generations form an atomic floor which waiting
+        // for unrelated submission fences cannot lower. The transaction
+        // wrapper may first escrow a superseded source to reduce this floor.
+        if state.atomic_transition_gpu_floor() > WINDOW_GPU_PAYLOAD_BUDGET.saturating_sub(incoming)
+        {
+            return Err("native AppKit atomic GPU transition peak exhausted".into());
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// An image a scene layer's contents are staged in for the scene shader.
+fn staged_description(
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    components: vk::ComponentMapping,
+) -> ImageDescription {
+    ImageDescription {
+        image_type: vk::ImageType::TYPE_2D,
+        view_type: vk::ImageViewType::TYPE_2D,
+        format,
+        width,
+        height,
+        depth: 1,
+        levels: 1,
+        layers: 1,
+        samples: 1,
+        usage: gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
+        cube: false,
+        components,
+    }
+}
+
+/// Keeps the CPU writers of `layer`'s IOSurface out for as long as it lives,
+/// which is to be no longer than one read of its memory: `None` while one is
+/// writing.
+fn surface_read(layer: &ScenePlacement) -> Option<Option<impl Drop + '_>> {
+    let memory = layer
+        .native
+        .as_ref()
+        .and_then(|native| native.dmabuf.as_ref())
+        .and_then(|picture| picture.surface.as_ref());
+    match memory {
+        Some(memory) => memory.read().map(Some),
+        None => Some(None),
+    }
+}
+
+/// Copy the shown part of an IOSurface's memory into a new scene image on the
+/// GPU, straight out of the surface: no copy of it is made on the CPU. The
+/// bytes land as they are; the image's format and view read them as the
+/// surface's dma-buf import does.
+fn stage_surface_native_source(
+    state: &mut Swapchain,
+    layer: &ScenePlacement,
+) -> Result<Option<StagedNativeIdentity>, String> {
+    let native = layer.native.as_ref().ok_or("missing native source")?;
+    let picture = native.dmabuf.as_ref().ok_or("missing surface picture")?;
+    let memory = picture.surface.as_ref().ok_or("missing surface memory")?;
+    let sample = native.dma_sample.ok_or("missing surface crop")?;
+    let (width, height) = (layer.frame.width, layer.frame.height);
+    let [plane] = picture.planes.as_slice() else {
+        return Err("a surface dma-buf has one plane".into());
+    };
+    let (format, components) =
+        crate::overlay::sampled_as(picture.fourcc).ok_or("unsupported surface fourcc")?;
+    if picture.modifier != appkit::backing::DRM_FORMAT_MOD_LINEAR
+        || sample
+            .crop_x
+            .checked_add(width)
+            .is_none_or(|x| x > sample.full_width)
+        || sample
+            .crop_y
+            .checked_add(height)
+            .is_none_or(|y| y > sample.full_height)
+        || plane.stride % 4 != 0
+        || plane.offset % 4 != 0
+    {
+        return Err("invalid surface native source".into());
+    }
+    let offset = u64::from(plane.offset)
+        + u64::from(sample.crop_y) * u64::from(plane.stride)
+        + u64::from(sample.crop_x) * 4;
+    if !native_stage_fits(
+        state,
+        layer.frame.window,
+        u64::from(width) * u64::from(height) * 4,
+    )? {
+        return Ok(None);
+    }
+    let gpu = state.gpu;
+    let buffer = match crate::overlay::surface_buffer(gpu, memory) {
+        Ok(buffer) => buffer,
+        Err(failure) if failure.kind == crate::overlay::ImportFailureKind::UnsupportedProducer => {
+            gpu::trace(format!(
+                "surface import refused, layer {}: {}",
+                layer.id, failure.reason
+            ));
+            // Refused, the layer goes the way any refused producer does.
+            appkit::backing::refuse_dmabuf_producer(
+                layer.frame.window as sdl3::Window,
+                layer.id,
+                picture,
+            );
+            return stage_native_scene_source_effective(state, layer);
+        }
+        Err(failure) => return Err(failure.reason),
+    };
+    let lease = BackingImageLease::create_for_window(
+        gpu,
+        layer.frame.window,
+        &staged_description(format, width, height, components),
+    )?;
+    let Some(_read) = surface_read(layer) else {
+        return Ok(None);
+    };
+    // A submission whose end is uncertain keeps the memory as well as the
+    // image: the import of it goes with the surface.
+    let owned = (Arc::clone(&lease), Arc::clone(memory));
+    gpu.one_shot_owned(owned, |device, cb, (lease, _)| unsafe {
+        // FIXME (ACCURACY): this reuses a cached dma-buf VkBuffer across CPU
+        // writes without a foreign queue ownership barrier or DMA_BUF_IOCTL_SYNC,
+        // which non-coherent GPUs or caches may need to see updated pages.
+        device.cmd_copy_buffer_to_image(
+            cb,
+            buffer,
+            lease.image.image,
+            vk::ImageLayout::GENERAL,
+            &[vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .buffer_row_length(plane.stride / 4)
+                .image_subresource(present::whole_color())
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })],
+        );
+        scene::scene_sync(
+            device,
+            cb,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            &[(
+                lease.image.image,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+            )],
+        );
+    })?;
+    accept_staged_native_image(state, layer, lease)?;
+    Ok(StagedNativeIdentity::from_placement(layer))
+}
+
 /// Stage an immutable row-banded CPU source without ever flattening its
 /// entire image in host RAM. After the first full staging upload, known dirty
 /// generations copy the previous *GPU* snapshot into a new private lease and
@@ -2539,31 +2727,7 @@ fn stage_tiled_native_source(
     // Budget the same upload this attempt performs, from one predecessor scan.
     let upload = tiled_native_upload_bytes(whole_bytes, patch);
     let incoming = whole_bytes.saturating_add(upload);
-    state.retire_copied();
-    if !scene::fits_scene_budget(state.budgeted_scene_bytes(), incoming) {
-        state.shed_scene_spares();
-        if !scene::fits_scene_budget(state.budgeted_scene_bytes(), incoming) {
-            return if scene::fits_scene_budget(state.projected_committed_scene_bytes(), incoming) {
-                Ok(None)
-            } else {
-                Err(NATIVE_SCENE_GPU_BUDGET_EXHAUSTED.into())
-            };
-        }
-    }
-    if !window_gpu_capacity_available(layer.frame.window, incoming) {
-        // A flat CPU/DMA base is an optional performance cache, even when
-        // the next source is tiled. Its lease can prevent an independent
-        // image plus upload buffer from fitting the physical window ledger.
-        state.shed_scene_spares();
-    }
-    if !window_gpu_capacity_available(layer.frame.window, incoming) {
-        // Pinned/committed generations form an atomic floor which waiting
-        // for unrelated submission fences cannot lower. The transaction
-        // wrapper may first escrow a superseded source to reduce this floor.
-        if state.atomic_transition_gpu_floor() > WINDOW_GPU_PAYLOAD_BUDGET.saturating_sub(incoming)
-        {
-            return Err("native AppKit atomic GPU transition peak exhausted".into());
-        }
+    if !native_stage_fits(state, layer.frame.window, incoming)? {
         return Ok(None);
     }
     let gpu = state.gpu;
@@ -2572,20 +2736,12 @@ fn stage_tiled_native_source(
     let lease = BackingImageLease::create_for_window(
         gpu,
         layer.frame.window,
-        &ImageDescription {
-            image_type: vk::ImageType::TYPE_2D,
-            view_type: vk::ImageViewType::TYPE_2D,
-            format: vk::Format::B8G8R8A8_UNORM,
-            width: tiles.width,
-            height: tiles.height,
-            depth: 1,
-            levels: 1,
-            layers: 1,
-            samples: 1,
-            usage: gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
-            cube: false,
-            components: vk::ComponentMapping::default(),
-        },
+        &staged_description(
+            vk::Format::B8G8R8A8_UNORM,
+            tiles.width,
+            tiles.height,
+            vk::ComponentMapping::default(),
+        ),
     )?;
     let charge = GpuCharge::reserve(layer.frame.window, upload)?;
     let buffer = gpu.create_staging_buffer(upload)?;
@@ -2765,27 +2921,23 @@ fn stage_native_scene_source_effective(
         .unsupported_native_dma
         .retain(|item| item.producer.strong_count() > 0);
     if let Some(picture) = &native.dmabuf
-        && state.unsupported_native_dma.iter().any(|item| {
+        && (state.unsupported_native_dma.iter().any(|item| {
             item.id == layer.id
                 && item.revision == native.revision
                 && item.producer.ptr_eq(&Arc::downgrade(picture))
-        })
-    {
-        // Cache only the unsupported GPU representation. Placement and
-        // opacity changes still require recompositing exact CPU pixels.
-        if let Some(cpu) = linear_dmabuf_cpu_fallback(layer) {
-            return stage_native_scene_source_effective(state, &cpu);
-        }
-        return Err("native-dmabuf-import-refused".into());
-    }
-    if let Some(picture) = &native.dmabuf
-        && appkit::backing::dmabuf_producer_refused(
+        }) || appkit::backing::dmabuf_producer_refused(
             layer.frame.window as sdl3::Window,
             layer.id,
             picture,
-        )
+        ))
     {
-        if let Some(cpu) = linear_dmabuf_cpu_fallback(layer) {
+        // Cache only the unsupported GPU representation. Placement and
+        // opacity changes still require recompositing exact CPU pixels.
+        let cpu = match surface_read(layer) {
+            None => return Ok(None),
+            Some(_read) => linear_dmabuf_cpu_fallback(layer),
+        };
+        if let Some(cpu) = cpu {
             return stage_native_scene_source_effective(state, &cpu);
         }
         return Err("native-dmabuf-import-refused".into());
@@ -2806,6 +2958,13 @@ fn stage_native_scene_source_effective(
     }
     if native.tiles.is_some() {
         return stage_tiled_native_source(state, layer);
+    }
+    if native
+        .dmabuf
+        .as_ref()
+        .is_some_and(|picture| picture.surface.is_some())
+    {
+        return stage_surface_native_source(state, layer);
     }
     let frame = layer.frame.frame();
     if frame.width == 0
@@ -2923,20 +3082,12 @@ fn stage_native_scene_source_effective(
         BackingImageLease::create_for_window(
             gpu,
             frame.window as usize,
-            &ImageDescription {
-                image_type: vk::ImageType::TYPE_2D,
-                view_type: vk::ImageViewType::TYPE_2D,
-                format: vk::Format::B8G8R8A8_UNORM,
-                width: frame.width,
-                height: frame.height,
-                depth: 1,
-                levels: 1,
-                layers: 1,
-                samples: 1,
-                usage: gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
-                cube: false,
-                components: vk::ComponentMapping::default(),
-            },
+            &staged_description(
+                vk::Format::B8G8R8A8_UNORM,
+                frame.width,
+                frame.height,
+                vk::ComponentMapping::default(),
+            ),
         )?
     };
     // DMA-backed native tiles initialize their CPU base in the same GPU

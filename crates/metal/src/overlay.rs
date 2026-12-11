@@ -9,10 +9,13 @@
 //! neither blend nor scale with filtering into one channel order from
 //! another.
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::{Arc, Mutex, Weak};
 
-use appkit::backing::{Dmabuf, GpuOverlay, Importer};
+use appkit::backing::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888,
+    DRM_FORMAT_XRGB8888, Dmabuf, GpuOverlay, Importer,
+};
 use ash::vk;
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
@@ -42,14 +45,21 @@ pub(crate) fn check_overlay_capacity(count: usize) -> Result<(), String> {
 /// DRM fourccs the pass can sample, the Vulkan format each is read as, and
 /// whether its fourth byte is padding rather than alpha.
 const FORMATS: [(u32, vk::Format, bool); 4] = [
-    (fourcc(b"AR24"), vk::Format::B8G8R8A8_UNORM, false),
-    (fourcc(b"XR24"), vk::Format::B8G8R8A8_UNORM, true),
-    (fourcc(b"AB24"), vk::Format::R8G8B8A8_UNORM, false),
-    (fourcc(b"XB24"), vk::Format::R8G8B8A8_UNORM, true),
+    (DRM_FORMAT_ARGB8888, vk::Format::B8G8R8A8_UNORM, false),
+    (DRM_FORMAT_XRGB8888, vk::Format::B8G8R8A8_UNORM, true),
+    (DRM_FORMAT_ABGR8888, vk::Format::R8G8B8A8_UNORM, false),
+    (DRM_FORMAT_XBGR8888, vk::Format::R8G8B8A8_UNORM, true),
 ];
 
-const fn fourcc(code: &[u8; 4]) -> u32 {
-    u32::from_le_bytes(*code)
+/// The format a dma-buf of `fourcc` is read as, and the view components that
+/// take a padding fourth byte as opaque alpha.
+pub(crate) fn sampled_as(fourcc: u32) -> Option<(vk::Format, vk::ComponentMapping)> {
+    let &(_, format, opaque) = FORMATS.iter().find(|(code, _, _)| *code == fourcc)?;
+    let alpha = match opaque {
+        true => vk::ComponentSwizzle::ONE,
+        false => vk::ComponentSwizzle::IDENTITY,
+    };
+    Some((format, vk::ComponentMapping::default().a(alpha)))
 }
 
 /// The GPU windows are presented with, and the dma-bufs it can sample: see
@@ -175,6 +185,13 @@ pub(crate) fn import_attempts_for_test() -> usize {
 }
 
 #[cfg(test)]
+static TEST_MEMORY_IMPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn memory_imports_for_test() -> usize {
+    TEST_MEMORY_IMPORTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
 static INJECT_IMPORT_FAILURE_ONCE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
@@ -230,9 +247,154 @@ fn import(
     Ok(handles)
 }
 
-struct ImportMakeError {
-    kind: ImportFailureKind,
-    reason: String,
+/// An IOSurface's memory imported as a buffer, for as long as the surface
+/// lives: the scene copies the surface's pixels out of it on the GPU.
+struct SurfaceBuffer {
+    gpu: &'static Gpu,
+    memory_of: Weak<iosurface::GpuMemory>,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+}
+
+// SAFETY: Vulkan handles, used under `SURFACE_BUFFERS`.
+unsafe impl Send for SurfaceBuffer {}
+
+/// Keyed by the surface memory's address, which the surface's pictures with
+/// and without alpha share. Every copy out of a buffer is waited for, so one
+/// whose surface has gone is destroyed at the next scene or import.
+static SURFACE_BUFFERS: Mutex<Vec<SurfaceBuffer>> = Mutex::new(Vec::new());
+
+/// Destroy the buffers of surfaces which have gone, which hold their memory.
+pub(crate) fn release_gone_surface_buffers() {
+    release_gone(&mut SURFACE_BUFFERS.lock().expect("surface buffers"));
+}
+
+fn release_gone(buffers: &mut Vec<SurfaceBuffer>) {
+    buffers.retain(|entry| {
+        let gone = entry.memory_of.strong_count() == 0;
+        if gone {
+            // SAFETY: objects of that device's which no pending work refers to.
+            unsafe {
+                entry.gpu.device.destroy_buffer(entry.buffer, None);
+                entry.gpu.device.free_memory(entry.memory, None);
+            }
+        }
+        !gone
+    });
+}
+
+/// An IOSurface's memory as a buffer the GPU copies from, its bytes laid out
+/// as `surface` says.
+pub(crate) fn surface_buffer(
+    gpu: &'static Gpu,
+    surface: &Arc<iosurface::GpuMemory>,
+) -> Result<vk::Buffer, ImportMakeError> {
+    #[cfg(test)]
+    if INJECT_UNSUPPORTED_IMPORT_ONCE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return Err(ImportMakeError::unsupported(
+            "injected unsupported DMA producer",
+        ));
+    }
+    let mut buffers = SURFACE_BUFFERS.lock().expect("surface buffers");
+    release_gone(&mut buffers);
+    if let Some(found) = buffers.iter().find(|entry| {
+        std::ptr::eq(entry.gpu, gpu) && std::ptr::eq(entry.memory_of.as_ptr(), Arc::as_ptr(surface))
+    }) {
+        return Ok(found.buffer);
+    }
+    let support = gpu
+        .dmabuf
+        .as_ref()
+        .ok_or_else(|| ImportMakeError::unsupported("the device cannot import dma-bufs"))?;
+    let size = surface.offset + surface.bytes_per_row * u64::from(surface.height);
+    let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let info = vk::BufferCreateInfo::default()
+        .size(size)
+        .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+        .push_next(&mut external);
+    let device = &gpu.device;
+    // SAFETY: a well-formed create info on this live device.
+    let buffer = unsafe { device.create_buffer(&info, None) }
+        .map_err(|error| vk_import_error("vkCreateBuffer for a dma-buf", error))?;
+    let buffer = gpu::Guard::new(buffer, |buffer| {
+        // SAFETY: a buffer of this device's, bound to nothing which survives.
+        unsafe { device.destroy_buffer(buffer, None) };
+    });
+    // SAFETY: the buffer was just created by this device.
+    let requirements = unsafe { device.get_buffer_memory_requirements(*buffer) };
+    let memory = import_memory(gpu, support, surface.dma_buf.as_fd(), requirements, None)?;
+    // SAFETY: a fresh, unbound buffer and memory from this device.
+    unsafe { device.bind_buffer_memory(*buffer, *memory, 0) }
+        .map_err(|error| vk_import_error("vkBindBufferMemory for a dma-buf", error))?;
+    let buffer = buffer.take();
+    buffers.push(SurfaceBuffer {
+        gpu,
+        memory_of: Arc::downgrade(surface),
+        buffer,
+        memory: memory.take(),
+    });
+    Ok(buffer)
+}
+
+/// `fd`'s memory imported for an object which needs `requirements`, and
+/// which it is dedicated to when that is an image.
+fn import_memory(
+    gpu: &'static Gpu,
+    support: &gpu::DmabufImport,
+    fd: BorrowedFd<'_>,
+    requirements: vk::MemoryRequirements,
+    dedicated_to: Option<vk::Image>,
+) -> Result<gpu::Guard<vk::DeviceMemory, impl FnOnce(vk::DeviceMemory) + use<>>, ImportMakeError> {
+    // The import takes a descriptor of its own, which it owns on success.
+    let fd = fd
+        .try_clone_to_owned()
+        .map_err(|_| "the dma-buf could not be duplicated")?;
+    let mut accepted = vk::MemoryFdPropertiesKHR::default();
+    // SAFETY: a valid dma-buf descriptor and a structure for the answer.
+    unsafe {
+        support.memory_fd.get_memory_fd_properties(
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+            fd.as_raw_fd(),
+            &mut accepted,
+        )
+    }
+    .map_err(|error| vk_import_error("vkGetMemoryFdPropertiesKHR", error))?;
+    let types = requirements.memory_type_bits & accepted.memory_type_bits;
+    if types == 0 {
+        return Err(ImportMakeError::unsupported(
+            "no memory type both the dma-buf and what it backs allow",
+        ));
+    }
+    let mut import = vk::ImportMemoryFdInfoKHR::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+        .fd(fd.as_raw_fd());
+    let mut dedicated =
+        dedicated_to.map(|image| vk::MemoryDedicatedAllocateInfo::default().image(image));
+    let mut allocate = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(types.trailing_zeros())
+        .push_next(&mut import);
+    if let Some(dedicated) = dedicated.as_mut() {
+        allocate = allocate.push_next(dedicated);
+    }
+    let device = &gpu.device;
+    // SAFETY: a well-formed allocate info importing a live descriptor.
+    let memory = unsafe { device.allocate_memory(&allocate, None) }
+        .map_err(|error| vk_import_error("importing a dma-buf", error))?;
+    // The allocation owns the descriptor now.
+    std::mem::forget(fd);
+    #[cfg(test)]
+    TEST_MEMORY_IMPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(gpu::Guard::new(memory, |memory| {
+        // SAFETY: memory of this device's, bound to nothing which survives.
+        unsafe { device.free_memory(memory, None) };
+    }))
+}
+
+pub(crate) struct ImportMakeError {
+    pub(crate) kind: ImportFailureKind,
+    pub(crate) reason: String,
 }
 
 impl ImportMakeError {
@@ -310,15 +472,12 @@ fn make(gpu: &'static Gpu, picture: &Arc<Dmabuf>) -> Result<Imported, ImportMake
         .dmabuf
         .as_ref()
         .ok_or_else(|| ImportMakeError::unsupported("the device cannot import dma-bufs"))?;
-    let &(_, format, opaque) = FORMATS
-        .iter()
-        .find(|(code, _, _)| *code == picture.fourcc)
-        .ok_or_else(|| {
-            ImportMakeError::unsupported(format!(
-                "fourcc {:#x} is not one the pass samples",
-                picture.fourcc
-            ))
-        })?;
+    let (format, components) = sampled_as(picture.fourcc).ok_or_else(|| {
+        ImportMakeError::unsupported(format!(
+            "fourcc {:#x} is not one the pass samples",
+            picture.fourcc
+        ))
+    })?;
     // The advertised modifier list already verifies sampled-image features
     // AND external DMA_BUF importability for the selected physical device.
     // An unsupported tuple cannot become valid through retrying allocations.
@@ -341,7 +500,7 @@ fn make(gpu: &'static Gpu, picture: &Arc<Dmabuf>) -> Result<Imported, ImportMake
     if picture.planes.iter().any(|plane| plane.stride == 0) {
         return Err(ImportMakeError::unsupported("zero DMA-BUF plane stride"));
     }
-    if picture.modifier == 0
+    if picture.modifier == DRM_FORMAT_MOD_LINEAR
         && picture
             .planes
             .iter()
@@ -405,59 +564,17 @@ fn make(gpu: &'static Gpu, picture: &Arc<Dmabuf>) -> Result<Imported, ImportMake
         // SAFETY: an image of this device's, referred to by nothing.
         unsafe { device.destroy_image(image, None) };
     });
-    // The import takes a descriptor of its own, which it owns on success.
-    let fd = duplicate(first.fd.as_raw_fd()).ok_or("the dma-buf could not be duplicated")?;
-    let mut accepted = vk::MemoryFdPropertiesKHR::default();
-    // SAFETY: a valid dma-buf descriptor and a structure for the answer.
-    unsafe {
-        support.memory_fd.get_memory_fd_properties(
-            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
-            fd.as_raw_fd(),
-            &mut accepted,
-        )
-    }
-    .map_err(|error| vk_import_error("vkGetMemoryFdPropertiesKHR", error))?;
     // SAFETY: the image was just created by this device.
     let requirements = unsafe { device.get_image_memory_requirements(*image) };
-    let types = requirements.memory_type_bits & accepted.memory_type_bits;
-    if types == 0 {
-        return Err(ImportMakeError::unsupported(
-            "no memory type both the image and the dma-buf allow",
-        ));
-    }
-    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(*image);
-    let mut import = vk::ImportMemoryFdInfoKHR::default()
-        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-        .fd(fd.as_raw_fd());
-    let allocate = vk::MemoryAllocateInfo::default()
-        .allocation_size(requirements.size)
-        .memory_type_index(types.trailing_zeros())
-        .push_next(&mut import)
-        .push_next(&mut dedicated);
-    // SAFETY: a well-formed allocate info importing a live descriptor.
-    let memory = unsafe { device.allocate_memory(&allocate, None) }
-        .map_err(|error| format!("importing a dma-buf failed with {error:?}"))?;
-    // The allocation owns the descriptor now.
-    std::mem::forget(fd);
-    let memory = gpu::Guard::new(memory, |memory| {
-        // SAFETY: memory of this device's, bound to nothing which survives.
-        unsafe { device.free_memory(memory, None) };
-    });
+    let memory = import_memory(gpu, support, first.fd.as_fd(), requirements, Some(*image))?;
     // SAFETY: fresh, unbound image and memory from this device.
     unsafe { device.bind_image_memory(*image, *memory, 0) }
         .map_err(|error| vk_import_error("vkBindImageMemory for a dma-buf", error))?;
-    let alpha = match opaque {
-        true => vk::ComponentSwizzle::ONE,
-        false => vk::ComponentSwizzle::IDENTITY,
-    };
     let view_info = vk::ImageViewCreateInfo::default()
         .image(*image)
         .view_type(vk::ImageViewType::TYPE_2D)
         .format(format)
-        .components(vk::ComponentMapping {
-            a: alpha,
-            ..Default::default()
-        })
+        .components(components)
         .subresource_range(color_range());
     // SAFETY: a view of an image of this device's, bound to memory.
     let view = unsafe { device.create_image_view(&view_info, None) }
@@ -469,13 +586,6 @@ fn make(gpu: &'static Gpu, picture: &Arc<Dmabuf>) -> Result<Imported, ImportMake
         memory: memory.take(),
         view,
     })
-}
-
-fn duplicate(fd: i32) -> Option<OwnedFd> {
-    // SAFETY: duplicating a descriptor the caller holds open.
-    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    // SAFETY: a new descriptor this owns.
-    (copy >= 0).then(|| unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
 /// Whether two descriptors name the same buffer.
@@ -1759,11 +1869,5 @@ mod tests {
             original_set, second,
             "one window reused a descriptor set still leased by another window"
         );
-    }
-
-    #[test]
-    fn fourccs_are_read_little_endian() {
-        // DRM_FORMAT_ARGB8888.
-        assert_eq!(fourcc(b"AR24"), 0x3432_5241);
     }
 }
