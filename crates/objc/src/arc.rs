@@ -573,13 +573,20 @@ type Associations = HashMap<usize, (usize, bool)>;
 /// that never associates anything skip the table.
 static ANY_ASSOCIATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `OBJC_ASSOCIATION_*`: the low byte's bit 0 retains, and `3` copies.
+/// `objc_AssociationPolicy`.
+pub const OBJC_ASSOCIATION_ASSIGN: usize = 0;
+pub const OBJC_ASSOCIATION_RETAIN_NONATOMIC: usize = 1;
+pub const OBJC_ASSOCIATION_COPY_NONATOMIC: usize = 3;
+pub const OBJC_ASSOCIATION_RETAIN: usize = 0x301;
+pub const OBJC_ASSOCIATION_COPY: usize = 0x303;
+
+/// A policy's low byte: bit 0 retains, and `3` copies.
 const POLICY_RETAIN: usize = 1;
 const POLICY_COPY: usize = 3;
 
 /// [`set_associated_with_policy`] with `OBJC_ASSOCIATION_ASSIGN`.
 pub fn set_associated(object: Id, key: *const c_void, value: Id) {
-    set_associated_with_policy(object, key, value, 0);
+    set_associated_with_policy(object, key, value, OBJC_ASSOCIATION_ASSIGN);
 }
 
 /// `objc_setAssociatedObject`: the table retains or copies `value` as

@@ -1612,8 +1612,8 @@ mod tests {
         static KEY: u8 = 0;
         let key = &KEY as *const u8 as *const c_void;
         let (owner, value) = (object(), object());
-        // SAFETY: two live objects; 0x301 is OBJC_ASSOCIATION_RETAIN.
-        unsafe { objc_setAssociatedObject(owner, key, value, 0x301) };
+        // SAFETY: two live objects.
+        unsafe { objc_setAssociatedObject(owner, key, value, crate::arc::OBJC_ASSOCIATION_RETAIN) };
         assert_eq!(crate::arc::retain_count(value), 2);
         assert_eq!(unsafe { objc_getAssociatedObject(owner, key) }, value);
         // SAFETY: the owner is intact and about to be freed.
