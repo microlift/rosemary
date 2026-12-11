@@ -22,6 +22,11 @@ const MUTABLE: u64 = 0x2000_0000;
 /// `flags` bit: the allocation carries a trailing `AtomicUsize` hash slot
 /// after the four-word `CFString` header. Only set on immutable strings this
 /// module allocated, never on compiled literals or mutable strings.
+///
+/// The slot lies past `class_getInstanceSize`, so `object_copy` copies the
+/// bit but not the slot. Copying a string that way is unsupported anyway: the
+/// copy shares `str` and frees it twice, and a Mac's variable-sized strings
+/// are truncated by it the same way.
 const HASH_SLOT: u64 = 0x4000_0000;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -56,6 +61,9 @@ const _: () = {
     assert!(size_of::<HashedCFString>() == size_of::<CFString>() + size_of::<AtomicUsize>());
 };
 
+/// Which hash this is does not matter; that it is a function of the
+/// characters alone does, so two strings spelled the same hash the same
+/// however they were built.
 fn fnv1a(bytes: &[u8]) -> usize {
     let mut h = FNV_OFFSET_BASIS;
     for &byte in bytes {
