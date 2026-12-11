@@ -85,13 +85,39 @@ pub(super) unsafe extern "C" fn synchronize_resource(receiver: Id, _sel: Sel, re
         .dst_offset(offset)
         .size(length);
     encoder.track_copy(Operand::Buffer, Operand::Buffer);
-    // SAFETY: recording into this command buffer.
+    // The device copy may have been written earlier in this same encoder,
+    // which `track_copy` leaves unordered, and the CPU reads the result.
+    let written = vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+    let to_host = vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::HOST_READ);
+    // SAFETY: recording into this command buffer, outside a render pass.
     encoder.record_named("blit synchronizeResource", || unsafe {
-        command
-            .gpu
-            .device
-            .cmd_copy_buffer(command.command_buffer, device, host, &[region]);
+        let gpu = &command.gpu.device;
+        gpu.cmd_pipeline_barrier(
+            command.command_buffer,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[written],
+            &[],
+            &[],
+        );
+        gpu.cmd_copy_buffer(command.command_buffer, device, host, &[region]);
+        gpu.cmd_pipeline_barrier(
+            command.command_buffer,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[to_host],
+            &[],
+            &[],
+        );
     });
+    super::hazards::count_barrier();
+    super::hazards::count_barrier();
     command.retain(resource);
 }
 
