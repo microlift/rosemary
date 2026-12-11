@@ -88,24 +88,13 @@ pub(super) unsafe extern "C" fn synchronize_resource(receiver: Id, _sel: Sel, re
         Operand::Buffer(device, 0, length),
         Operand::Buffer(host, offset, length),
     );
-    let to_host = vk::MemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-        .dst_access_mask(vk::AccessFlags::HOST_READ);
-    // SAFETY: recording into this command buffer, outside a render pass.
+    // SAFETY: recording into this command buffer.
     encoder.record_named("blit synchronizeResource", || unsafe {
-        let gpu = &command.gpu.device;
-        gpu.cmd_copy_buffer(command.command_buffer, device, host, &[region]);
-        gpu.cmd_pipeline_barrier(
-            command.command_buffer,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::HOST,
-            vk::DependencyFlags::empty(),
-            &[to_host],
-            &[],
-            &[],
-        );
+        command
+            .gpu
+            .device
+            .cmd_copy_buffer(command.command_buffer, device, host, &[region]);
     });
-    super::hazards::count_barrier();
     command.retain(resource);
 }
 

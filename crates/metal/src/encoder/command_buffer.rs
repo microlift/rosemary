@@ -376,6 +376,7 @@ pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
     // Later submissions, and the presentation of what this one drew, see
     // everything it wrote.
     command.flush_hazards();
+    command.make_writes_host_visible();
     if command.timestamps != vk::QueryPool::null() {
         // SAFETY: recording into this command buffer, which has not ended.
         unsafe {
@@ -616,8 +617,10 @@ fn split(
     waits: Vec<(vk::Semaphore, u64)>,
 ) {
     let gpu = command.gpu;
-    // Work on another queue waiting for the signal reads what came before.
+    // Work on another queue waiting for the signal, or the CPU waiting on a
+    // shared event, reads what came before.
     command.flush_hazards();
+    command.make_writes_host_visible();
     let allocate = vk::CommandBufferAllocateInfo::default()
         .command_pool(command.pool)
         .level(vk::CommandBufferLevel::PRIMARY)

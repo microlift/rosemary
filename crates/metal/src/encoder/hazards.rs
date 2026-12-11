@@ -331,6 +331,28 @@ pub(super) fn count_barrier() {
 }
 
 impl CommandBuffer {
+    /// Make every write recorded so far visible to the CPU once the batch it
+    /// ends is done. A fence or semaphore wait alone does not; Metal's
+    /// completion and shared-event waits do.
+    pub(super) fn make_writes_host_visible(&self) {
+        let memory = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+        // SAFETY: recording into this command buffer, outside a render pass.
+        unsafe {
+            self.gpu.device.cmd_pipeline_barrier(
+                self.command_buffer,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[memory],
+                &[],
+                &[],
+            )
+        };
+        count_barrier();
+    }
+
     /// Order the copies recorded so far before the ones recorded next.
     pub(super) fn order_copies(&self) {
         let memory = vk::MemoryBarrier::default()
