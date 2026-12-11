@@ -1,5 +1,6 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use objc::class::Class;
 
@@ -18,6 +19,13 @@ const OWNED: u64 = 0x1000_0000;
 /// `__NSCFString` has to descend from `NSMutableString` or a guest's
 /// `isKindOfClass:` disagrees with the object it is holding.
 const MUTABLE: u64 = 0x2000_0000;
+/// `flags` bit: the allocation carries a trailing `AtomicUsize` hash slot
+/// after the four-word `CFString` header. Only set on immutable strings this
+/// module allocated, never on compiled literals or mutable strings.
+const HASH_SLOT: u64 = 0x4000_0000;
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// The four words a `CFString` is.
 #[repr(C)]
@@ -29,6 +37,51 @@ pub struct CFString {
     str: *const u8,
     /// Characters, not bytes. For an 8-bit string the two are the same.
     length: i64,
+}
+
+/// A `CFString` with a trailing slot for its cached FNV-1a hash.
+///
+/// Kept separate from `CFString` so compiled `__cfstring` literals (four words
+/// in the guest image) and subclasses that embed `CFString` as a prefix keep
+/// the exact four-word layout.
+#[repr(C)]
+struct HashedCFString {
+    header: CFString,
+    /// Cached FNV-1a hash, or 0 while uncomputed.
+    hash: AtomicUsize,
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(HashedCFString, hash) == size_of::<CFString>());
+    assert!(size_of::<HashedCFString>() == size_of::<CFString>() + size_of::<AtomicUsize>());
+};
+
+fn fnv1a(bytes: &[u8]) -> usize {
+    let mut h = FNV_OFFSET_BASIS;
+    for &byte in bytes {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h as usize
+}
+
+fn allocate_string(mutable: bool) -> (*mut CFString, u64) {
+    let cls = class();
+    if mutable {
+        // SAFETY: `cls` is registered with `size_of::<CFString>()`.
+        return (
+            unsafe { crate::base::allocate::<CFString>(cls) },
+            OWNED | MUTABLE,
+        );
+    }
+    const EXTRA: usize = size_of::<HashedCFString>() - size_of::<CFString>();
+    debug_assert_eq!(cls.instance_size(), size_of::<CFString>());
+    // `cls` is registered with `size_of::<CFString>()`; `create_instance`
+    // zeroes all `size_of::<HashedCFString>()` bytes and sets `isa`.
+    (
+        objc::object::create_instance(cls, EXTRA) as *mut CFString,
+        OWNED | HASH_SLOT,
+    )
 }
 
 pub type CFStringRef = *const c_void;
@@ -166,11 +219,14 @@ pub fn immortal(text: &str) -> CFTypeRef {
     let mut bytes = text.as_bytes().to_vec();
     bytes.push(0);
     let str = Box::leak(bytes.into_boxed_slice()).as_ptr();
-    let object = Box::leak(Box::new(CFString {
-        isa: objc::class::ptr(constant_class()),
-        flags: 0,
-        str,
-        length: text.len() as i64,
+    let object = Box::leak(Box::new(HashedCFString {
+        header: CFString {
+            isa: objc::class::ptr(constant_class()),
+            flags: HASH_SLOT,
+            str,
+            length: text.len() as i64,
+        },
+        hash: AtomicUsize::new(fnv1a(text.as_bytes())),
     }));
     std::ptr::from_mut(object) as CFTypeRef
 }
@@ -207,15 +263,7 @@ fn install_string_methods(class: &'static Class) {
         let Some(s) = (unsafe { as_string(receiver as CFTypeRef) }) else {
             return 0;
         };
-        // FNV-1a over the characters, so that two strings spelled the same hash
-        // the same however they were built. Which function it is does not
-        // matter; that it is a function of the *characters* does.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in s.utf8() {
-            h ^= byte as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h as usize
+        s.hash_value()
     }
 
     unsafe extern "C" fn length(receiver: objc::object::Id, _sel: objc::sel::Sel) -> usize {
@@ -429,6 +477,35 @@ impl CFString {
         self.length.max(0) as CFIndex
     }
 
+    /// FNV-1a over the UTF-8 characters, cached lazily on immutable heap
+    /// strings so repeated dictionary lookups avoid rehashing.
+    fn hash_value(&self) -> usize {
+        if self.flags & (HASH_SLOT | MUTABLE) == HASH_SLOT {
+            // SAFETY: `HASH_SLOT` is only set on `HashedCFString` allocations.
+            let slot = unsafe { &(*(self as *const CFString as *const HashedCFString)).hash };
+            let cached = slot.load(Ordering::Relaxed);
+            if cached != 0 {
+                return cached;
+            }
+            let computed = self.compute_hash();
+            slot.store(computed, Ordering::Relaxed);
+            return computed;
+        }
+        self.compute_hash()
+    }
+
+    fn compute_hash(&self) -> usize {
+        if self.str.is_null() || self.length <= 0 {
+            return fnv1a(&[]);
+        }
+        if self.flags & WIDE == 0 {
+            // SAFETY: `str` points at `length` bytes, by the layout above.
+            let bytes = unsafe { std::slice::from_raw_parts(self.str, self.length as usize) };
+            return fnv1a(bytes);
+        }
+        fnv1a(&self.utf8())
+    }
+
     /// The bytes as a NUL-terminated C string, if they already are one.
     ///
     /// `CFStringGetCStringPtr`'s contract: null unless the answer is free. A
@@ -465,6 +542,51 @@ pub unsafe fn set_utf16(string: CFTypeRef, units: &[u16]) -> bool {
     true
 }
 
+fn make_bytes(bytes: &[u8], mutable: bool) -> CFTypeRef {
+    // 8-bit storage counts bytes as characters, which is only true of ASCII:
+    // other UTF-8 is kept as UTF-16, so its length and indices are the ones a
+    // Mac reports, and a caller sizing a buffer from them does not cut a
+    // character in half.
+    if !bytes.is_ascii()
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return make_utf16(&text.encode_utf16().collect::<Vec<u16>>(), mutable);
+    }
+    let (object, flags) = allocate_string(mutable);
+    if object.is_null() {
+        return std::ptr::null();
+    }
+    let mut owned = bytes.to_vec();
+    owned.push(0);
+    let str = Box::into_raw(owned.into_boxed_slice()) as *const u8;
+    // SAFETY: `object` is a freshly allocated string with `isa` set and any
+    // trailing hash slot zeroed.
+    unsafe {
+        (*object).flags = flags;
+        (*object).str = str;
+        (*object).length = bytes.len() as i64;
+    }
+    object as CFTypeRef
+}
+
+fn make_utf16(units: &[u16], mutable: bool) -> CFTypeRef {
+    let (object, flags) = allocate_string(mutable);
+    if object.is_null() {
+        return std::ptr::null();
+    }
+    let mut owned = units.to_vec();
+    owned.push(0);
+    let str = Box::into_raw(owned.into_boxed_slice()) as *const u8;
+    // SAFETY: `object` is a freshly allocated string with `isa` set and any
+    // trailing hash slot zeroed.
+    unsafe {
+        (*object).flags = flags | WIDE;
+        (*object).str = str;
+        (*object).length = units.len() as i64;
+    }
+    object as CFTypeRef
+}
+
 /// Build a string from 8-bit bytes this runtime will own, or from UTF-16 bytes
 /// in this machine's order.
 ///
@@ -472,16 +594,6 @@ pub unsafe fn set_utf16(string: CFTypeRef, units: &[u16]) -> bool {
 /// so that `CFStringGetCStringPtr` can answer without copying - which is the one
 /// thing a caller of it is entitled to expect.
 pub fn from_bytes(bytes: &[u8], wide: bool) -> CFTypeRef {
-    // 8-bit storage counts bytes as characters, which is only true of ASCII:
-    // other UTF-8 is kept as UTF-16, so its length and indices are the ones a
-    // Mac reports, and a caller sizing a buffer from them does not cut a
-    // character in half.
-    if !wide
-        && !bytes.is_ascii()
-        && let Ok(text) = std::str::from_utf8(bytes)
-    {
-        return from_utf16(&text.encode_utf16().collect::<Vec<u16>>());
-    }
     if wide {
         // An odd trailing byte is not a code unit and there is nothing to pair
         // it with, so it is dropped rather than paired with whatever follows.
@@ -491,23 +603,7 @@ pub fn from_bytes(bytes: &[u8], wide: bool) -> CFTypeRef {
             .collect();
         return from_utf16(&units);
     }
-    // SAFETY: `CFString` begins with `isa` and is the layout `class` was
-    // registered with.
-    let object: *mut CFString = unsafe { crate::base::allocate(class()) };
-    if object.is_null() {
-        return std::ptr::null();
-    }
-    let mut owned = bytes.to_vec();
-    owned.push(0);
-    let str = Box::into_raw(owned.into_boxed_slice()) as *const u8;
-    // SAFETY: `object` is a live instance of `class()`, so its four words are
-    // ours to fill in. The `isa` is already set.
-    unsafe {
-        (*object).flags = OWNED;
-        (*object).str = str;
-        (*object).length = bytes.len() as i64;
-    }
-    object as CFTypeRef
+    make_bytes(bytes, false)
 }
 
 /// Build a wide string from code units this runtime will own.
@@ -518,21 +614,7 @@ pub fn from_bytes(bytes: &[u8], wide: bool) -> CFTypeRef {
 /// what was allocated. Terminated with a NUL unit for the same reason the 8-bit
 /// case is: a guest that walks the characters expects the end to be there.
 pub fn from_utf16(units: &[u16]) -> CFTypeRef {
-    // SAFETY: `CFString` begins with `isa` and is the layout `class` was
-    // registered with.
-    let object: *mut CFString = unsafe { crate::base::allocate(class()) };
-    if object.is_null() {
-        return std::ptr::null();
-    }
-    let mut owned = units.to_vec();
-    owned.push(0);
-    let str = Box::into_raw(owned.into_boxed_slice()) as *const u8;
-    unsafe {
-        (*object).flags = OWNED | WIDE;
-        (*object).str = str;
-        (*object).length = units.len() as i64;
-    }
-    object as CFTypeRef
+    make_utf16(units, false)
 }
 
 /// Copy a string's characters into a new mutable one, keeping the
@@ -542,25 +624,15 @@ pub fn from_utf16(units: &[u16]) -> CFTypeRef {
 /// characters are stored would change what `CFStringGetLength` counts: an 8-bit
 /// string's length is its bytes, a wide one's is its characters.
 pub fn new_mutable_copy(s: &CFString) -> CFTypeRef {
-    let object = match s.is_wide() {
-        true => from_utf16(&s.utf16()),
-        false => from_bytes(&s.utf8(), false),
-    };
-    if !object.is_null() {
-        // SAFETY: a `__NSCFString` this call just made.
-        unsafe { (*(object as *mut CFString)).flags |= MUTABLE };
+    match s.is_wide() {
+        true => make_utf16(&s.utf16(), true),
+        false => make_bytes(&s.utf8(), true),
     }
-    object
 }
 
 /// Build an empty mutable string.
 pub fn new_mutable() -> CFTypeRef {
-    let object = from_bytes(&[], false);
-    if !object.is_null() {
-        // SAFETY: a `__NSCFString` this call just made.
-        unsafe { (*(object as *mut CFString)).flags |= MUTABLE };
-    }
-    object
+    make_bytes(&[], true)
 }
 
 /// Build an empty mutable string using a subclass with additional storage.
@@ -693,4 +765,77 @@ pub unsafe fn release_storage(object: *mut CFString) {
 /// `p` must be null or NUL-terminated.
 pub unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
     (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn immutable_string_caches_fnv1a_hash() {
+        crate::bootstrap();
+        for text in ["", "CTFontSizeAttribute", "caf\u{00e9}"] {
+            let s = from_bytes(text.as_bytes(), false);
+            let expected = fnv1a(text.as_bytes());
+            // SAFETY: `s` is a freshly allocated `HashedCFString`.
+            unsafe {
+                let hashed = &*(s as *const HashedCFString);
+                assert_eq!(hashed.hash.load(Ordering::Relaxed), 0);
+                assert_eq!(crate::api::CFHash(s), expected);
+                assert_eq!(hashed.hash.load(Ordering::Relaxed), expected);
+                assert_eq!(crate::api::CFHash(s), expected);
+                crate::api::CFRelease(s);
+            }
+        }
+
+        let imm = immortal("CTFontNameAttribute");
+        let expected = fnv1a(b"CTFontNameAttribute");
+        // SAFETY: `imm` is a `HashedCFString` allocated by `immortal`.
+        unsafe {
+            let hashed = &*(imm as *const HashedCFString);
+            assert_eq!(hashed.hash.load(Ordering::Relaxed), expected);
+            assert_eq!(crate::api::CFHash(imm), expected);
+        }
+    }
+
+    #[test]
+    fn mutable_string_recomputes_hash_after_mutation() {
+        crate::bootstrap();
+        let mutable = new_mutable();
+        let first = from_bytes(b"alpha", false);
+        let second = from_bytes("b\u{00ea}ta".as_bytes(), false);
+        // SAFETY: all strings are live instances allocated above.
+        unsafe {
+            assert_eq!(crate::api::CFHash(mutable), fnv1a(b""));
+            assert!(set_bytes(mutable, b"alpha"));
+            assert_eq!(crate::api::CFHash(mutable), crate::api::CFHash(first));
+            assert!(set_bytes(mutable, "b\u{00ea}ta".as_bytes()));
+            assert_eq!(crate::api::CFHash(mutable), crate::api::CFHash(second));
+            for s in [mutable, first, second] {
+                crate::api::CFRelease(s);
+            }
+        }
+    }
+
+    #[test]
+    fn constant_literal_without_hash_slot_hashes_identically() {
+        // Clang's 8-bit `__cfstring` literal flags.
+        const CFSTRING_LITERAL_FLAGS: u64 = 0x07c8;
+        crate::bootstrap();
+        let bytes = b"NSFont\0";
+        let literal = CFString {
+            isa: objc::class::ptr(constant_class()),
+            flags: CFSTRING_LITERAL_FLAGS,
+            str: bytes.as_ptr(),
+            length: (bytes.len() - 1) as i64,
+        };
+        let heap = from_bytes(b"NSFont", false);
+        // SAFETY: `literal` is a valid four-word `__NSCFConstantString`.
+        unsafe {
+            let literal_ref = std::ptr::from_ref(&literal) as CFTypeRef;
+            assert_eq!(crate::api::CFHash(literal_ref), crate::api::CFHash(heap));
+            assert_ne!(crate::api::CFEqual(literal_ref, heap), 0);
+            crate::api::CFRelease(heap);
+        }
+    }
 }

@@ -230,6 +230,8 @@ const OUTSIDE_SHARDS: usize = 64;
 /// every pointer asked about - is answered without hashing.
 static OUTSIDE_LO: AtomicUsize = AtomicUsize::new(usize::MAX);
 static OUTSIDE_HI: AtomicUsize = AtomicUsize::new(0);
+/// Heap objects fall inside the bounds above; this keeps them off the locks.
+static OUTSIDE_FILTER: crate::address::AddressFilter = crate::address::AddressFilter::new();
 
 fn outside(p: usize) -> &'static RwLock<crate::address::AddressMap<()>> {
     &OUTSIDE[(crate::address::mix(p as u64) >> 58) as usize % OUTSIDE_SHARDS]
@@ -237,6 +239,7 @@ fn outside(p: usize) -> &'static RwLock<crate::address::AddressMap<()>> {
 
 fn note_outside(class: &'static Class) {
     let p = std::ptr::from_ref(class) as usize;
+    OUTSIDE_FILTER.insert(p);
     outside(p)
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -265,6 +268,7 @@ pub fn is_known(p: *const Class) -> bool {
     }
     let p = p as usize;
     (OUTSIDE_LO.load(Ordering::Acquire)..OUTSIDE_HI.load(Ordering::Acquire)).contains(&p)
+        && OUTSIDE_FILTER.may_contain(p)
         && outside(p)
             .read()
             .unwrap_or_else(|e| e.into_inner())

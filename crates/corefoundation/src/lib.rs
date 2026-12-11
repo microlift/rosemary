@@ -39,23 +39,26 @@ pub mod uuid;
 
 /// Install the classes this crate owns. Idempotent.
 pub fn bootstrap() {
-    objc::bootstrap();
-    string::class();
-    string::constant_class();
-    collections::array_class();
-    collections::set_class();
-    collections::dictionary_class();
-    collections::number_class();
-    collections::boolean_class();
-    collections::data_class();
-    url::class();
-    uuid::class();
-    stream::class();
-    // The class a Mac gives every CoreFoundation object that has no Foundation
-    // counterpart. A bridge looks it up by name to wrap such objects.
-    // FIXME (ACCURACY): this tree's own CF type classes descend from `NSObject`
-    // directly rather than from it.
-    base::abstract_class(c"__NSCFType", None);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        objc::bootstrap();
+        string::class();
+        string::constant_class();
+        collections::array_class();
+        collections::set_class();
+        collections::dictionary_class();
+        collections::number_class();
+        collections::boolean_class();
+        collections::data_class();
+        url::class();
+        uuid::class();
+        stream::class();
+        // The class a Mac gives every CoreFoundation object that has no Foundation
+        // counterpart. A bridge looks it up by name to wrap such objects.
+        // FIXME (ACCURACY): this tree's own CF type classes descend from `NSObject`
+        // directly rather than from it.
+        base::abstract_class(c"__NSCFType", None);
+    });
 }
 
 exports::exports! {
