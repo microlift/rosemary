@@ -13,7 +13,7 @@ pub mod memory {
     /// `MAP_ALIGNED_SUPER` only makes promotion possible; it promises nothing.
     pub const HUGE_2MB: Option<crate::memory::HugePages> = None;
 
-    pub use crate::memory::no_dma_buf as dma_buf;
+    pub(crate) use crate::memory::no_dma_buf as dma_buf;
 
     pub fn object() -> std::io::Result<std::os::fd::OwnedFd> {
         use std::os::fd::FromRawFd;

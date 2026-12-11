@@ -19,7 +19,7 @@ pub mod memory {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 
-    pub use crate::memory::no_dma_buf as dma_buf;
+    pub(crate) use crate::memory::no_dma_buf as dma_buf;
 }
 
 use std::io;
