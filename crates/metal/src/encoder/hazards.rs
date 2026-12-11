@@ -106,22 +106,151 @@ impl Hazards {
     }
 }
 
-/// What a blit reads or writes.
+/// The texels of an image a copy reaches: whole levels and layers, and a box
+/// within each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Texels {
+    pub aspect: vk::ImageAspectFlags,
+    pub levels: (u32, u32),
+    pub layers: (u32, u32),
+    pub origin: [u32; 3],
+    pub size: [u32; 3],
+}
+
+impl Texels {
+    /// One level and slice of a copy's region, `size` texels from its origin.
+    pub(super) fn of(
+        aspect: vk::ImageAspectFlags,
+        region: &gpu::CheckedRegion,
+        size: [u32; 3],
+    ) -> Self {
+        Texels {
+            aspect,
+            levels: (region.level, region.level + 1),
+            layers: (region.slice, region.slice + 1),
+            origin: region.origin,
+            size,
+        }
+    }
+
+    /// Every texel of `image`.
+    pub(super) fn all(image: &gpu::GpuImage) -> Self {
+        Texels {
+            aspect: image.aspect,
+            levels: (image.base_level, image.base_level + image.levels),
+            layers: (image.base_layer, image.base_layer + image.layers),
+            origin: [0; 3],
+            size: [u32::MAX; 3],
+        }
+    }
+
+    fn overlaps(&self, other: &Texels) -> bool {
+        let span = |(a, b): (u32, u32), (c, d): (u32, u32)| a < d && c < b;
+        let extent = |axis: usize, texels: &Texels| {
+            let start = texels.origin[axis];
+            (start, start.saturating_add(texels.size[axis]))
+        };
+        self.aspect.intersects(other.aspect)
+            && span(self.levels, other.levels)
+            && span(self.layers, other.layers)
+            && (0..3).all(|axis| span(extent(axis, self), extent(axis, other)))
+    }
+}
+
+/// What a blit reads or writes, as the copy reaches it on the device.
 #[derive(Clone, Copy)]
 pub(super) enum Operand {
-    Buffer,
-    /// A texture, through the aspects the copy names.
-    Texture(Id, vk::ImageAspectFlags),
+    /// `length` bytes from `offset` of a Vulkan buffer.
+    Buffer(vk::Buffer, u64, u64),
+    /// A texture and the texels of its image the copy reaches.
+    Texture(Id, vk::Image, Texels),
 }
 
 impl Operand {
     fn tracked(self) -> Option<(vk::Image, vk::ImageAspectFlags)> {
         match self {
-            Operand::Buffer => None,
-            Operand::Texture(texture, aspect) => {
-                tracked_image(texture).map(|image| (image, aspect))
+            Operand::Buffer(..) => None,
+            Operand::Texture(texture, _, texels) => {
+                tracked_image(texture).map(|image| (image, texels.aspect))
             }
         }
+    }
+
+    fn memory(self) -> (Memory, Extent) {
+        match self {
+            Operand::Buffer(buffer, offset, length) => (
+                Memory::Buffer(buffer),
+                Extent::Bytes(offset, offset.saturating_add(length)),
+            ),
+            Operand::Texture(_, image, texels) => (Memory::Image(image), Extent::Texels(texels)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Memory {
+    Buffer(vk::Buffer),
+    Image(vk::Image),
+}
+
+#[derive(Clone, Copy)]
+enum Extent {
+    /// `start..end` bytes.
+    Bytes(u64, u64),
+    Texels(Texels),
+}
+
+impl Extent {
+    fn overlaps(&self, other: &Extent) -> bool {
+        match (self, other) {
+            (Extent::Bytes(a, b), Extent::Bytes(c, d)) => a < d && c < b,
+            (Extent::Texels(a), Extent::Texels(b)) => a.overlaps(b),
+            // One handle is a buffer or an image, never both.
+            _ => true,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Touched {
+    written: Vec<Extent>,
+    read: Vec<Extent>,
+}
+
+/// What a blit encoder's copies touched since they were last ordered.
+///
+/// Metal orders a blit after an earlier one in the same encoder which wrote
+/// what it touches, or read what it writes. Vulkan transfers have no such
+/// order, so a copy which conflicts with an earlier one waits for it.
+/// Copies are compared by the Vulkan handle and the range they reach: two
+/// handles that alias are resources placed in a heap, which Metal does not
+/// track either.
+#[derive(Default)]
+pub(super) struct CopyAccesses {
+    touched: std::collections::HashMap<Memory, Touched>,
+}
+
+impl CopyAccesses {
+    fn conflicts(&self, operand: Operand, writes: bool) -> bool {
+        let (memory, extent) = operand.memory();
+        let Some(touched) = self.touched.get(&memory) else {
+            return false;
+        };
+        let overlaps = |extents: &[Extent]| extents.iter().any(|other| other.overlaps(&extent));
+        overlaps(&touched.written) || (writes && overlaps(&touched.read))
+    }
+
+    fn note(&mut self, operand: Operand, writes: bool) {
+        let (memory, extent) = operand.memory();
+        let touched = self.touched.entry(memory).or_default();
+        match writes {
+            true => touched.written.push(extent),
+            false => touched.read.push(extent),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.touched.clear();
     }
 }
 
@@ -202,11 +331,32 @@ pub(super) fn count_barrier() {
 }
 
 impl CommandBuffer {
+    /// Order the copies recorded so far before the ones recorded next.
+    pub(super) fn order_copies(&self) {
+        let memory = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+        // SAFETY: recording into this command buffer, outside a render pass.
+        unsafe {
+            self.gpu.device.cmd_pipeline_barrier(
+                self.command_buffer,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[memory],
+                &[],
+                &[],
+            )
+        };
+        count_barrier();
+    }
+
     /// Wait for all the work which ended since the last full barrier, and
-    /// make the images it wrote visible to everything after.
-    pub(super) fn flush_hazards(&mut self) {
+    /// make the images it wrote visible to everything after. Answers whether
+    /// a barrier was recorded.
+    pub(super) fn flush_hazards(&mut self) -> bool {
         if self.hazards.is_empty() {
-            return;
+            return false;
         }
         let barriers = image_barriers(
             &self.hazards.written,
@@ -227,6 +377,7 @@ impl CommandBuffer {
         };
         self.hazards.clear();
         count_barrier();
+        true
     }
 
     /// Order a pass's attachment accesses after earlier passes' writes to
@@ -396,15 +547,12 @@ impl Encoder {
     }
 
     /// Order a blit's copy from `source` to `destination` after the earlier
-    /// work it conflicts with, and remember what it touches for the work
-    /// after the encoder.
-    ///
-    /// Copies within one encoder are not ordered against each other, as they
-    /// were not before blits were tracked.
-    pub(super) fn track_copy(&mut self, source: Operand, destination: Operand) {
+    /// work it conflicts with, the encoder's own earlier copies included, and
+    /// remember what it touches for the work after the encoder.
+    pub(super) fn track_copy(&mut self, from: Operand, to: Operand) {
         let hazards = &self.command().hazards;
-        let source = source.tracked();
-        let destination = destination.tracked();
+        let source = from.tracked();
+        let destination = to.tracked();
         // Earlier work writes only tracked images, which no buffer or placed
         // texture shares memory with, so only a tracked source can conflict.
         let conflicts = source.is_some_and(|(image, _)| hazards.wrote(image))
@@ -413,9 +561,16 @@ impl Encoder {
                 // Earlier work may have read memory no tracked image names.
                 None => true,
             };
-        if conflicts {
-            self.command().flush_hazards();
+        // A full barrier orders this encoder's earlier copies too.
+        if conflicts && self.command().flush_hazards() {
+            self.copy_accesses.clear();
         }
+        if self.copy_accesses.conflicts(from, false) || self.copy_accesses.conflicts(to, true) {
+            self.command().order_copies();
+            self.copy_accesses.clear();
+        }
+        self.copy_accesses.note(from, false);
+        self.copy_accesses.note(to, true);
         match destination {
             Some((image, aspect)) => {
                 self.copies
@@ -433,5 +588,39 @@ impl Encoder {
     pub(super) fn leave_copies_pending(&mut self) {
         let copies = std::mem::take(&mut self.copies);
         self.command().hazards.merge(&copies);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texels(level: u32, origin: [u32; 3], size: [u32; 3]) -> Texels {
+        Texels {
+            aspect: vk::ImageAspectFlags::COLOR,
+            levels: (level, level + 1),
+            layers: (0, 1),
+            origin,
+            size,
+        }
+    }
+
+    #[test]
+    fn texel_regions_overlap_only_where_they_share_texels() {
+        let corner = texels(0, [0, 0, 0], [4, 4, 1]);
+        assert!(corner.overlaps(&texels(0, [3, 3, 0], [4, 4, 1])));
+        assert!(
+            !corner.overlaps(&texels(0, [4, 0, 0], [4, 4, 1])),
+            "beside it"
+        );
+        assert!(
+            !corner.overlaps(&texels(1, [0, 0, 0], [4, 4, 1])),
+            "another level"
+        );
+        let depth = Texels {
+            aspect: vk::ImageAspectFlags::DEPTH,
+            ..corner
+        };
+        assert!(!corner.overlaps(&depth), "another aspect");
     }
 }

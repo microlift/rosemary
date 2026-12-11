@@ -3942,6 +3942,71 @@ fn a_pass_overwriting_a_texture_waits_for_the_pass_which_sampled_it() {
     }
 }
 
+/// A copy within a blit encoder which reads what an earlier copy wrote waits
+/// for it, as Metal orders them, and sees what it wrote.
+#[test]
+fn a_copy_reading_what_an_earlier_copy_wrote_waits_for_it() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let words = [7u32; 4];
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let source = new_buffer_with_bytes(device, std::ptr::null(), words.as_ptr().cast(), 16, 0);
+        let (middle, last) = (
+            new_buffer(device, std::ptr::null(), 16, 0),
+            new_buffer(device, std::ptr::null(), 16, 0),
+        );
+        let queue = new_command_queue(device, std::ptr::null());
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        let before = recorded_barriers();
+        copy_buffer(blit, source, middle, 16);
+        assert_eq!(recorded_barriers() - before, 0, "the first copy");
+        copy_buffer(blit, middle, last, 16);
+        assert_eq!(recorded_barriers() - before, 1, "the copy reading it");
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        let contents = object::body::<resource::Buffer>(last).inner.contents as *const u32;
+        assert_eq!(std::slice::from_raw_parts(contents, 4), words);
+        for buffer in [source, middle, last] {
+            objc::arc::release(buffer);
+        }
+    }
+}
+
+/// Copies within a blit encoder which touch different ranges are left to
+/// overlap.
+#[test]
+fn copies_touching_different_ranges_record_no_barrier_between_them() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let (source, destination) = (
+            new_buffer(device, std::ptr::null(), 32, 0),
+            new_buffer(device, std::ptr::null(), 32, 0),
+        );
+        let queue = new_command_queue(device, std::ptr::null());
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        let before = recorded_barriers();
+        copy_buffer_range(blit, source, 0, destination, 0, 16);
+        copy_buffer_range(blit, source, 16, destination, 16, 16);
+        assert_eq!(recorded_barriers() - before, 0);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        for buffer in [source, destination] {
+            objc::arc::release(buffer);
+        }
+    }
+}
+
 /// A buffer of [`HAZARD_SIZE`] square `pixel`s.
 fn pixel_buffer(device: Id, pixel: [u8; 4]) -> Id {
     let pixels = pixel.repeat((HAZARD_SIZE * HAZARD_SIZE) as usize);

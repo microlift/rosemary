@@ -370,6 +370,8 @@ pub(crate) struct Encoder {
     attachments: Vec<(vk::Image, vk::ImageAspectFlags)>,
     /// The tracked images a blit encoder's copies wrote and read.
     copies: Hazards,
+    /// What a blit encoder's copies touched since they were last ordered.
+    copy_accesses: CopyAccesses,
     /// Whether this encoder may write anything but its attachments or
     /// tracked images: a resource a shader writes, a resolve copy, query
     /// results, an attachment whose memory another resource can share, a
