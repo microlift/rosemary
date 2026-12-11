@@ -8578,12 +8578,7 @@ fn six_k_mixed_cpu_and_translucent_gbm_dma_preserves_native_background() {
                     bytes: Arc::new([255, 0, 0, 255].repeat(tw as usize * th as usize)),
                     revision: 7 + count as u64,
                     dmabuf: Some(Arc::clone(&picture)),
-                    dma_sample: Some(scene::DmaSample {
-                        full_width: WIDTH,
-                        full_height: HEIGHT,
-                        crop_x: x,
-                        crop_y: y,
-                    }),
+                    dma_sample: Some(scene::DmaSample::new(&picture, (WIDTH, HEIGHT), (x, y))),
                 }),
             };
             assert!(tile.native.as_ref().unwrap().bytes.len() <= 64 * 1024 * 1024);
@@ -9148,12 +9143,11 @@ fn linear_dma_fallback_maps_only_far_visible_rows_and_keeps_texel_offsets() {
     cropped.frame.height = 32;
     let source = cropped.native.as_mut().unwrap();
     source.bytes = Arc::new([0u8, 255, 0, 255].repeat(32 * 32));
-    source.dma_sample = Some(scene::DmaSample {
-        full_width: 1024,
-        full_height: 1024,
-        crop_x: 512,
-        crop_y: 512,
-    });
+    source.dma_sample = Some(scene::DmaSample::new(
+        source.dmabuf.as_ref().unwrap(),
+        (1024, 1024),
+        (512, 512),
+    ));
     let recovered = linear_dmabuf_cpu_fallback(&cropped)
         .expect("cropped source with producer's original far-offset DMA image");
     let pixels = &recovered.native.as_ref().unwrap().bytes;
@@ -10661,12 +10655,11 @@ fn moving_static_large_dma_source_changes_retained_gpu_pixels() {
             bytes: Arc::new(Vec::new()),
             revision: 42,
             dmabuf: Some(Arc::clone(&picture)),
-            dma_sample: Some(scene::DmaSample {
-                full_width: 6016,
-                full_height: 3384,
-                crop_x,
-                crop_y: 3200,
-            }),
+            dma_sample: Some(scene::DmaSample::new(
+                &picture,
+                (6016, 3384),
+                (crop_x, 3200),
+            )),
         }),
     };
     let first = make(5800);
@@ -18375,9 +18368,14 @@ enum SurfaceLook {
     Rounded,
     /// Over the layer's own rounded, translucent background.
     Background,
+    /// Drawn larger, smaller, and at fractional edges (~1.33x).
+    Enlarged,
+    Reduced,
+    Fractional,
 }
 
-/// Whether this host can hand a surface's memory to the GPU.
+/// Whether this host can hand a surface's memory to the GPU, which alone
+/// scales surface contents.
 fn host_shares_surface_memory() -> bool {
     cfg!(target_os = "linux")
         && std::fs::File::options()
@@ -18390,6 +18388,7 @@ fn host_shares_surface_memory() -> bool {
 /// A window whose layer shows an IOSurface, between a blue view below and a
 /// translucent red view above it, presented through the Vulkan swapchain.
 struct SurfaceScene {
+    look: SurfaceLook,
     window: objc::object::Id,
     surface_view: objc::object::Id,
     surface_layer: objc::object::Id,
@@ -18491,7 +18490,13 @@ impl SurfaceScene {
             }
             (surface_view, surface_layer, parent)
         } else {
-            let (surface_view, surface_layer) = backed(rect(20., 20., 40., 30.), None);
+            let (x, y, width, height) = match look {
+                SurfaceLook::Enlarged => (20., 20., 52., 39.),
+                SurfaceLook::Reduced => (20., 20., 28., 21.),
+                SurfaceLook::Fractional => (20.3, 20.4, 53.3, 39.9),
+                _ => (20., 20., 40., 30.),
+            };
+            let (surface_view, surface_layer) = backed(rect(x, y, width, height), None);
             (surface_view, surface_layer, surface_view)
         };
         send(window, "setContentView:", content);
@@ -18539,7 +18544,7 @@ impl SurfaceScene {
         );
         let surface = unsafe { iosurface::IOSurfaceCreate(properties) };
         assert!(!surface.is_null());
-        Self::paint_surface(surface, &Self::picture_of(10));
+        Self::paint_surface(surface, &Self::picture_of(look, 10));
         send(surface_layer, "setContents:", surface as Id);
         send::<Id>(window, "orderFront:", std::ptr::null_mut());
         *TEST_STORES.lock().unwrap() = (None, None);
@@ -18568,6 +18573,7 @@ impl SurfaceScene {
         let cpu = TEST_STORES.lock().unwrap().0.clone().unwrap();
         ensure_layer_compositor_worker(sdl as usize, &entry);
         Self {
+            look,
             window,
             surface_view,
             surface_layer,
@@ -18582,11 +18588,17 @@ impl SurfaceScene {
         }
     }
 
-    /// Opaque, translucent and clear columns, premultiplied.
-    fn picture_of(shade: u8) -> Vec<u8> {
+    /// Opaque, translucent and clear columns, premultiplied. Scaled, every
+    /// opaque pixel differs, to tell which one each window pixel shows.
+    fn picture_of(look: SurfaceLook, shade: u8) -> Vec<u8> {
         let (width, height) = (Self::WIDTH, Self::HEIGHT);
+        let scaled = matches!(
+            look,
+            SurfaceLook::Enlarged | SurfaceLook::Reduced | SurfaceLook::Fractional
+        );
         (0..width * height)
             .flat_map(|at| match at % width * 3 / width {
+                0 if scaled => [shade, (at % width * 9 + at / width * 4) as u8, 40, 255],
                 0 => [shade, 200, 40, 255],
                 1 => [0, shade / 2, 60, 128],
                 _ => [0, 0, 0, 0],
@@ -18595,7 +18607,7 @@ impl SurfaceScene {
     }
 
     fn picture(&self, shade: u8) -> Vec<u8> {
-        Self::picture_of(shade)
+        Self::picture_of(self.look, shade)
     }
 
     fn paint_surface(surface: corefoundation::base::CFTypeRef, pixels: &[u8]) {
@@ -18938,4 +18950,7 @@ surface_tests! {
     rgba_surface_contents_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Rgba); }
     rounded_surface_contents_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Rounded); }
     background_surface_contents_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Background); }
+    enlarged_surface_contents_composite_like_the_cpu(true) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Enlarged); }
+    reduced_surface_contents_composite_like_the_cpu(true) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Reduced); }
+    fractional_scaled_surface_contents_composite_like_the_cpu(true) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Fractional); }
 }

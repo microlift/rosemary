@@ -1350,9 +1350,16 @@ pub(crate) fn shader() -> Vec<u32> {
 
 /// The scene shader additionally reads variable-length rounded masks. The
 /// ordinary DMA-BUF overlay shader keeps the original two bindings.
+///
+/// It also takes `PICK_WORDS` more push constants. Where the placed width is
+/// not 0, each pixel fetches the source pixel `coreanimation::source_pixel`
+/// picks, in integers: a sampler rounds by the device's sub-texel precision.
 pub(crate) fn scene_shader() -> Vec<u32> {
     build_shader(true).expect("the rounded scene shader is well formed")
 }
+
+/// The scene shader's push constants after its target origin.
+pub(crate) const PICK_WORDS: usize = 6;
 
 fn build_shader(scene: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     use spirv::{Decoration, StorageClass};
@@ -1440,10 +1447,12 @@ fn build_shader(scene: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     ];
     if scene {
         placement_types.extend_from_slice(&[int, int]);
+        placement_types.extend_from_slice(&[uint; PICK_WORDS]);
     }
+    let members = placement_types.len() as u32;
     let placement = b.type_struct(placement_types);
     b.decorate(placement, Decoration::Block, []);
-    for member in 0..if scene { 17 } else { 15 } {
+    for member in 0..members {
         b.member_decorate(
             placement,
             member,
@@ -1517,6 +1526,15 @@ fn build_shader(scene: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     } else {
         (zero_int, zero_int)
     };
+    let pick = if scene {
+        let mut words = [0; PICK_WORDS];
+        for (at, word) in words.iter_mut().enumerate() {
+            *word = member(&mut b, 17 + at as u32, uint_pointer, uint)?;
+        }
+        Some(words)
+    } else {
+        None
+    };
     let target_width = b.bitcast(int, None, target_width)?;
     let target_height = b.bitcast(int, None, target_height)?;
     let global = b.load(uvec3, None, id, None, [])?;
@@ -1572,14 +1590,74 @@ fn build_shader(scene: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     let v = b.f_div(float, None, v, down)?;
     let coordinate = b.composite_construct(vec2, None, [u, v])?;
     let loaded = b.load(sampled, None, overlay, None, [])?;
-    let over = b.image_sample_explicit_lod(
-        vec4,
-        None,
-        loaded,
-        coordinate,
-        spirv::ImageOperands::LOD,
-        [Operand::IdRef(zero)],
-    )?;
+    let sample = |b: &mut Builder| {
+        b.image_sample_explicit_lod(
+            vec4,
+            None,
+            loaded,
+            coordinate,
+            spirv::ImageOperands::LOD,
+            [Operand::IdRef(zero)],
+        )
+    };
+    let over = match pick {
+        Some(
+            [
+                source_width,
+                source_height,
+                placed_width,
+                placed_height,
+                crop_x,
+                crop_y,
+            ],
+        ) => {
+            let zero_uint = b.constant_bit32(uint, 0);
+            let one_uint = b.constant_bit32(uint, 1);
+            let two_uint = b.constant_bit32(uint, 2);
+            let picking = b.i_not_equal(boolean, None, placed_width, zero_uint)?;
+            let (fetching, sampling, picked) = (b.id(), b.id(), b.id());
+            b.selection_merge(picked, spirv::SelectionControl::NONE)?;
+            b.branch_conditional(picking, fetching, sampling, [])?;
+            b.begin_block(Some(fetching))?;
+            let pick = |b: &mut Builder, at: u32, crop: u32, count: u32, placed: u32| {
+                let at = b.bitcast(uint, None, at)?;
+                let at = b.i_add(uint, None, crop, at)?;
+                let doubled = b.i_mul(uint, None, at, two_uint)?;
+                let centre = b.i_add(uint, None, doubled, one_uint)?;
+                let scaled = b.i_mul(uint, None, centre, count)?;
+                let across = b.i_mul(uint, None, placed, two_uint)?;
+                let index = b.u_div(uint, None, scaled, across)?;
+                let last = b.i_sub(uint, None, count, one_uint)?;
+                let index = b.ext_inst(
+                    uint,
+                    None,
+                    glsl,
+                    spirv::GlslStd450Op::UMin as u32,
+                    [Operand::IdRef(index), Operand::IdRef(last)],
+                )?;
+                b.bitcast(int, None, index)
+            };
+            let from_x = pick(&mut b, source_x, crop_x, source_width, placed_width)?;
+            let from_y = pick(&mut b, source_y, crop_y, source_height, placed_height)?;
+            let from = b.composite_construct(ivec2, None, [from_x, from_y])?;
+            let image = b.image(texture, None, loaded)?;
+            let fetched = b.image_fetch(
+                vec4,
+                None,
+                image,
+                from,
+                Some(spirv::ImageOperands::LOD),
+                [Operand::IdRef(zero_int)],
+            )?;
+            b.branch(picked)?;
+            b.begin_block(Some(sampling))?;
+            let sampled = sample(&mut b)?;
+            b.branch(picked)?;
+            b.begin_block(Some(picked))?;
+            b.phi(vec4, None, [(fetched, fetching), (sampled, sampling)])?
+        }
+        None => sample(&mut b)?,
+    };
     // Vulkan sampled-image reads decode R8/B8G8R8A8_SRGB RGB to linear.
     // Rosemary's AppKit backing and RGBA8_UNORM scene accumulator currently
     // use display-referred (encoded) sRGB bytes for source-over composition.

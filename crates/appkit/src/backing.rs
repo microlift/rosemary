@@ -2665,8 +2665,8 @@ fn gpu_surface(sdl: sdl3::Window, p: &Placed) -> Option<GpuSurface> {
     {
         contents.picture = None;
     }
-    // Without `picture` only a snapshot can be shown.
-    if contents.picture.is_none() && contents.snapshot.is_none() {
+    // Without `picture` only a snapshot, at its own size, can be shown.
+    if contents.picture.is_none() && (contents.scaled || contents.snapshot.is_none()) {
         return None;
     }
     // The scene applies view alpha the CPU path does not draw layer contents

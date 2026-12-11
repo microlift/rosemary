@@ -453,7 +453,11 @@ impl SceneBlender {
         let layouts = [set_layout];
         let push = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .size((std::mem::size_of::<crate::overlay::Placement>() + 8) as u32)];
+            .size(
+                (std::mem::size_of::<crate::overlay::Placement>()
+                    + 8
+                    + crate::overlay::PICK_WORDS * 4) as u32,
+            )];
         let pipeline_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&layouts)
             .push_constant_ranges(&push);
@@ -663,23 +667,39 @@ impl SceneBlender {
     }
 
     fn draw(&self, cb: vk::CommandBuffer, placement: &crate::overlay::Placement) {
-        self.draw_at(cb, placement, (0, 0));
+        self.draw_at(cb, placement, (0, 0), None);
     }
 
+    /// `scaled` names a surface staged whole, whose pixels the shader picks.
     fn draw_at(
         &self,
         cb: vk::CommandBuffer,
         placement: &crate::overlay::Placement,
         origin: (i32, i32),
+        scaled: Option<DmaSample>,
     ) {
         if placement.clip_width == 0 || placement.clip_height == 0 {
             return;
         }
         let device = &self.gpu.device;
-        let mut constants = [0u8; 68];
+        // Zero placed sizes leave the layer sampled, as an unscaled one is.
+        let pick = scaled.map_or([0; crate::overlay::PICK_WORDS], |sample| {
+            [
+                sample.source_width,
+                sample.source_height,
+                sample.full_width,
+                sample.full_height,
+                sample.crop_x,
+                sample.crop_y,
+            ]
+        });
+        let mut constants = [0u8; 68 + crate::overlay::PICK_WORDS * 4];
         constants[..60].copy_from_slice(&placement.bytes());
         constants[60..64].copy_from_slice(&origin.0.to_ne_bytes());
         constants[64..68].copy_from_slice(&origin.1.to_ne_bytes());
+        for (at, word) in pick.into_iter().enumerate() {
+            constants[68 + at * 4..72 + at * 4].copy_from_slice(&word.to_ne_bytes());
+        }
         unsafe {
             device.cmd_push_constants(
                 cb,
@@ -728,10 +748,42 @@ pub(super) struct RoundedClip {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct DmaSample {
+    /// The size the whole source is drawn at.
     pub full_width: u32,
     pub full_height: u32,
     pub crop_x: u32,
     pub crop_y: u32,
+    /// The size of the texels staged for the scene: the source's own for a
+    /// surface copied raw, else the placed size the blend already drew.
+    pub source_width: u32,
+    pub source_height: u32,
+}
+
+impl DmaSample {
+    pub(super) fn new(
+        picture: &appkit::backing::Dmabuf,
+        (full_width, full_height): (u32, u32),
+        (crop_x, crop_y): (u32, u32),
+    ) -> Self {
+        let (source_width, source_height) = match picture.surface {
+            Some(_) => (picture.width, picture.height),
+            None => (full_width, full_height),
+        };
+        Self {
+            full_width,
+            full_height,
+            crop_x,
+            crop_y,
+            source_width,
+            source_height,
+        }
+    }
+
+    /// Drawn at another size than its own: the scene stages the whole
+    /// source and picks each pixel's source pixel as the CPU does.
+    pub(super) fn scaled(&self) -> bool {
+        (self.source_width, self.source_height) != (self.full_width, self.full_height)
+    }
 }
 
 #[derive(Clone)]
@@ -2418,6 +2470,7 @@ impl Swapchain {
                         sampled_srgb: 0,
                     },
                     parent_origin,
+                    None,
                 );
                 unsafe {
                     scene_sync(
@@ -2550,7 +2603,12 @@ impl Swapchain {
                     #[cfg(test)]
                     self.last_scene_dispatches
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    blender.draw_at(command_buffer, &placement, target_origin);
+                    blender.draw_at(
+                        command_buffer,
+                        &placement,
+                        target_origin,
+                        scene.native_dma_sample.filter(DmaSample::scaled),
+                    );
                 };
                 if let Some(clips) = &scene.regions {
                     for region in clips {

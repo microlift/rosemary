@@ -1488,6 +1488,9 @@ pub(crate) struct GpuContents {
     pub(crate) area: Rect,
     /// The layer ignores the contents' alpha.
     pub(crate) opaque: bool,
+    /// Drawn at another size than its own, which only a GPU copy of
+    /// `picture` scales as draw_contents does.
+    pub(crate) scaled: bool,
     /// The surface's own memory, where the GPU can copy its pixels out
     /// without a copy on the CPU.
     pub(crate) picture: Option<std::sync::Arc<crate::backing::Dmabuf>>,
@@ -1558,10 +1561,8 @@ pub(crate) fn gpu_contents(view: Id, rect: Rect) -> Option<GpuContents> {
         width as f64 / contents_scale * mapping.scale_x,
         height as f64 / contents_scale * mapping.scale_y,
     );
-    if !drawn_one_to_one(placed, (width, height), (false, false)) {
-        return None;
-    }
     let area = source_area(placed)?;
+    let scaled = (area.width, area.height) != (width as i64, height as i64);
     let picture = crate::backing::surface_dmabuf(surface, opaque);
     let generation = match current {
         true => generation,
@@ -1571,6 +1572,7 @@ pub(crate) fn gpu_contents(view: Id, rect: Rect) -> Option<GpuContents> {
         background,
         area,
         opaque,
+        scaled,
         picture,
         snapshot,
         generation,
@@ -1606,6 +1608,12 @@ fn written_in_place(layer: Id, contents: usize) -> Option<u64> {
         None => changed_metadata(layer),
     }
     Some(picture)
+}
+
+/// Which of `count` source pixels spread over `extent` device pixels the
+/// pixel at `at` samples, in exact integer arithmetic matching the GPU shader.
+fn source_pixel(at: usize, extent: usize, count: usize) -> usize {
+    ((((2 * at as u64 + 1) * count as u64) / (2 * extent as u64)) as usize).min(count - 1)
 }
 
 /// The GPU scene shows `layer` straight from its surface's memory, or no
@@ -3373,11 +3381,10 @@ fn draw_contents(
             source.width as f64 / contents_scale * scale.0,
             source.height as f64 / contents_scale * scale.1,
         );
-        let (x, y, width, height) = placed;
-        let Some(area) = source_area(placed) else {
+        let Some(placed_area) = source_area(placed) else {
             return;
         };
-        let area = area.intersection(&clip).intersection(&Rect {
+        let area = placed_area.intersection(&clip).intersection(&Rect {
             x: 0,
             y: 0,
             width: i64::from(store.width),
@@ -3392,29 +3399,34 @@ fn draw_contents(
             && drawn_one_to_one(placed, (source.width, source.height), mirror)
             && opacity >= 1.0
         {
-            composite_identity_bgra(
-                store,
-                &source,
-                area,
-                x.round() as i64,
-                y.round() as i64,
-                opaque,
-            );
+            composite_identity_bgra(store, &source, area, placed_area.x, placed_area.y, opaque);
             return;
         }
-        let sample = |offset: f64, extent: f64, count: usize, mirrored: bool| {
-            let index = ((offset / extent * count as f64) as usize).min(count - 1);
+        let sample = |at: usize, extent: usize, count: usize, mirrored: bool| {
+            let index = source_pixel(at, extent, count);
             match mirrored {
                 true => count - 1 - index,
                 false => index,
             }
         };
         let columns: Vec<usize> = (area.x..area.x + area.width)
-            .map(|column| sample(column as f64 + 0.5 - x, width, source.width, mirror.0))
+            .map(|column| {
+                sample(
+                    (column - placed_area.x) as usize,
+                    placed_area.width as usize,
+                    source.width,
+                    mirror.0,
+                )
+            })
             .collect();
         let fraction = (opacity.min(1.0) * 256.0).round() as u32;
         for row in area.y..area.y + area.height {
-            let from = sample(row as f64 + 0.5 - y, height, source.height, mirror.1);
+            let from = sample(
+                (row - placed_area.y) as usize,
+                placed_area.height as usize,
+                source.height,
+                mirror.1,
+            );
             let from = &source.bytes[from * source.stride..from * source.stride + source.width * 4];
             let base = (row as usize * store.width as usize + area.x as usize) * 4;
             let to = &mut store.pixels[base..base + area.width as usize * 4];
@@ -4899,6 +4911,12 @@ pub(crate) mod tests {
             assert_eq!(gpu_picture(layer), after);
             assert!(replace_contents(layer, a as Id));
         });
+    }
+
+    #[test]
+    fn a_scaled_pixel_centre_on_a_source_edge_picks_the_pixel_after_it() {
+        // 7.5 of 11 is 15 of 22 exactly, which dividing first misses.
+        assert_eq!(source_pixel(7, 11, 22), 15);
     }
 
     /// Publishes two pixels to `a` and sets it as `layer`'s contents again.

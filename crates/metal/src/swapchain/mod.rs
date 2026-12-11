@@ -2103,15 +2103,12 @@ fn native_scene_source(
         tiles,
         revision,
         cpu_capture,
-        dmabuf,
-        dma_sample: dma_sample.map(
-            |(full_width, full_height, crop_x, crop_y)| scene::DmaSample {
-                full_width,
-                full_height,
-                crop_x,
-                crop_y,
+        dma_sample: dma_sample.zip(dmabuf.as_ref()).map(
+            |((full_width, full_height, crop_x, crop_y), picture)| {
+                scene::DmaSample::new(picture, (full_width, full_height), (crop_x, crop_y))
             },
         ),
+        dmabuf,
     })
 }
 
@@ -2145,12 +2142,9 @@ fn linear_dmabuf_cpu_fallback(layer: &ScenePlacement) -> Option<ScenePlacement> 
     let native = layer.native.as_ref()?;
     let picture = native.dmabuf.as_ref()?;
     let frame = layer.frame;
-    let sample = native.dma_sample.unwrap_or(scene::DmaSample {
-        full_width: frame.width,
-        full_height: frame.height,
-        crop_x: 0,
-        crop_y: 0,
-    });
+    let sample = native
+        .dma_sample
+        .unwrap_or_else(|| scene::DmaSample::new(picture, (frame.width, frame.height), (0, 0)));
     if picture.modifier != appkit::backing::DRM_FORMAT_MOD_LINEAR
         || picture.planes.len() != 1
         || picture.width != sample.full_width
@@ -2369,8 +2363,15 @@ fn native_image_matches_placement(image: &scene::SceneLayer, proposed: &ScenePla
             .snapshot
             .image
             .viewed_through(staged_components(native))
-        && image.snapshot.image.width == proposed.frame.width
-        && image.snapshot.image.height == proposed.frame.height
+        && (image.snapshot.image.width, image.snapshot.image.height) == staged_extent(proposed)
+}
+
+/// The size of the image `layer`'s native source is staged in.
+fn staged_extent(layer: &ScenePlacement) -> (u32, u32) {
+    match layer.native.as_ref().and_then(|native| native.dma_sample) {
+        Some(sample) if sample.scaled() => (sample.source_width, sample.source_height),
+        _ => (layer.frame.width, layer.frame.height),
+    }
 }
 
 /// The swizzle a native source's image is staged with: an IOSurface's bytes
@@ -2598,8 +2599,9 @@ fn surface_read(layer: &ScenePlacement) -> Option<Option<impl Drop + '_>> {
 
 /// Copy the shown part of an IOSurface's memory into a new scene image on the
 /// GPU, straight out of the surface: no copy of it is made on the CPU. The
-/// bytes land as they are; the image's format and view read them as the
-/// surface's dma-buf import does.
+/// bytes land as they are, the whole source where the surface is drawn at
+/// another size, for the scene shader to pick from as the CPU does; the
+/// image's format and view read them as the surface's dma-buf import does.
 fn stage_surface_native_source(
     state: &mut Swapchain,
     layer: &ScenePlacement,
@@ -2625,12 +2627,21 @@ fn stage_surface_native_source(
             .is_none_or(|y| y > sample.full_height)
         || plane.stride % 4 != 0
         || plane.offset % 4 != 0
+        // Bounds the scene shader's pick arithmetic within 32 bits.
+        || !appkit::backing::native_scene_dma_extent_supported(picture.width, picture.height)
     {
         return Err("invalid surface native source".into());
     }
-    let offset = u64::from(plane.offset)
-        + u64::from(sample.crop_y) * u64::from(plane.stride)
-        + u64::from(sample.crop_x) * 4;
+    let (offset, width, height) = match sample.scaled() {
+        true => (u64::from(plane.offset), picture.width, picture.height),
+        false => (
+            u64::from(plane.offset)
+                + u64::from(sample.crop_y) * u64::from(plane.stride)
+                + u64::from(sample.crop_x) * 4,
+            width,
+            height,
+        ),
+    };
     if !native_stage_fits(
         state,
         layer.frame.window,
@@ -3590,13 +3601,10 @@ fn crop_native_to_window(mut placement: ScenePlacement) -> Option<ScenePlacement
     if let Some(capture) = native.cpu_capture.as_mut() {
         capture.damage = None;
     }
-    if native.dmabuf.is_some() {
-        let mut sample = native.dma_sample.unwrap_or(scene::DmaSample {
-            full_width: full.width,
-            full_height: full.height,
-            crop_x: 0,
-            crop_y: 0,
-        });
+    if let Some(picture) = native.dmabuf.as_ref() {
+        let mut sample = native
+            .dma_sample
+            .unwrap_or_else(|| scene::DmaSample::new(picture, (full.width, full.height), (0, 0)));
         sample.crop_x = sample.crop_x.checked_add(x as u32)?;
         sample.crop_y = sample.crop_y.checked_add(y as u32)?;
         native.dma_sample = Some(sample);
