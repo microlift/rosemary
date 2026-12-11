@@ -1074,7 +1074,13 @@ fn make_window(engine: &Engine, gtk: Ptr, width: c_int, height: c_int) -> Option
         (api.gtk_widget_grab_focus)(gtk);
         // Realized, the window has its `wl_surface`, whose id is what the
         // compositor knows it by; presented, it becomes a toplevel.
-        (api.gtk_widget_realize)(window);
+        if let Err(error) = engine::with_large_stack(|| (api.gtk_widget_realize)(window)) {
+            engine::warn_once(&format!(
+                "could not allocate a larger stack for GTK: {error}"
+            ));
+            (api.gtk_window_destroy)(window);
+            return None;
+        }
         let surface = (api.gtk_native_get_surface)((api.gtk_widget_get_native)(window));
         let proxy = match surface.is_null() {
             true => std::ptr::null_mut(),
