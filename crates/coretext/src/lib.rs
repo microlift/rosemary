@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::BuildHasherDefault;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use corefoundation::base::CFTypeRef;
 use corefoundation::callbacks::Policy;
@@ -390,16 +390,50 @@ fn merged_attributes(base: CFTypeRef, overrides: CFTypeRef) -> CFTypeRef {
     new_dictionary(&pairs)
 }
 
-/// `OBJC_ASSOCIATION_RETAIN_NONATOMIC`, to tie a cache guard's lifetime to its font.
-const ASSOCIATION_RETAIN_NONATOMIC: usize = 1;
 /// Marker address used as the associated-object key for [`FontCacheGuard`].
 static CACHE_GUARD_KEY: u8 = 0;
 
+/// What an immutable font's attributes resolve to. The face is held weakly so
+/// `fonts::load`'s byte budget, not how long a font lives, decides how long a
+/// face stays loaded; a face that is gone, or never loaded, is loaded again.
 #[derive(Clone)]
+struct FontEntry {
+    source: Option<(Arc<str>, u32)>,
+    face: Weak<LoadedFace>,
+    size: f64,
+}
+
+impl FontEntry {
+    fn read(font: CFTypeRef) -> Self {
+        let source = get_string(font, PATH_KEY).map(|path| {
+            let index = get_number(font, INDEX_KEY).unwrap_or(0.0) as u32;
+            (Arc::from(path), index)
+        });
+        Self {
+            source,
+            face: Weak::new(),
+            size: get_number(font, "CTFontSizeAttribute").unwrap_or(0.0),
+        }
+    }
+
+    fn load(&self) -> Option<Arc<LoadedFace>> {
+        let (path, index) = self.source.as_ref()?;
+        fonts::load(path, *index)
+    }
+}
+
+/// A font's face, size and points per font unit, for one call.
 struct CachedFont {
     face: Option<Arc<LoadedFace>>,
     size: f64,
     scale: f64,
+}
+
+impl CachedFont {
+    fn new(face: Option<Arc<LoadedFace>>, size: f64) -> Self {
+        let scale = face.as_ref().map_or(0.0, |f| compute_scale(size, f));
+        Self { face, size, scale }
+    }
 }
 
 /// Associated with each cached immutable font so deallocation evicts its entry
@@ -415,7 +449,7 @@ impl Drop for FontCacheGuard {
     }
 }
 
-static FONT_CACHE: RwLock<objc::address::AddressMap<CachedFont>> =
+static FONT_CACHE: RwLock<objc::address::AddressMap<FontEntry>> =
     RwLock::new(HashMap::with_hasher(BuildHasherDefault::new()));
 static CACHE_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
@@ -434,56 +468,29 @@ fn compute_scale(size: f64, face: &LoadedFace) -> f64 {
     size / f64::from(face.face().units_per_em().max(1))
 }
 
-fn resolve_uncached(font: CFTypeRef) -> CachedFont {
-    let size = get_number(font, "CTFontSizeAttribute").unwrap_or(0.0);
-    let face = get_string(font, PATH_KEY).and_then(|path| {
-        let index = get_number(font, INDEX_KEY).unwrap_or(0.0) as u32;
-        fonts::load(&path, index)
-    });
-    let scale = face.as_ref().map_or(0.0, |f| compute_scale(size, f));
-    CachedFont { face, size, scale }
-}
-
-fn cached(font: CFTypeRef) -> Option<CachedFont> {
-    if font.is_null() {
-        return None;
-    }
+/// Record `entry` for `font` and tie its eviction to the font's deallocation.
+fn install(font: CFTypeRef, entry: FontEntry) {
     let key = font as usize;
-    if let Some(entry) = FONT_CACHE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
-    {
-        return Some(entry);
-    }
-    // SAFETY: null, or a dictionary a guest received from this runtime.
-    let is_mutable = unsafe { collections::dictionary(font) }?.mutable;
-    let entry = resolve_uncached(font);
-    if is_mutable {
-        return Some(entry);
-    }
     let guard = {
         let _install = CACHE_INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = FONT_CACHE
+        if FONT_CACHE
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned()
+            .contains_key(&key)
         {
-            return Some(existing);
+            return;
         }
         let guard = corefoundation::boxed::make(cache_guard_class(), FontCacheGuard(key));
         if !guard.is_null() {
             FONT_CACHE
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(key, entry.clone());
+                .insert(key, entry);
             objc::arc::set_associated_with_policy(
                 font as objc::object::Id,
                 std::ptr::from_ref(&CACHE_GUARD_KEY).cast(),
                 guard as objc::object::Id,
-                ASSOCIATION_RETAIN_NONATOMIC,
+                objc::arc::OBJC_ASSOCIATION_RETAIN_NONATOMIC,
             );
         }
         guard
@@ -491,7 +498,43 @@ fn cached(font: CFTypeRef) -> Option<CachedFont> {
     if !guard.is_null() {
         release(guard);
     }
-    Some(entry)
+}
+
+fn cached(font: CFTypeRef) -> Option<CachedFont> {
+    if font.is_null() {
+        return None;
+    }
+    let key = font as usize;
+    let hit = FONT_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+    let Some(entry) = hit else {
+        // SAFETY: null, or a dictionary a guest received from this runtime.
+        let mutable = unsafe { collections::dictionary(font) }?.mutable;
+        let mut entry = FontEntry::read(font);
+        let face = entry.load();
+        let size = entry.size;
+        if !mutable {
+            entry.face = face.as_ref().map_or_else(Weak::new, Arc::downgrade);
+            install(font, entry);
+        }
+        return Some(CachedFont::new(face, size));
+    };
+    if let Some(face) = entry.face.upgrade() {
+        return Some(CachedFont::new(Some(face), entry.size));
+    }
+    let face = entry.load();
+    if let Some(face) = &face
+        && let Some(stored) = FONT_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&key)
+    {
+        stored.face = Arc::downgrade(face);
+    }
+    Some(CachedFont::new(face, entry.size))
 }
 
 pub fn loaded(font: CFTypeRef) -> Option<Arc<LoadedFace>> {
@@ -1449,28 +1492,53 @@ mod tests {
 
     #[test]
     fn cached_font_evicts_on_release() {
+        // A size no other test uses: tests share the cache, and another may
+        // cache a font at this address once it is freed.
+        const SIZE: f64 = 13.75;
+        let cached_size = |address: usize| {
+            FONT_CACHE
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&address)
+                .map(|entry| entry.size)
+        };
         foundation::bootstrap();
         let name = string("Fira Mono");
         // SAFETY: live CoreFoundation objects.
         unsafe {
-            let font = CTFontDescriptorCreateWithNameAndSize(name, 14.0);
+            let font = CTFontDescriptorCreateWithNameAndSize(name, SIZE);
             let address = font as usize;
-            assert_eq!(CTFontGetSize(font), 14.0);
-            assert!(
-                FONT_CACHE
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&address)
-            );
+            assert_eq!(CTFontGetSize(font), SIZE);
+            assert_eq!(cached_size(address), Some(SIZE));
             release(font);
-            assert!(
-                !FONT_CACHE
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&address)
-            );
+            assert_ne!(cached_size(address), Some(SIZE));
             release(name);
         }
+    }
+
+    #[test]
+    fn cached_font_reloads_a_face_that_was_unloaded() {
+        let Some(font) = default_font(15.0) else {
+            return;
+        };
+        let address = font as usize;
+        let face = loaded(font).expect("a default face");
+        // As if the face cache had let the face go.
+        FONT_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&address)
+            .expect("an immutable font is cached")
+            .face = Weak::new();
+        let reloaded = loaded(font).expect("reloaded");
+        assert!(Arc::ptr_eq(&face, &reloaded));
+        let entry_face = FONT_CACHE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&address)
+            .and_then(|entry| entry.face.upgrade());
+        assert!(entry_face.is_some_and(|f| Arc::ptr_eq(&f, &face)));
+        release(font);
     }
 
     #[test]
