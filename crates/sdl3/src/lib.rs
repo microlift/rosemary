@@ -2108,6 +2108,11 @@ pub mod video {
         WindowBackingChanged {
             window: u32,
         },
+        /// The host needs the window drawn: what it showed before, if
+        /// anything, may be gone, as a window shown again keeps none of it.
+        WindowExposed {
+            window: u32,
+        },
         WindowClosed {
             window: u32,
         },
@@ -2336,6 +2341,10 @@ pub mod video {
                 | event_type::WINDOW_DISPLAY_SCALE_CHANGED => {
                     let e: WindowEvent = decode(&raw);
                     Event::WindowBackingChanged { window: e.window }
+                }
+                event_type::WINDOW_EXPOSED => {
+                    let e: WindowEvent = decode(&raw);
+                    Event::WindowExposed { window: e.window }
                 }
                 event_type::WINDOW_CLOSE_REQUESTED => {
                     let e: WindowEvent = decode(&raw);
