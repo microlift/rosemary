@@ -143,6 +143,11 @@ impl MetalSceneLayer {
     pub fn has_native_cpu_source(&self) -> bool {
         self.native_pixels.is_some() || self.native_tiles.is_some()
     }
+
+    /// Whether this is a layer's IOSurface contents.
+    pub fn is_surface(&self) -> bool {
+        self.native_tiles.as_ref().is_some_and(|t| t.is_surface())
+    }
 }
 
 static NATIVE_TILE_IDS: std::sync::LazyLock<Mutex<HashMap<(usize, u32), usize>>> =
@@ -178,7 +183,7 @@ pub(crate) fn descendant_view_layers(view: Id) -> Vec<usize> {
 
 fn native_tile_id(view: Id, index: u32) -> usize {
     if index == 0 {
-        return view as usize | (1usize << (usize::BITS - 1));
+        return view as usize | crate::backing::NATIVE_SOURCE_BIT;
     }
     let mut ids = NATIVE_TILE_IDS.lock().expect("native tile IDs");
     *ids.entry((view as usize, index)).or_insert_with(|| {
@@ -199,7 +204,7 @@ fn native_tile_owner(scene_layer: usize) -> usize {
         .expect("native tile IDs")
         .iter()
         .find_map(|((owner, _), &layer)| (layer == scene_layer).then_some(*owner))
-        .unwrap_or(scene_layer & !(1usize << (usize::BITS - 1)))
+        .unwrap_or(scene_layer & !crate::backing::NATIVE_SOURCE_BIT)
 }
 
 // SAFETY: a snapshot owns only integer layer identities and a copied SDL
@@ -698,9 +703,9 @@ pub(crate) fn native_metal_scene_active(window: sdl3::Window) -> bool {
         .as_ref()
         .and_then(|all| all.get(&(window as usize)))
         .is_some_and(|scene| {
-            scene
-                .iter()
-                .any(|item| !item.has_native_cpu_source() && item.native_dmabuf.is_none())
+            scene.iter().any(|item| {
+                item.is_surface() || !item.has_native_cpu_source() && item.native_dmabuf.is_none()
+            })
         })
 }
 
@@ -710,6 +715,16 @@ pub fn metal_scene(window: sdl3::Window) -> Option<Vec<MetalSceneLayer>> {
         .expect("AppKit scene snapshots")
         .as_ref()
         .and_then(|all| all.get(&(window as usize)).cloned())
+}
+
+/// The scene fades `view`'s layer contents as draw_contents does: by the
+/// layer's own opacity alone, and its subviews not at all.
+pub(crate) fn fades_contents_like_the_cpu(view: Id, now: f64) -> bool {
+    let faded = native_scene_ca_opacity(view, now);
+    // FIXME (ACCURACY): macOS fades a layer's sublayers with it, which the
+    // scene would do to these subviews and compose_window does not.
+    faded == crate::coreanimation::own_scene_opacity(view_of(view).layer, now)
+        && (faded == 1.0 || unsafe { children(view) }.is_empty())
 }
 
 /// Evaluate CA opacity/visibility of every NSView backing layer from the
@@ -838,6 +853,7 @@ fn capture_metal_scene(
         window,
         &mut result,
         &mut roots,
+        &crate::backing::gpu_surfaces(window),
         &mut seen_metal,
         None,
         1.0,
@@ -972,6 +988,7 @@ fn visit_metal_scene(
     window: sdl3::Window,
     scene: &mut Vec<MetalSceneLayer>,
     roots: &mut Vec<usize>,
+    surfaces: &HashMap<usize, crate::backing::GpuSurface>,
     seen_metal: &mut bool,
     inherited_clip: Option<Frame>,
     inherited_layer_opacity: f32,
@@ -1177,6 +1194,7 @@ fn visit_metal_scene(
                             window,
                             scene,
                             roots,
+                            surfaces,
                             seen_metal,
                             child_clip,
                             layer_opacity,
@@ -1192,10 +1210,27 @@ fn visit_metal_scene(
             }
         }
     }
+    let surface = surfaces.get(&(view as usize));
+    if let Some(surface) = surface
+        && let Some(frame) = unsafe { presentation_frame(view) }
+        && frame.window == window
+    {
+        *seen_metal = true;
+        scene.extend(gpu_surface_scene_layer(
+            view,
+            frame,
+            surface,
+            ca_clip,
+            &rounded,
+            &opacity_groups,
+            source_view_alpha * layer_opacity,
+        ));
+    }
     // Per-view native content needs its own source above the preceding
     // drawable. The high bit reserves an identity namespace distinct from
     // user-space Objective-C layer pointers and SDL window identities.
     if *seen_metal
+        && surface.is_none()
         && (layer.is_null() || !crate::layer::is_metal(layer))
         && let Some(frame) = unsafe { presentation_frame(view) }
         && frame.window == window
@@ -1324,6 +1359,7 @@ fn visit_metal_scene(
                 window,
                 scene,
                 roots,
+                surfaces,
                 seen_metal,
                 child_clip,
                 layer_opacity,
@@ -1336,6 +1372,76 @@ fn visit_metal_scene(
             );
         }
     }
+}
+
+/// `view`'s [`crate::backing::GpuSurface`] as a native scene source over the
+/// layer background the underlay holds: the part of its IOSurface snapshot
+/// that shows, shared rather than copied.
+fn gpu_surface_scene_layer(
+    view: Id,
+    frame: Frame,
+    surface: &crate::backing::GpuSurface,
+    clip: Option<Frame>,
+    rounded: &[RoundedSceneClip],
+    opacity_groups: &[OpacityGroup],
+    opacity: f32,
+) -> Option<MetalSceneLayer> {
+    let shown = Frame {
+        x: i32::try_from(surface.visible.x).ok()?,
+        y: i32::try_from(surface.visible.y).ok()?,
+        width: u32::try_from(surface.visible.width).ok()?,
+        height: u32::try_from(surface.visible.height).ok()?,
+        ..frame
+    };
+    let visible = clip.map_or(shown, |clip| intersect_scene_clips(shown, clip));
+    let area = surface.contents.area;
+    let crop = crate::backing::Rect {
+        x: i64::from(visible.x) - area.x,
+        y: i64::from(visible.y) - area.y,
+        width: i64::from(visible.width),
+        height: i64::from(visible.height),
+    };
+    if crop.is_empty() {
+        return None;
+    }
+    let (revision, damage) = crate::coreanimation::gpu_contents_revision(
+        layer_of(view),
+        crop,
+        surface.contents.generation,
+    );
+    let capture = crate::backing::NativeCpuCapture {
+        revision,
+        damage: damage.map(|(from_revision, rect)| crate::backing::NativeCpuDamage {
+            from_revision,
+            rect,
+        }),
+    };
+    let tiles = crate::backing::NativePixelTiles::from_surface(
+        surface.contents.snapshot.clone(),
+        crop,
+        surface.contents.opaque,
+        revision,
+    )?;
+    Some(MetalSceneLayer {
+        opacity_groups: opacity_groups.to_vec(),
+        layer: native_tile_id(view, 0),
+        native_owner: view as usize,
+        frame: visible,
+        opacity,
+        opaque: false,
+        clip,
+        // FIXME (ACCURACY): the scene rounds every corner of a rounded mask,
+        // whatever its maskedCorners, while the store a first GPU surface
+        // falls back to leaves contents square under one.
+        rounded: rounded.to_vec(),
+        occluded: Vec::new(),
+        native_cpu_capture: Some(capture),
+        native_pixels: None,
+        native_tiles: Some(std::sync::Arc::new(tiles)),
+        native_dmabuf: None,
+        native_revision: revision,
+        native_dma_sample: None,
+    })
 }
 
 /// Clipping uses independently rounded window-pixel bounds. Saturating i64
@@ -3989,6 +4095,53 @@ mod tests {
     }
 
     #[test]
+    fn contents_fade_like_the_cpu_only_by_their_layers_own_opacity() {
+        let parent = view(rect(0.0, 0.0, 10.0, 10.0));
+        let child = view(rect(0.0, 0.0, 5.0, 5.0));
+        // SAFETY: both are views, and the selectors' own signatures.
+        unsafe {
+            add_subview(parent, objc::sel::get("addSubview:"), child);
+            set_wants_layer(parent, objc::sel::get("setWantsLayer:"), 1);
+            set_wants_layer(child, objc::sel::get("setWantsLayer:"), 1);
+        }
+        let (above, own) = (view_of(parent).layer, view_of(child).layer);
+        let now = darwin::mach::media_time();
+        // SAFETY: layers, with the setters' own signatures.
+        unsafe { crate::coreanimation::set_opacity_for_test(own, 0.5) };
+        assert!(fades_contents_like_the_cpu(child, now));
+        unsafe { crate::coreanimation::set_opacity_for_test(above, 0.5) };
+        assert!(!fades_contents_like_the_cpu(child, now));
+        unsafe { crate::coreanimation::set_opacity_for_test(above, 1.0) };
+        // A layer of the guest's own between the view's and its superview's.
+        let make: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let add_sublayer: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let calayer = objc::class::lookup(c"CALayer").unwrap();
+        let between = unsafe { make(calayer as *const _ as Id, objc::sel::get("layer")) };
+        unsafe {
+            add_sublayer(above, objc::sel::get("addSublayer:"), between);
+            add_sublayer(between, objc::sel::get("addSublayer:"), own);
+            crate::coreanimation::set_opacity_for_test(between, 0.5);
+        }
+        assert!(!fades_contents_like_the_cpu(child, now));
+    }
+
+    #[test]
+    fn contents_faded_with_subviews_do_not_fade_like_the_cpu() {
+        let parent = view(rect(0.0, 0.0, 10.0, 10.0));
+        let child = view(rect(0.0, 0.0, 5.0, 5.0));
+        // SAFETY: a view, and the selector's own signature.
+        unsafe { set_wants_layer(parent, objc::sel::get("setWantsLayer:"), 1) };
+        unsafe { crate::coreanimation::set_opacity_for_test(view_of(parent).layer, 0.5) };
+        let now = darwin::mach::media_time();
+        assert!(fades_contents_like_the_cpu(parent, now));
+        // SAFETY: both are views, and the selector's own signature.
+        unsafe { add_subview(parent, objc::sel::get("addSubview:"), child) };
+        assert!(!fades_contents_like_the_cpu(parent, now));
+    }
+
+    #[test]
     fn a_ca_root_is_shown_only_by_a_view_that_is_not_hidden() {
         let parent = view(rect(0.0, 0.0, 10.0, 10.0));
         let child = view(rect(0.0, 0.0, 5.0, 5.0));
@@ -5748,7 +5901,7 @@ mod tests {
         assert_eq!(scene[0].layer, metal as usize);
         assert_eq!(
             scene[1].layer,
-            (native as usize) | (1usize << (usize::BITS - 1))
+            (native as usize) | crate::backing::NATIVE_SOURCE_BIT
         );
         assert_eq!(scene[1].native_pixels.as_ref().unwrap().len(), 30 * 25 * 4);
         let original_revision = scene[1].native_revision;
@@ -7028,7 +7181,7 @@ mod tests {
         assert_eq!(scene[0].layer, metal as usize);
         assert_eq!(
             scene[1].layer,
-            (oversized as usize) | (1usize << (usize::BITS - 1))
+            (oversized as usize) | crate::backing::NATIVE_SOURCE_BIT
         );
         let frame = scene[1].frame;
         let logical = unsafe { presentation_frame(oversized) }.unwrap();
@@ -7285,7 +7438,7 @@ mod tests {
         assert!(
             scene
                 .iter()
-                .any(|layer| layer.layer == ((above as usize) | (1usize << (usize::BITS - 1))))
+                .any(|layer| layer.layer == ((above as usize) | crate::backing::NATIVE_SOURCE_BIT))
         );
         let admitted = crate::backing::native_dma_above_metal(sdl);
         assert_eq!(

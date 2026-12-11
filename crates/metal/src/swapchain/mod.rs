@@ -321,7 +321,9 @@ struct Swapchain {
     injected_post_scene_record_error: Option<vk::Result>,
     #[cfg(test)]
     injected_queue_present_error: Option<vk::Result>,
+    /// Images handed to the presentation engine.
     #[cfg(test)]
+    presented_images: usize,
     #[cfg(test)]
     injected_queue_submit_error: Option<vk::Result>,
     /// vkAcquireNextImageKHR succeeded, but its semaphore wait has not yet
@@ -3010,7 +3012,7 @@ fn stage_native_scene_source_effective(
             BackingImageLease::create_for_window(gpu, frame.window as usize, &description)?;
         let overlay = [appkit::backing::GpuOverlay {
             picture: Arc::clone(picture),
-            view: layer.id & !(1usize << (usize::BITS - 1)),
+            view: layer.id & !appkit::backing::NATIVE_SOURCE_BIT,
             rect: appkit::backing::Rect {
                 x: -i64::from(native.dma_sample.map_or(0, |sample| sample.crop_x)),
                 y: -i64::from(native.dma_sample.map_or(0, |sample| sample.crop_y)),
@@ -3330,6 +3332,8 @@ fn preserve_refused_native_sources(
     mut live: Vec<ScenePlacement>,
     refused: &[usize],
 ) -> Vec<ScenePlacement> {
+    // FIXME (ACCURACY): a source refused for want of GPU budget shows its
+    // last accepted picture, not its new contents, until one fits again.
     live.retain_mut(|placement| {
         if !refused.contains(&placement.id) {
             return true;
@@ -4888,6 +4892,7 @@ impl Swapchain {
             #[cfg(test)]
             injected_queue_present_error: None,
             #[cfg(test)]
+            presented_images: 0,
             #[cfg(test)]
             injected_queue_submit_error: None,
             acquired_unsubmitted: None,
@@ -5730,6 +5735,10 @@ impl Swapchain {
         // then replaces its result to exercise the post-acquire error path.
         #[cfg(test)]
         let result = self.injected_queue_present_error.take().map_or(result, Err);
+        #[cfg(test)]
+        if result.is_ok() {
+            self.presented_images += 1;
+        }
         // Exclude device loss and allocation failures from present-fence
         // waits. The Gamescope WSI opt-in can also omit a signal on ordinary
         // failed presents; keep that driver quirk out of normal WSI paths.
