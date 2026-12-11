@@ -37,15 +37,15 @@ pub mod memory {
 
 use std::ffi::{CStr, c_char, c_void};
 use std::io;
-use std::os::fd::RawFd;
-use std::os::unix::fs::MetadataExt;
+use std::mem::size_of;
+use std::os::{fd::RawFd, unix::fs::MetadataExt};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::{kinfo, sysctl};
 use crate::process::{
-    Audit, Descriptor, Footprint, Identity, Process, Region, State, Thread, Usage,
+    Audit, Descriptor, FileId, Footprint, Identity, InUse, Process, Region, State, Thread, Usage,
 };
 use crate::socket::Peer;
 use crate::system::{CpuTicks, Memory, Swap, page_size};
@@ -242,6 +242,16 @@ pub fn descriptors() -> io::Result<Vec<Descriptor>> {
     kinfo::descriptors(&bytes)
 }
 
+pub fn mapped_files(bytes: &[u8]) -> Vec<FileId> {
+    vmentries(bytes)
+        .filter_map(|ent| {
+            (ent.kve_type == libc::KVME_TYPE_VNODE
+                && ent.kve_status & libc::KF_ATTR_VALID as u16 != 0)
+                .then_some((ent.kve_vn_fsid, ent.kve_vn_fileid))
+        })
+        .collect()
+}
+
 /// `KERN_PROC_VMMAP`'s packed records.
 fn vmentries(bytes: &[u8]) -> impl Iterator<Item = libc::kinfo_vmentry> + '_ {
     let mut offset = 0;
@@ -430,8 +440,27 @@ pub fn peer(fd: RawFd) -> Option<Peer> {
     })
 }
 
-pub fn in_use(_pid: i32) -> Option<crate::process::InUse> {
-    None
+pub fn in_use(pid: i32) -> Option<InUse> {
+    let kinfo::VNodes {
+        mut directories,
+        mut open,
+    } = sysctl::bytes(&proc_mib(libc::KERN_PROC_FILEDESC, pid))
+        .ok()
+        .and_then(|b| kinfo::vnodes(&b).ok())?;
+    let mut mapped = sysctl::bytes(&proc_mib(libc::KERN_PROC_VMMAP, pid))
+        .as_deref()
+        .map(mapped_files)
+        .unwrap_or_default();
+
+    for v in [&mut directories, &mut open, &mut mapped] {
+        v.sort_unstable();
+        v.dedup();
+    }
+    Some(InUse {
+        directories,
+        open,
+        mapped,
+    })
 }
 
 pub fn fd_path(fd: RawFd) -> Option<PathBuf> {
