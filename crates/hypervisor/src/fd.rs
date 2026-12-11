@@ -95,13 +95,100 @@ struct Slot {
 #[derive(Clone, Default, Debug)]
 pub struct FdTable {
     slots: Vec<Option<Slot>>,
+    limit: NofileLimit,
 }
 
-/// Most descriptors a process may hold: the host's soft limit, which
-/// `getrlimit(RLIMIT_NOFILE)` shows the guest.
-fn limit() -> usize {
-    // SAFETY: no arguments.
-    usize::try_from(unsafe { libc::getdtablesize() }).unwrap_or(0)
+/// `_RLIMIT_POSIX_FLAG`, which libc ors into the resource; xnu ignores it.
+const RLIMIT_POSIX_FLAG: i32 = 0x1000;
+
+/// A process's `RLIMIT_NOFILE`. It is the guest's own and not the
+/// companion's, whose host table also holds descriptors of its own (file
+/// mappings, kqueues, the VM's) that xnu would never charge to the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NofileLimit {
+    cur: u64,
+    max: u64,
+}
+
+impl NofileLimit {
+    /// The companion's host limit as it stands.
+    fn host() -> Self {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a live `struct rlimit`.
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) };
+        NofileLimit {
+            cur: rl.rlim_cur,
+            max: rl.rlim_max,
+        }
+    }
+
+    /// Most descriptors the process may hold: xnu stores any soft limit but
+    /// enforces at most `kern.maxfilesperproc`.
+    fn descriptors(self) -> usize {
+        usize::try_from(self.cur.min(max_files_per_proc())).unwrap_or(usize::MAX)
+    }
+
+    /// `setrlimit(RLIMIT_NOFILE)` as xnu's `dosetrlimit` checks it.
+    fn set(&mut self, new: NofileLimit) -> Result<(), i32> {
+        if new.cur > new.max {
+            return Err(libc::EINVAL);
+        }
+        // SAFETY: no arguments.
+        if new.max > self.max && unsafe { libc::geteuid() } != 0 {
+            return Err(libc::EPERM);
+        }
+        *self = new;
+        Ok(())
+    }
+}
+
+impl Default for NofileLimit {
+    fn default() -> Self {
+        NofileLimit::host()
+    }
+}
+
+fn max_files_per_proc() -> u64 {
+    #[static_init::dynamic]
+    static MAX: u64 = read_max_files_per_proc();
+    *MAX
+}
+
+fn read_max_files_per_proc() -> u64 {
+    const NAME: &std::ffi::CStr = c"kern.maxfilesperproc";
+    let mut max: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>();
+    // SAFETY: a NUL-terminated name and an int-sized out buffer.
+    let r = unsafe {
+        libc::sysctlbyname(
+            NAME.as_ptr(),
+            (&raw mut max).cast(),
+            &mut len,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    // Unreadable, the soft limit alone bounds the table.
+    match r {
+        0 => u64::try_from(max).unwrap_or(0),
+        _ => u64::MAX,
+    }
+}
+
+/// Give the companion's own host table room up to the system's per-process
+/// ceiling. Call after [`FdTable::inherited`] has taken the guest's limit.
+pub fn raise_host_limit() {
+    let host = NofileLimit::host();
+    let rl = libc::rlimit {
+        rlim_cur: host.max.min(max_files_per_proc()).max(host.cur),
+        rlim_max: host.max,
+    };
+    // SAFETY: a live `struct rlimit`. Failure leaves the old limit, which
+    // the guest's own accounting does not depend on.
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) };
 }
 
 impl FdTable {
@@ -110,7 +197,7 @@ impl FdTable {
     /// the companion keeps its own whatever the guest closes.
     pub fn inherited() -> Self {
         let mut table = FdTable::default();
-        for fd in 0..limit() as RawFd {
+        for fd in 0..table.limit.descriptors() as RawFd {
             // SAFETY: queries a descriptor that may not exist.
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             if flags == -1 {
@@ -180,7 +267,7 @@ impl FdTable {
         let at = (min..)
             .find(|&i| self.slots.get(i).is_none_or(Option::is_none))
             .unwrap();
-        if at >= limit() {
+        if at >= self.limit.descriptors() {
             return Err(libc::EMFILE);
         }
         Ok(at)
@@ -242,7 +329,7 @@ impl FdTable {
     pub fn dup2(&mut self, from: i32, to: i32) -> Result<i32, i32> {
         let file = self.slot(from)?.file.clone();
         let to_index = usize::try_from(to).map_err(|_| libc::EBADF)?;
-        if to_index >= limit() {
+        if to_index >= self.limit.descriptors() {
             return Err(libc::EBADF);
         }
         if from == to {
@@ -286,7 +373,10 @@ impl FdTable {
                     .cloned()
             })
             .collect();
-        FdTable { slots }
+        FdTable {
+            slots,
+            limit: self.limit,
+        }
     }
 
     /// exec's close of close-on-exec descriptors. Guarded descriptors are
@@ -696,6 +786,42 @@ pub(crate) fn install_result(
     Ok((guest as u64, x1))
 }
 
+/// Whether a `getrlimit`/`setrlimit` resource is `RLIMIT_NOFILE`, which each
+/// process keeps in its descriptor table.
+pub(crate) fn is_nofile(resource: i32) -> bool {
+    resource & !RLIMIT_POSIX_FLAG == libc::RLIMIT_NOFILE
+}
+
+const RLIMIT_SIZE: usize = size_of::<libc::rlimit>();
+
+/// `getrlimit(RLIMIT_NOFILE, rlp)`.
+pub(crate) fn getrlimit(k: &mut Kernel, a: &Args) -> SysResult {
+    let limit = k.process.fds.lock().unwrap().limit;
+    let mut out = [0u8; RLIMIT_SIZE];
+    out[..8].copy_from_slice(&limit.cur.to_le_bytes());
+    out[8..].copy_from_slice(&limit.max.to_le_bytes());
+    copy_out(k, a.x[1], &out)?;
+    Ok((0, 0))
+}
+
+/// `getdtablesize()`: the descriptors the process may hold.
+pub(crate) fn getdtablesize(k: &mut Kernel) -> SysResult {
+    let limit = k.process.fds.lock().unwrap().limit;
+    Ok((limit.descriptors() as u64, 0))
+}
+
+/// `setrlimit(RLIMIT_NOFILE, rlp)`.
+pub(crate) fn setrlimit(k: &mut Kernel, a: &Args) -> SysResult {
+    let bytes = copy_in(k, a.x[1], RLIMIT_SIZE)?;
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let new = NofileLimit {
+        cur: word(0),
+        max: word(8),
+    };
+    k.process.fds.lock().unwrap().limit.set(new)?;
+    Ok((0, 0))
+}
+
 /// `poll(fds, nfds, timeout)`, on the host's descriptors.
 fn poll(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
     let count = usize::try_from(a.x[1]).map_err(|_| libc::EINVAL)?;
@@ -748,7 +874,7 @@ fn poll(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
 /// descriptors.
 fn select(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
     let nfds = usize::try_from(a.int(0)).map_err(|_| libc::EINVAL)?;
-    if nfds > limit() {
+    if nfds > k.process.fds.lock().unwrap().limit.descriptors() {
         return Err(libc::EINVAL);
     }
     let words = nfds.div_ceil(NFDBITS);
@@ -875,6 +1001,57 @@ mod tests {
             libc::close(probe);
             libc::close(w2);
         }
+    }
+
+    #[test]
+    fn the_guest_descriptor_limit_is_its_own_rlimit() {
+        let (r, w) = host_pipe();
+        let mut t = FdTable {
+            limit: NofileLimit { cur: 1, max: 1 },
+            ..FdTable::default()
+        };
+        assert_eq!(t.install(r, Kind::Plain, None), Ok(0));
+        assert_eq!(t.install(w, Kind::Plain, None), Err(libc::EMFILE));
+        assert_eq!(t.dup2(0, 1), Err(libc::EBADF));
+        assert_eq!(t.fork().limit, t.limit);
+    }
+
+    #[test]
+    fn setrlimit_nofile_keeps_xnus_rules() {
+        let mut limit = NofileLimit {
+            cur: 256,
+            max: 1000,
+        };
+        assert_eq!(
+            limit.set(NofileLimit {
+                cur: 1001,
+                max: 1000
+            }),
+            Err(libc::EINVAL)
+        );
+        // SAFETY: no arguments.
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(
+                limit.set(NofileLimit { cur: 1, max: 2000 }),
+                Err(libc::EPERM)
+            );
+        }
+        assert_eq!(limit.set(NofileLimit { cur: 500, max: 600 }), Ok(()));
+        assert_eq!(limit, NofileLimit { cur: 500, max: 600 });
+        // Any soft limit is stored; at most the system ceiling is enforced.
+        let mut open = NofileLimit {
+            cur: 0,
+            max: u64::MAX,
+        };
+        open.set(NofileLimit {
+            cur: u64::MAX,
+            max: u64::MAX,
+        })
+        .unwrap();
+        assert_eq!(
+            open.descriptors() as u64,
+            max_files_per_proc().min(usize::MAX as u64)
+        );
     }
 
     #[test]

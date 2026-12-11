@@ -267,6 +267,9 @@ fn bsd(k: &mut Kernel, number: u32, a: &Args) -> Option<SysResult> {
         bsd::SYS_recvmsg | bsd::SYS_recvmsg_nocancel => {
             crate::workq::blocking(k, |k| message(k, a.int(0), a.x[1], a.int(2), true))
         }
+        bsd::SYS_getrlimit if crate::fd::is_nofile(a.int(0)) => crate::fd::getrlimit(k, &a),
+        bsd::SYS_setrlimit if crate::fd::is_nofile(a.int(0)) => crate::fd::setrlimit(k, &a),
+        bsd::SYS_getdtablesize => crate::fd::getdtablesize(k),
         _ if crate::sync::waits(number) => {
             crate::workq::blocking(k, |k| crate::sync::forward(k, number, &a).unwrap())
         }
@@ -1436,18 +1439,38 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
     Ok((0, 0))
 }
 
-/// Keep the guest's descriptor's file open for the mapping's lifetime.
+/// Keep the guest's descriptor's file open for the mapping's lifetime. Every
+/// mapping of one file shares one host descriptor, as xnu's share one vnode
+/// reference and no descriptor at all.
 fn dup_file(fd: i32) -> Result<std::sync::Arc<std::fs::File>, i32> {
+    use std::collections::HashMap;
     use std::os::fd::FromRawFd;
+    use std::sync::{Arc, Mutex, Weak};
+
+    static MAPPED: Mutex<Option<HashMap<(i32, u64), Weak<std::fs::File>>>> = Mutex::new(None);
+
+    // SAFETY: a zeroed `struct stat` is a valid out-buffer.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    // SAFETY: as above.
+    if unsafe { libc::fstat(fd, &mut st) } == -1 {
+        return Err(host_errno());
+    }
+    let key = (st.st_dev, st.st_ino);
+    let mut mapped = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let mapped = mapped.get_or_insert_with(HashMap::new);
+    if let Some(file) = mapped.get(&key).and_then(Weak::upgrade) {
+        return Ok(file);
+    }
     // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` returns a new descriptor we own, or -1.
     let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if dup == -1 {
         return Err(host_errno());
     }
     // SAFETY: `dup` is a fresh descriptor owned by nothing else.
-    Ok(std::sync::Arc::new(unsafe {
-        std::fs::File::from_raw_fd(dup)
-    }))
+    let file = Arc::new(unsafe { std::fs::File::from_raw_fd(dup) });
+    mapped.retain(|_, file| file.strong_count() > 0);
+    mapped.insert(key, Arc::downgrade(&file));
+    Ok(file)
 }
 
 fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {

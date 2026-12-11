@@ -10,6 +10,7 @@ fn main() {
     }
     // Before the VM or anything else opens a descriptor of the companion's own.
     let fds = hypervisor::fd::FdTable::inherited();
+    hypervisor::fd::raise_host_limit();
 
     let mut options = Options {
         tso: false,

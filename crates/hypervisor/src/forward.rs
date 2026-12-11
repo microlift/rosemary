@@ -227,7 +227,6 @@ fn table(number: u32) -> Option<Call> {
         | bsd::SYS_shutdown
         | bsd::SYS_fileport_makefd
         | bsd::SYS___disable_threadsignal
-        | bsd::SYS_getdtablesize
         | bsd::SYS_iopolicysys
         | bsd::SYS_semget
         | bsd::SYS_shmget
