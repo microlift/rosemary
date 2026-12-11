@@ -85,7 +85,7 @@ fn quarantine_getinfo(k: &mut Kernel, call: u64, arg: u64) -> SysResult {
         path.push(0);
         path.as_ptr() as u64
     } else {
-        target
+        k.process.fds.lock().unwrap().host(target as i32)? as u64
     };
     let mut block = QtnGetInfo {
         target,

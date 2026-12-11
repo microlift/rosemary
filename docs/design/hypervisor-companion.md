@@ -256,21 +256,33 @@ what x86-64 images will want.
 
 ## Processes
 
-A guest cannot start another process: `fork`, `vfork` and `posix_spawn` fail with `ENOTSUP`. `execve` replaces
-the image in place, in the same VM and host process, and is refused while other guest threads are alive.
-Forking the host process copies a live VM's wired, stage-2-mapped memory into a child that has no VM, and was
-running when the host kernel panicked in task teardown; Hypervisor.framework also refuses to make a VM in a
-forked child. Starting a companion per guest process avoids the fork but leaves guests unable to reach each
-other except through the host. `hypervisor-processes.md` proposes keeping every guest process in one VM,
-with a host stub per process for pid, identity and host IPC.
+Every guest process lives in the one VM and the one companion host process, as `hypervisor-processes.md`
+lays out; the host process never forks. `fork` and `vfork` copy the caller's address space copy-on-write into
+a new page table with its own ASID, and `posix_spawn` builds a new space that starts with the commpages and
+the shared region the parent already mapped, then runs exec on the child's first thread. Each guest process
+has a stub host process (`rosemary-hv --stub`) whose pid it takes and which ends with its wait status, so a
+host parent, `ps` and `kill` see it. Descriptors are per process (`fd.rs`), translated to the companion's
+host descriptors on every call that takes one; the working directory is per process too, applied to each
+guest thread's host thread with `pthread_fchdir_np`. Scheduling priority is per process too: a process's
+`PRIO_DARWIN_PROCESS` background band is applied to each of its threads (`PRIO_DARWIN_THREAD`), since setting
+it on the companion would put every guest process there, as Rosemary's background AOT build did to the
+program it serves.
+
+What is still shared or missing, each marked `FIXME (ACCURACY)` in `process.rs`: Mach port names, the task
+port, umask, resource limits and credentials are the companion's; a nice value is recorded and reported but
+not enforced, and the other process-wide Darwin policies (GPU, role, game mode) are refused for children; a caught signal reaches a handler only when
+a process sends it to itself; stopping a process is refused; `wait4` reports no stopped children and no
+resource usage; `execve` and `POSIX_SPAWN_SETEXEC` are refused while other threads of the process run; spawn
+port actions, `POSIX_SPAWN_START_SUSPENDED` and the persona, coalition and MAC extensions are refused. When the
+first process exits while others still run, its host parent only sees it end once they all have.
 
 ## Next steps
 
 1. Remaining calls seen at startup, Rosemary's included: `getattrlist`, `ioctl`, `socket`, `shm_open`,
    `__mac_syscall`, `csrctl`, `crossarch_trap`, `__disable_threadsignal`, `gettid`, `fcntl(F_ADDSIGS)`,
    `proc_info` call 5 (`PROC_INFO_CALL_SETCONTROL`), `thread_get_special_reply_port`,
-   `host_create_mach_voucher_trap`, and the `mach_msg2` vector form. `fork` and `posix_spawn` are
-   refused (see "Processes"), so Rosemary cannot start its background AOT build or a process server.
+   `host_create_mach_voucher_trap`, and the `mach_msg2` vector form. Rosemary's background AOT build and
+   process server are started with `posix_spawn` (see "Processes"), not yet tried.
    Sandbox `__mac_syscall`s (check, extension issue/consume) are unimplemented; their argument blocks are
    private and hold pointers.
 2. Slide info v3 for older caches, and v5 chained fixups for `Backing::File` regions that cross a 16K slide page.

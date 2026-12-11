@@ -11,6 +11,7 @@
 
 pub mod arm;
 pub mod exec;
+pub mod fd;
 mod forward;
 pub mod hvf;
 mod iokit;
@@ -23,12 +24,13 @@ mod mach_msg;
 mod numbers;
 pub mod phys;
 mod pool;
-mod process;
+pub mod process;
 mod signal;
 mod slide;
 pub mod space;
 mod stacks;
 mod stats;
+pub mod stub;
 mod suspend;
 mod sync;
 mod syscall;

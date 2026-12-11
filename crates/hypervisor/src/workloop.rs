@@ -294,6 +294,8 @@ fn host_kqueue(process: &Arc<Process>) -> Result<Arc<HostKqueue>, i32> {
         routes: Mutex::default(),
         next_token: AtomicU64::new(1),
     });
+    // Before anyone can ask the watcher to stop.
+    crate::kevent::add_stop(fd)?;
     let (process, watched) = (process.clone(), kq.clone());
     std::thread::Builder::new()
         .name("guest workloop kqueue watcher".into())
@@ -327,6 +329,11 @@ fn apply_host(process: &Arc<Process>, id: u64, state: &mut State, c: &Event) -> 
         None => kq.next_token.fetch_add(1, Ordering::Relaxed),
     };
     let mut change = *c;
+    process
+        .fds
+        .lock()
+        .unwrap()
+        .knotes_to_host(&mut change, KEVENT_QOS_SIZE)?;
     put(
         &mut change,
         KEV_FLAGS,
@@ -672,7 +679,7 @@ pub(crate) fn kevent_id(k: &mut Kernel, a: &Args) -> SysResult {
                 let state = wl
                     .woken
                     .wait_while(wl.lock(), |s| {
-                        s.knotes.get(&key).is_some_and(Knote::holds_waiter)
+                        s.knotes.get(&key).is_some_and(Knote::holds_waiter) && !process.is_exiting()
                     })
                     .unwrap();
                 kick(&process, &wl, state);
@@ -779,6 +786,11 @@ pub fn deliver(
         }
         list.extend_from_slice(&e);
     }
+    k.process
+        .fds
+        .lock()
+        .unwrap()
+        .knotes_to_guest(&mut list, KEVENT_QOS_SIZE);
     if copy_out(k, id_slot, &id.to_le_bytes()).is_err() || copy_out(k, kevent_list, &list).is_err()
     {
         eprintln!("[hv] could not deliver workloop events");
@@ -791,6 +803,29 @@ pub fn deliver(
 }
 
 /// Unbind the workloop from thread `thread`, which stopped servicing it.
+/// Wake every thread waiting on a sync knote of `process`, which is exiting.
+pub fn wake_all(process: &Process) {
+    let workloops: Vec<_> = process
+        .workloops
+        .table
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    for wl in workloops {
+        let _state = wl.lock();
+        wl.woken.notify_all();
+    }
+}
+
+/// Stop the host kqueue's watcher, so it lets go of the process.
+pub fn stop_watcher(process: &Process) {
+    if let Some(kq) = process.workloops.host.lock().unwrap().take() {
+        crate::kevent::trigger_stop(kq.fd.as_raw_fd());
+    }
+}
+
 pub fn release(process: &Arc<Process>, id: u64, thread: u32) {
     let Some(wl) = process.workloops.get(id) else {
         return;

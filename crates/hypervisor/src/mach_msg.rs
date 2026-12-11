@@ -161,6 +161,8 @@ fn kernel_routine(k: &mut Kernel, x: &[u64; 8]) -> Option<u64> {
                     Ok((port, size)) => reply.with_port(port, &size.to_le_bytes()),
                     Err(kr) => reply.simple(kr, &[]),
                 }
+            } else if let Some((kr, args)) = crate::process::task_routine(k, id, &req) {
+                reply.simple(kr, &args);
             } else {
                 let (kr, args) = crate::vm::routine(k, id, &req)?;
                 reply.simple(kr, &args);

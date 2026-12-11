@@ -154,7 +154,7 @@ fn attach_host(k: &mut Kernel, shmid: i32, writable: bool) -> Result<Segment, i3
     }
     let ipa = if writable {
         let ptr = core::ptr::NonNull::new(host.cast::<u8>()).unwrap();
-        match k.space().phys.insert_host(ptr, len, true) {
+        match k.space().phys().insert_host(ptr, len, true) {
             Ok(ipa) => Some(ipa),
             Err(e) => {
                 eprintln!("[hv] refusing shmat of segment {shmid}: {e}");

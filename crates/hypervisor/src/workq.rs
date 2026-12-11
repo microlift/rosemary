@@ -189,6 +189,12 @@ unsafe extern "C" {
 }
 
 impl Workqueue {
+    /// Wake every parked thread, to see its process is exiting.
+    pub fn wake_all(&self) {
+        let _state = self.lock();
+        self.ready.notify_all();
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -270,21 +276,16 @@ fn worker(process: Arc<Process>, request: Request) {
     let mut k = Kernel::new_thread(process);
     let layout = *k.process.pthread.lock().unwrap();
     let Some(thread) = allocate_thread(&k, &layout) else {
-        eprintln!("rosemary-hv: no room for a workqueue thread's stack");
-        std::process::exit(134);
+        let why = "no room for a workqueue thread's stack".to_string();
+        crate::process::end_thread(&mut k, Stop::Crashed(why));
+        return;
     };
     k.workq = Some(thread);
     if !start_item(&mut k, request) {
         park_and_run(&mut k);
     }
-    match k.run() {
-        Stop::Exited(code) => std::process::exit(code),
-        Stop::ThreadExited => {}
-        Stop::Crashed(why) => {
-            eprintln!("rosemary-hv: {why}");
-            std::process::exit(134);
-        }
-    }
+    let stop = k.run();
+    crate::process::end_thread(&mut k, stop);
 }
 
 /// Map a new workqueue thread's guard page, stack and `pthread_t`.
@@ -561,7 +562,7 @@ fn park_and_run(k: &mut Kernel) {
             state.idle += 1;
             let spawn = workq.grant(&mut state);
             let deadline = Instant::now() + WQ_REDUCE_POOL_WINDOW;
-            while state.ready.is_empty() {
+            while state.ready.is_empty() && !process.is_exiting() {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
@@ -573,6 +574,10 @@ fn park_and_run(k: &mut Kernel) {
             (next, spawn)
         });
         spawn_all(&process, spawn);
+        if process.is_exiting() {
+            // The run loop ends the thread before it reaches guest code.
+            return;
+        }
         let Some(next) = next else {
             start_exit(k);
             return;

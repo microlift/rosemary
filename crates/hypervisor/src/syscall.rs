@@ -9,7 +9,7 @@ use machish::memory::Prot;
 use crate::hvf::sys;
 use crate::kernel::{Kernel, Stop};
 use crate::numbers::{bsd, mach};
-use crate::space::{ANYWHERE_MIN, Access, Backing, Fault, GuestSpace};
+use crate::space::{ANYWHERE_MIN, Access, Backing, Fault, GuestSpace, Inherit};
 
 /// arm64 xnu's platform syscall: `x16` holds this and `x3` the call.
 const PLATFORM_SYSCALL: u64 = 0x8000_0000;
@@ -30,6 +30,8 @@ const F_GETPROTECTIONCLASS: i32 = 63;
 /// `IOV_MAX`: the most `iovec`s one call takes.
 const IOV_MAX: usize = 1024;
 const IOVEC_SIZE: usize = 16;
+/// `recvmsg` flag: received descriptors are close-on-exec.
+const MSG_CMSG_CLOEXEC: i32 = 0x40000;
 /// Upper bound on one bounced buffer, so a bogus length cannot exhaust the host.
 const MAX_BOUNCE: usize = 64 << 20;
 
@@ -44,6 +46,7 @@ pub(crate) type SysResult = Result<(u64, u64), i32>;
 /// result is written back.
 pub(crate) const EJUSTRETURN: i32 = -2;
 
+#[derive(Clone, Copy)]
 pub(crate) struct Args {
     pub x: [u64; 8],
 }
@@ -210,21 +213,49 @@ fn dispatch_inner(k: &mut Kernel) -> Option<Stop> {
     if number == bsd::SYS_bsdthread_terminate {
         return Some(crate::thread::terminate(k, &a));
     }
-    let result = match number {
+    crate::process::apply_cwd(k);
+    crate::process::apply_priority(k);
+    let result = if let Some(result) = crate::process::call(k, number, &a) {
+        result
+    } else if let Some(result) = crate::fd::call(k, number, &a) {
+        result
+    } else {
+        // The call gets the host's descriptors; what it made is recorded
+        // against the guest's.
+        let guest_args = a;
+        match crate::fd::translate_args(k, number, &mut a) {
+            Err(e) => Err(e),
+            Ok(()) => {
+                let result = bsd(k, number, &a)?;
+                crate::fd::install_result(k, number, &guest_args, result)
+            }
+        }
+    };
+    if k.options().trace_syscalls {
+        eprintln!(
+            "[hv] {}({:#x}, {:#x}, {:#x}, {:#x}) -> {result:x?}",
+            names::bsd(number),
+            a.x[0],
+            a.x[1],
+            a.x[2],
+            a.x[3]
+        );
+    }
+    if result != Err(EJUSTRETURN) {
+        k.set_syscall_result(result);
+    }
+    None
+}
+
+/// Make BSD call `number` with the host's descriptors. `None` if the
+/// thread was handed new work and its registers are already set.
+fn bsd(k: &mut Kernel, number: u32, a: &Args) -> Option<SysResult> {
+    let a = *a;
+    Some(match number {
         bsd::SYS_bsdthread_register => crate::thread::register(k, &a),
         bsd::SYS_bsdthread_create => crate::thread::create(k, &a),
         bsd::SYS_bsdthread_ctl => crate::thread::ctl(&a),
         bsd::SYS_workq_open => crate::workq::open(k),
-        bsd::SYS_execve => crate::process::execve(k, &a),
-        // Guests cannot start processes: see "Processes" in
-        // docs/design/hypervisor-companion.md for why the host never forks.
-        bsd::SYS_fork | bsd::SYS_vfork | bsd::SYS_posix_spawn => {
-            eprintln!(
-                "[hv] refusing {}: guests cannot start processes",
-                names::bsd(number)
-            );
-            Err(libc::ENOTSUP)
-        }
         bsd::SYS_kevent_qos => crate::kevent::kevent_qos_call(k, &a),
         bsd::SYS_kevent_id => crate::workloop::kevent_id(k, &a),
         bsd::SYS_kqueue_workloop_ctl => crate::workloop::workloop_ctl(k, &a),
@@ -246,21 +277,7 @@ fn dispatch_inner(k: &mut Kernel) -> Option<Stop> {
                 None => bsd_call(k, number, &a),
             },
         },
-    };
-    if k.options().trace_syscalls {
-        eprintln!(
-            "[hv] {}({:#x}, {:#x}, {:#x}, {:#x}) -> {result:x?}",
-            names::bsd(number),
-            a.x[0],
-            a.x[1],
-            a.x[2],
-            a.x[3]
-        );
-    }
-    if result != Err(EJUSTRETURN) {
-        k.set_syscall_result(result);
-    }
-    None
+    })
 }
 
 fn platform(k: &mut Kernel, a: &Args) -> SysResult {
@@ -323,17 +340,9 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
                     a.x[3] as libc::c_uint,
                 )))
             }
-            bsd::SYS_close | bsd::SYS_close_nocancel => host(i64::from(libc::close(a.int(0)))),
-            bsd::SYS_dup => host(i64::from(libc::dup(a.int(0)))),
-            bsd::SYS_pipe => {
-                // Both descriptors come back in registers, x0 and x1.
-                let mut fds = [0; 2];
-                host(i64::from(libc::pipe(fds.as_mut_ptr())))?;
-                Ok((fds[0] as u64, fds[1] as u64))
-            }
             bsd::SYS_shared_region_check_np => match { *k.process.shared_region.lock().unwrap() } {
-                Some(base) => {
-                    copy_out(k, a.x[0], &base.to_le_bytes())?;
+                Some(region) => {
+                    copy_out(k, a.x[0], &region.base.to_le_bytes())?;
                     Ok((0, 0))
                 }
                 None => Err(libc::EINVAL),
@@ -410,7 +419,6 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
                 Ok(n)
             }
             bsd::SYS_fcntl | bsd::SYS_fcntl_nocancel => fcntl(k, a),
-            bsd::SYS_getpid => Ok((libc::getpid() as u64, 0)),
             bsd::SYS_getuid => Ok((u64::from(libc::getuid()), 0)),
             bsd::SYS_geteuid => Ok((u64::from(libc::geteuid()), 0)),
             bsd::SYS_getgid => Ok((u64::from(libc::getgid()), 0)),
@@ -697,6 +705,11 @@ fn message(k: &mut Kernel, fd: i32, msg: u64, flags: i32, receive: bool) -> SysR
     host_msg.msg_control = ptr_or_null(&mut control_buf);
     host_msg.msg_controllen = control_buf.len() as libc::socklen_t;
     if !receive {
+        k.process
+            .fds
+            .lock()
+            .unwrap()
+            .rights_to_host(&mut control_buf)?;
         // SAFETY: every pointer in `host_msg` names a live bounce buffer.
         return host(unsafe { libc::sendmsg(fd, &host_msg, flags) } as i64);
     }
@@ -712,6 +725,10 @@ fn message(k: &mut Kernel, fd: i32, msg: u64, flags: i32, receive: bool) -> SysR
     }
     let namelen = (host_msg.msg_namelen as usize).min(name_buf.len());
     let controllen = (host_msg.msg_controllen as usize).min(control_buf.len());
+    k.process.fds.lock().unwrap().install_rights(
+        &mut control_buf[..controllen],
+        flags & MSG_CMSG_CLOEXEC != 0,
+    )?;
     if namelen > 0 {
         copy_out(k, name, &name_buf[..namelen])?;
     }
@@ -958,6 +975,11 @@ fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
         let mut space = k.space();
         let (at, size) = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0)?;
         space.insert(at, size, prot, Backing::Anon);
+        if flags & libc::MAP_SHARED != 0 {
+            space
+                .set_inherit(at, size, Inherit::Share)
+                .expect("a mapping just made");
+        }
         return Ok((at, 0));
     }
 
@@ -1064,7 +1086,7 @@ fn map_shared_file(
     }
     let host_ptr = core::ptr::NonNull::new(host_addr.cast::<u8>()).unwrap();
     let mut space = k.space();
-    let ipa = match space.phys.insert_host_file(host_ptr, host_size) {
+    let ipa = match space.phys().insert_host_file(host_ptr, host_size) {
         Ok(ipa) => ipa,
         Err(e) => {
             // SAFETY: the mapping made above, unused.
@@ -1097,7 +1119,7 @@ fn wire(k: &mut Kernel, addr: u64, len: u64, lock: bool) -> SysResult {
     }
     for page in (start..end).step_by(page_size() as usize) {
         let ipa = space.touch(page, Access::Load).map_err(|_| libc::ENOMEM)?;
-        let host = space.phys.host_ptr(ipa).ok_or(libc::ENOMEM)?;
+        let host = space.phys().host_ptr(ipa).ok_or(libc::ENOMEM)?;
         // SAFETY: one live pool or shared host page.
         let r = unsafe {
             if lock {
@@ -1212,6 +1234,11 @@ fn kevent(k: &mut Kernel, a: &Args) -> SysResult {
     } else {
         Vec::new()
     };
+    k.process
+        .fds
+        .lock()
+        .unwrap()
+        .knotes_to_host(&mut changes, KEVENT_SIZE)?;
     let mut host = a.x;
     host[1] = changes.as_mut_ptr() as u64;
     host[3] = events.as_mut_ptr() as u64;
@@ -1225,7 +1252,13 @@ fn kevent(k: &mut Kernel, a: &Args) -> SysResult {
     } else {
         host_call(bsd::SYS_kevent, &host)
     }?;
-    copy_out(k, a.x[3], &events[..r.0 as usize * KEVENT_SIZE])?;
+    let events = &mut events[..r.0 as usize * KEVENT_SIZE];
+    k.process
+        .fds
+        .lock()
+        .unwrap()
+        .knotes_to_guest(events, KEVENT_SIZE);
+    copy_out(k, a.x[3], events)?;
     Ok(r)
 }
 
@@ -1303,11 +1336,13 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
     // Map every file first: the slide info is read from the region just mapped.
     let mut next = 0usize;
     let mut base = None;
+    // What dyld mapped, which a spawned process is handed as it is.
+    let mut extent = (u64::MAX, 0);
     let mut slid = Vec::new();
     let mut region_slide = None;
     for f in files.chunks(FILE_SIZE) {
         let (fd, count, file_slide) = (
-            half(f, 0) as i32,
+            k.process.fds.lock().unwrap().translate(half(f, 0) as i32)?,
             half(f, 4) as usize,
             u64::from(half(f, 8)),
         );
@@ -1321,6 +1356,7 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
                 let data = copy_in(k, source, size as usize)?;
                 let at = address + slide;
                 base.get_or_insert(at);
+                extent = (extent.0.min(at), extent.1.max(at + size));
                 k.space().unmap(at, size);
                 k.space().insert(at, size, prot, Backing::Anon);
                 k.space()
@@ -1337,6 +1373,7 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
             let prot = prot_from_bits(half(m, 44) as i32 & PROT_MASK);
             let at = address + slide;
             base.get_or_insert(at);
+            extent = (extent.0.min(at), extent.1.max(at + size));
             k.space().unmap(at, size);
             k.space().insert(
                 at,
@@ -1391,7 +1428,11 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
     if k.options().trace_syscalls {
         eprintln!("[hv] shared cache mapped, base {base:x?}");
     }
-    *shared_region = base;
+    *shared_region = base.map(|base| crate::kernel::SharedRegion {
+        base,
+        start: extent.0,
+        end: extent.1,
+    });
     Ok((0, 0))
 }
 

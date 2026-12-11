@@ -134,7 +134,7 @@ pub fn plant_probes(k: &Kernel) {
     if probe_addresses().is_empty() || k.process.probes.planted.load(Ordering::Relaxed) {
         return;
     }
-    let Some(guest_base) = *k.process.shared_region.lock().unwrap() else {
+    let Some(guest_base) = k.process.shared_region.lock().unwrap().map(|r| r.base) else {
         return;
     };
     unsafe extern "C" {
@@ -169,7 +169,7 @@ fn write_instruction(k: &Kernel, va: u64, insn: u32) {
     let _ = space.copy_out(va, &insn.to_le_bytes(), crate::space::Access::Load);
     if let Ok(ipa) = space.touch(va, crate::space::Access::Load)
         && let Some(host) = space
-            .phys
+            .phys()
             .host_ptr(ipa + (va & (crate::arm::page_size() - 1)))
     {
         // SAFETY: four bytes of a live pool page.

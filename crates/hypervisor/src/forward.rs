@@ -22,7 +22,6 @@ const INT_SIZE: u64 = 4;
 const UUID_SIZE: u64 = 16;
 const TIMESPEC_SIZE: u64 = size_of::<libc::timespec>() as u64;
 const OFF_SIZE: u64 = 8;
-const POLLFD_SIZE: u64 = size_of::<libc::pollfd>() as u64;
 const SOCKADDR_STORAGE: u64 = size_of::<libc::sockaddr_storage>() as u64;
 /// System V IPC structures, as the kernel copies them for 64-bit callers.
 const SEMBUF_SIZE: u64 = 6;
@@ -53,8 +52,6 @@ enum Len {
     Deref32Times(usize, u64),
     /// The parameter length encoded in an ioctl command argument.
     Ioctl(usize),
-    /// An `fd_set` holding descriptors below another argument.
-    FdSet(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -112,14 +109,8 @@ fn table(number: u32) -> Option<Call> {
         bsd::SYS_statfs64 => call(&[Path, Out(Fixed(STATFS64_SIZE))]),
         bsd::SYS_getfsstat64 => call(&[Out(Of(1)), Scalar, Scalar]),
         bsd::SYS_getdirentries64 => call(&[Scalar, OutRet(Of(2)), Scalar, Out(Fixed(OFF_SIZE))]),
-        bsd::SYS_wait4 => waits(&[
-            Scalar,
-            Out(Fixed(INT_SIZE)),
-            Scalar,
-            Out(Fixed(RUSAGE_SIZE)),
-        ]),
         bsd::SYS_proc_info => call(&[Scalar, Scalar, Scalar, Scalar, InOut(Of(5)), Scalar]),
-        bsd::SYS_unlink | bsd::SYS_rmdir | bsd::SYS_chdir | bsd::SYS_shm_unlink => call(&[Path]),
+        bsd::SYS_unlink | bsd::SYS_rmdir | bsd::SYS_shm_unlink => call(&[Path]),
         bsd::SYS_rename | bsd::SYS_symlink | bsd::SYS_link => call(&[Path, Path]),
         bsd::SYS_chmod | bsd::SYS_truncate | bsd::SYS_mkfifo => call(&[Path, Scalar]),
         bsd::SYS_chown | bsd::SYS_lchown => call(&[Path, Scalar, Scalar]),
@@ -149,7 +140,6 @@ fn table(number: u32) -> Option<Call> {
         }
         bsd::SYS_work_interval_ctl => call(&[Scalar, Scalar, InOut(Of(3)), Scalar]),
         bsd::SYS_guarded_open_np => call(&[Path, In(Fixed(GUARDID_SIZE)), Scalar, Scalar, Scalar]),
-        bsd::SYS_guarded_close_np => call(&[Scalar, In(Fixed(GUARDID_SIZE))]),
         bsd::SYS_guarded_kqueue_np => call(&[In(Fixed(GUARDID_SIZE)), Scalar]),
         bsd::SYS_change_fdguard_np => call(&[
             Scalar,
@@ -194,18 +184,7 @@ fn table(number: u32) -> Option<Call> {
         bsd::SYS_csrctl => call(&[Scalar, InOut(Of(2)), Scalar]),
         bsd::SYS_memorystatus_control => call(&[Scalar, Scalar, Scalar, InOut(Of(4)), Scalar]),
         bsd::SYS_fileport_makeport => call(&[Scalar, Out(Fixed(INT_SIZE))]),
-        bsd::SYS_socketpair => call(&[Scalar, Scalar, Scalar, Out(Fixed(2 * INT_SIZE))]),
         bsd::SYS_ioctl => call(&[Scalar, Scalar, InOut(Ioctl(1))]),
-        bsd::SYS_poll | bsd::SYS_poll_nocancel => {
-            waits(&[InOut(Times(1, POLLFD_SIZE)), Scalar, Scalar])
-        }
-        bsd::SYS_select | bsd::SYS_select_nocancel => waits(&[
-            Scalar,
-            InOut(FdSet(0)),
-            InOut(FdSet(0)),
-            InOut(FdSet(0)),
-            InOut(Fixed(size_of::<libc::timeval>() as u64)),
-        ]),
         bsd::SYS_connect | bsd::SYS_connect_nocancel | bsd::SYS_bind => {
             waits(&[Scalar, In(Of(2)), Scalar])
         }
@@ -241,22 +220,11 @@ fn table(number: u32) -> Option<Call> {
         | bsd::SYS_ftruncate
         | bsd::SYS_fchmod
         | bsd::SYS_fchown
-        | bsd::SYS_fchdir
         | bsd::SYS_umask
-        | bsd::SYS_getppid
-        | bsd::SYS_getpgrp
-        | bsd::SYS_getpgid
-        | bsd::SYS_setpgid
-        | bsd::SYS_setsid
-        | bsd::SYS_getsid
-        | bsd::SYS_dup2
-        | bsd::SYS_kill
         | bsd::SYS_kqueue
         | bsd::SYS_socket
         | bsd::SYS_listen
         | bsd::SYS_shutdown
-        | bsd::SYS_getpriority
-        | bsd::SYS_setpriority
         | bsd::SYS_fileport_makefd
         | bsd::SYS___disable_threadsignal
         | bsd::SYS_getdtablesize
@@ -300,7 +268,6 @@ fn length(k: &mut Kernel, len: Len, a: &Args) -> Result<u64, i32> {
         Deref32Times(i, size) => read_u32(k, a.x[i])? * size,
         Ioctl(i) if a.x[i] & IOC_INOUT == 0 => 0,
         Ioctl(i) => (a.x[i] >> IOCPARM_SHIFT) & IOCPARM_MASK,
-        FdSet(i) => (a.x[i] as u32 as u64).div_ceil(32) * INT_SIZE,
     };
     if n > MAX_BOUNCE {
         return Err(libc::E2BIG);

@@ -64,22 +64,45 @@ pub fn forward(k: &Kernel, number: u32, a: &Args) -> Option<SysResult> {
         return None;
     }
     let mut args = a.x;
+    // A waiter's words stay on their pages until it returns.
+    let pin = waits(number);
+    let mut pinned = Vec::new();
+    let unpin = |pinned: &[u64]| {
+        let mut space = k.space();
+        for &va in pinned {
+            space.unpin(va);
+        }
+    };
     for &i in addresses {
         if args[i] == 0 {
             // psynch passes no mutex for some condition variable operations.
             continue;
         }
-        match host_address(k, args[i]) {
+        let host = if pin {
+            let host = pinned_address(k, args[i]);
+            if host.is_ok() {
+                pinned.push(args[i]);
+            }
+            host
+        } else {
+            host_address(k, args[i])
+        };
+        match host {
             Ok(host) => args[i] = host,
             // A private wake hashes the address without touching memory, so
             // an unmapped word just has no waiters.
             Err(_) if number == bsd::SYS_ulock_wake => return Some(Err(libc::ENOENT)),
-            Err(_) => return Some(Err(libc::EFAULT)),
+            Err(_) => {
+                unpin(&pinned);
+                return Some(Err(libc::EFAULT));
+            }
         }
     }
     // SAFETY: every address argument now points at live host memory backing
     // the guest's word; the rest are scalars.
-    Some(unsafe { host_syscall(number, &args) }.map(|x0| (x0, 0)))
+    let result = unsafe { host_syscall(number, &args) }.map(|x0| (x0, 0));
+    unpin(&pinned);
+    Some(result)
 }
 
 /// Mach traps that take only scalars and port names, which the guest
@@ -140,11 +163,23 @@ pub(crate) unsafe fn host_mach_trap(trap: u32, args: &[u64; 8]) -> u64 {
     x0
 }
 
+/// The host address of guest `va` for a thread to wait on, its page
+/// pinned (see [`crate::space::GuestSpace::pin`]) until the caller unpins it.
+fn pinned_address(k: &Kernel, va: u64) -> Result<u64, Fault> {
+    let mut space = k.space();
+    let page = space.pin(va)?;
+    let host = space.phys().host_ptr(page).ok_or(Fault::Unmapped(va));
+    if host.is_err() {
+        space.unpin(va);
+    }
+    Ok(host? as u64 + (va & (crate::arm::page_size() - 1)))
+}
+
 /// The host address of guest `va`, populating its page if needed.
 pub(crate) fn host_address(k: &Kernel, va: u64) -> Result<u64, Fault> {
     let mut space = k.space();
     let page = space.touch(va, Access::Read)?;
-    let host = space.phys.host_ptr(page).ok_or(Fault::Unmapped(va))?;
+    let host = space.phys().host_ptr(page).ok_or(Fault::Unmapped(va))?;
     Ok(host as u64 + (va & (crate::arm::page_size() - 1)))
 }
 

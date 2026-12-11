@@ -273,8 +273,13 @@ pub(crate) fn kevent_qos_call(k: &mut Kernel, a: &Args) -> SysResult {
         return Err(libc::EINVAL);
     }
     let workq = flags & KEVENT_FLAG_WORKQ != 0;
-    let changes = copy_in(k, a.x[1], nchanges * KEVENT_QOS_SIZE)?;
+    let mut changes = copy_in(k, a.x[1], nchanges * KEVENT_QOS_SIZE)?;
     check_changes(&changes, workq)?;
+    k.process
+        .fds
+        .lock()
+        .unwrap()
+        .knotes_to_host(&mut changes, KEVENT_QOS_SIZE)?;
     let mut events = vec![0u8; nevents * KEVENT_QOS_SIZE];
     let forwarded = flags & KEVENT_FLAGS_FORWARDED;
     let n = if workq {
@@ -287,7 +292,13 @@ pub(crate) fn kevent_qos_call(k: &mut Kernel, a: &Args) -> SysResult {
     } else {
         crate::workq::blocking(k, |_| host_kevent(kq, &changes, &mut events, forwarded))?
     };
-    copy_out(k, a.x[3], &events[..n * KEVENT_QOS_SIZE])?;
+    let events = &mut events[..n * KEVENT_QOS_SIZE];
+    k.process
+        .fds
+        .lock()
+        .unwrap()
+        .knotes_to_guest(events, KEVENT_QOS_SIZE);
+    copy_out(k, a.x[3], events)?;
     Ok((n as u64, 0))
 }
 
@@ -307,6 +318,8 @@ fn workq_kqueue(process: &Arc<Process>) -> Result<Arc<WorkqKqueue>, i32> {
         fd: unsafe { OwnedFd::from_raw_fd(fd) },
         state: Mutex::default(),
     });
+    // Before anyone can ask the watcher to stop.
+    add_stop(fd)?;
     *slot = Some(kq.clone());
     let (process, watched) = (process.clone(), kq.clone());
     std::thread::Builder::new()
@@ -328,9 +341,57 @@ fn watch(process: Arc<Process>, kq: Arc<WorkqKqueue>) {
                 std::process::exit(134);
             }
         };
-        for bucket in kq.queue(&events[..n * KEVENT_QOS_SIZE]) {
+        let events = &events[..n * KEVENT_QOS_SIZE];
+        if events.chunks(KEVENT_QOS_SIZE).any(is_stop) {
+            return;
+        }
+        for bucket in kq.queue(events) {
             crate::workq::request_kevent_thread(&process, bucket);
         }
+    }
+}
+
+const EVFILT_USER: i16 = -10;
+const NOTE_TRIGGER: u32 = 0x0100_0000;
+/// The knote that stops a watcher thread: user-specific data no knote
+/// the guest registers through this kernel has.
+const STOP_IDENT: u64 = 0;
+const STOP_UDATA: u64 = u64::MAX;
+
+fn stop_change(flags: u16, fflags: u32) -> [u8; KEVENT_QOS_SIZE] {
+    let mut c = [0u8; KEVENT_QOS_SIZE];
+    put(&mut c, KEV_IDENT, &STOP_IDENT.to_le_bytes());
+    put(&mut c, KEV_FILTER, &EVFILT_USER.to_le_bytes());
+    put(
+        &mut c,
+        KEV_FLAGS,
+        &(flags | EV_UDATA_SPECIFIC).to_le_bytes(),
+    );
+    put(&mut c, KEV_UDATA, &STOP_UDATA.to_le_bytes());
+    put(&mut c, KEV_FFLAGS, &fflags.to_le_bytes());
+    c
+}
+
+/// Register the knote [`trigger_stop`] fires on host kqueue `kq`.
+pub(crate) fn add_stop(kq: i32) -> Result<(), i32> {
+    host_kevent(kq, &stop_change(EV_ADD | EV_CLEAR, 0), &mut [], 0).map(drop)
+}
+
+/// End the watcher of host kqueue `kq`, which lets go of its process.
+pub(crate) fn trigger_stop(kq: i32) {
+    let _ = host_kevent(kq, &stop_change(0, NOTE_TRIGGER), &mut [], 0);
+}
+
+fn is_stop(e: &[u8]) -> bool {
+    u16_at(e, KEV_FILTER) as i16 == EVFILT_USER
+        && u64_at(e, KEV_IDENT) == STOP_IDENT
+        && u64_at(e, KEV_UDATA) == STOP_UDATA
+}
+
+/// Stop the workqueue kqueue's watcher, so it lets go of the process.
+pub fn stop_watcher(process: &Process) {
+    if let Some(kq) = process.workq_kqueue.lock().unwrap().take() {
+        trigger_stop(kq.fd.as_raw_fd());
     }
 }
 
@@ -366,7 +427,12 @@ pub fn deliver(k: &mut Kernel, bucket: usize, kevent_list: u64) -> Option<Delive
             available = receive(k, e, options, data_buf, available);
         }
     }
-    let list: Vec<u8> = events.concat();
+    let mut list: Vec<u8> = events.concat();
+    k.process
+        .fds
+        .lock()
+        .unwrap()
+        .knotes_to_guest(&mut list, KEVENT_QOS_SIZE);
     if copy_out(k, kevent_list, &list).is_err() {
         eprintln!("[hv] could not deliver workqueue events");
     }

@@ -78,7 +78,7 @@ pub struct UserState {
 
 impl UserState {
     /// Read from the calling thread's own vCPU, outside guest code.
-    fn capture(v: &Vcpu) -> Self {
+    pub(crate) fn capture(v: &Vcpu) -> Self {
         UserState {
             x: core::array::from_fn(|r| v.reg(r as u32)),
             sp: v.sys(sys::SP_EL0),
@@ -90,7 +90,7 @@ impl UserState {
         }
     }
 
-    fn restore(&self, v: &Vcpu) {
+    pub(crate) fn restore(&self, v: &Vcpu) {
         for (r, &value) in self.x.iter().enumerate() {
             v.set_reg(r as u32, value);
         }
@@ -154,6 +154,12 @@ impl UserState {
 /// What the holders of one guest thread share with it.
 pub struct Control {
     seat: Arc<Seat>,
+    /// The guest process the thread belongs to.
+    pid: i32,
+    /// Its process's exit flag: once set, the thread runs no guest code.
+    exiting: Arc<AtomicBool>,
+    /// The host thread's port, to interrupt a host call it waits in.
+    host_port: u32,
     /// Suspensions plus the brief holds of state readers; nonzero parks it.
     holds: AtomicU32,
     phase: AtomicU8,
@@ -175,11 +181,18 @@ struct Inner {
 /// The guest's threads, by the port name the guest knows each by.
 static THREADS: Mutex<Vec<(u32, Arc<Control>)>> = Mutex::new(Vec::new());
 
+unsafe extern "C" {
+    fn thread_abort_safely(thread: u32) -> i32;
+}
+
 impl Control {
-    /// Register the calling host thread, which runs `vcpu`, as a guest thread.
-    pub fn register(vcpu: &Vcpu) -> Arc<Self> {
+    /// Register the calling host thread, which runs `vcpu`, as a thread of `process`.
+    pub fn register(vcpu: &Vcpu, process: &crate::kernel::Process) -> Arc<Self> {
         let control = Arc::new(Control {
             seat: vcpu.seat().clone(),
+            pid: process.pid,
+            exiting: process.exiting.clone(),
+            host_port: own_port(),
             holds: AtomicU32::new(0),
             phase: AtomicU8::new(IN_KERNEL),
             published: AtomicBool::new(false),
@@ -204,21 +217,34 @@ impl Control {
     }
 
     /// Called by the thread itself just before running guest code: parks
-    /// while held, and loads any state a holder set.
-    pub fn enter_guest(&self, v: &Vcpu) {
+    /// while held, and loads any state a holder set. Returns false if its
+    /// process has exited, when it must run no guest code.
+    pub fn enter_guest(&self, v: &Vcpu) -> bool {
         self.phase.store(IN_GUEST, Ordering::SeqCst);
+        // Read after the phase is published: an exit sets the flag first,
+        // then waits for every thread to be out of guest code.
+        if self.exiting.load(Ordering::SeqCst) {
+            return false;
+        }
         if self.holds.load(Ordering::SeqCst) != 0 || self.pending.load(Ordering::Acquire) {
             self.park(v);
+            if self.exiting.load(Ordering::SeqCst) {
+                return false;
+            }
         }
         if self.published.load(Ordering::Relaxed) {
             self.published.store(false, Ordering::Relaxed);
         }
+        true
     }
 
     fn park(&self, v: &Vcpu) {
         let mut inner = self.lock();
         self.phase.store(PARKED, Ordering::SeqCst);
         loop {
+            if self.exiting.load(Ordering::SeqCst) {
+                break;
+            }
             if self.pending.swap(false, Ordering::AcqRel) {
                 // FIXME (ACCURACY): state set while the thread was in a
                 // syscall replaces that syscall's results too, where xnu
@@ -285,6 +311,63 @@ impl Control {
     fn release(&self, _inner: MutexGuard<'_, Inner>) {
         self.holds.fetch_sub(1, Ordering::SeqCst);
         self.changed.notify_all();
+    }
+
+    /// Wake the thread from whatever it waits in, so it notices that its
+    /// process has exited: a park, or a host call (which then fails EINTR).
+    fn interrupt(&self) {
+        {
+            let _inner = self.lock();
+            self.changed.notify_all();
+        }
+        if let Some(vcpu) = self.seat.vcpu() {
+            // SAFETY: as in `hold`.
+            unsafe { hvf::hv_vcpus_exit(&vcpu, 1) };
+        }
+        // The calling thread notices on its own, and is in no wait.
+        if self.host_port != own_port() {
+            // SAFETY: aborts only an interruptible wait of one of our own threads.
+            unsafe { thread_abort_safely(self.host_port) };
+        }
+    }
+}
+
+/// The threads of process `pid` other than `except`, held out of guest code
+/// until the value is dropped, as fork needs while it copies the space.
+pub struct HeldThreads(Vec<Arc<Control>>);
+
+impl HeldThreads {
+    pub fn hold(pid: i32, except: &Arc<Control>) -> Self {
+        let others: Vec<Arc<Control>> = THREADS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, c)| c.pid == pid && !Arc::ptr_eq(c, except))
+            .map(|(_, c)| c.clone())
+            .collect();
+        for control in &others {
+            drop(control.hold(false));
+        }
+        HeldThreads(others)
+    }
+}
+
+impl Drop for HeldThreads {
+    fn drop(&mut self) {
+        for control in &self.0 {
+            let inner = control.lock();
+            control.release(inner);
+        }
+    }
+}
+
+/// Wake every thread of process `pid` but `except` from what it waits in.
+pub fn interrupt_all(pid: i32, except: Option<&Arc<Control>>) {
+    let threads = THREADS.lock().unwrap();
+    for (_, control) in threads.iter() {
+        if control.pid == pid && except.is_none_or(|e| !Arc::ptr_eq(control, e)) {
+            control.interrupt();
+        }
     }
 }
 

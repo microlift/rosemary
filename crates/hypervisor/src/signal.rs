@@ -2,8 +2,10 @@
 //! does: a frame on the guest's stack and a jump to the trampoline its
 //! `sigaction` registered, undone by `sigreturn`.
 //!
-//! FIXME (ACCURACY): only synchronous faults are raised. Signals another
-//! thread or process sends (`kill`, `__pthread_kill`) are not delivered.
+//! FIXME (ACCURACY): only synchronous signals are delivered: faults, and a
+//! caught signal a thread sends its own process. A caught signal another
+//! process or the host sends is refused (see `crate::process::signal`);
+//! one whose default action ends the process does end it.
 
 use std::sync::Mutex;
 
@@ -14,7 +16,7 @@ use crate::space::{Access, Fault};
 use crate::syscall::{Args, EJUSTRETURN, SysResult, copy_in, copy_out};
 
 /// Signal numbers are 1 to `NSIG - 1`.
-const NSIG: usize = 32;
+pub const NSIG: usize = 32;
 const SIGKILL: usize = 9;
 const SIGBUS: usize = 10;
 const SIGSEGV: usize = 11;
@@ -27,6 +29,12 @@ const SA_ONSTACK: i32 = 0x1;
 const SA_RESETHAND: i32 = 0x4;
 const SA_NODEFER: i32 = 0x10;
 const SA_SIGINFO: i32 = 0x40;
+const SA_NOCLDWAIT: i32 = 0x20;
+const SIGCHLD: usize = 20;
+/// `si_code` of a signal `kill` sent.
+const SI_USER: i32 = 0x10001;
+const SIGINFO_PID: usize = 12;
+const SIGINFO_UID: usize = 16;
 
 const SIG_BLOCK: i32 = 1;
 const SIG_UNBLOCK: i32 = 2;
@@ -116,7 +124,53 @@ struct Action {
 #[derive(Default)]
 pub struct Actions(Mutex<[Action; NSIG]>);
 
+/// What a signal does to a process when it arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    Default,
+    Ignore,
+    Catch,
+}
+
 impl Actions {
+    /// A forked child's: the same dispositions.
+    pub fn copy(&self) -> Self {
+        Actions(Mutex::new(*self.0.lock().unwrap()))
+    }
+
+    /// A spawned child's: exec's reset of this process's dispositions, and
+    /// the signals in `defaults` (a `sigset_t`) set back to their default.
+    pub fn for_spawn(&self, defaults: u32) -> Self {
+        let actions = self.copy();
+        actions.reset_caught();
+        actions.set_default(defaults);
+        actions
+    }
+
+    /// Set the signals in `signals` (a `sigset_t`) back to their default.
+    pub fn set_default(&self, signals: u32) {
+        for (signo, action) in self.0.lock().unwrap().iter_mut().enumerate().skip(1) {
+            if signals & sigmask(signo) != 0 {
+                *action = Action::default();
+            }
+        }
+    }
+
+    pub fn disposition(&self, signo: usize) -> Disposition {
+        match self.0.lock().unwrap()[signo].handler {
+            SIG_DFL => Disposition::Default,
+            SIG_IGN => Disposition::Ignore,
+            _ => Disposition::Catch,
+        }
+    }
+
+    /// Whether children's exits leave no status to wait for: `SIGCHLD`
+    /// ignored, or caught with `SA_NOCLDWAIT`.
+    pub fn reaps_children(&self) -> bool {
+        let action = self.0.lock().unwrap()[SIGCHLD];
+        action.handler == SIG_IGN || action.flags & SA_NOCLDWAIT != 0
+    }
+
     /// exec's reset: caught signals go back to their defaults; ignored ones stay.
     pub fn reset_caught(&self) {
         for action in self.0.lock().unwrap().iter_mut() {
@@ -171,6 +225,33 @@ impl ThreadSignals {
     pub fn reset_for_exec(&mut self) {
         self.altstack = AltStack::default();
     }
+
+    /// The main thread of a spawned process: `mask` blocked, no alternate stack.
+    pub fn with_mask(mask: u32) -> Self {
+        ThreadSignals {
+            mask: mask & !cantmask(),
+            altstack: AltStack::default(),
+        }
+    }
+
+    pub fn mask(&self) -> u32 {
+        self.mask
+    }
+}
+
+/// Deliver caught signal `signo` that process `sender` sent to the calling
+/// thread, as xnu does before `kill` returns. Returns false if the thread
+/// blocks it, when it would stay pending.
+pub fn raise_user(k: &mut Kernel, signo: usize, sender: i32) -> bool {
+    let mut info = [0u8; SIGINFO_SIZE];
+    put32(&mut info, 0, signo as u32);
+    put32(&mut info, 8, SI_USER as u32);
+    put32(&mut info, SIGINFO_PID, sender as u32);
+    // SAFETY: no arguments.
+    put32(&mut info, SIGINFO_UID, unsafe { libc::getuid() });
+    // The syscall's own result is written first: the handler returns to it.
+    k.set_syscall_result(Ok((0, 0)));
+    send(k, signo, &info, 0, 0)
 }
 
 fn signo(a: &Args) -> Result<usize, i32> {

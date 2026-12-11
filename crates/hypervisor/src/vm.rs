@@ -4,7 +4,7 @@
 
 use crate::kernel::Kernel;
 use crate::phys::PhysError;
-use crate::space::{ANYWHERE_MIN, Backing, GUEST_ZONE_END};
+use crate::space::{ANYWHERE_MIN, Backing, GUEST_ZONE_END, Inherit};
 use machish::memory::Prot;
 
 pub const KERN_SUCCESS: u32 = 0;
@@ -187,6 +187,7 @@ pub fn protect(
 const MACH_VM_ALLOCATE: u32 = 4800;
 const MACH_VM_DEALLOCATE: u32 = 4801;
 const MACH_VM_PROTECT: u32 = 4802;
+const MACH_VM_INHERIT: u32 = 4803;
 const MACH_VM_COPY: u32 = 4807;
 const MACH_VM_MAP: u32 = 4811;
 const MACH_VM_REMAP: u32 = 4813;
@@ -244,6 +245,11 @@ pub fn routine(k: &mut Kernel, id: u32, req: &[u8]) -> Option<(u32, Vec<u8>)> {
                 (u64_at(a)?, u64_at(a + 8)?, u32_at(a + 16)?, u32_at(a + 20)?);
             Some(protect(k, at, size, max != 0, prot as i32).map(|()| Vec::new()))
         })(),
+        // (address, size, new_inheritance)
+        MACH_VM_INHERIT => (|| {
+            let (at, size, inherit) = (u64_at(a)?, u64_at(a + 8)?, u32_at(a + 16)?);
+            Some(inherit_range(k, at, size, inherit).map(|()| Vec::new()))
+        })(),
         // (object; address, size, mask, flags, offset, copy, cur, max, inheritance) -> address
         // (source_address, size, dest_address): both must be mapped, the
         // source readable and the destination writable.
@@ -298,6 +304,7 @@ pub fn routine(k: &mut Kernel, id: u32, req: &[u8]) -> Option<(u32, Vec<u8>)> {
             let (at, size, mask, flags) =
                 (u64_at(m)?, u64_at(m + 8)?, u64_at(m + 16)?, u32_at(m + 24)?);
             let (offset, cur, max) = (u64_at(m + 28)?, u32_at(m + 40)?, u32_at(m + 44)?);
+            let inherit = u32_at(m + 48)?;
             let prot = prot_from_bits(cur as i32);
             let flags = u64::from(flags);
             let mapped = match u32_at(MAP_OBJECT_NAME)? {
@@ -307,6 +314,10 @@ pub fn routine(k: &mut Kernel, id: u32, req: &[u8]) -> Option<(u32, Vec<u8>)> {
                     map_entry(k, object, offset, at, size, mask, flags, prot, max)
                 }
             };
+            let mapped = mapped.and_then(|at| {
+                inherit_range(k, at, size, inherit)?;
+                Ok(at)
+            });
             Some(mapped.map(|at| at.to_le_bytes().to_vec()))
         })(),
         _ => {
@@ -422,7 +433,7 @@ fn share(k: &mut Kernel, at: u64, size: u64) -> Result<u64, u32> {
     match vma.backing {
         Backing::Host { ipa } => {
             let host = space
-                .phys
+                .phys()
                 .host_ptr(ipa + (start - vma_start))
                 .ok_or(KERN_INVALID_ADDRESS)?;
             return Ok(host as u64 + (at - start));
@@ -446,10 +457,13 @@ fn share(k: &mut Kernel, at: u64, size: u64) -> Result<u64, u32> {
     let host = crate::phys::PhysMemory::alloc_host_data(host_len).map_err(|_| KERN_NO_SPACE)?;
     // SAFETY: fresh host memory of `host_len >= len` bytes.
     unsafe { core::ptr::copy_nonoverlapping(contents.as_ptr(), host.as_ptr(), contents.len()) };
-    let ipa = space.phys.insert_host(host, host_len, true).map_err(|e| {
-        eprintln!("[hv] could not share guest memory at {at:#x}: {e}");
-        KERN_NO_SPACE
-    })?;
+    let ipa = space
+        .phys()
+        .insert_host(host, host_len, true)
+        .map_err(|e| {
+            eprintln!("[hv] could not share guest memory at {at:#x}: {e}");
+            KERN_NO_SPACE
+        })?;
     space.unmap(vma_start, len);
     space.insert(vma_start, len, vma.prot, Backing::Host { ipa });
     Ok(host.as_ptr() as u64 + (at - vma_start))
@@ -496,7 +510,7 @@ fn map_entry(
         return Err(kr as u32);
     }
     let host = core::ptr::NonNull::new(host as *mut u8).unwrap();
-    let inserted = k.space().phys.insert_host(host, host_len, max.write);
+    let inserted = k.space().phys().insert_host(host, host_len, max.write);
     let at = map(k, at, size, mask, flags, prot)?;
     let len = size.next_multiple_of(crate::arm::page_size());
     if k.options().trace_syscalls {
@@ -613,7 +627,7 @@ pub fn adopt(k: &mut Kernel, va: u64) -> bool {
     // object, so part of the host region may be in the guest already.
     let Some((start, end)) = space
         .gap_around(va, start, start + len)
-        .and_then(|(s, e)| space.phys.unheld_around(va, s, e))
+        .and_then(|(s, e)| space.phys().unheld_around(va, s, e))
     else {
         return false;
     };
@@ -631,7 +645,7 @@ pub fn adopt(k: &mut Kernel, va: u64) -> bool {
         .and_then(|mapping| Some((mapping.view()?, mapping)));
     let shared = match watched {
         Some((view, mapping)) => space
-            .phys
+            .phys()
             .insert_host_viewed(host, len, max_writable, view)
             .map(|ipa| (ipa, mapping)),
         None => Err(PhysError::Unwatchable(start)),
@@ -674,6 +688,12 @@ pub fn retire_stale_host(k: &mut Kernel) {
     }
     let timer = crate::stats::start();
     let retired = k.space().retire_stale_host();
+    // A fork shares host memory, so other processes may map it too.
+    for process in crate::process::all() {
+        if !std::sync::Arc::ptr_eq(&process, &k.process) {
+            process.space().unmap_retired(&retired);
+        }
+    }
     crate::stats::event(crate::stats::Event::RetireStale, timer);
     if retired.is_empty() {
         return;
@@ -686,12 +706,21 @@ pub fn retire_stale_host(k: &mut Kernel) {
         );
         return;
     }
-    let mut space = k.space();
-    for ipa in retired {
-        if let Err(e) = space.phys.remove_host(ipa) {
+    let space = k.space();
+    for (ipa, _) in retired {
+        if let Err(e) = space.phys().remove_host(ipa) {
             eprintln!("[hv] could not remove stale host region at IPA {ipa:#x}: {e}");
         }
     }
+}
+
+/// Set what a forked child gets of [at, at + size), as `mach_vm_inherit`
+/// and `minherit` do.
+pub fn inherit_range(k: &Kernel, at: u64, size: u64, raw: u32) -> Result<(), u32> {
+    let inherit = Inherit::from_raw(raw).ok_or(KERN_INVALID_ARGUMENT)?;
+    k.space()
+        .set_inherit(at, size, inherit)
+        .map_err(|_| KERN_INVALID_ADDRESS)
 }
 
 /// `vm_purgable_t` controls and `VM_PURGABLE_*` states.

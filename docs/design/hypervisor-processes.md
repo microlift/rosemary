@@ -1,6 +1,7 @@
 # Design: every guest process in one VM
 
-Status: proposal. Nothing below is implemented. Builds on `hypervisor-companion.md`.
+Status: phases 1 and 3 and the pid, exit status and signal parts of phase 4 are implemented; see "Phases".
+Builds on `hypervisor-companion.md`.
 
 ## Problem
 
@@ -131,12 +132,23 @@ in xnu (the shared region is per process but backed by one set of copied pages).
 ## Phases
 
 1. Page tables per process with ASIDs, one process still. Thread state saved off the vCPU (`CpuState`).
-2. A vCPU pool and scheduler: guest threads multiplexed, blocking calls off the vCPU.
+   **Done** (`space.rs`): 8-bit ASIDs, non-global user leaves, copy-on-write leaves with per-page reference
+   counts in the shared pool, and `vm_inherit_t` per mapping. A page a thread waits on in the host (`ulock`,
+   `psynch`) is pinned, and a fork copies it for the child at once, so a later write cannot move it.
+2. A vCPU pool and scheduler: guest threads multiplexed, blocking calls off the vCPU. **Done differently**
+   (`pool.rs`): every guest thread keeps its own host thread and borrows a vCPU only while it runs, so no
+   scheduler is needed.
 3. Kernel fork, exec and posix_spawn inside the VM, with a pid table and no stubs yet (guests see their own
-   pids).
-4. Stubs: pid, exit status, signals and identity-dependent calls.
-5. Mach IPC: guest namespaces and queues, proxies for host ports through the stubs.
-6. Shared memory from the host through the stubs, with the guards above.
+   pids). **Done** (`process.rs`), with per-process descriptor tables (`fd.rs`), working directories,
+   process groups and sessions, `wait4` and `waitid`.
+4. Stubs: pid, exit status, signals and identity-dependent calls. **Partly done** (`stub.rs`): pid, exit
+   status, and host signals to the stub ending or being ignored by the guest. A caught signal from another
+   process is not delivered (`FIXME (ACCURACY)`). `task_info(TASK_AUDIT_TOKEN)` on a child's own task
+   answers with its stub's token (libxpc traps at startup unless its pid is `getpid()`'s); other
+   identity-dependent calls still run in the companion and describe it or the stub.
+5. Mach IPC: guest namespaces and queues, proxies for host ports through the stubs. Not started: every guest
+   process shares the companion's port namespace (`FIXME (ACCURACY)`).
+6. Shared memory from the host through the stubs, with the guards above. Not started.
 
 ## Open questions
 

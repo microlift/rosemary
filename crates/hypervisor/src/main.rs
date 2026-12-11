@@ -3,7 +3,13 @@
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn main() {
-    use hypervisor::kernel::{Kernel, Options, Stop};
+    use hypervisor::kernel::{Kernel, Options};
+
+    if std::env::args().nth(1).as_deref() == Some(hypervisor::stub::STUB_FLAG) {
+        hypervisor::stub::main();
+    }
+    // Before the VM or anything else opens a descriptor of the companion's own.
+    let fds = hypervisor::fd::FdTable::inherited();
 
     let mut options = Options {
         tso: false,
@@ -24,7 +30,7 @@ fn main() {
         std::process::exit(2);
     };
 
-    let mut kernel = match Kernel::boot(options) {
+    let mut kernel = match Kernel::boot(options, fds) {
         Ok(k) => k,
         Err(e) => {
             eprintln!("rosemary-hv: could not create the VM: {e}");
@@ -59,16 +65,13 @@ fn main() {
         );
     }
     kernel.enter_user(image.pc, image.sp, &[]);
-    match kernel.run() {
-        Stop::Exited(code) => std::process::exit(code),
-        // Other guest threads may still be running, as after pthread_exit in main.
-        Stop::ThreadExited => loop {
-            std::thread::park();
-        },
-        Stop::Crashed(why) => {
-            eprintln!("rosemary-hv: {why}");
-            std::process::exit(134);
-        }
+    let stop = kernel.run();
+    hypervisor::process::end_thread(&mut kernel, stop);
+    drop(kernel);
+    // Other guest threads and processes may still be running, as after
+    // pthread_exit in main; the companion exits with the last of them.
+    loop {
+        std::thread::park();
     }
 }
 

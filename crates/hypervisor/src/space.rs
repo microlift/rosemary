@@ -2,15 +2,17 @@
 //! [`crate::arm::granule`], owned and edited by the host, plus the VM map they
 //! are built from.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use machish::memory::{AddressSpace, Placement, Prot};
 use machish::raw::Word;
 
-use crate::arm::{MAX_PAGE_SIZE, TLBI_VA_SHIFT, USER_PAGE_SIZE, page_size, pte};
+use crate::arm::{
+    MAX_ASID, MAX_PAGE_SIZE, TLBI_VA_SHIFT, TTBR_ASID_SHIFT, USER_PAGE_SIZE, page_size, pte,
+};
 use crate::hvf::HvIpa;
 use crate::phys::{PhysError, PhysMemory};
 use crate::slide::SlideInfo;
@@ -60,11 +62,43 @@ pub enum Backing {
     HostCopy { host: u64 },
 }
 
+/// What a forked child gets of a mapping, as `vm_inherit_t` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inherit {
+    /// The same memory: writes on either side are seen by both.
+    Share,
+    /// A copy, made page by page on the first write after the fork.
+    Copy,
+    /// Nothing: the range is unmapped in the child.
+    None,
+}
+
+impl Inherit {
+    /// `VM_INHERIT_SHARE`, `VM_INHERIT_COPY` and `VM_INHERIT_NONE`.
+    pub fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Inherit::Share),
+            1 => Some(Inherit::Copy),
+            2 => Some(Inherit::None),
+            _ => None,
+        }
+    }
+
+    pub fn raw(self) -> u32 {
+        match self {
+            Inherit::Share => 0,
+            Inherit::Copy => 1,
+            Inherit::None => 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Vma {
     pub end: u64,
     pub prot: Prot,
     pub backing: Backing,
+    pub inherit: Inherit,
 }
 
 impl Backing {
@@ -84,6 +118,15 @@ impl Backing {
                 ..prot
             },
             _ => prot,
+        }
+    }
+
+    /// What a new mapping of this backing passes to a child: host memory
+    /// is the host's to share, so a child can only share it too.
+    fn default_inherit(&self) -> Inherit {
+        match self {
+            Backing::Anon | Backing::File { .. } => Inherit::Copy,
+            Backing::Host { .. } | Backing::HostCopy { .. } => Inherit::Share,
         }
     }
 }
@@ -129,12 +172,25 @@ const HOT_HOST_COPY_ROUNDS: u64 = 256;
 /// Past this many pages, invalidating the whole TLB is cheaper.
 const MAX_PAGE_INVALIDATIONS: usize = 64;
 
-/// Whether any [`GuestSpace`] owes a TLB invalidation; checked without its
-/// lock on every return to EL0. One VM exists per process.
-static STALE_TLB_PENDING: AtomicBool = AtomicBool::new(false);
+/// Physical memory every guest process's space draws from. Taken only
+/// briefly, and only while holding no other space's lock than one's own.
+pub type SharedPhys = Arc<Mutex<PhysMemory>>;
 
-pub fn stale_tlb_pending() -> bool {
-    STALE_TLB_PENDING.load(Ordering::Acquire)
+/// ASIDs in use, by the address spaces holding them.
+static ASIDS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+fn alloc_asid() -> Option<u16> {
+    let mut used = ASIDS.lock().unwrap();
+    used.resize(usize::from(MAX_ASID) + 1, false);
+    // ASID 0 stays unused, so a zero TTBR0 tag never names a process.
+    let free = (1..=MAX_ASID).find(|&a| !used[usize::from(a)])?;
+    used[usize::from(free)] = true;
+    Some(free)
+}
+
+/// Give back an ASID once no TLB holds a translation tagged with it.
+pub fn free_asid(asid: u16) {
+    ASIDS.lock().unwrap()[usize::from(asid)] = false;
 }
 
 /// Translations whose TLB entries must go: page numbers (VA >> 12), or all.
@@ -155,12 +211,18 @@ impl StaleTlb {
 }
 
 pub struct GuestSpace {
-    pub phys: PhysMemory,
+    phys: SharedPhys,
+    /// The user half's root table; 0 once the space is torn down.
     ttbr0: HvIpa,
+    /// The kernel half's root table, which every space shares.
     ttbr1: HvIpa,
+    asid: u16,
     vmas: BTreeMap<u64, Vma>,
     /// Live translations changed or removed since the last invalidation.
     stale_tlb: StaleTlb,
+    /// Whether `stale_tlb` is nonempty, read without the space's lock on
+    /// every return to EL0 by the threads of the process that owns it.
+    stale_pending: Arc<AtomicBool>,
     /// Populated pages of `HostCopy` mappings, which `drop_host_copies`
     /// refreshes or invalidates.
     host_copies: Vec<HostCopyPage>,
@@ -171,6 +233,9 @@ pub struct GuestSpace {
     fixed_ranges: Vec<(u64, u64)>,
     /// Purgeable allocations by start: their end and `VM_PURGABLE_*` state.
     purgeable: BTreeMap<u64, (u64, u32)>,
+    /// Pages threads wait on in the host (`ulock`, `psynch`) by host
+    /// address, with how many: a fork leaves them where they are.
+    pinned: HashMap<u64, u32>,
     /// System V shared memory attachments by address: their length.
     shm_attachments: BTreeMap<u64, u64>,
     /// What the last successful `touch` had to do, for `ROSEMARY_HV_STATS`.
@@ -186,26 +251,65 @@ fn page_up(v: u64) -> u64 {
 }
 
 impl GuestSpace {
-    pub fn new(mut phys: PhysMemory) -> Result<Self, PhysError> {
-        let ttbr0 = phys.alloc_page()?;
-        let ttbr1 = phys.alloc_page()?;
+    /// The first space of a VM, which owns the kernel half's tables.
+    pub fn new(phys: PhysMemory) -> Result<Self, PhysError> {
+        let phys = Arc::new(Mutex::new(phys));
+        let ttbr1 = phys.lock().unwrap().alloc_page()?;
+        Self::with_kernel_half(phys, ttbr1)
+    }
+
+    /// An empty space for another guest process: its own user half, the
+    /// same kernel half and physical memory.
+    pub fn sibling(&self) -> Result<Self, PhysError> {
+        Self::with_kernel_half(self.phys.clone(), self.ttbr1)
+    }
+
+    fn with_kernel_half(phys: SharedPhys, ttbr1: HvIpa) -> Result<Self, PhysError> {
+        let asid = alloc_asid().ok_or(PhysError::OutOfMemory)?;
+        let ttbr0 = match phys.lock().unwrap().alloc_page() {
+            Ok(ipa) => ipa,
+            Err(e) => {
+                free_asid(asid);
+                return Err(e);
+            }
+        };
         Ok(GuestSpace {
             phys,
             ttbr0,
             ttbr1,
+            asid,
             vmas: BTreeMap::new(),
             stale_tlb: StaleTlb::default(),
+            stale_pending: Arc::default(),
             host_copies: Vec::new(),
             host_copy_rounds: 0,
             fixed_ranges: Vec::new(),
             purgeable: BTreeMap::new(),
             shm_attachments: BTreeMap::new(),
             last_touch: crate::stats::Event::FaultResolved,
+            pinned: HashMap::new(),
         })
     }
 
-    pub fn ttbr0(&self) -> HvIpa {
-        self.ttbr0
+    /// The physical memory behind every guest space.
+    pub fn phys(&self) -> MutexGuard<'_, PhysMemory> {
+        // A thread that panicked holding the lock has already ended the process.
+        self.phys.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// TTBR0_EL1 for the threads of this space: its root table, tagged
+    /// with its ASID.
+    pub fn ttbr0(&self) -> u64 {
+        self.ttbr0 | (u64::from(self.asid) << TTBR_ASID_SHIFT)
+    }
+
+    pub fn asid(&self) -> u16 {
+        self.asid
+    }
+
+    /// Set while this space owes a TLB invalidation.
+    pub fn stale_flag(&self) -> Arc<AtomicBool> {
+        self.stale_pending.clone()
     }
 
     pub fn ttbr1(&self) -> HvIpa {
@@ -227,27 +331,28 @@ impl GuestSpace {
                 self.stale_tlb.pages.push(va >> TLBI_VA_SHIFT);
             }
         }
-        STALE_TLB_PENDING.store(true, Ordering::Release);
+        self.stale_pending.store(true, Ordering::Release);
     }
 
     /// Note that every translation may have changed, as after exec.
     pub fn invalidate_all(&mut self) {
         self.stale_tlb.pages.clear();
         self.stale_tlb.all = true;
-        STALE_TLB_PENDING.store(true, Ordering::Release);
+        self.stale_pending.store(true, Ordering::Release);
     }
 
     /// Take the invalidations owed, for the caller to broadcast and then
     /// [`reclaim`](Self::reclaim) the pages they free.
     pub fn take_stale_tlb(&mut self) -> StaleTlb {
-        STALE_TLB_PENDING.store(false, Ordering::Release);
+        self.stale_pending.store(false, Ordering::Release);
         std::mem::take(&mut self.stale_tlb)
     }
 
     /// Return pages a completed broadcast of their invalidations freed.
     pub fn reclaim(&mut self, freed: Vec<HvIpa>) {
+        let mut phys = self.phys();
         for ipa in freed {
-            self.phys.free_page(ipa);
+            phys.free_page(ipa);
         }
     }
 
@@ -262,8 +367,8 @@ impl GuestSpace {
     /// Map one EL1-only page of kernel text at `va` in the kernel half.
     pub fn map_kernel_text(&mut self, va: u64, code: &[u8]) -> Result<(), Fault> {
         assert!(va >= KERNEL_BASE && code.len() as u64 <= page_size());
-        let ipa = self.phys.alloc_page().map_err(|_| Fault::OutOfMemory)?;
-        let host = self.phys.host_ptr(ipa).unwrap();
+        let ipa = self.phys().alloc_page().map_err(|_| Fault::OutOfMemory)?;
+        let host = self.phys().host_ptr(ipa).unwrap();
         // SAFETY: a fresh pool page of page_size() bytes.
         unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), host, code.len()) };
         const AP_EL1_RO: u64 = 0b10 << 6;
@@ -288,12 +393,16 @@ impl GuestSpace {
         } else {
             self.ttbr0
         };
+        if table == 0 {
+            // Torn down: the process is exiting.
+            return Err(Fault::Unmapped(va));
+        }
         let granule = crate::arm::granule();
         let leaf_shift = crate::arm::page_shift();
         for shift in granule.level_shifts() {
             let index = ((va >> shift) as usize) & (crate::arm::table_entries() - 1);
             let host = self
-                .phys
+                .phys()
                 .host_ptr(table)
                 .expect("table outside guest memory") as *mut u64;
             // SAFETY: tables are whole pool pages; `index` is below `table_entries()`.
@@ -310,7 +419,7 @@ impl GuestSpace {
             if !create {
                 return Ok(None);
             }
-            let next = self.phys.alloc_page().map_err(|_| Fault::OutOfMemory)?;
+            let next = self.phys().alloc_page().map_err(|_| Fault::OutOfMemory)?;
             // SAFETY: as above.
             unsafe { slot.write(next | pte::VALID | pte::TABLE_OR_PAGE) };
             table = next;
@@ -325,6 +434,7 @@ impl GuestSpace {
             | pte::ATTR_NORMAL
             | pte::SH_INNER
             | pte::AF
+            | pte::NG
             | pte::PXN;
         // PROT_NONE keeps the page, visible only to EL1, so its contents survive.
         e |= if prot == Prot::NONE {
@@ -337,7 +447,296 @@ impl GuestSpace {
         if !prot.exec {
             e |= pte::UXN;
         }
+        if prot.write {
+            e |= pte::WRITTEN;
+        }
         e
+    }
+
+    /// `entry` with its access bits made `prot`, still copy-on-write if it was.
+    fn leaf_kept(entry: u64, prot: Prot) -> u64 {
+        let written = entry & pte::WRITTEN;
+        if entry & pte::COW == 0 {
+            return Self::leaf(entry & pte::ADDR_MASK, prot) | written;
+        }
+        let read_only = Prot {
+            write: false,
+            ..prot
+        };
+        Self::leaf(entry & pte::ADDR_MASK, read_only) | pte::COW | written
+    }
+
+    /// Give the leaf at `page` a page of its own, as the first write to a
+    /// page shared copy-on-write does. Returns the page's IPA.
+    fn break_cow(
+        &mut self,
+        page: u64,
+        slot: *mut u64,
+        entry: u64,
+        prot: Prot,
+    ) -> Result<HvIpa, Fault> {
+        let old = entry & pte::ADDR_MASK;
+        let ipa = if self.phys().is_shared(old) {
+            let mut phys = self.phys();
+            let new = phys.alloc_page().map_err(|_| Fault::OutOfMemory)?;
+            let (from, to) = (phys.host_ptr(old).unwrap(), phys.host_ptr(new).unwrap());
+            // SAFETY: two distinct pool pages of page_size() bytes.
+            unsafe { core::ptr::copy_nonoverlapping(from, to, page_size() as usize) };
+            drop(phys);
+            // Others still map it; its reference goes once no TLB holds it.
+            self.release_page(page, old);
+            new
+        } else {
+            self.invalidate(page);
+            old
+        };
+        // FIXME (ACCURACY): the output address changes without
+        // break-before-make; other vCPUs of the process may still read the
+        // old page through their TLB until this thread's return to EL0
+        // broadcasts the invalidation.
+        // SAFETY: the live level-3 slot `touch` found.
+        unsafe { slot.write(Self::leaf(ipa, prot) | pte::WRITTEN) };
+        Ok(ipa)
+    }
+
+    /// Every nonzero leaf in `[start, end)`, with its address, found by
+    /// descending only through valid tables.
+    fn leaves(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        if self.ttbr0 != 0 {
+            let shifts: Vec<u32> = crate::arm::granule().level_shifts().collect();
+            self.collect_leaves(self.ttbr0, &shifts, 0, start, end, &mut out);
+        }
+        out
+    }
+
+    fn collect_leaves(
+        &self,
+        table: HvIpa,
+        shifts: &[u32],
+        base: u64,
+        start: u64,
+        end: u64,
+        out: &mut Vec<(u64, u64)>,
+    ) {
+        let shift = shifts[0];
+        let entries = crate::arm::table_entries() as u64;
+        let host = self
+            .phys()
+            .host_ptr(table)
+            .expect("table outside guest memory") as *const u64;
+        let span = 1u64 << shift;
+        let first = (start.max(base) - base) >> shift;
+        for i in first..entries {
+            let va = base + i * span;
+            if va >= end {
+                break;
+            }
+            // SAFETY: tables are whole pool pages; `i` is below `table_entries()`.
+            let entry = unsafe { host.add(i as usize).read() };
+            if shifts.len() == 1 {
+                if entry != 0 {
+                    out.push((va, entry));
+                }
+            } else if entry & pte::VALID != 0 {
+                self.collect_leaves(entry & pte::ADDR_MASK, &shifts[1..], va, start, end, out);
+            }
+        }
+    }
+
+    /// The user half's table pages below `table`, `table` included.
+    fn collect_tables(&self, table: HvIpa, levels: usize, out: &mut Vec<HvIpa>) {
+        out.push(table);
+        if levels == 1 {
+            return;
+        }
+        let host = self
+            .phys()
+            .host_ptr(table)
+            .expect("table outside guest memory") as *const u64;
+        for i in 0..crate::arm::table_entries() {
+            // SAFETY: as in `collect_leaves`.
+            let entry = unsafe { host.add(i).read() };
+            if entry & pte::VALID != 0 {
+                self.collect_tables(entry & pte::ADDR_MASK, levels - 1, out);
+            }
+        }
+    }
+
+    /// A child's space as fork leaves it: every mapping as its inheritance
+    /// says, private pages shared copy-on-write in both spaces. The caller
+    /// must keep this space's threads out of guest code until every vCPU
+    /// has dropped the translations this makes read-only.
+    pub fn fork(&mut self) -> Result<GuestSpace, PhysError> {
+        let mut child = self.sibling()?;
+        child.fixed_ranges = self.fixed_ranges.clone();
+        child.purgeable = self.purgeable.clone();
+        child.shm_attachments = self.shm_attachments.clone();
+        let vmas: Vec<(u64, Vma)> = self.vmas.iter().map(|(&s, v)| (s, v.clone())).collect();
+        let mut made_cow = false;
+        for (start, vma) in vmas {
+            if vma.inherit == Inherit::None {
+                continue;
+            }
+            if self.share_into(&mut child, start, &vma, false)? {
+                made_cow = true;
+            }
+        }
+        if made_cow {
+            self.invalidate_all();
+        }
+        Ok(child)
+    }
+
+    /// Give `child` the mapping `vma` at `start` and its populated pages, as
+    /// `vma.inherit` says. With `pristine`, a writable copied mapping passes
+    /// on no pages: the child reads its own from the backing, unchanged by
+    /// anything this space wrote. Returns whether a leaf here became
+    /// copy-on-write.
+    fn share_into(
+        &mut self,
+        child: &mut GuestSpace,
+        start: u64,
+        vma: &Vma,
+        pristine: bool,
+    ) -> Result<bool, PhysError> {
+        child.vmas.insert(start, vma.clone());
+        let copy = vma.inherit == Inherit::Copy;
+        // A writable file mapping, and any page of one that was written, is
+        // read afresh, as exec would map it.
+        // FIXME (ACCURACY): anonymous memory in the shared region holds
+        // what this process made of it, not what was first mapped there.
+        let reread =
+            pristine && copy && vma.prot.write && matches!(vma.backing, Backing::File { .. });
+        if matches!(vma.backing, Backing::HostCopy { .. }) || reread {
+            return Ok(false);
+        }
+        let mut made_cow = false;
+        for (va, entry) in self.leaves(start, vma.end) {
+            if entry & pte::VALID == 0 {
+                continue;
+            }
+            if pristine
+                && copy
+                && entry & pte::WRITTEN != 0
+                && matches!(vma.backing, Backing::File { .. })
+            {
+                // Read afresh from the file in the child, as it was mapped.
+                continue;
+            }
+            if copy && self.pinned.contains_key(&va) {
+                // A waiter's page must not move under it, as a parent's
+                // write to a copy-on-write page would move it: the child
+                // gets its copy now instead.
+                let leaf_prot = vma.backing.leaf_prot(vma.prot);
+                let copy_ipa = {
+                    let mut phys = self.phys();
+                    let old = entry & pte::ADDR_MASK;
+                    let new = phys.alloc_page()?;
+                    let (from, to) = (phys.host_ptr(old).unwrap(), phys.host_ptr(new).unwrap());
+                    // SAFETY: two distinct pool pages of page_size() bytes.
+                    unsafe { core::ptr::copy_nonoverlapping(from, to, page_size() as usize) };
+                    new
+                };
+                let slot = child
+                    .walk(va, true)
+                    .map_err(|_| PhysError::OutOfMemory)?
+                    .ok_or(PhysError::OutOfMemory)?;
+                // SAFETY: a live level-3 slot of the child, which no vCPU runs yet.
+                unsafe { slot.write(Self::leaf(copy_ipa, leaf_prot) | (entry & pte::WRITTEN)) };
+                continue;
+            }
+            let shared_entry = if copy && entry & pte::COW == 0 {
+                let leaf_prot = vma.backing.leaf_prot(vma.prot);
+                let cow = Self::leaf(
+                    entry & pte::ADDR_MASK,
+                    Prot {
+                        write: false,
+                        ..leaf_prot
+                    },
+                ) | pte::COW
+                    | (entry & pte::WRITTEN);
+                if let Ok(Some(slot)) = self.walk(va, false) {
+                    // SAFETY: live level-3 slot; the caller flushes before
+                    // this space's threads run again.
+                    unsafe { slot.write(cow) };
+                }
+                made_cow = true;
+                cow
+            } else {
+                entry
+            };
+            let slot = child
+                .walk(va, true)
+                .map_err(|_| PhysError::OutOfMemory)?
+                .ok_or(PhysError::OutOfMemory)?;
+            // SAFETY: a live level-3 slot of the child, which no vCPU runs yet.
+            unsafe { slot.write(shared_entry) };
+            self.phys().share_page(entry & pte::ADDR_MASK);
+        }
+        Ok(made_cow)
+    }
+
+    /// Keep the page holding `va` where it is while a thread waits on it
+    /// by host address, breaking copy-on-write first if it may be written.
+    pub fn pin(&mut self, va: u64) -> Result<HvIpa, Fault> {
+        let page = self
+            .touch(va, Access::Write)
+            .or_else(|_| self.touch(va, Access::Read))?;
+        *self.pinned.entry(page_down(va)).or_default() += 1;
+        Ok(page)
+    }
+
+    pub fn unpin(&mut self, va: u64) {
+        let page = page_down(va);
+        if let Some(count) = self.pinned.get_mut(&page) {
+            *count -= 1;
+            if *count == 0 {
+                self.pinned.remove(&page);
+            }
+        }
+    }
+
+    /// Give `child`, a new process's empty space, this space's mappings
+    /// starting in `[start, end)` and the pages behind them that no write
+    /// here can have changed: what exec would map there afresh.
+    pub fn share_pristine(
+        &mut self,
+        child: &mut GuestSpace,
+        start: u64,
+        end: u64,
+    ) -> Result<(), PhysError> {
+        let vmas: Vec<(u64, Vma)> = self
+            .vmas
+            .range(start..end)
+            .map(|(&s, v)| (s, v.clone()))
+            .collect();
+        for (at, vma) in vmas {
+            if self.share_into(child, at, &vma, true)? {
+                // Pages made copy-on-write here; the caller flushes.
+                self.invalidate_all();
+            }
+        }
+        Ok(())
+    }
+
+    /// Unmap everything and free the user half's tables, as a process's
+    /// exit does. The pages go back to the pool, and the ASID may be
+    /// reused, once a flush has taken the invalidations this leaves owed.
+    pub fn teardown(&mut self) {
+        self.unmap_all_except(&[]);
+        if self.ttbr0 == 0 {
+            return;
+        }
+        let mut tables = Vec::new();
+        self.collect_tables(
+            self.ttbr0,
+            crate::arm::granule().level_shifts().count(),
+            &mut tables,
+        );
+        self.stale_tlb.freed.extend(tables);
+        self.invalidate_all();
+        self.ttbr0 = 0;
     }
 
     /// The VMA containing `va`, with its start.
@@ -463,6 +862,7 @@ impl GuestSpace {
                 end: vma.end,
                 prot: vma.prot,
                 backing: tail_backing,
+                inherit: vma.inherit,
             },
         );
     }
@@ -470,14 +870,36 @@ impl GuestSpace {
     /// Insert a mapping over a range the caller has checked or cleared.
     pub fn insert(&mut self, start: u64, size: u64, prot: Prot, backing: Backing) {
         debug_assert!(!self.overlaps(start, start + size));
+        let inherit = backing.default_inherit();
         self.vmas.insert(
             start,
             Vma {
                 end: start + size,
                 prot,
                 backing,
+                inherit,
             },
         );
+    }
+
+    /// Change what a forked child gets of every mapping in `[start, start+size)`.
+    pub fn set_inherit(&mut self, start: u64, size: u64, inherit: Inherit) -> Result<(), Fault> {
+        let (start, end) = (page_down(start), page_up(start + size));
+        if !self.covers(start, end) {
+            return Err(Fault::Unmapped(start));
+        }
+        self.split(start);
+        self.split(end);
+        for (_, vma) in self.vmas.range_mut(start..end) {
+            // Host memory can only be shared (see `default_inherit`).
+            if inherit == Inherit::Copy
+                && matches!(vma.backing, Backing::Host { .. } | Backing::HostCopy { .. })
+            {
+                continue;
+            }
+            vma.inherit = inherit;
+        }
+        Ok(())
     }
 
     /// Remove every user mapping except those starting in `keep`, as exec
@@ -517,10 +939,16 @@ impl GuestSpace {
     /// Unmap guest mappings of host memory the host has since unmapped or
     /// replaced, so the next touch faults and adopts what is there now.
     /// Returns the retired regions' IPAs, still in stage 2.
-    pub fn retire_stale_host(&mut self) -> Vec<HvIpa> {
-        let retired = self.phys.retire_stale();
+    pub fn retire_stale_host(&mut self) -> Vec<(HvIpa, u64)> {
+        let retired = self.phys().retire_stale();
+        self.unmap_retired(&retired);
+        retired
+    }
+
+    /// Unmap every guest mapping of the retired host regions `retired`.
+    pub fn unmap_retired(&mut self, retired: &[(HvIpa, u64)]) {
         if retired.is_empty() {
-            return Vec::new();
+            return;
         }
         let doomed: Vec<(u64, u64)> = self
             .vmas
@@ -537,7 +965,6 @@ impl GuestSpace {
         for (start, len) in doomed {
             self.unmap(start, len);
         }
-        retired.into_iter().map(|(ipa, _)| ipa).collect()
     }
 
     /// Reserve `MACH_VM_RANGE_FIXED` ranges, unless one overlaps another or
@@ -598,23 +1025,20 @@ impl GuestSpace {
     /// pages to the pool if `free` (they are not borrowed host memory).
     fn clear_leaves(&mut self, start: u64, end: u64, free: bool) {
         self.host_copies.retain(|p| p.va < start || p.va >= end);
-        let mut va = start;
-        while va < end {
-            if let Ok(Some(slot)) = self.walk(va, false) {
-                // SAFETY: live level-3 slot.
-                let entry = unsafe { slot.read() };
-                // A nonzero invalid leaf is a host copy's retained page.
-                if entry != 0 {
-                    // SAFETY: as above.
-                    unsafe { slot.write(0) };
-                    if free {
-                        self.release_page(va, entry & pte::ADDR_MASK);
-                    } else if entry & pte::VALID != 0 {
-                        self.invalidate(va);
-                    }
-                }
+        // Only the leaves that exist: a mapping can span gigabytes, most of
+        // it never touched.
+        for (va, entry) in self.leaves(start, end) {
+            let Ok(Some(slot)) = self.walk(va, false) else {
+                continue;
+            };
+            // SAFETY: live level-3 slot.
+            unsafe { slot.write(0) };
+            // A nonzero invalid leaf is a host copy's retained page.
+            if free {
+                self.release_page(va, entry & pte::ADDR_MASK);
+            } else if entry & pte::VALID != 0 {
+                self.invalidate(va);
             }
-            va += page_size();
         }
     }
 
@@ -633,7 +1057,7 @@ impl GuestSpace {
         let keep_hot = !self.host_copy_rounds.is_multiple_of(HOT_HOST_COPY_ROUNDS);
         for page in pages {
             if page.hot && keep_hot {
-                let host = self.phys.host_ptr(page.ipa).unwrap();
+                let host = self.phys().host_ptr(page.ipa).unwrap();
                 // SAFETY: a pool page of page_size() bytes, owned by this leaf.
                 let buf = unsafe { core::slice::from_raw_parts_mut(host, page_size() as usize) };
                 if crate::phys::read_host(page.host, buf).is_ok() {
@@ -696,7 +1120,7 @@ impl GuestSpace {
                     let entry = unsafe { slot.read() };
                     if entry & pte::VALID != 0 {
                         let leaf_prot = self.vmas[&s].backing.leaf_prot(prot);
-                        let new = Self::leaf(entry & pte::ADDR_MASK, leaf_prot);
+                        let new = Self::leaf_kept(entry, leaf_prot);
                         if new != entry {
                             // SAFETY: as above.
                             unsafe { slot.write(new) };
@@ -730,6 +1154,13 @@ impl GuestSpace {
         let entry = unsafe { slot.read() };
         if entry & pte::VALID != 0 {
             self.last_touch = crate::stats::Event::FaultResolved;
+            if entry & pte::COW != 0 && matches!(access, Access::Write | Access::Load) {
+                return self.break_cow(page, slot, entry, prot);
+            }
+            if access == Access::Load && entry & pte::WRITTEN == 0 {
+                // SAFETY: live level-3 slot; a software bit no TLB caches.
+                unsafe { slot.write(entry | pte::WRITTEN) };
+            }
             return Ok(entry & pte::ADDR_MASK);
         }
         self.last_touch = match &vma.backing {
@@ -739,22 +1170,22 @@ impl GuestSpace {
             Backing::HostCopy { .. } => crate::stats::Event::FaultHostCopy,
         };
         let ipa = match &vma.backing {
-            Backing::Anon => self.phys.alloc_page().map_err(|_| Fault::OutOfMemory)?,
+            Backing::Anon => self.phys().alloc_page().map_err(|_| Fault::OutOfMemory)?,
             Backing::File {
                 file,
                 offset,
                 slide: None,
             } => {
-                let ipa = self.phys.alloc_page().map_err(|_| Fault::OutOfMemory)?;
+                let ipa = self.phys().alloc_page().map_err(|_| Fault::OutOfMemory)?;
                 // SAFETY: a fresh pool page of page_size() bytes.
                 let buf = unsafe {
                     core::slice::from_raw_parts_mut(
-                        self.phys.host_ptr(ipa).unwrap(),
+                        self.phys().host_ptr(ipa).unwrap(),
                         page_size() as usize,
                     )
                 };
                 if read_full(file, offset + (page - start), buf).is_err() {
-                    self.phys.free_page(ipa);
+                    self.phys().free_page(ipa);
                     return Err(Fault::Io(va));
                 }
                 ipa
@@ -769,12 +1200,12 @@ impl GuestSpace {
                 let ipa = if entry != 0 {
                     entry & pte::ADDR_MASK
                 } else {
-                    self.phys.alloc_page().map_err(|_| Fault::OutOfMemory)?
+                    self.phys().alloc_page().map_err(|_| Fault::OutOfMemory)?
                 };
                 // SAFETY: a fresh pool page of page_size() bytes.
                 let buf = unsafe {
                     core::slice::from_raw_parts_mut(
-                        self.phys.host_ptr(ipa).unwrap(),
+                        self.phys().host_ptr(ipa).unwrap(),
                         page_size() as usize,
                     )
                 };
@@ -784,7 +1215,7 @@ impl GuestSpace {
                     if entry != 0 {
                         self.release_page(page, ipa);
                     } else {
-                        self.phys.free_page(ipa);
+                        self.phys().free_page(ipa);
                     }
                     return Err(Fault::Io(va));
                 }
@@ -792,8 +1223,13 @@ impl GuestSpace {
                 ipa
             }
         };
+        let written = if matches!(access, Access::Write | Access::Load) {
+            pte::WRITTEN
+        } else {
+            0
+        };
         // SAFETY: as above.
-        unsafe { slot.write(Self::leaf(ipa, prot)) };
+        unsafe { slot.write(Self::leaf(ipa, prot) | written) };
         Ok(ipa)
     }
 
@@ -826,12 +1262,12 @@ impl GuestSpace {
             let ipa = if entry & pte::VALID != 0 {
                 entry & pte::ADDR_MASK
             } else {
-                let ipa = self.phys.alloc_page().map_err(|_| Fault::OutOfMemory)?;
+                let ipa = self.phys().alloc_page().map_err(|_| Fault::OutOfMemory)?;
                 // SAFETY: a fresh pool page of page_size() bytes.
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         chunk.as_ptr(),
-                        self.phys.host_ptr(ipa).unwrap(),
+                        self.phys().host_ptr(ipa).unwrap(),
                         chunk.len(),
                     )
                 };
@@ -901,7 +1337,7 @@ impl GuestSpace {
             let n = in_page.min(len - done);
             let ipa = self.touch(at, access)?;
             let host = self
-                .phys
+                .phys()
                 .host_ptr(ipa + (at & (page_size() - 1)))
                 .ok_or(Fault::Unmapped(at))?;
             f(host, done, n);

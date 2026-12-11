@@ -2,6 +2,7 @@
 //! (files, shared memory) inserted at their own IPAs.
 
 use core::ptr::NonNull;
+use std::collections::HashMap;
 
 use crate::arm::page_size;
 use crate::hvf::{self, HvError, HvIpa};
@@ -33,6 +34,9 @@ pub struct PhysMemory {
     /// Bump pointer into the pool, in bytes from its start.
     pool_used: u64,
     free_pages: Vec<HvIpa>,
+    /// Pool pages more than one leaf maps (copy-on-write after fork, shared
+    /// memory a child inherited), with how many leaves beyond the first.
+    extra_refs: HashMap<HvIpa, u32>,
     /// Host mappings outside the pool, sorted by IPA.
     regions: Vec<Region>,
     next_region_ipa: HvIpa,
@@ -111,6 +115,7 @@ impl PhysMemory {
             },
             pool_used: 0,
             free_pages: Vec::new(),
+            extra_refs: HashMap::new(),
             regions: Vec::new(),
             next_region_ipa: POOL_IPA + pool_size,
         })
@@ -131,12 +136,32 @@ impl PhysMemory {
         Ok(ipa)
     }
 
-    /// Return a pool page. Pages of host regions are not pool pages and are
+    /// Drop one leaf's reference to a pool page, returning it to the pool
+    /// with the last. Pages of host regions are not pool pages and are
     /// released with their region.
     pub fn free_page(&mut self, ipa: HvIpa) {
-        if self.pool_contains(ipa) {
-            self.free_pages.push(ipa);
+        if !self.pool_contains(ipa) {
+            return;
         }
+        match self.extra_refs.get_mut(&ipa) {
+            Some(1) => {
+                self.extra_refs.remove(&ipa);
+            }
+            Some(n) => *n -= 1,
+            None => self.free_pages.push(ipa),
+        }
+    }
+
+    /// Note another leaf mapping pool page `ipa`.
+    pub fn share_page(&mut self, ipa: HvIpa) {
+        if self.pool_contains(ipa) {
+            *self.extra_refs.entry(ipa).or_default() += 1;
+        }
+    }
+
+    /// Whether more than one leaf maps pool page `ipa`.
+    pub fn is_shared(&self, ipa: HvIpa) -> bool {
+        self.extra_refs.contains_key(&ipa)
     }
 
     fn pool_contains(&self, ipa: HvIpa) -> bool {

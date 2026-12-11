@@ -96,10 +96,25 @@ pub mod pte {
     pub const AP_RO: u64 = 0b11 << 6;
     pub const SH_INNER: u64 = 0b11 << 8;
     pub const AF: u64 = 1 << 10;
+    /// Not global: the TLB tags the translation with the ASID in TTBR0, so
+    /// guest processes' translations of one address never meet.
+    pub const NG: u64 = 1 << 11;
     pub const PXN: u64 = 1 << 53;
     pub const UXN: u64 = 1 << 54;
     pub const ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
+    /// Software bit (the hardware ignores bits 55-58 of a page descriptor):
+    /// the page is shared copy-on-write, so the leaf is read-only even where
+    /// the mapping allows writes.
+    pub const COW: u64 = 1 << 55;
+    /// Software bit: the page may have been written since it was filled
+    /// from its backing, so it no longer shows what a new mapping would.
+    pub const WRITTEN: u64 = 1 << 56;
 }
+
+/// Where TTBR0_EL1 holds the ASID its translations are tagged with.
+pub const TTBR_ASID_SHIFT: u32 = 48;
+/// 8-bit ASIDs (TCR_EL1.AS clear), which every arm64 CPU has; 0 is unused.
+pub const MAX_ASID: u16 = 255;
 
 /// MAIR_EL1 attribute 0: normal memory, inner/outer write-back non-transient.
 pub const MAIR_NORMAL_WB: u64 = 0xff;

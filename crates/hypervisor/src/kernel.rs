@@ -1,7 +1,7 @@
 //! The thin kernel: owns the VM, runs the guest at EL0 and services every
 //! exception it takes.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use machish::memory::Prot;
 use crate::arm::{self, ISS_CM, ISS_WNR, ec, esr_class, esr_iss, spsr};
 use crate::hvf::{self, HV_REG_CPSR, HV_REG_PC, HvError, sys};
 use crate::phys::{PhysError, PhysMemory};
-use crate::space::{Access, Backing, Fault, GuestSpace, KERNEL_BASE};
+use crate::space::{Access, Backing, Fault, GuestSpace, Inherit, KERNEL_BASE};
 use crate::syscall;
 use crate::vcpu::{Setup, Vcpu};
 use crate::vectors;
@@ -51,6 +51,7 @@ const COMMPAGE_APPROX_TIME: usize = 0xc0;
 const COMMPAGE_TIMEOFDAY: usize = 0x120;
 const TIMEOFDAY_FIELDS: usize = 4;
 
+#[derive(Clone, Copy)]
 pub struct Options {
     pub tso: bool,
     pub trace_syscalls: bool,
@@ -115,12 +116,23 @@ pub struct PthreadLayout {
     pub mach_thread_self_offset: u32,
 }
 
-/// State every guest thread shares: one per VM.
+/// The shared cache as dyld mapped it: the slid base and the range its
+/// mappings cover.
+#[derive(Clone, Copy, Debug)]
+pub struct SharedRegion {
+    pub base: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// One guest process: what all its threads share. Every guest process of
+/// the VM is one of these, in the companion's one host process.
 pub struct Process {
     space: Mutex<GuestSpace>,
     pub options: Options,
-    /// Base of the mapped shared cache, once dyld has mapped it.
-    pub shared_region: Mutex<Option<u64>>,
+    pub pid: i32,
+    /// The shared cache, once dyld has mapped it.
+    pub shared_region: Mutex<Option<SharedRegion>>,
     pub pthread: Mutex<PthreadLayout>,
     pub workq: crate::workq::Workqueue,
     /// The host kqueue standing in for the workqueue kqueue, once used.
@@ -137,9 +149,75 @@ pub struct Process {
     /// Guest threads alive, each one `Kernel`.
     pub threads: std::sync::atomic::AtomicUsize,
     pub signals: crate::signal::Actions,
+    /// Whether the space owes a TLB invalidation; see `GuestSpace::stale_flag`.
+    stale_tlb: Arc<AtomicBool>,
+    pub fds: Mutex<crate::fd::FdTable>,
+    pub cwd: crate::process::Cwd,
+    pub priority: crate::process::Priority,
+    /// Parent, process group, session, children and exit.
+    pub family: crate::process::Family,
+    /// Set once the process exits: its threads run no more guest code.
+    pub exiting: Arc<AtomicBool>,
+    /// The host process standing in for this one, for all but the first.
+    pub stub: Mutex<Option<crate::stub::Stub>>,
 }
 
 impl Process {
+    /// A process with `space` and none of the state threads build up.
+    pub fn new(
+        space: GuestSpace,
+        options: Options,
+        pid: i32,
+        timebase_offset: u64,
+        commpage: usize,
+        fds: crate::fd::FdTable,
+        family: crate::process::Family,
+    ) -> Self {
+        let vcpu_setup = Setup {
+            ttbr0: space.ttbr0(),
+            ttbr1: space.ttbr1(),
+            timebase_offset,
+            tso: options.tso,
+        };
+        Process {
+            stale_tlb: space.stale_flag(),
+            space: Mutex::new(space),
+            options,
+            pid,
+            shared_region: Mutex::new(None),
+            pthread: Mutex::new(PthreadLayout::default()),
+            workq: crate::workq::Workqueue::default(),
+            workq_kqueue: Mutex::new(None),
+            workloops: Default::default(),
+            vcpu_setup,
+            commpage,
+            pending: Default::default(),
+            probes: Default::default(),
+            threads: Default::default(),
+            signals: Default::default(),
+            fds: Mutex::new(fds),
+            cwd: Default::default(),
+            priority: Default::default(),
+            family,
+            exiting: Arc::default(),
+            stub: Mutex::new(None),
+        }
+    }
+
+    /// What a new process's threads start their vCPUs from, as this one's
+    /// do but over `space`.
+    pub fn timebase_offset(&self) -> u64 {
+        self.vcpu_setup.timebase_offset
+    }
+
+    pub fn commpage(&self) -> usize {
+        self.commpage
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        self.exiting.load(Ordering::SeqCst)
+    }
+
     pub fn space(&self) -> MutexGuard<'_, GuestSpace> {
         // A thread that panicked holding the lock has already ended the process.
         self.space.lock().unwrap_or_else(|e| e.into_inner())
@@ -196,11 +274,18 @@ pub struct Kernel {
     /// How long this thread's waits have lately lasted, to decide whether
     /// one is worth giving its vCPU up for.
     typical_wait: Duration,
+    /// The process working directory this host thread was last pointed at.
+    pub(crate) cwd_generation: u64,
+    /// Whether the thread put itself in the background band
+    /// (`PRIO_DARWIN_THREAD`), and whether its host thread is in it now.
+    pub(crate) thread_background: bool,
+    pub(crate) host_background: bool,
 }
 
 impl Kernel {
-    /// Create the VM and its first thread. Only one VM may exist per process.
-    pub fn boot(options: Options) -> Result<Self, BootError> {
+    /// Create the VM and its first process's first thread, which owns
+    /// `fds`. Only one VM may exist per host process.
+    pub fn boot(options: Options, fds: crate::fd::FdTable) -> Result<Self, BootError> {
         // Before the pool or any thread exists, so they land above the zone.
         crate::vm::reserve_guest_zone();
         let config = hvf::VmConfig::new();
@@ -223,27 +308,17 @@ impl Kernel {
         let mut space = GuestSpace::new(PhysMemory::new(POOL_SIZE)?)?;
         space.map_kernel_text(KERNEL_BASE, vectors::code())?;
         let (timebase_offset, commpage) = map_commpage(&mut space)?;
-        let vcpu_setup = Setup {
-            ttbr0: space.ttbr0(),
-            ttbr1: space.ttbr1(),
-            timebase_offset,
-            tso: options.tso,
-        };
-        let process = Arc::new(Process {
-            space: Mutex::new(space),
+        let process = Arc::new(Process::new(
+            space,
             options,
-            shared_region: Mutex::new(None),
-            pthread: Mutex::new(PthreadLayout::default()),
-            workq: crate::workq::Workqueue::default(),
-            workq_kqueue: Mutex::new(None),
-            workloops: Default::default(),
-            vcpu_setup,
+            // SAFETY: no arguments.
+            unsafe { libc::getpid() },
+            timebase_offset,
             commpage,
-            pending: Default::default(),
-            probes: Default::default(),
-            threads: Default::default(),
-            signals: Default::default(),
-        });
+            fds,
+            crate::process::Family::initial(),
+        ));
+        crate::process::register(&process);
         crate::stacks::start(&process);
         crate::stats::start_reporter();
         let mut main = Self::new_thread(process);
@@ -258,8 +333,9 @@ impl Kernel {
         process
             .threads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let control = crate::suspend::Control::register(&vcpu);
-        Kernel {
+        let control = crate::suspend::Control::register(&vcpu, &process);
+        // Made on the host thread that runs the guest thread.
+        let mut thread = Kernel {
             process,
             vcpu,
             is_main: false,
@@ -268,7 +344,12 @@ impl Kernel {
             control,
             // Until it has waited, assume a thread mostly sleeps.
             typical_wait: crate::pool::LONG_WAIT,
-        }
+            cwd_generation: 0,
+            thread_background: false,
+            host_background: false,
+        };
+        crate::process::apply_priority(&mut thread);
+        thread
     }
 
     pub fn space(&self) -> MutexGuard<'_, GuestSpace> {
@@ -314,7 +395,7 @@ impl Kernel {
     /// Wait until no vCPU can translate through a mapping the guest has
     /// changed, just before this one runs guest code.
     fn settle_tlb(&mut self) {
-        if crate::space::stale_tlb_pending()
+        if self.process.stale_tlb.load(Ordering::Acquire)
             && let Err(why) = self.invalidate_stale_tlb()
         {
             // Nothing safe is left to run: the guest could reach freed pages.
@@ -419,15 +500,22 @@ impl Kernel {
     /// Invalidate every vCPU's TLB and wait for it, as before freeing what
     /// a translation may still reach.
     pub fn flush_tlb_now(&mut self) -> Result<(), String> {
+        let process = self.process.clone();
+        self.flush_tlb_for(&process)
+    }
+
+    /// As `flush_tlb_now`, paying what `process`'s space owes, from this
+    /// thread's vCPU: a broadcast reaches every vCPU of the VM.
+    pub fn flush_tlb_for(&mut self, process: &Process) -> Result<(), String> {
         // As in `invalidate_stale_tlb`.
         self.vcpu.attach().map_err(|e| e.to_string())?;
         INVALIDATING.fetch_add(1, Ordering::AcqRel);
         // A full flush pays whatever page invalidations were owed.
-        let stale = self.space().take_stale_tlb();
+        let stale = process.space().take_stale_tlb();
         let result = self.run_el1_stub(vectors::FLUSH_OFFSET, vectors::FLUSHED);
         INVALIDATING.fetch_sub(1, Ordering::AcqRel);
         if result.is_ok() {
-            self.space().reclaim(stale.freed);
+            process.space().reclaim(stale.freed);
         }
         result
     }
@@ -438,6 +526,9 @@ impl Kernel {
         // that must run on from its own PC.
         let mut at_return = true;
         loop {
+            if self.process.is_exiting() {
+                return Stop::ThreadExited;
+            }
             if self.vcpu.seat().take_yield() && crate::pool::contended() {
                 self.control.publish(&self.vcpu);
                 self.vcpu.detach();
@@ -445,7 +536,11 @@ impl Kernel {
             if let Err(e) = self.vcpu.attach() {
                 return Stop::Crashed(e.to_string());
             }
-            self.control.enter_guest(&self.vcpu);
+            if !self.control.enter_guest(&self.vcpu) {
+                // Its process exited while it was out of guest code.
+                self.control.leave_guest();
+                return Stop::ThreadExited;
+            }
             if !self.vcpu.is_attached() {
                 // It gave its vCPU back while suspended.
                 self.control.leave_guest();
@@ -651,9 +746,12 @@ impl Kernel {
 impl Drop for Kernel {
     fn drop(&mut self) {
         self.control.unregister();
-        self.process
-            .threads
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let last = self.process.threads.fetch_sub(1, Ordering::AcqRel) == 1;
+        if last {
+            // A process ends with its last thread, as with pthread_exit in main.
+            crate::process::request_exit(&self.process, crate::process::exited(0));
+            crate::process::finish(self);
+        }
     }
 }
 
@@ -692,13 +790,17 @@ fn map_commpage(space: &mut GuestSpace) -> Result<(u64, usize), BootError> {
     space.insert(COMMPAGE_BASE, COMMPAGE_SIZE, Prot::RO, Backing::Anon);
     space.copy_out(COMMPAGE_BASE, &page, Access::Load)?;
     let ipa = space.touch(COMMPAGE_BASE, Access::Load)?;
-    let copy = space.phys.host_ptr(ipa).ok_or(Fault::OutOfMemory)? as usize;
+    let copy = space.phys().host_ptr(ipa).ok_or(Fault::OutOfMemory)? as usize;
     // SAFETY: as above.
     let ro = unsafe {
         core::slice::from_raw_parts(COMMPAGE_RO_BASE as *const u8, COMMPAGE_SIZE as usize)
     };
     space.insert(COMMPAGE_RO_BASE, COMMPAGE_SIZE, Prot::RO, Backing::Anon);
     space.copy_out(COMMPAGE_RO_BASE, ro, Access::Load)?;
+    // Every process sees the one copy the clocks are refreshed in.
+    for base in [COMMPAGE_BASE, COMMPAGE_RO_BASE] {
+        space.set_inherit(base, COMMPAGE_SIZE, Inherit::Share)?;
+    }
     Ok((offset, copy))
 }
 
@@ -713,7 +815,7 @@ pub fn shared_cache_symbol(process: &Process, va: u64) -> Option<String> {
     unsafe extern "C" {
         fn _dyld_get_shared_cache_range(length: *mut usize) -> *const u8;
     }
-    let guest_base = (*process.shared_region.lock().unwrap())?;
+    let guest_base = (*process.shared_region.lock().unwrap())?.base;
     let mut length = 0;
     // SAFETY: valid out-pointer; returns the host's mapped cache.
     let host_base = unsafe { _dyld_get_shared_cache_range(&mut length) } as u64;

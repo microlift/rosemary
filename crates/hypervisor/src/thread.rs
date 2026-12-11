@@ -188,7 +188,8 @@ pub fn create(k: &mut Kernel, a: &Args) -> SysResult {
             }
             let regs = [pthread, u64::from(kport), func, func_arg, stack, flags];
             thread.enter_user(layout.thread_start, stack, &regs);
-            finish(thread.run());
+            let stop = thread.run();
+            crate::process::end_thread(&mut thread, stop);
         });
     if spawn.is_err() {
         return Err(libc::EAGAIN);
@@ -201,17 +202,6 @@ pub fn create(k: &mut Kernel, a: &Args) -> SysResult {
 }
 
 /// End the host side of a guest thread once its vCPU stops.
-fn finish(stop: Stop) {
-    match stop {
-        Stop::ThreadExited => {}
-        Stop::Exited(code) => std::process::exit(code),
-        Stop::Crashed(why) => {
-            eprintln!("rosemary-hv: {why}");
-            std::process::exit(134);
-        }
-    }
-}
-
 /// `bsdthread_terminate(stackaddr, freesize, kport, sem_or_ulock)`.
 pub fn terminate(k: &mut Kernel, a: &Args) -> Stop {
     let (stack, free_size, kport, sem_or_ulock) = (a.x[0], a.x[1], a.x[2] as u32, a.x[3]);
