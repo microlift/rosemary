@@ -197,12 +197,14 @@ impl FdTable {
     /// the companion keeps its own whatever the guest closes.
     pub fn inherited() -> Self {
         let mut table = FdTable::default();
-        for fd in 0..table.limit.descriptors() as RawFd {
+        // Find them all before duplicating any: a duplicate takes the
+        // lowest free number, which the scan would then adopt as the guest's.
+        let live: Vec<(RawFd, i32)> = (0..table.limit.descriptors() as RawFd)
             // SAFETY: queries a descriptor that may not exist.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            if flags == -1 {
-                continue;
-            }
+            .map(|fd| (fd, unsafe { libc::fcntl(fd, libc::F_GETFD) }))
+            .filter(|&(_, flags)| flags != -1)
+            .collect();
+        for (fd, flags) in live {
             let host = if fd <= libc::STDERR_FILENO {
                 // SAFETY: duplicates a live descriptor.
                 let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
