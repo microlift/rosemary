@@ -91,6 +91,10 @@ reaches the guest, since that is when a service tells a client it has changed. A
 enough: CarbonCore's lookups in the `coreservicesd` universe missed entries added after the copy, and fell
 back to an unbounded parent walk.
 
+A read-only `MAP_SHARED` mapping of a file another guest process maps writable (Wine's server shares its session
+this way) uses the pages that writable mapping already has in stage 2, so the reader sees writes as they happen.
+Nothing is newly mapped for it.
+
 To keep guest allocations from colliding with memory services map into the companion, the companion
 reserves `[4 GiB, GUEST_ZONE_END)` at boot. Host memory that appears above it is adopted at the same
 address when the guest first touches it (`vm::adopt`).
@@ -219,10 +223,26 @@ headers, which the SDK does not ship:
 
 Knotes of other filters on a workloop (fd and Mach sources whose target is a serial queue) live on one host kqueue
 shared by all workloops. Each is registered `EV_UDATA_SPECIFIC` under a token of its own, and a watcher thread
-routes fired events back to the workloop, where they need a servicer like a thread request does. Deleting a knote
-drops its queued events. `EVFILT_MACHPORT` with `MACH_RCV_MSG` on a workloop (Mach channels, XPC) is refused, and
-the bound servicer cannot itself become a sync waiter yet. The QoS is one bit,
+routes fired events back to the workloop, where they need a servicer like a thread request does. The route table is
+held across the registration: a knote whose port already has a message fires at once, and the watcher drops an
+event it has no route for. Deleting a knote
+drops its queued events. `EVFILT_MACHPORT` with `MACH_RCV_MSG` (Mach channels, XPC) receives its message at delivery, as
+on the workqueue kqueue. The bound servicer cannot itself become a sync waiter yet. The QoS is one bit,
 `1 << (qos - 1)`, at bit 8, and bits 25 (event manager) and 29 (scheduler priority) erase it.
+
+### Signals
+
+A caught signal is posted to a thread's `Control` (`suspend.rs`) and delivered on that thread's way back to EL0
+(`signal::deliver`). A target in guest code is kicked out of it, and one in a blocking host call is sent a host
+signal, repeated until the call returns, as a signal that lands just before the call blocks is lost. A call
+that ends with `EINTR` is restarted under `SA_RESTART` by rewinding the PC to its `svc`. `__pthread_kill` takes
+a thread port of any guest process, since they share a port namespace.
+
+`task_suspend`, `task_resume`, `mach_vm_*` and `mach_port_extract_right` on another guest's task are answered by
+that process's port in `task_port.rs` (see `hypervisor-processes.md`).
+
+`ROSEMARY_HV_STACKS=<seconds>` prints every guest process's threads and their stacks once that long has passed,
+to find what a hung guest waits for.
 
 ### Hardware TSO for Rosemary
 
@@ -268,12 +288,10 @@ guest thread's host thread with `pthread_fchdir_np`. Scheduling priority is per 
 it on the companion would put every guest process there, as Rosemary's background AOT build did to the
 program it serves.
 
-What is still shared or missing, each marked `FIXME (ACCURACY)` in `process.rs`: Mach port names, the task
-port, umask, resource limits and credentials are the companion's; a nice value is recorded and reported but
-not enforced, and the other process-wide Darwin policies (GPU, role, game mode) are refused for children; a caught signal reaches a handler only when
-a process sends it to itself; stopping a process is refused; `wait4` reports no stopped children and no
-resource usage; `execve` and `POSIX_SPAWN_SETEXEC` are refused while other threads of the process run; spawn
-port actions, `POSIX_SPAWN_START_SUSPENDED` and the persona, coalition and MAC extensions are refused. When the
+What is still shared or missing, each marked `FIXME (ACCURACY)` in `process.rs`: Mach port names, umask,
+resource limits and credentials are the companion's, as is the task port a host service is sent; a nice value is recorded and reported but
+not enforced, and the other process-wide Darwin policies (GPU, role, game mode) are refused for children; stopping a process is refused;
+`wait4` reports no stopped children and no resource usage; spawn port actions, `POSIX_SPAWN_START_SUSPENDED` and the persona, coalition and MAC extensions are refused. When the
 first process exits while others still run, its host parent only sees it end once they all have.
 
 ## Next steps
@@ -286,8 +304,7 @@ first process exits while others still run, its host parent only sees it end onc
    Sandbox `__mac_syscall`s (check, extension issue/consume) are unimplemented; their argument blocks are
    private and hold pointers.
 2. Slide info v3 for older caches, and v5 chained fixups for `Backing::File` regions that cross a 16K slide page.
-3. `EVFILT_MACHPORT` receive-on-delivery on workloops and `NOTE_WL_SYNC_IPC` (Mach channels, XPC), then signal
-   delivery into the guest.
+3. `NOTE_WL_SYNC_IPC` (a workloop bound to a Mach port).
 4. Release copied file pages and host regions on unmap. Both currently leak (`FIXME (ACCURACY)`).
 5. ~~Run Rosemary under dyld~~ (done, with hardware TSO). Next: a 32-bit-addressed guest in the low 4 GiB.
 6. Let x86-64 images use 4 KiB protection granularity: tell an emulated guest 4 KiB pages while Rosemary's

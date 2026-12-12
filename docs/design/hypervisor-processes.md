@@ -142,12 +142,15 @@ in xnu (the shared region is per process but backed by one set of copied pages).
    pids). **Done** (`process.rs`), with per-process descriptor tables (`fd.rs`), working directories,
    process groups and sessions, `wait4` and `waitid`.
 4. Stubs: pid, exit status, signals and identity-dependent calls. **Partly done** (`stub.rs`): pid, exit
-   status, and host signals to the stub ending or being ignored by the guest. A caught signal from another
-   process is not delivered (`FIXME (ACCURACY)`). `task_info(TASK_AUDIT_TOKEN)` on a child's own task
+   status, and host signals to the stub ending or being ignored by the guest. Caught signals are delivered, whichever
+   process sends them. `task_info(TASK_AUDIT_TOKEN)` on a child's own task
    answers with its stub's token (libxpc traps at startup unless its pid is `getpid()`'s); other
    identity-dependent calls still run in the companion and describe it or the stub.
 5. Mach IPC: guest namespaces and queues, proxies for host ports through the stubs. Not started: every guest
-   process shares the companion's port namespace (`FIXME (ACCURACY)`).
+   process shares the companion's port namespace (`FIXME (ACCURACY)`). Until then, a process that sends its
+   task port to another guest sends a port the kernel holds for it instead (`task_port.rs`). That port answers
+   `pid_for_task`, `task_suspend`, `mach_vm_*` and `mach_port_extract_right` for the process it names; other
+   requests fail with `KERN_NOT_SUPPORTED`. Wine's server controls its clients through it.
 6. Shared memory from the host through the stubs, with the guards above. Not started.
 
 ## Open questions
