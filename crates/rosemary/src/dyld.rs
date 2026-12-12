@@ -1238,7 +1238,9 @@ fn link<S: MachSpec + 'static>(
 
     // The emulated backend keeps anonymous images, which it recompiles rather
     // than runs.
-    let mut memory = MmapSpace::new().file_backed(spec.natively_executable());
+    let mut memory = MmapSpace::new()
+        .file_backed(spec.natively_executable())
+        .granularity(starnix::system::protection_granule());
     // Vendored libc++ ahead of the filesystem; see [`crate::cxxlib`].
     let mut source = crate::cxxlib::source(flavor);
     let hosts = HostProviders::new();

@@ -595,6 +595,11 @@ pub fn enter_total_store_order() -> bool {
     false
 }
 
+/// Pages are the granule here.
+pub fn protection_granule() -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

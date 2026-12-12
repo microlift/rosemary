@@ -606,7 +606,7 @@ impl Program<machish::memory::MmapSpace> {
             bytes.as_slice(),
             path,
             extra,
-            machish::memory::MmapSpace::new(),
+            machish::memory::MmapSpace::new().granularity(starnix::system::protection_granule()),
         )
     }
 }
