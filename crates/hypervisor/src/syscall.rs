@@ -1031,8 +1031,18 @@ fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
     if !is_regular_file(fd)? {
         return map_copy(k, addr, size, prot, flags, fd, off);
     }
-    // FIXME (ACCURACY): a read-only MAP_SHARED mapping does not see later
-    // changes to the file, since its pages are copied on first touch.
+    if flags & libc::MAP_SHARED != 0
+        && !prot.exec
+        && let Some(ipa) = SharedFile::find(&file_status(fd)?, off, size)
+    {
+        let mut space = k.space();
+        let (at, size) = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0)?;
+        space.insert(at, size, prot, Backing::Host { ipa });
+        return Ok((at, 0));
+    }
+    // FIXME (ACCURACY): a read-only MAP_SHARED mapping of a file no guest maps
+    // writable does not see later changes to it, since its pages are copied on
+    // first touch.
     let file = dup_file(fd)?;
     let mut space = k.space();
     let (at, size) = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0)?;
@@ -1055,6 +1065,38 @@ fn shared_files_allowed() -> bool {
     #[static_init::dynamic]
     static ALLOWED: bool = std::env::var_os("ROSEMARY_HV_SHARED_FILES").is_some_and(|v| v == "1");
     *ALLOWED
+}
+
+/// A part of a data file in guest physical space, which every shared mapping of
+/// it can use. Its host mapping is kept, so the file keeps its inode number.
+struct SharedFile {
+    device: libc::dev_t,
+    inode: libc::ino_t,
+    range: core::ops::Range<u64>,
+    ipa: crate::hvf::HvIpa,
+}
+
+static SHARED_FILES: std::sync::Mutex<Vec<SharedFile>> = std::sync::Mutex::new(Vec::new());
+
+impl SharedFile {
+    /// Where `size` bytes at `off` of the file `st` describes are.
+    fn find(st: &libc::stat, off: u64, size: u64) -> Option<crate::hvf::HvIpa> {
+        let files = SHARED_FILES.lock().unwrap();
+        let file = files.iter().find(|f| {
+            (f.device, f.inode) == (st.st_dev, st.st_ino)
+                && f.range.start <= off
+                && off + size <= f.range.end
+        })?;
+        Some(file.ipa + (off - file.range.start))
+    }
+}
+
+fn file_status(fd: i32) -> Result<libc::stat, i32> {
+    // SAFETY: a zeroed `struct stat` is a valid out-buffer.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    // SAFETY: valid out-pointer.
+    host(i64::from(unsafe { libc::fstat(fd, &mut st) }))?;
+    Ok(st)
 }
 
 /// A writable shared mapping of a data file: the host maps the file and
@@ -1085,9 +1127,7 @@ fn map_shared_file(
         );
         Err(libc::ENOTSUP)
     };
-    // SAFETY: valid out-pointer.
-    let mut st: libc::stat = unsafe { core::mem::zeroed() };
-    host(i64::from(unsafe { libc::fstat(fd, &mut st) }))?;
+    let st = file_status(fd)?;
     if st.st_mode & libc::S_IFMT != libc::S_IFREG {
         let kind = format!("not a regular file (mode {:#o})", st.st_mode & libc::S_IFMT);
         return refuse(k, &kind);
@@ -1131,6 +1171,12 @@ fn map_shared_file(
             return refuse(k, &e.to_string());
         }
     };
+    SHARED_FILES.lock().unwrap().push(SharedFile {
+        device: st.st_dev,
+        inode: st.st_ino,
+        range: off..off + host_size,
+        ipa,
+    });
     let (at, size) = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0)?;
     // FIXME (ACCURACY): the host mapping and its stage-2 region are kept
     // after the guest unmaps it, as for other host regions.

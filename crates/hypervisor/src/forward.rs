@@ -22,7 +22,6 @@ const INT_SIZE: u64 = 4;
 const UUID_SIZE: u64 = 16;
 const TIMESPEC_SIZE: u64 = size_of::<libc::timespec>() as u64;
 const OFF_SIZE: u64 = 8;
-const SOCKADDR_STORAGE: u64 = size_of::<libc::sockaddr_storage>() as u64;
 /// System V IPC structures, as the kernel copies them for 64-bit callers.
 const SEMBUF_SIZE: u64 = 6;
 const SHMID_DS_SIZE: u64 = 76;
@@ -35,6 +34,8 @@ const GUARDID_SIZE: u64 = 8;
 /// `_IOC` encoding of an ioctl command: parameter length and direction.
 const IOCPARM_SHIFT: u64 = 16;
 const IOCPARM_MASK: u64 = 0x1fff;
+/// The direction bit of a command whose argument the kernel writes.
+const IOC_OUT: u64 = 0x4000_0000;
 const IOC_INOUT: u64 = 0xc000_0000;
 
 #[derive(Clone, Copy)]
@@ -64,6 +65,9 @@ enum Arg {
     InOut(Len),
     /// Written up to the call's return value in bytes.
     OutRet(Len),
+    /// As long as the `socklen_t` that argument points to says, and written
+    /// up to the length the call leaves there.
+    OutSized(usize),
 }
 
 use Arg::*;
@@ -189,18 +193,12 @@ fn table(number: u32) -> Option<Call> {
             waits(&[Scalar, In(Of(2)), Scalar])
         }
         bsd::SYS_accept | bsd::SYS_accept_nocancel => {
-            waits(&[Scalar, Out(Fixed(SOCKADDR_STORAGE)), InOut(Fixed(INT_SIZE))])
+            waits(&[Scalar, OutSized(2), InOut(Fixed(INT_SIZE))])
         }
         bsd::SYS_getsockname | bsd::SYS_getpeername => {
-            call(&[Scalar, Out(Deref32(2)), InOut(Fixed(INT_SIZE))])
+            call(&[Scalar, OutSized(2), InOut(Fixed(INT_SIZE))])
         }
-        bsd::SYS_getsockopt => call(&[
-            Scalar,
-            Scalar,
-            Scalar,
-            Out(Deref32(4)),
-            InOut(Fixed(INT_SIZE)),
-        ]),
+        bsd::SYS_getsockopt => call(&[Scalar, Scalar, Scalar, OutSized(4), InOut(Fixed(INT_SIZE))]),
         bsd::SYS_setsockopt => call(&[Scalar, Scalar, Scalar, In(Of(4)), Scalar]),
         bsd::SYS_sendto | bsd::SYS_sendto_nocancel => {
             waits(&[Scalar, In(Of(2)), Scalar, Scalar, In(Of(5)), Scalar])
@@ -210,7 +208,7 @@ fn table(number: u32) -> Option<Call> {
             OutRet(Of(2)),
             Scalar,
             Scalar,
-            Out(Deref32(5)),
+            OutSized(5),
             InOut(Fixed(INT_SIZE)),
         ]),
         bsd::SYS_getlogin => call(&[Out(Of(1)), Scalar]),
@@ -318,7 +316,6 @@ fn mach_table(trap: u32) -> Option<Call> {
         mach::task_name_for_pid | mach::task_for_pid => {
             call(&[Scalar, Scalar, Out(Fixed(INT_SIZE))])
         }
-        mach::pid_for_task => call(&[Scalar, Out(Fixed(INT_SIZE))]),
         mach::clock_sleep_trap => waits(&[Scalar, Scalar, Scalar, Scalar, Out(Fixed(OFF_SIZE))]),
         _ => None,
     }
@@ -382,6 +379,7 @@ fn bounce(
                 copy_in(k, guest, n as usize)?
             }
             Out(len) | OutRet(len) => vec![0; length(k, len, a)? as usize],
+            OutSized(at) => vec![0; length(k, Deref32(at), a)? as usize],
         };
         buffers.push((i, buf));
     }
@@ -395,13 +393,23 @@ fn bounce(
     let ret = ret?;
     for (i, buf) in &buffers {
         let n = match args[*i] {
+            // The kernel writes nothing back, and the argument may be read-only.
+            InOut(Ioctl(at)) if a.x[at] & IOC_OUT == 0 => continue,
             Out(_) | InOut(_) => buf.len(),
             OutRet(_) => (ret as usize).min(buf.len()),
+            OutSized(at) => returned_length(&buffers, at)?.min(buf.len()),
             _ => continue,
         };
         copy_out(k, a.x[*i], &buf[..n])?;
     }
     Ok((ret, 0))
+}
+
+/// The `socklen_t` a call left in the bounced copy of argument `at`.
+fn returned_length(buffers: &[(usize, Vec<u8>)], at: usize) -> Result<usize, i32> {
+    let (_, len) = buffers.iter().find(|(i, _)| *i == at).ok_or(libc::EFAULT)?;
+    let len: [u8; INT_SIZE as usize] = len[..].try_into().map_err(|_| libc::EFAULT)?;
+    Ok(u32::from_ne_bytes(len) as usize)
 }
 
 /// Under `--trace`, the bounced buffers of a forwarded call: paths as text,
