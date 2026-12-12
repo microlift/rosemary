@@ -43,6 +43,7 @@ pub mod program;
 pub mod region;
 pub mod retstub;
 pub mod shims;
+mod siginfo;
 pub mod signal;
 pub mod smc;
 pub mod stack;

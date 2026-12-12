@@ -1210,8 +1210,8 @@ int main(void) {
     sa.sa_sigaction = detailed;
     sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGUSR1, &sa, 0);
-    raise(SIGUSR1);
+    sigaction(SIGFPE, &sa, 0);
+    raise(SIGFPE);
     printf("done\n");
     return 0;
 }
@@ -1222,6 +1222,114 @@ pub fn siginfo_fixture() -> Option<String> {
     static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| build_x86_64("siginfo", SIGINFO_C, &[]))
+        .clone()
+}
+
+/// `SA_SIGINFO` handlers on an alternate stack, over a blocked call and a running
+/// loop, and one that edits the registers and the mask it returns to.
+pub const ASYNC_SIGINFO_C: &str = r#"
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
+static volatile int handled, spinning, stop;
+static volatile unsigned long long seen_rsp;
+static char *volatile alt;
+static volatile int on_alt, code, number;
+
+static void note(int sig, siginfo_t *info, void *raw) {
+    ucontext_t *uc = raw;
+    char here;
+    number = sig;
+    code = info->si_signo;
+    seen_rsp = uc->uc_mcontext->__ss.__rsp;
+    on_alt = alt && &here > alt && &here < alt + SIGSTKSZ;
+    handled++;
+}
+static void edit(int sig, siginfo_t *info, void *raw) {
+    ((ucontext_t *)raw)->uc_mcontext->__ss.__rbx = 42;
+    sigaddset(&((ucontext_t *)raw)->uc_sigmask, SIGUSR2);
+}
+static void install(int sig, void (*h)(int, siginfo_t *, void *), int flags) {
+    struct sigaction sa = { 0 };
+    sa.sa_sigaction = h;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART | flags;
+    sigaction(sig, &sa, 0);
+}
+
+static int fds[2];
+static void *reader(void *arg) {
+    stack_t ss = { .ss_sp = malloc(SIGSTKSZ), .ss_size = SIGSTKSZ };
+    char c = 0;
+    sigaltstack(&ss, 0);
+    alt = ss.ss_sp;
+    *(void **)arg = &c;
+    long n = read(fds[0], &c, 1);
+    printf("read %ld %c\n", n, c);
+    return 0;
+}
+static void *spinner(void *arg) {
+    while (!stop) { spinning = 1; sched_yield(); }
+    return 0;
+}
+
+int main(void) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    install(SIGUSR1, note, SA_ONSTACK);
+    struct sigaction old;
+    sigaction(SIGUSR1, 0, &old);
+    printf("oldact %d flags %x\n", old.sa_sigaction == note, old.sa_flags);
+
+    pipe(fds);
+    pthread_t t;
+    void *volatile frame = 0;
+    pthread_create(&t, 0, reader, (void *)&frame);
+    while (!frame || !alt) usleep(1000);
+    usleep(50000);
+    pthread_kill(t, SIGUSR1);
+    for (int i = 0; i < 2000 && !handled; i++) usleep(1000);
+    long apart = (long)((char *)frame - (char *)seen_rsp);
+    printf("blocked: handled %d signal %d %d on_alt %d near %d\n", handled, number, code, on_alt,
+           apart > -4096 && apart < 4096);
+    write(fds[1], "x", 1);
+    pthread_join(t, 0);
+
+    handled = 0;
+    pthread_create(&t, 0, spinner, 0);
+    while (!spinning) usleep(1000);
+    for (int round = 1; round <= 100; round++) {
+        pthread_kill(t, SIGUSR1);
+        for (int i = 0; i < 2000 && handled < round; i++) usleep(1000);
+        if (handled != round) { printf("lost one at %d: %d\n", round, handled); break; }
+    }
+    stop = 1;
+    pthread_join(t, 0);
+    printf("running: handled %d\n", handled);
+
+    install(SIGUSR2, edit, 0);
+    unsigned long long rbx;
+    long pid = getpid(), sig = SIGUSR2;
+    /* `kill`, unlike `raise`, leaves rbx alone between the caller and the system call. */
+    __asm__ volatile("movq $1, %%rbx\n call _kill\n movq %%rbx, %0"
+                     : "=r"(rbx), "+D"(pid), "+S"(sig) :
+                     : "rbx", "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
+    sigset_t now;
+    sigprocmask(0, 0, &now);
+    printf("edited rbx %llu, left blocked %d\n", rbx, sigismember(&now, SIGUSR2));
+    return 0;
+}
+"#;
+
+/// Build [`ASYNC_SIGINFO_C`], or `None` if this host cannot.
+pub fn async_siginfo_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("async_siginfo", ASYNC_SIGINFO_C, &["-O1"]))
         .clone()
 }
 

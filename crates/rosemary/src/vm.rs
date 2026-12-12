@@ -862,6 +862,7 @@ impl Vm {
         // Publish the register context for the duration, for the same shape of
         // reason and a different reader.
         let outer_context = state.publish_context(&mut ctx);
+        let in_host = state.signals().enter_guest();
         // Publish the VM for the duration: a thunk called from inside a host
         // function has no other way to find it. See `crate::thunk`.
         let result = crate::thunk::with_current(self, || self.run_loop(state, &mut ctx));
@@ -870,6 +871,7 @@ impl Vm {
         state.leave(outer_entry);
         state.depth.set(state.depth.get() - 1);
         state.rsp.set(saved_rsp);
+        state.signals().resume(state, in_host);
         // Everything but `rax` is read from the context the loop just finished
         // with, which is where the guest left it.
         result.map(|rax| Returned {
@@ -891,6 +893,9 @@ impl Vm {
         let mut from: Option<Transfer> = None;
         let mut ticks: u64 = 0;
         loop {
+            if state.signals().waiting() {
+                state.signals().deliver(state);
+            }
             let pc = ctx.rip;
 
             // `ROSEMARY_TRACE_PC=n` reports where the guest is every `n` region
@@ -1197,7 +1202,8 @@ impl Vm {
     ) -> Result<(), VmError> {
         // Both flags are set here rather than read here, so each always
         // describes *this* call.
-        if let Some(state) = crate::thread::current() {
+        let state = crate::thread::current();
+        if let Some(state) = state {
             state.took_redirect();
             state.set_entered_by_jump(jumped);
         }
@@ -1213,7 +1219,10 @@ impl Vm {
         {
             return self.transfer_to_guest(target, ctx);
         }
-        self.call_site(site, ctx)
+        match state {
+            Some(state) => state.signals().during(state, || self.call_site(site, ctx)),
+            None => self.call_site(site, ctx),
+        }
     }
 
     /// Retire every translation, and keep this thread from linking into one.

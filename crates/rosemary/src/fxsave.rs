@@ -10,7 +10,7 @@ use crate::abi::GuestMemory;
 use crate::vm::VmError;
 
 /// The 512-byte area, as the SDM lays out its 64-bit form.
-const AREA: usize = 512;
+pub(crate) const AREA: usize = 512;
 const FCW: usize = 0;
 const FSW: usize = 2;
 const FTW: usize = 4;
