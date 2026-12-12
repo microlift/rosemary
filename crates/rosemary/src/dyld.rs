@@ -2190,6 +2190,7 @@ fn substituted_or(name: &str, darwin: fn(&str) -> Option<u64>) -> Option<u64> {
     // underscore and finds nothing, which turns every `@available` false.
     crate::shims::runtime::host_substitute(name)
         .or_else(|| crate::shims::openat::host_substitute(name))
+        .or_else(|| crate::shims::fill::host_substitute(name))
         .or_else(|| darwin(&format!("_{name}")))
 }
 

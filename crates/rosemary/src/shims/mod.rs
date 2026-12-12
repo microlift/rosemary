@@ -23,6 +23,7 @@ pub mod coregraphics;
 pub mod curl;
 pub mod err;
 pub mod extension;
+pub(crate) mod fill;
 pub(crate) mod host;
 pub mod intdiv;
 pub mod ioctl;
