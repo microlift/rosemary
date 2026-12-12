@@ -301,7 +301,7 @@ impl ImportRegistry for DynamicImports {
 
 /// `site` as an inline call, if it is one an inline call can express.
 fn fast_import(site: &crate::program::ImportSite) -> Option<ImportKind> {
-    if site.resolved == 0 || crate::trace::watching(&site.symbol) {
+    if site.resolved == 0 || crate::trace::watching(&site.symbol) || site.patchable() {
         return None;
     }
     // Guest-resolved is the exclusion that cannot be skipped, and it is not

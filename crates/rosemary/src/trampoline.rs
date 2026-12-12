@@ -1,5 +1,5 @@
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use microlift::core::bridge::ImportKind;
 use static_init::dynamic;
@@ -21,6 +21,14 @@ const HALF: u64 = SLOTS as u64 * STRIDE;
 
 /// Base of the whole reservation, or zero before the arena exists.
 static BASE: AtomicU64 = AtomicU64::new(0);
+
+/// Entries the guest has made writable, by slot. A guest may patch a system
+/// function in place, as CrossOver's Wine does `localtime`, and here the
+/// function's address is its entry.
+static OPEN: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
+
+/// How many times [`open`] has run.
+static OPENINGS: AtomicU64 = AtomicU64::new(0);
 
 /// One trampolined symbol.
 struct Entry {
@@ -47,7 +55,7 @@ struct State {
 static STATE: RwLock<Option<State>> = RwLock::new(None);
 
 /// Whether the run this is part of wants trampolines at all.
-static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static ARMED: AtomicBool = AtomicBool::new(true);
 
 /// Take trampolines out of the run, before any guest code has seen one.
 pub fn disarm() {
@@ -190,7 +198,15 @@ pub fn for_site(site: &ImportSite) -> Option<u64> {
     Some(va)
 }
 
-/// Encode `jmp rel32` at `va`, targeting the import address `HALF` bytes above.
+/// The `jmp rel32` every entry starts as.
+const JMP: [u8; 5] = {
+    // `HALF` from the start of this entry, less the five bytes the instruction
+    // itself occupies - a constant, since the two halves are the same size.
+    let rel = ((HALF - 5) as u32).to_le_bytes();
+    [0xE9, rel[0], rel[1], rel[2], rel[3]]
+};
+
+/// Encode [`JMP`] at `va`, targeting the import address `HALF` bytes above.
 ///
 /// The five bytes are written before the slot is published, and no other slot's
 /// bytes are touched, so a concurrent lift of a *different* trampoline reads
@@ -203,12 +219,7 @@ pub fn for_site(site: &ImportSite) -> Option<u64> {
 /// bytes off. Microlift pops the return address before the inline call, so a `jmp`
 /// leaves the stack exactly as a direct call site would.
 fn write_jmp(va: u64) {
-    // `HALF` from the start of this entry, less the five bytes the instruction
-    // itself occupies - a constant, since the two halves are the same size.
-    let rel = (HALF - 5) as u32;
-    let mut bytes = [0u8; 5];
-    bytes[0] = 0xE9;
-    bytes[1..].copy_from_slice(&rel.to_le_bytes());
+    let bytes = JMP;
     // SAFETY: `va` is the start of an unused slot in the code half of the arena
     // this module mapped read/write, so five bytes from it are in bounds and
     // owned here. No guest thread can hold this address yet - it is published by
@@ -225,6 +236,47 @@ fn code_slot(va: u64) -> Option<usize> {
     }
     let offset = va - BASE.load(Ordering::Relaxed);
     (offset.is_multiple_of(STRIDE)).then_some((offset / STRIDE) as usize)
+}
+
+/// The guest may write to `[address, address + len)` from now on, which starts in
+/// the code half. No translation made before may be used again: it may hold a call
+/// to one of these functions inline. The pages are writable already, since this
+/// runtime still adds entries to them.
+pub fn open(address: u64, len: u64) {
+    let base = BASE.load(Ordering::Relaxed);
+    let end = address.saturating_add(len).min(base + HALF);
+    let slots = ((address - base) / STRIDE) as usize..(end - base).div_ceil(STRIDE) as usize;
+    let mut opened = false;
+    for slot in &OPEN[slots] {
+        opened |= !slot.swap(true, Ordering::AcqRel);
+    }
+    if !opened {
+        return;
+    }
+    crate::smc::track(address, end - address, libc::PROT_READ | libc::PROT_WRITE);
+    OPENINGS.fetch_add(1, Ordering::AcqRel);
+    if let Some(vm) = crate::thunk::current() {
+        vm.retire_translations();
+    }
+}
+
+/// How many times the guest opened entries, for a lift to notice that it happened
+/// while it ran.
+pub fn openings() -> u64 {
+    OPENINGS.load(Ordering::Acquire)
+}
+
+/// Whether the guest may have put its own code in the trampoline at `va`, so that
+/// only a call that looks can tell where it goes.
+pub fn is_open(va: u64) -> bool {
+    openings() != 0 && code_slot(va).is_some_and(|slot| OPEN[slot].load(Ordering::Acquire))
+}
+
+/// Whether `va` is a trampoline that holds the guest's own code now.
+pub fn patched(va: u64) -> bool {
+    // SAFETY: an open entry is mapped and readable for the life of the process. The
+    // guest may be storing to it, hence the volatile read.
+    is_open(va) && unsafe { std::ptr::read_volatile(va as usize as *const [u8; JMP.len()]) } != JMP
 }
 
 /// The slot the import address `va` belongs to.
@@ -278,8 +330,12 @@ pub fn import_at(va: u64) -> Option<&'static ImportSite> {
     with_entry(import_slot(va)?, |entry| entry.site)
 }
 
-/// The host function a trampoline stands for, if `va` is one.
+/// The host function a trampoline stands for, if `va` is one the guest has not
+/// made into a function of its own.
 pub fn host_behind(va: u64) -> Option<u64> {
+    if patched(va) {
+        return None;
+    }
     with_entry(code_slot(va)?, |entry| entry.site.resolved)
 }
 

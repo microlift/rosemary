@@ -1203,15 +1203,23 @@ impl Vm {
         }
         // A guest that rebound the import goes where its slot now points, as
         // the stub's `jmp [slot]` would.
-        // FIXME (ACCURACY): only a slow import notices: a fast one was baked into
-        // its caller's translation, and a slot rebound to a host address is still
-        // serviced as the import it was linked as.
+        // FIXME (ACCURACY): only a slow import notices a changed slot: a fast one
+        // was baked into its caller's translation, and a slot rebound to a host
+        // address is still serviced as the import it was linked as. A function
+        // patched in place is noticed, but not by the program's own link, whose
+        // fast imports `LifterConfig` fixes.
         if let Some(target) = site.rebound()
             && self.program.is_guest_address(target)
         {
             return self.transfer_to_guest(target, ctx);
         }
         self.call_site(site, ctx)
+    }
+
+    /// Retire every translation, and keep this thread from linking into one.
+    pub(crate) fn retire_translations(&self) {
+        self.cache.retire_all();
+        crate::thread::break_links();
     }
 
     /// Marshal and perform the call `site` describes.

@@ -235,11 +235,19 @@ fn mmap(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) ->
 /// cache's books: an executable range is an arena, and whatever guard the cache
 /// held on these pages was just replaced. Answers `mprotect`'s return value.
 ///
-/// Async-signal-safe once [`crate::smc::warm`] has run, but for the rare
+/// Async-signal-safe once [`crate::smc::warm`] has run, but for a trampoline's
+/// first [opening](crate::trampoline::open), which takes locks, and the rare
 /// allocation of another chunk of arena slots: `darwin`'s service handler
 /// calls it for `vm_protect` from another task.
 fn protect(addr: usize, len: usize, prot: i32) -> i32 {
     let want_prot = host_prot(prot);
+
+    if crate::trampoline::contains(addr as u64) {
+        if prot & libc::PROT_WRITE != 0 {
+            crate::trampoline::open(addr as u64, len as u64);
+        }
+        return 0;
+    }
 
     // SAFETY: the guest's own request, with executable permission removed.
     let change = || unsafe { libc::mprotect(addr as *mut libc::c_void, len, want_prot) };
