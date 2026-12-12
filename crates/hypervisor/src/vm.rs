@@ -210,6 +210,15 @@ const MAP_OBJECT_NAME: usize = 28;
 const ENTRY_PARENT_NAME: usize = 28;
 const ENTRY_ARGS: usize = 48;
 
+/// Whether [`routine`] answers `id` from the target task's memory alone, with no
+/// port or address of the caller's.
+pub fn acts_on_one_task(id: u32) -> bool {
+    matches!(
+        id,
+        MACH_VM_ALLOCATE | MACH_VM_DEALLOCATE | MACH_VM_PROTECT | MACH_VM_INHERIT | MACH_VM_COPY
+    )
+}
+
 /// Answer a `mach_vm` or `vm_map` request to the guest's task, given the
 /// request, with the return code and the reply's arguments after it.
 /// `None` if `id` is no VM routine.

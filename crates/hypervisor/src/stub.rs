@@ -45,6 +45,12 @@ fn audit_token_of(pid: i32) -> Result<[u32; AUDIT_TOKEN_WORDS], i32> {
     }
     Ok(token)
 }
+
+/// The companion's own audit token, which messages it sends carry.
+pub fn own_audit_token() -> Result<[u32; AUDIT_TOKEN_WORDS], i32> {
+    audit_token_of(std::process::id() as i32)
+}
+
 /// `POSIX_SPAWN_CLOEXEC_DEFAULT`: the stub inherits only its socket.
 const POSIX_SPAWN_CLOEXEC_DEFAULT: libc::c_short = 0x4000;
 const NSIG: i32 = 32;

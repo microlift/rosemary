@@ -13,6 +13,7 @@ use machish::memory::Prot;
 use crate::arm::page_size;
 use crate::kernel::Kernel;
 use crate::space::{ANYWHERE_MIN, Access, Backing};
+use crate::task_port::Answer;
 
 /// `MACH64_MSG_VECTOR`: `data` is an array of message vectors, not a message.
 const MACH64_MSG_VECTOR: u64 = 1 << 32;
@@ -24,9 +25,15 @@ pub const MACH_RCV_TOO_LARGE: u32 = 0x1000_4004;
 
 const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
 const HEADER_SIZE: usize = 24;
+/// `mach_msg_header_t.msgh_id`.
+const MSGH_ID: usize = 20;
 const BODY_SIZE: usize = 4;
 /// `mach_msg_type_descriptor_t.type` is the last byte of each descriptor's second word.
 const DESCRIPTOR_TYPE: usize = 11;
+/// A port descriptor's `disposition`.
+const DESCRIPTOR_DISPOSITION: usize = 10;
+const MACH_MSG_TYPE_COPY_SEND: u8 = 19;
+const MACH_MSG_TYPE_MAKE_SEND: u8 = 20;
 const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
 const MACH_MSG_OOL_DESCRIPTOR: u8 = 1;
 const MACH_MSG_OOL_PORTS_DESCRIPTOR: u8 = 2;
@@ -125,14 +132,24 @@ fn kernel_routine(k: &mut Kernel, x: &[u64; 8]) -> Option<u64> {
     let mut reply = Reply::new(local, id);
     // SAFETY: reads a process-global constant.
     if remote != unsafe { mach_task_self_ } {
+        let size = (x[2] >> 32) as usize;
+        let read = |k: &Kernel| {
+            let mut req = vec![0u8; size.min(MAX_KERNEL_REQUEST)];
+            let plain = x[1] & MACH64_MSG_VECTOR == 0;
+            (plain && k.space().copy_in(x[0], &mut req).is_ok()).then_some(req)
+        };
+        if let Some(answer) = crate::task_port::answer(k, remote, id, read) {
+            match answer {
+                Answer::Simple(kr, args) => reply.simple(kr, &args),
+                Answer::Right { name, ty } => reply.right(name, ty as u8),
+                Answer::NullPort(args) => reply.with_port(MACH_PORT_NULL, &args),
+            }
+            return Some(write_reply(k, x, &reply.0));
+        }
         if !crate::suspend::answers(id) {
             return None;
         }
-        let size = (x[2] >> 32) as usize;
-        let mut req = vec![0u8; size.min(MAX_KERNEL_REQUEST)];
-        if x[1] & MACH64_MSG_VECTOR != 0 || k.space().copy_in(x[0], &mut req).is_err() {
-            return None;
-        }
+        let req = read(k)?;
         let (kr, args) = crate::suspend::routine(k, remote, id, &req)?;
         reply.simple(kr, &args);
         return Some(write_reply(k, x, &reply.0));
@@ -213,9 +230,23 @@ impl Reply {
         self.0.extend(MIN_TRAILER);
     }
 
+    /// One right of type `ty` moved to the caller, which its descriptor alone says.
+    fn right(&mut self, port: u32, ty: u8) {
+        self.port_header(HEADER_SIZE + BODY_SIZE + PORT_DESCRIPTOR_SIZE, port, ty);
+        self.0.extend(MIN_TRAILER);
+    }
+
     /// One send right moved to the caller, then the out arguments.
     fn with_port(&mut self, port: u32, args: &[u8]) {
         let size = HEADER_SIZE + BODY_SIZE + PORT_DESCRIPTOR_SIZE + NDR_RECORD.len() + args.len();
+        self.port_header(size, port, MACH_MSG_TYPE_PORT_SEND);
+        self.0.extend(NDR_RECORD);
+        self.0.extend(args);
+        self.0.extend(MIN_TRAILER);
+    }
+
+    /// The header and body of a message of `size` bytes with one port descriptor.
+    fn port_header(&mut self, size: usize, port: u32, ty: u8) {
         self.header(
             MACH_MSGH_BITS_COMPLEX | MACH_MSG_TYPE_PORT_SEND_ONCE << 8,
             size as u32,
@@ -224,11 +255,7 @@ impl Reply {
         self.0.extend(port.to_le_bytes());
         self.0.extend(0u32.to_le_bytes());
         self.0.extend(0u16.to_le_bytes());
-        self.0
-            .extend([MACH_MSG_TYPE_PORT_SEND, MACH_MSG_PORT_DESCRIPTOR]);
-        self.0.extend(NDR_RECORD);
-        self.0.extend(args);
-        self.0.extend(MIN_TRAILER);
+        self.0.extend([ty, MACH_MSG_PORT_DESCRIPTOR]);
     }
 }
 
@@ -242,13 +269,22 @@ struct Outgoing {
 }
 
 /// Point the out-of-line descriptors of the outgoing message in `msg` at host
-/// copies of their guest regions.
-fn prepare_send(k: &mut Kernel, msg: &mut [u8], out: &mut Outgoing) -> Result<(), u32> {
+/// copies of their guest regions, and have the sender's task port name it to a
+/// guest at `destination`.
+fn prepare_send(
+    k: &mut Kernel,
+    destination: u32,
+    msg: &mut [u8],
+    out: &mut Outgoing,
+) -> Result<(), u32> {
     if msg.len() < HEADER_SIZE || u32_at(msg, 0) & MACH_MSGH_BITS_COMPLEX == 0 {
         return Ok(());
     }
     let descs = descriptors(msg).ok_or(MACH_SEND_INVALID_MEMORY)?;
     for (at, ty) in descs {
+        if ty == MACH_MSG_PORT_DESCRIPTOR {
+            name_sender(k, destination, &mut msg[at..at + PORT_DESCRIPTOR_SIZE]);
+        }
         if matches!(
             ty,
             MACH_MSG_PORT_DESCRIPTOR | MACH_MSG_GUARDED_PORT_DESCRIPTOR
@@ -271,10 +307,31 @@ fn prepare_send(k: &mut Kernel, msg: &mut [u8], out: &mut Outgoing) -> Result<()
     Ok(())
 }
 
+/// Replace the caller's task port in port descriptor `desc` by the one that stands
+/// for its process, if a guest receives the message.
+fn name_sender(k: &Kernel, destination: u32, desc: &mut [u8]) {
+    // SAFETY: reads a process-global constant.
+    if u32_at(desc, 0) != unsafe { mach_task_self_ }
+        || desc[DESCRIPTOR_DISPOSITION] != MACH_MSG_TYPE_COPY_SEND
+    {
+        return;
+    }
+    if let Some(port) = crate::task_port::for_message(k, destination) {
+        desc[..4].copy_from_slice(&port.to_le_bytes());
+        desc[DESCRIPTOR_DISPOSITION] = MACH_MSG_TYPE_MAKE_SEND;
+    }
+}
+
 /// Move the out-of-line regions of the message the host received into `msg`
 /// into guest memory, and return the bytes to copy out: header, body and trailer.
 fn finish_receive(k: &mut Kernel, msg: &mut [u8], rcv_size: usize) -> Result<usize, u32> {
     let msgh_size = u32_at(msg, 4) as usize;
+    if u32_at(msg, MSGH_ID) == crate::xpc::PIPE_REPLY_ID
+        && let Some(child) = crate::process::child_audit_token(k)
+        && let Ok(companion) = crate::stub::own_audit_token()
+    {
+        crate::xpc::readdress(msg, &companion, &child);
+    }
     if u32_at(msg, 0) & MACH_MSGH_BITS_COMPLEX != 0 {
         let descs = descriptors(&msg[..msgh_size.min(msg.len())]).ok_or(MACH_RCV_INVALID_DATA)?;
         for (at, ty) in descs {
@@ -319,7 +376,7 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
         if k.space().copy_in(data, msg).is_err() {
             return u64::from(MACH_SEND_INVALID_MEMORY);
         }
-        if let Err(kr) = prepare_send(k, msg, &mut outgoing) {
+        if let Err(kr) = prepare_send(k, x[3] as u32, msg, &mut outgoing) {
             return u64::from(kr);
         }
     }
@@ -482,7 +539,7 @@ fn vector_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
                 return u64::from(MACH_SEND_INVALID_MEMORY);
             }
             if i == MACH_MSGV_IDX_MSG
-                && let Err(kr) = prepare_send(k, msg, &mut outgoing)
+                && let Err(kr) = prepare_send(k, x[3] as u32, msg, &mut outgoing)
             {
                 return u64::from(kr);
             }

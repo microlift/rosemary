@@ -580,6 +580,39 @@ impl Drop for HeldThreads {
     }
 }
 
+/// `task_suspend`: stop the threads of process `pid`, another one than the caller's.
+///
+/// FIXME (ACCURACY): a thread it starts from a held call of its own, or one the
+/// host starts for it, is not stopped.
+pub fn suspend_all(k: &mut Kernel, pid: i32) {
+    for target in threads_of(pid) {
+        k.wait(|_| target.hold(false)).suspends += 1;
+    }
+}
+
+/// `task_resume`: undo one [`suspend_all`].
+pub fn resume_all(pid: i32) -> Result<(), u32> {
+    let mut resumed = false;
+    for target in threads_of(pid) {
+        let mut inner = target.lock();
+        if inner.suspends != 0 {
+            inner.suspends -= 1;
+            target.release(inner);
+            resumed = true;
+        }
+    }
+    if resumed { Ok(()) } else { Err(KERN_FAILURE) }
+}
+
+fn threads_of(pid: i32) -> Vec<Arc<Control>> {
+    let threads = THREADS.lock().unwrap();
+    threads
+        .iter()
+        .filter(|(_, c)| c.pid == pid)
+        .map(|(_, c)| c.clone())
+        .collect()
+}
+
 /// Wake every thread of process `pid` but `except` from what it waits in.
 pub fn interrupt_all(pid: i32, except: Option<&Arc<Control>>) {
     let threads = THREADS.lock().unwrap();

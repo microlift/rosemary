@@ -1573,6 +1573,15 @@ fn dup_file(fd: i32) -> Result<std::sync::Arc<std::fs::File>, i32> {
     Ok(file)
 }
 
+/// What a VM trap on a task not the caller's returns: for another guest process's,
+/// that the caller is to send the request as a message, as xnu does.
+fn other_task(k: &Kernel, port: u64) -> u64 {
+    match crate::task_port::pid_of(k, port as u32) {
+        Some(_) => MACH_SEND_INVALID_DEST,
+        None => KERN_INVALID_ARGUMENT,
+    }
+}
+
 fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
     // SAFETY: host Mach calls on the companion's own task, which is the guest's task.
     unsafe {
@@ -1585,13 +1594,13 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
             // (target, *address, size, flags)
             mach::_kernelrpc_mach_vm_allocate_trap => {
                 if a.x[0] != task_self {
-                    return KERN_INVALID_ARGUMENT;
+                    return other_task(k, a.x[0]);
                 }
                 vm_map_trap(k, a.x[1], a.x[2], 0, a.x[3], Prot::RW)
             }
             mach::_kernelrpc_mach_vm_deallocate_trap => {
                 if a.x[0] != task_self {
-                    return KERN_INVALID_ARGUMENT;
+                    return other_task(k, a.x[0]);
                 }
                 crate::vm::deallocate(k, a.x[1], a.x[2]);
                 KERN_SUCCESS
@@ -1608,7 +1617,7 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
             // (target, *address, size, mask, flags, cur_protection)
             mach::_kernelrpc_mach_vm_map_trap => {
                 if a.x[0] != task_self {
-                    return KERN_INVALID_ARGUMENT;
+                    return other_task(k, a.x[0]);
                 }
                 let prot = crate::vm::prot_from_bits(a.int(5));
                 vm_map_trap(k, a.x[1], a.x[2], a.x[3], a.x[4], prot)
@@ -1617,7 +1626,7 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
             // (target, address, control, *state)
             mach::_kernelrpc_mach_vm_purgable_control_trap => {
                 if a.x[0] != task_self {
-                    return KERN_INVALID_ARGUMENT;
+                    return other_task(k, a.x[0]);
                 }
                 let Ok(state) = copy_in(k, a.x[3], 4) else {
                     return KERN_INVALID_ADDRESS;
@@ -1631,7 +1640,7 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
             }
             mach::_kernelrpc_mach_vm_protect_trap => {
                 if a.x[0] != task_self {
-                    return KERN_INVALID_ARGUMENT;
+                    return other_task(k, a.x[0]);
                 }
                 match crate::vm::protect(k, a.x[1], a.x[2], a.x[3] != 0, a.int(4)) {
                     Ok(()) => KERN_SUCCESS,
@@ -1667,6 +1676,20 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
             mach::_kernelrpc_mach_port_unguard_trap => {
                 u64::from(mach_port_unguard(a.x[0] as u32, a.x[1] as u32, a.x[2]) as u32)
             }
+            mach::pid_for_task => {
+                let (port, mut pid) = (a.x[0] as u32, -1);
+                let kr = match crate::task_port::pid_of(k, port) {
+                    Some(guest) => {
+                        pid = guest;
+                        KERN_SUCCESS
+                    }
+                    None => u64::from(pid_for_task(port, &mut pid) as u32),
+                };
+                if copy_out(k, a.x[1], &pid.to_le_bytes()).is_err() {
+                    return KERN_INVALID_ADDRESS;
+                }
+                kr
+            }
             mach::mach_timebase_info_trap => {
                 let mut tb = [0u32; 2];
                 mach_timebase_info(&mut tb);
@@ -1692,6 +1715,7 @@ unsafe extern "C" {
     fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
     fn mach_port_deallocate(task: u32, name: u32) -> i32;
     fn mach_reply_port() -> u32;
+    fn pid_for_task(task: u32, pid: *mut i32) -> i32;
     fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: i32) -> i32;
     fn mach_port_construct(task: u32, options: *mut u8, context: u64, name: *mut u32) -> i32;
     fn mach_port_destruct(task: u32, name: u32, srdelta: i32, guard: u64) -> i32;

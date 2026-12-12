@@ -202,7 +202,7 @@ pub fn all() -> Vec<Arc<Process>> {
     TABLE.lock().unwrap().values().cloned().collect()
 }
 
-fn lookup(pid: i32) -> Option<Arc<Process>> {
+pub(crate) fn lookup(pid: i32) -> Option<Arc<Process>> {
     TABLE.lock().unwrap().get(&pid).cloned()
 }
 
@@ -327,6 +327,7 @@ fn exec_in_place(k: &mut Kernel, path: &str, argv: &[String], envp: &[String]) -
     // Fail what can fail before the old image is gone, as xnu does.
     check_executable(path)?;
     end_other_threads(k)?;
+    crate::task_port::retire(k.process.pid);
     // FIXME (ACCURACY): Mach port rights survive, since every guest process
     // shares the companion's port names.
     k.process.fds.lock().unwrap().close_on_exec();
@@ -1015,6 +1016,7 @@ pub fn finish(k: &mut Kernel) {
         table.remove(&process.pid);
         table.len()
     };
+    crate::task_port::retire(process.pid);
     if is_initial(&process) {
         INITIAL.lock().unwrap().1 = Some(status);
     }
@@ -1633,6 +1635,11 @@ const TASK_AUDIT_TOKEN: u32 = 15;
 const KERN_INVALID_ARGUMENT: u32 = 4;
 const KERN_SUCCESS: u32 = 0;
 
+/// The audit token of a guest process that is a child, which is its stub's.
+pub(crate) fn child_audit_token(k: &Kernel) -> Option<[u32; crate::stub::AUDIT_TOKEN_WORDS]> {
+    Some(k.process.stub.lock().unwrap().as_ref()?.audit_token())
+}
+
 /// Answer a MIG routine on the guest's own task whose answer is the guest
 /// process's rather than the companion's, or `None` to make it as usual.
 ///
@@ -1646,7 +1653,7 @@ pub(crate) fn task_routine(k: &Kernel, id: u32, req: &[u8]) -> Option<(u32, Vec<
     if id != TASK_INFO || u32_at(TASK_INFO_FLAVOR)? != TASK_AUDIT_TOKEN {
         return None;
     }
-    let token = k.process.stub.lock().unwrap().as_ref()?.audit_token();
+    let token = child_audit_token(k)?;
     if (u32_at(TASK_INFO_COUNT)? as usize) < token.len() {
         return Some((KERN_INVALID_ARGUMENT, Vec::new()));
     }
