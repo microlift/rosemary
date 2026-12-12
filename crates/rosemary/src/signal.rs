@@ -3,6 +3,7 @@ use static_init::dynamic;
 
 use crate::abi::{AbiError, Callbacks, GuestMemory, Result};
 use crate::shims::bind;
+use crate::siginfo::AltStack;
 
 /// `sa_flags` bit asking for the three-argument handler. See the module note.
 const SA_SIGINFO: u32 = 0x0040;
@@ -151,7 +152,8 @@ pub fn sigaction(
             addr: act_va,
         })?;
         let mut a = SigAction::from_bytes(bytes);
-        if a.flags & SA_SIGINFO != 0 && !is_sentinel(a.handler) {
+        let siginfo = a.flags & SA_SIGINFO != 0 && !is_sentinel(a.handler);
+        if siginfo && !crate::siginfo::deliverable(signum) {
             // Accepted, recorded, and never installed. See the module note: the
             // installation is honest, the delivery would not be.
             say_undeliverable(signum);
@@ -170,8 +172,20 @@ pub fn sigaction(
             crate::shims::set_int_return(ctx, 0);
             return Ok(());
         }
-        a.handler = outbound(symbol, a.handler, callbacks)?;
+        if !siginfo {
+            a.handler = outbound(symbol, a.handler, callbacks)?;
+        }
         act = Some(a);
+    }
+    let installed = (1..32)
+        .contains(&signum)
+        .then(|| crate::siginfo::installed(signum));
+    if let Some(a) = act
+        && a.flags & SA_SIGINFO != 0
+        && !is_sentinel(a.handler)
+        && installed.is_some()
+    {
+        act = Some(crate::siginfo::install(signum, a.into()).into());
     }
 
     // A query - or an ordinary installation - for a signal whose last
@@ -212,7 +226,10 @@ pub fn sigaction(
 
     if rc == 0 && old_va != 0 {
         let mut old = SigAction::from(old);
-        old.handler = inbound(old.handler, callbacks);
+        match installed {
+            Some(guest) if crate::siginfo::is_ours(old.handler) => old = guest.into(),
+            _ => old.handler = inbound(old.handler, callbacks),
+        }
         mem.write(old_va, &old.to_bytes())
             .map_err(|_| AbiError::Memory {
                 symbol: symbol.to_string(),
@@ -225,29 +242,51 @@ pub fn sigaction(
 
 /// `int sigaltstack(const stack_t *ss, stack_t *oss)`
 ///
-/// `oss` is answered with `SS_DISABLE` and a null stack, which is what the guest would
-/// see if it had never asked - true, and the only self-consistent answer to give a
-/// caller that is about to be told its request succeeded.
+/// Kept, and used for the handlers [`crate::siginfo`] runs. The host is not told: its
+/// own frames must not go on a stack the guest sized for its own.
 pub fn sigaltstack(
     symbol: &str,
     ctx: &mut RegisterContext,
     mem: &mut dyn GuestMemory,
     _callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    /// `stack_t`: `{ void *ss_sp; size_t ss_size; int ss_flags; }` - 24 bytes
-    /// with the same layout on x86-64 and arm64 macOS.
-    const STACK_T_SIZE: usize = 24;
-    /// `SS_DISABLE`.
-    const SS_DISABLE: u32 = 0x0004;
-
-    let old_va = ctx.rsi;
+    const STACK_T_SIZE: usize = size_of::<AltStack>();
+    let unreadable = |addr| AbiError::Memory {
+        symbol: symbol.to_string(),
+        addr,
+    };
+    let (new_va, old_va) = (ctx.rdi, ctx.rsi);
+    let mut new = None;
+    if new_va != 0 {
+        let mut bytes = [0u8; STACK_T_SIZE];
+        mem.read(new_va, &mut bytes)
+            .map_err(|_| unreadable(new_va))?;
+        new = Some(AltStack {
+            sp: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+            size: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            flags: i32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+        });
+    }
+    let Some(state) = crate::thread::current() else {
+        return Err(AbiError::Refused {
+            symbol: symbol.to_string(),
+            reason: "an alternate signal stack outside a running guest thread",
+        });
+    };
+    let old = match state.signals().set_altstack(ctx.rsp, new) {
+        Ok(old) => old,
+        Err(errno) => {
+            darwin::errno::set(errno);
+            crate::shims::set_int_return(ctx, -1);
+            return Ok(());
+        }
+    };
     if old_va != 0 {
         let mut bytes = [0u8; STACK_T_SIZE];
-        bytes[16..20].copy_from_slice(&SS_DISABLE.to_le_bytes());
-        mem.write(old_va, &bytes).map_err(|_| AbiError::Memory {
-            symbol: symbol.to_string(),
-            addr: old_va,
-        })?;
+        bytes[0..8].copy_from_slice(&old.sp.to_le_bytes());
+        bytes[8..16].copy_from_slice(&old.size.to_le_bytes());
+        bytes[16..20].copy_from_slice(&old.flags.to_le_bytes());
+        mem.write(old_va, &bytes).map_err(|_| unreadable(old_va))?;
     }
     crate::shims::set_int_return(ctx, 0);
     Ok(())
@@ -518,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn sa_siginfo_is_recorded_and_never_installed() {
+    fn a_synchronous_sa_siginfo_handler_is_recorded_and_never_installed() {
         let mut mem = guest_memory();
         let act = SigAction {
             handler: 0x1_0000_1234,
@@ -527,21 +566,24 @@ mod tests {
         };
         mem.write(mem.base, &act.to_bytes()).unwrap();
 
+        let host = || {
+            let mut current = darwin::signal::Disposition::default();
+            // SAFETY: a query, which installs nothing.
+            unsafe {
+                darwin::signal::sigaction(darwin::signal::signum::SIGSEGV, None, Some(&mut current))
+            };
+            current.handler
+        };
+        let before = host();
         let mut ctx = RegisterContext::new();
-        ctx.rdi = darwin::signal::signum::SIGUSR2 as u64;
+        ctx.rdi = darwin::signal::signum::SIGSEGV as u64;
         ctx.rsi = mem.base;
         sigaction("_sigaction", &mut ctx, &mut mem, &Wrapping).expect("accepted");
         assert_eq!(ctx.rax as i32, 0, "the guest must be told it succeeded");
 
-        // Accepted and *not installed*: the host's disposition for that signal
-        // is untouched, which is the whole claim. Asked through `darwin`, whose
-        // job it is to know that the host's structure is not this one.
-        let mut current = darwin::signal::Disposition::default();
-        // SAFETY: a query, which installs nothing.
-        unsafe {
-            darwin::signal::sigaction(darwin::signal::signum::SIGUSR2, None, Some(&mut current))
-        };
-        assert_eq!(current.handler, 0, "a disposition was installed anyway");
+        // Asked through `darwin`, whose job it is to know that the host's
+        // structure is not this one.
+        assert_eq!(host(), before, "a disposition was installed anyway");
     }
 
     #[test]
@@ -558,7 +600,7 @@ mod tests {
         mem.write(mem.base, &first.to_bytes()).unwrap();
 
         let mut ctx = RegisterContext::new();
-        ctx.rdi = darwin::signal::signum::SIGUSR2 as u64;
+        ctx.rdi = darwin::signal::signum::SIGSEGV as u64;
         ctx.rsi = mem.base;
         sigaction("_sigaction", &mut ctx, &mut mem, &Wrapping).expect("first");
 
@@ -569,7 +611,7 @@ mod tests {
         };
         mem.write(mem.base, &second.to_bytes()).unwrap();
         let mut ctx = RegisterContext::new();
-        ctx.rdi = darwin::signal::signum::SIGUSR2 as u64;
+        ctx.rdi = darwin::signal::signum::SIGSEGV as u64;
         ctx.rsi = mem.base;
         ctx.rdx = mem.base + 16;
         sigaction("_sigaction", &mut ctx, &mut mem, &Wrapping).expect("second");
@@ -582,24 +624,6 @@ mod tests {
             "the guest's own address, unwrapped"
         );
         assert_eq!(back.flags, SA_SIGINFO);
-    }
-
-    #[test]
-    fn sigaltstack_succeeds_and_reports_the_stack_disabled() {
-        // Accepted so a runtime that installs one can start; never forwarded,
-        // because the alternate stack belongs to the *host* thread.
-        let mut mem = guest_memory();
-        let mut ctx = RegisterContext::new();
-        ctx.rdi = 0;
-        ctx.rdx = 0;
-        ctx.rsi = mem.base + 16;
-        sigaltstack("_sigaltstack", &mut ctx, &mut mem, &Wrapping).expect("accepted");
-        assert_eq!(ctx.rax as i32, 0);
-
-        let mut back = [0u8; 24];
-        mem.read(mem.base + 16, &mut back).unwrap();
-        assert_eq!(u64::from_le_bytes(back[0..8].try_into().unwrap()), 0);
-        assert_eq!(u32::from_le_bytes(back[16..20].try_into().unwrap()), 0x0004);
     }
 
     #[test]

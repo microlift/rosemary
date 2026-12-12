@@ -10,7 +10,7 @@ use crate::abi::GuestMemory;
 use crate::vm::VmError;
 
 /// The 512-byte area, as the SDM lays out its 64-bit form.
-const AREA: usize = 512;
+pub(crate) const AREA: usize = 512;
 const FCW: usize = 0;
 const FSW: usize = 2;
 const FTW: usize = 4;
@@ -27,13 +27,23 @@ const ALIGN: u64 = 16;
 const FSW_TOP_SHIFT: u16 = 11;
 const FSW_TOP: u16 = 0b111 << FSW_TOP_SHIFT;
 
+/// The status word as `FNSTSW` would store it, `TOP` included.
+pub(crate) fn status_word(ctx: &RegisterContext) -> u16 {
+    (ctx.fpu_sw & !FSW_TOP) | ((ctx.fpu_top & 0b111) << FSW_TOP_SHIFT)
+}
+
+pub(crate) fn set_status_word(ctx: &mut RegisterContext, sw: u16) {
+    ctx.fpu_sw = sw & !FSW_TOP;
+    ctx.fpu_top = (sw & FSW_TOP) >> FSW_TOP_SHIFT;
+}
+
 /// The FPU state as `FXSAVE64` would store it.
 ///
 /// FIXME (ACCURACY): the last instruction and data pointers and the opcode are
 /// stored as zero, since the recompiler does not track them.
 pub fn image(ctx: &RegisterContext) -> [u8; AREA] {
     let mut area = [0u8; AREA];
-    let sw = (ctx.fpu_sw & !FSW_TOP) | ((ctx.fpu_top & 0b111) << FSW_TOP_SHIFT);
+    let sw = status_word(ctx);
     area[FCW..FCW + 2].copy_from_slice(&ctx.fpu_cw.to_le_bytes());
     area[FSW..FSW + 2].copy_from_slice(&sw.to_le_bytes());
     area[FTW] = ctx.fpu_tag as u8;
@@ -62,10 +72,8 @@ pub fn restore(ctx: &mut RegisterContext, area: &[u8; AREA]) -> Result<(), &'sta
     if mxcsr & !MXCSR_MASK != 0 {
         return Err("reserved MXCSR bits set, which is a #GP");
     }
-    let sw = word(FSW);
     ctx.fpu_cw = word(FCW);
-    ctx.fpu_top = (sw & FSW_TOP) >> FSW_TOP_SHIFT;
-    ctx.fpu_sw = sw & !FSW_TOP;
+    set_status_word(ctx, word(FSW));
     ctx.fpu_tag = u16::from(area[FTW]);
     ctx.mxcsr = mxcsr;
     for i in 0..8 {

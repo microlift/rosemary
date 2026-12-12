@@ -103,6 +103,8 @@ pub fn library_of(name: &str) -> Option<&'static str> {
         | "environ" => Some(DYLD),
         "mach_task_self_" | "mach_host_self" => Some(SYSTEM_KERNEL),
         "open" | "openat" | "sem_open" | "shm_open" | "fcntl" => Some(SYSTEM_KERNEL),
+        "read" | "pread" | "readv" | "recvfrom" | "recvmsg" => Some(SYSTEM_KERNEL),
+        "recv" => Some(SYSTEM_C),
         _ => None,
     }
 }
@@ -164,6 +166,7 @@ pub fn provider() -> SyntheticDylib {
     // libSystem's `exit` runs those terminators before any `atexit` handler.
     lib.define_fn("_exit", crate::tls::darwin_exit as *const ());
     super::openat::provide(&mut lib);
+    super::fill::provide(&mut lib);
     lib.define_fn("__NSGetExecutablePath", ns_get_executable_path as *const ());
     lib.define_fn(
         "__dyld_find_unwind_sections",

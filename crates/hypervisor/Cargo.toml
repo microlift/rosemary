@@ -1,0 +1,19 @@
+[package]
+name = "hypervisor"
+description = "Experimental Hypervisor.framework companion: a thin XNU-like kernel that runs Rosemary in its own address space"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rosemary-hv"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+machish = { workspace = true, features = ["std", "arch-arm64"] }
+starnix.workspace = true
+static_init.workspace = true
+
+[lints]
+workspace = true

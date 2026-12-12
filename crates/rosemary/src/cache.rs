@@ -783,6 +783,7 @@ impl CodeCache {
         program: &Program<M>,
         pc: u64,
     ) -> Option<Arc<Translation>> {
+        let openings = crate::trampoline::openings();
         let cached = self.cached.read().unwrap_or_else(|e| e.into_inner());
         let (part, region) = cached.iter().find_map(|part| {
             // The thread mapping cold parts in the background was not forked.
@@ -834,6 +835,11 @@ impl CodeCache {
             crate::aot::profile::note_miss(program, pc);
         }
         let mut published = self.write();
+        // As in `lift_and_publish`.
+        if crate::trampoline::openings() != openings {
+            published.retained.push(Arc::new(translation));
+            return None;
+        }
         let (translation, unreachable) = published.cache.insert_displacing(translation);
         published.retained.push(Arc::clone(&translation));
         self.inserts.fetch_add(1, Ordering::Release);
@@ -855,6 +861,7 @@ impl CodeCache {
         last: bool,
         tier: Tier,
     ) -> Result<Option<(Arc<Translation>, Fresh)>, VmError> {
+        let openings = crate::trampoline::openings();
         let selecting = crate::stats::enabled().then(std::time::Instant::now);
         // A region always begins at the address it was made for, so its cache
         // key is `pc` and two entry points into one function are two keys.
@@ -865,7 +872,7 @@ impl CodeCache {
             crate::stats::record_select(selecting.elapsed());
         }
         let start = region.range.start;
-        let generated = crate::shims::vmmap::contains(start);
+        let generated = crate::shims::vmmap::contains(start) || crate::trampoline::is_open(start);
 
         // How long one region took to compile, when tracing. Not curiosity. A
         // big region is not slow in proportion to its size.
@@ -960,6 +967,12 @@ impl CodeCache {
         // Two threads that missed on the same address both compiled it. The loser is
         // displaced from microlift's map but not dropped - see [`Published::retained`].
         let mut published = self.write();
+        // This may hold inline a call to a function opened to patching meanwhile.
+        if crate::trampoline::openings() != openings {
+            published.retained.push(Arc::new(translation));
+            drop(published);
+            return self.lift_and_publish(program, pc, last, tier);
+        }
         let replacing = tier == Tier::Final && published.provisional.remove(&pc);
         if tier == Tier::Final && !replacing && published.cache.peek(pc).is_some() {
             // Published while this compiled - by an upgrade, or by a region that can
@@ -1065,6 +1078,20 @@ impl CodeCache {
             crate::stats::record_retired(retired.len());
             crate::smc::retire(&retired);
         }
+    }
+
+    /// Retire every translation, when something they all took for granted changed.
+    /// The calling thread must [break its links](crate::thread::break_links).
+    pub(crate) fn retire_all(&self) {
+        let mut published = self.write();
+        let retired = published.cache.invalidate_range(0, u64::MAX);
+        for &pc in &retired {
+            self.index.retract(pc);
+        }
+        published.provisional.clear();
+        published.snapshots.clear();
+        crate::stats::record_retired(retired.len());
+        crate::smc::retire(&retired);
     }
 
     /// An existing translation covering `pc`, if there is one.

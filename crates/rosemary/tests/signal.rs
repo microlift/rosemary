@@ -1,6 +1,9 @@
 mod common;
 
-use common::{SIGNAL_C, build_native, run_guest, run_native, siginfo_fixture, signal_fixture};
+use common::{
+    SIGNAL_C, async_siginfo_fixture, build_native, run_guest, run_native, siginfo_fixture,
+    signal_fixture,
+};
 
 const EXPECTED: &str = "\
 layout 16 4
@@ -99,18 +102,14 @@ fn the_untranslated_binary_agrees_line_for_line() {
 }
 
 #[test]
-fn an_sa_siginfo_handler_is_recorded_and_never_delivered() {
-    // The boundary. A three-argument handler is called with the machine state at
-    // the interrupted instruction, which here is inside a Cranelift-compiled
-    // translation with no map back to the guest's registers - so the handler is
-    // *recorded and not installed*, rather than being entered with a synthesized
-    // `mcontext64`. The work item the message names belongs to the recompiler.
+fn a_synchronous_sa_siginfo_handler_is_recorded_and_never_delivered() {
+    // The boundary. A handler for a signal an instruction raises would need the
+    // registers at that instruction, inside a translation with no map back to
+    // them, so it is recorded and not installed.
     //
     // The installation succeeds, because refusing it kills a program during
-    // start-up for a handler a run that never faults never calls - Terraria's
-    // embedded Mono is the case that forced the distinction. What must not
-    // happen is *delivery*: this fixture raises the signal it installed for, so
-    // the default disposition takes it and `detailed` never prints.
+    // start-up for a handler a run that never faults never calls. What must not
+    // happen is *delivery*: the default disposition takes the raised signal.
     let Some(path) = siginfo_fixture() else {
         skip!("cannot build x86_64 fixtures")
     };
@@ -136,5 +135,23 @@ fn an_sa_siginfo_handler_is_recorded_and_never_delivered() {
     assert!(
         !out.contains("done"),
         "the raised signal must not have been swallowed: {out}"
+    );
+}
+
+#[test]
+fn an_asynchronous_sa_siginfo_handler_sees_and_edits_the_interrupted_registers() {
+    let Some(path) = async_siginfo_fixture() else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = run_guest(&path, &[]);
+    assert_eq!(status, Some(0), "stderr: {err}");
+    assert_eq!(
+        out,
+        "oldact 1 flags 43\n\
+         blocked: handled 1 signal 30 30 on_alt 1 near 1\n\
+         read 1 x\n\
+         running: handled 100\n\
+         edited rbx 42, left blocked 1\n",
+        "stderr: {err}"
     );
 }

@@ -1,0 +1,260 @@
+//! IOKit MIG routines and user client traps that carry an address in the
+//! caller's address space for the kernel to read or write. The kernel
+//! resolves it in the companion's host task, where guest addresses mean
+//! nothing, so the address is swapped for a host buffer, copied back after
+//! the call.
+
+use crate::kernel::Kernel;
+use crate::space::Access;
+
+/// `io_registry_entry_get_property_bin_buf`.
+const IO_REGISTRY_ENTRY_GET_PROPERTY_BIN_BUF: u32 = 2889;
+/// Header, then the NDR record.
+const ARGS: usize = 24 + 8;
+/// An inline MIG string: offset and count words, then the bytes padded to 4.
+const STRING_WORDS: usize = 8;
+const OPTIONS_SIZE: usize = 4;
+/// `buf` and `bufsize`, both 64-bit, end the request.
+const BUF_ARGS_SIZE: usize = 16;
+/// Largest buffer bounced, so a bogus size cannot exhaust the host.
+const MAX_BUF: u64 = 16 << 20;
+
+/// The IOKit MIG subsystem, whose routines can map driver memory into
+/// this task or unmap it.
+const IOKIT_SUBSYSTEM: core::ops::Range<u32> = 2800..3000;
+
+pub fn is_iokit(id: u32) -> bool {
+    IOKIT_SUBSYSTEM.contains(&id)
+}
+
+/// `io_connect_method`: after the selector come the scalar and inband
+/// inputs (each a count then that many elements, packed), then the
+/// out-of-line input's address and size, the inband and scalar output
+/// counts, and the out-of-line output's address and size.
+const IO_CONNECT_METHOD: u32 = 2865;
+const MAX_SCALARS: usize = 16;
+const MAX_INBAND: usize = 4096;
+const SCALAR_SIZE: usize = 8;
+
+/// Guest buffers the kernel reads or writes through host stand-ins.
+#[derive(Default)]
+pub struct Bounce(Vec<Buffer>);
+
+struct Buffer {
+    guest: u64,
+    host: Vec<u8>,
+    /// Whether the kernel writes it, so it is copied back.
+    output: bool,
+}
+
+/// Rewrite request `msg` (message id `id`) to use host buffers, returning
+/// what to copy back once the kernel has handled it.
+pub fn prepare(k: &mut Kernel, id: u32, msg: &mut [u8]) -> Option<Bounce> {
+    let fields = match id {
+        IO_REGISTRY_ENTRY_GET_PROPERTY_BIN_BUF => property_bin_buf_fields(msg)?,
+        IO_CONNECT_METHOD => connect_method_fields(msg)?,
+        _ => return None,
+    };
+    let mut bounce = Bounce::default();
+    for (at, output) in fields {
+        let guest = u64::from_le_bytes(msg[at..at + 8].try_into().unwrap());
+        let size = u64::from_le_bytes(msg[at + 8..at + 16].try_into().unwrap());
+        if guest == 0 || size == 0 {
+            continue;
+        }
+        if size > MAX_BUF {
+            return None;
+        }
+        // Start from the guest's bytes, so those the kernel does not write
+        // are left as they were when copied back.
+        let mut host = vec![0u8; size as usize];
+        k.space().copy_in(guest, &mut host).ok()?;
+        msg[at..at + 8].copy_from_slice(&(host.as_ptr() as u64).to_le_bytes());
+        bounce.0.push(Buffer {
+            guest,
+            host,
+            output,
+        });
+    }
+    Some(bounce)
+}
+
+fn u32_at(msg: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(msg.get(at..at + 4)?.try_into().ok()?) as usize)
+}
+
+/// Where `buf` and `bufsize` sit: after two inline strings and the options.
+fn property_bin_buf_fields(msg: &[u8]) -> Option<Vec<(usize, bool)>> {
+    let mut at = ARGS;
+    for _ in 0..2 {
+        at += STRING_WORDS + u32_at(msg, at + 4)?.next_multiple_of(4);
+    }
+    at += OPTIONS_SIZE;
+    // Only the exact layout: anything else is some other service's message
+    // that happens to share the id.
+    (msg.len() == at + BUF_ARGS_SIZE).then(|| vec![(at, true)])
+}
+
+/// Where the out-of-line input and output address/size pairs sit.
+fn connect_method_fields(msg: &[u8]) -> Option<Vec<(usize, bool)>> {
+    const SELECTOR: usize = 4;
+    const COUNT: usize = 4;
+    const ADDRESS_AND_SIZE: usize = 16;
+    let mut at = ARGS + SELECTOR;
+    let scalars = u32_at(msg, at)?;
+    at += COUNT + scalars.checked_mul(SCALAR_SIZE)?;
+    let inband = u32_at(msg, at)?;
+    at += COUNT + inband.next_multiple_of(4);
+    let input = at;
+    at += ADDRESS_AND_SIZE + 2 * COUNT;
+    let output = at;
+    at += ADDRESS_AND_SIZE;
+    (scalars <= MAX_SCALARS && inband <= MAX_INBAND && msg.len() == at)
+        .then(|| vec![(input, false), (output, true)])
+}
+
+impl Bounce {
+    /// The output buffers the kernel wrote.
+    pub fn outputs(&self) -> impl Iterator<Item = &[u8]> {
+        self.0
+            .iter()
+            .filter(|b| b.output)
+            .map(|b| b.host.as_slice())
+    }
+
+    /// The kernel handles a kobject call while sending, so its writes are
+    /// done once the send succeeds.
+    pub fn finish(self, k: &mut Kernel) {
+        for buffer in self.0.into_iter().filter(|b| b.output) {
+            let _ = k
+                .space()
+                .copy_out(buffer.guest, &buffer.host, Access::Write);
+        }
+    }
+}
+
+/// `IOGPUCommandQueueSubmitCommandBuffers`' fast path: `(connect, 0,
+/// queue id, record size, record, result)`, one submission record of at
+/// most `MAX_SUBMISSION` bytes in and a 32-bit result out.
+const IOGPU_SUBMIT_TRAP: u64 = 0;
+const MAX_SUBMISSION: u64 = 0x40;
+/// `IOGPUResourceSetPurgeable`: `(connect, 3, resource id, new state,
+/// old state)`, the old state a 64-bit word written back.
+const IOGPU_SET_PURGEABLE_TRAP: u64 = 3;
+const IOGPU_CLASS: &core::ffi::CStr = c"IOGPU";
+const KIO_RETURN_BAD_ARGUMENT: u64 = 0xe000_02c2;
+
+/// `io_service_open_extended` and `io_service_close`.
+const IO_SERVICE_OPEN_EXTENDED: u32 = 2862;
+const IO_SERVICE_CLOSE: u32 = 2816;
+/// The open reply: header, descriptor count, the connection's port
+/// descriptor (name first), NDR record, then the `kern_return_t`.
+const OPEN_REPLY_CONNECTION: usize = 24 + 4;
+const OPEN_REPLY_RESULT: usize = OPEN_REPLY_CONNECTION + 12 + 8;
+const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
+
+/// Connections to IOGPU accelerators. A connection's port cannot name its
+/// service (`IOConnectGetService` is unsupported there), so they are noted
+/// as they are opened.
+static IOGPU_CONNECTIONS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOObjectConformsTo(object: u32, class: *const core::ffi::c_char) -> u32;
+}
+
+/// An `io_service_open_extended` on an IOGPU service, whose reply names a
+/// connection to note.
+pub struct IogpuOpen;
+
+/// Watch the IOKit message `id` to `remote` for connections opening and
+/// closing.
+pub fn watch_connections(id: u32, remote: u32) -> Option<IogpuOpen> {
+    match id {
+        // SAFETY: a bad name only makes the call return false.
+        IO_SERVICE_OPEN_EXTENDED
+            if unsafe { IOObjectConformsTo(remote, IOGPU_CLASS.as_ptr()) } != 0 =>
+        {
+            Some(IogpuOpen)
+        }
+        IO_SERVICE_CLOSE => {
+            IOGPU_CONNECTIONS.lock().unwrap().retain(|&c| c != remote);
+            None
+        }
+        _ => None,
+    }
+}
+
+impl IogpuOpen {
+    /// Note the connection a successful reply `msg` carries.
+    pub fn finish(self, msg: &[u8]) {
+        let word = |at: usize| {
+            msg.get(at..at + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        };
+        if word(0).is_some_and(|bits| bits & MACH_MSGH_BITS_COMPLEX != 0)
+            && word(OPEN_REPLY_RESULT) == Some(0)
+            && let Some(connection) = word(OPEN_REPLY_CONNECTION)
+        {
+            IOGPU_CONNECTIONS.lock().unwrap().push(connection);
+        }
+    }
+}
+
+fn is_iogpu(connect: u32) -> bool {
+    IOGPU_CONNECTIONS.lock().unwrap().contains(&connect)
+}
+
+/// Service `iokit_user_client_trap`. Its arguments mean what the user
+/// client says, so pointer arguments, which the kernel resolves in the
+/// companion's host task, are only bounced for traps whose layout is known;
+/// any other trap with arguments in guest memory is refused.
+///
+/// A trap's only output is a status or a scalar, never an address, so no
+/// trap can show the guest memory the driver mapped where it freed other
+/// memory; [`crate::watch`] retires what it frees.
+pub fn user_client_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
+    let (connect, index) = (x[0] as u32, x[1]);
+    if index == IOGPU_SUBMIT_TRAP && is_iogpu(connect) {
+        let (size, record, result) = (x[3], x[4], x[5]);
+        if size > MAX_SUBMISSION {
+            return KIO_RETURN_BAD_ARGUMENT;
+        }
+        let mut submission = [0u8; MAX_SUBMISSION as usize];
+        let submission = &mut submission[..size as usize];
+        if k.space().copy_in(record, submission).is_err() {
+            return KIO_RETURN_BAD_ARGUMENT;
+        }
+        let mut out = 0u32;
+        let mut args = *x;
+        args[4] = submission.as_ptr() as u64;
+        args[5] = if result == 0 { 0 } else { &raw mut out as u64 };
+        // SAFETY: both pointers name live host buffers of the sizes the trap uses.
+        let kr = unsafe {
+            crate::sync::host_mach_trap(crate::numbers::mach::iokit_user_client_trap, &args)
+        };
+        if result != 0 {
+            let _ = k
+                .space()
+                .copy_out(result, &out.to_le_bytes(), Access::Write);
+        }
+        return kr;
+    }
+    if index == IOGPU_SET_PURGEABLE_TRAP && is_iogpu(connect) && x[4] != 0 {
+        let mut old = 0u64;
+        let mut args = *x;
+        args[4] = &raw mut old as u64;
+        // SAFETY: the one pointer names a live host word.
+        let kr = unsafe {
+            crate::sync::host_mach_trap(crate::numbers::mach::iokit_user_client_trap, &args)
+        };
+        let _ = k.space().copy_out(x[4], &old.to_le_bytes(), Access::Write);
+        return kr;
+    }
+    if x[2..].iter().any(|&p| k.space().is_guest_pointer(p)) {
+        eprintln!("[hv] refusing iokit_user_client_trap {index} with guest memory arguments");
+        return KIO_RETURN_BAD_ARGUMENT;
+    }
+    // SAFETY: no argument names guest memory, so none is a guest pointer.
+    unsafe { crate::sync::host_mach_trap(crate::numbers::mach::iokit_user_client_trap, x) }
+}

@@ -436,6 +436,71 @@ pub enum Classification {
     Unknown,
 }
 
+/// Functions a signal's handler may run during, because they wait, yield to another
+/// thread or send a signal. Never inlined: during an inlined call the guest's
+/// registers are known to nobody, and [`crate::siginfo`] has to state them.
+const INTERRUPTIBLE: &[&str] = &[
+    "accept",
+    "connect",
+    "dispatch_group_wait",
+    "dispatch_semaphore_wait",
+    "flock",
+    "fsync",
+    "kevent",
+    "kevent64",
+    "kill",
+    "mach_msg",
+    "mach_msg_overwrite",
+    "mach_msg_receive",
+    "mach_wait_until",
+    "nanosleep",
+    "open",
+    "openat",
+    "pause",
+    "poll",
+    "pread",
+    "pselect",
+    "pthread_cond_timedwait",
+    "pthread_cond_timedwait_relative_np",
+    "pthread_cond_wait",
+    "pthread_join",
+    "pthread_kill",
+    "pthread_sigmask",
+    "pthread_yield_np",
+    "pwrite",
+    "raise",
+    "read",
+    "readv",
+    "recv",
+    "recvfrom",
+    "recvmsg",
+    "sched_yield",
+    "select",
+    "sem_wait",
+    "semaphore_timedwait",
+    "semaphore_timedwait_signal",
+    "semaphore_wait",
+    "semaphore_wait_signal",
+    "semop",
+    "send",
+    "sendmsg",
+    "sendto",
+    "sigprocmask",
+    "sigsuspend",
+    "sigwait",
+    "sleep",
+    "tcdrain",
+    "ulock_wait",
+    "ulock_wait2",
+    "usleep",
+    "wait",
+    "wait4",
+    "waitid",
+    "waitpid",
+    "write",
+    "writev",
+];
+
 /// Decide how `symbol` will be reached, without calling anything.
 pub fn classify(tag: u64, symbol: &str) -> Classification {
     // A shimmed symbol is slow whatever its signature says, because
@@ -456,6 +521,9 @@ pub fn classify(tag: u64, symbol: &str) -> Classification {
         // to become a thunk first.
         Lookup::Known(abi) if !abi.callbacks.is_empty() => Classification::Slow,
         Lookup::Known(abi) if abi.reenters_guest || abi.reads_caller => Classification::Slow,
+        Lookup::Known(_) if INTERRUPTIBLE.contains(&symbol.trim_start_matches('_')) => {
+            Classification::Slow
+        }
         Lookup::Known(abi) => {
             if guest_call_abi().can_fast_call(abi.types) && marshal::is_marshallable(abi) {
                 Classification::Fast

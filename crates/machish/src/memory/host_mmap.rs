@@ -50,6 +50,8 @@ pub struct MmapSpace {
     jit: bool,
     /// Whether [`map_file`](AddressSpace::map_file) maps rather than declines.
     file_backed: bool,
+    /// The smallest range the kernel maps and protects.
+    granularity: u64,
 }
 
 impl MmapSpace {
@@ -59,6 +61,7 @@ impl MmapSpace {
             want_exec: false,
             jit: false,
             file_backed: false,
+            granularity: host_page_size(),
         }
     }
 
@@ -81,6 +84,13 @@ impl MmapSpace {
     /// recompiler, and it keeps the anonymous mappings it was written against.
     pub fn file_backed(mut self, yes: bool) -> Self {
         self.file_backed = yes;
+        self
+    }
+
+    /// Lay images out in `granularity`-byte pages, where the kernel protects
+    /// memory more finely than the page size it reports.
+    pub fn granularity(mut self, granularity: u64) -> Self {
+        self.granularity = granularity;
         self
     }
 
@@ -205,7 +215,10 @@ impl MmapSpace {
         // SAFETY: anonymous mmap with an *advisory* hint, or one that fails
         // rather than replace a mapping - never MAP_FIXED, so nothing already
         // at `hint` is unmapped. The result is checked against MAP_FAILED.
-        let raw = unsafe { libc::mmap(hint as *mut c_void, size, prot, flags, -1, 0) };
+        let raw = match exact && !self.jit {
+            true => unsafe { map_at_or_nowhere(hint, size, prot, flags) },
+            false => unsafe { libc::mmap(hint as *mut c_void, size, prot, flags, -1, 0) },
+        };
         if raw == libc::MAP_FAILED {
             if exact && std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
                 return Ok(None);
@@ -395,7 +408,7 @@ impl AddressSpace for MmapSpace {
     }
 
     fn protect_granularity(&self) -> u64 {
-        host_page_size()
+        self.granularity
     }
 
     fn host_ptr(&self, addr: Word) -> Option<*mut u8> {
@@ -431,6 +444,78 @@ fn map_exact() -> libc::c_int {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn map_exact() -> libc::c_int {
     0
+}
+
+/// Map zero-filled memory exactly at `at`, or fail with `EEXIST` if anything is there.
+///
+/// Through Mach on macOS, whose `mmap` has no such request: it takes a hint
+/// below the process's page zero as no hint at all.
+///
+/// # Safety
+/// None beyond the new mapping's: nothing already mapped is touched.
+#[cfg(target_os = "macos")]
+unsafe fn map_at_or_nowhere(
+    at: usize,
+    size: usize,
+    prot: libc::c_int,
+    _flags: libc::c_int,
+) -> *mut c_void {
+    const VM_FLAGS_FIXED: libc::c_int = 0;
+    const MEMORY_OBJECT_NULL: libc::mach_port_t = 0;
+    unsafe extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+        fn __error() -> *mut libc::c_int;
+        fn mach_vm_map(
+            task: libc::mach_port_t,
+            address: *mut u64,
+            size: u64,
+            mask: u64,
+            flags: libc::c_int,
+            object: libc::mach_port_t,
+            offset: u64,
+            copy: libc::boolean_t,
+            current: libc::vm_prot_t,
+            maximum: libc::vm_prot_t,
+            inherit: libc::vm_inherit_t,
+        ) -> libc::kern_return_t;
+    }
+    let mut address = at as u64;
+    // SAFETY: a fixed request without VM_FLAGS_OVERWRITE, which fails rather
+    // than replace a mapping.
+    let kr = unsafe {
+        mach_vm_map(
+            mach_task_self_,
+            &mut address,
+            size as u64,
+            0,
+            VM_FLAGS_FIXED,
+            MEMORY_OBJECT_NULL,
+            0,
+            0,
+            prot,
+            libc::VM_PROT_READ | libc::VM_PROT_WRITE | libc::VM_PROT_EXECUTE,
+            libc::VM_INHERIT_COPY as libc::vm_inherit_t,
+        )
+    };
+    if kr != libc::KERN_SUCCESS {
+        // SAFETY: this thread's errno. Any refusal means the range is not ours to have.
+        unsafe { *__error() = libc::EEXIST };
+        return libc::MAP_FAILED;
+    }
+    address as *mut c_void
+}
+
+/// # Safety
+/// As on macOS.
+#[cfg(not(target_os = "macos"))]
+unsafe fn map_at_or_nowhere(
+    at: usize,
+    size: usize,
+    prot: libc::c_int,
+    flags: libc::c_int,
+) -> *mut c_void {
+    // SAFETY: `flags` asks for an exact placement that replaces nothing.
+    unsafe { libc::mmap(at as *mut c_void, size, prot, flags, -1, 0) }
 }
 
 #[cfg(target_os = "macos")]

@@ -258,8 +258,13 @@ impl ImportSite {
             .get_or_init(|| crate::abi::site_promotion(self))
     }
 
+    /// Whether the guest may patch the function this import was linked to, in place.
+    pub(crate) fn patchable(&self) -> bool {
+        self.binding.bound.is_some_and(crate::trampoline::is_open)
+    }
+
     /// What the guest rebound this import to, if its slot no longer holds what
-    /// the link left there.
+    /// the link left there, or what is there is now the guest's own code.
     pub(crate) fn rebound(&self) -> Option<u64> {
         let bound = self.binding.bound?;
         // SAFETY: a sealed slot is an aligned pointer in a writable segment of
@@ -270,7 +275,7 @@ impl ImportSite {
             (*(self.binding.slot as usize as *const std::sync::atomic::AtomicU64))
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
-        (now != bound).then_some(now)
+        (now != bound || crate::trampoline::patched(now)).then_some(now)
     }
 }
 
@@ -606,7 +611,7 @@ impl Program<machish::memory::MmapSpace> {
             bytes.as_slice(),
             path,
             extra,
-            machish::memory::MmapSpace::new(),
+            machish::memory::MmapSpace::new().granularity(starnix::system::protection_granule()),
         )
     }
 }

@@ -1377,6 +1377,11 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     //
     // Every handle here - `mach_port_t`, `io_object_t`, `io_iterator_t`,
     // `io_registry_entry_t` - is a 32-bit port name, not a pointer.
+    // Private: `IOAVServiceRef IOAVServiceCreateWithService(CFAllocatorRef,
+    // io_service_t)` and `IOReturn IOAVServiceCopyEDID(IOAVServiceRef,
+    // CFDataRef *)`, read from IOKit's own code and its callers'.
+    sig!("IOAVServiceCopyEDID", I32, P, P),
+    sig!("IOAVServiceCreateWithService", P, P, U32),
     sig!("IOBSDNameMatching", P, U32, U32, P),
     // `CFDictionaryRef IODisplayCreateInfoDictionary(io_service_t,
     // IOOptionBits)` - how SDL asks a framebuffer service for its display's
@@ -1387,6 +1392,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("IOHIDDeviceOpen", I32, P, U32),
     sig!("IOHIDDeviceClose", I32, P, U32),
     sig!("IOHIDDeviceGetTypeID", U64),
+    // `Boolean IOHIDDeviceConformsTo(IOHIDDeviceRef, uint32_t, uint32_t)`
+    sig!("IOHIDDeviceConformsTo", U8, P, U32, U32),
     sig!("IOHIDDeviceGetProperty", P, P, P),
     // `IOHIDDeviceGetService` hands back the `io_service_t` behind a device,
     // which is the 32-bit port name the registry calls are asked in terms of -
@@ -4723,6 +4730,164 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("xpc_connection_get_context", P, P),
     cbsig!([1], "xpc_connection_set_finalizer_f", V, P, P),
     sig!("xpc_connection_copy_entitlement_value", P, P, P),
+    //
+    // What Wine's Unix libraries import, from the SDK's headers.
+    //
+    sig!("CFDataGetBytes", V, P, I64, I64, P),
+    sig!("CFLocaleCopyPreferredLanguages", P),
+    sig!("CFLocaleCreateComponentsFromLocaleIdentifier", P, P, P),
+    sig!("CFStringCreateCopy", P, P, P),
+    sig!("CFUUIDCreateFromString", P, P, P),
+    sig!("CFURLCopyPathExtension", P, P),
+    sig!("CFArrayContainsValue", BOOL, P, I64, I64, P),
+    sig!("CFArrayCreateMutableCopy", P, P, I64, P),
+    sig!("CFDataCreateMutable", P, P, I64),
+    sig!("CFDictionaryGetKeysAndValues", V, P, P, P),
+    sig!("CFDictionaryRemoveValue", V, P, P),
+    sig!("CFMachPortCreateRunLoopSource", P, P, P, I64),
+    sig!("CFStringCreateWithCStringNoCopy", P, P, P, U32, P),
+    sig!("asctime", P, P),
+    sig!("ctime", P, P),
+    sig!("getsegmentdata", P, P, P, P),
+    sig!("os_sync_wait_on_address", I32, P, U64, U64, U32),
+    sig!(
+        "os_sync_wait_on_address_with_timeout",
+        I32,
+        P,
+        U64,
+        U64,
+        U32,
+        U32,
+        U64
+    ),
+    sig!("os_sync_wake_by_address_any", I32, P, U64, U32),
+    sig!("tcdrain", I32, I32),
+    sig!("tcflow", I32, I32, I32),
+    sig!("times", U64, P),
+    sig!("dispatch_retain", V, P),
+    sig!("memset_pattern4", V, P, P, U64),
+    sig!("OSAtomicDecrement32Barrier", I32, P),
+    sig!("OSAtomicIncrement32Barrier", I32, P),
+    sig!("if_nameindex", P),
+    sig!("if_freenameindex", V, P),
+    // `<resolv.h>` renames `res_query` and `res_getservers` to these.
+    sig!("res_9_query", I32, P, I32, I32, P, I32),
+    sig!("res_9_getservers", I32, P, P, I32),
+    sig!("CGEventCreateSourceFromEvent", P, P),
+    sig!("CGEventGetDoubleValueField", F64, P, U32),
+    sig!("CGEventSetDoubleValueField", V, P, U32, F64),
+    sig!("CGEventGetTimestamp", U64, P),
+    // A `CGPoint` written out as its two `double`s.
+    sig!("CGEventSetLocation", V, P, F64, F64),
+    sig!("CGEventSourceGetPixelsPerLine", F64, P),
+    cbsig!([4], "CGEventTapCreate", P, U32, U32, U32, U64, P, P),
+    sig!("CGEventTapEnable", V, P, BOOL),
+    sig!("CGImageCreateWithMask", P, P, P),
+    sig!("CGImageCreateWithPNGDataProvider", P, P, P, BOOL, I32),
+    sig!("CGImageMaskCreate", P, U64, U64, U64, U64, U64, P, P, BOOL),
+    sig!("CGPathCreateMutable", P),
+    sig!("CGPathEqualToPath", BOOL, P, P),
+    sig!("CGPathRelease", V, P),
+    sig!("CGPointCreateDictionaryRepresentation", P, F64, F64),
+    sig!("CGPointMakeWithDictionaryRepresentation", BOOL, P, P),
+    sig!("CGRestorePermanentDisplayConfiguration", V),
+    sig!("CGLCreatePBuffer", I32, I32, I32, U32, U32, I32, P),
+    sig!("CGLReleasePBuffer", V, P),
+    sig!("CGLSetPBuffer", I32, P, P, U32, I32, I32),
+    sig!("CGLTexImagePBuffer", I32, P, P, U32),
+    sig!("CGLIsEnabled", I32, P, U32, P),
+    sig!("CVDisplayLinkIsRunning", BOOL, P),
+    sig!("gluCheckExtension", BOOL, P, P),
+    sig!("GetEventParameter", I32, P, U32, U32, P, U64, P, P),
+    sig!("GetEventTime", F64, P),
+    sig!("IsWindowVisible", BOOL, P),
+    // `EventHotKeyID` is two 32-bit words, one integer register.
+    sig!("RegisterEventHotKey", I32, U32, U32, U64, P, U32, P),
+    sig!("UnregisterEventHotKey", I32, P),
+    sig!("HIThemeGetGrowBoxBounds", I32, P, P, P),
+    sig!("SessionGetInfo", I32, U32, P, P),
+    sig!("IOObjectCopyClass", P, U32),
+    sig!("IOPMAssertionDeclareUserActivity", I32, P, U32, P),
+    sig!("IOPMCopyAssertionsStatus", I32, P),
+    sig!("NSBeep", V),
+    sig!("NSEqualPoints", BOOL, F64, F64, F64, F64),
+    sig!("NSEqualSizes", BOOL, F64, F64, F64, F64),
+    sig!("SecItemExport", I32, P, U32, U32, P, P),
+    cbsig!([2], "DARegisterDiskAppearedCallback", V, P, P, P, P),
+    cbsig!([2], "DARegisterDiskDisappearedCallback", V, P, P, P, P),
+    cbsig!(
+        [3],
+        "DARegisterDiskDescriptionChangedCallback",
+        V,
+        P,
+        P,
+        P,
+        P,
+        P
+    ),
+    sig!("DASessionScheduleWithRunLoop", V, P, P, P),
+    sig!("DASessionUnscheduleFromRunLoop", V, P, P, P),
+    sig!("DHCPInfoGetOptionData", P, P, U8),
+    sig!("MDItemCopyAttribute", P, P, P),
+    sig!("MDQueryCreate", P, P, P, P, P),
+    sig!("MDQueryExecute", BOOL, P, U64),
+    sig!("MDQueryGetResultAtIndex", P, P, I64),
+    sig!("MDQueryGetResultCount", I64, P),
+    sig!("MDQuerySetMaxCount", V, P, I64),
+    sig!("SCDynamicStoreCopyDHCPInfo", P, P, P),
+    sig!("SCNetworkInterfaceGetBSDName", P, P),
+    sig!("SCNetworkServiceGetServiceID", P, P),
+    sig!("SCNetworkSetCopyCurrent", P, P),
+    sig!("SCNetworkSetCopyServices", P, P),
+    sig!(
+        "SecKeychainAddGenericPassword",
+        I32,
+        P,
+        U32,
+        P,
+        U32,
+        P,
+        U32,
+        P,
+        P
+    ),
+    sig!(
+        "SecKeychainFindGenericPassword",
+        I32,
+        P,
+        U32,
+        P,
+        U32,
+        P,
+        P,
+        P,
+        P
+    ),
+    sig!("SecKeychainGetUserInteractionAllowed", I32, P),
+    sig!("SecKeychainSetUserInteractionAllowed", I32, BOOL),
+    sig!(
+        "SecKeychainItemCopyAttributesAndData",
+        I32,
+        P,
+        P,
+        P,
+        P,
+        P,
+        P
+    ),
+    sig!("SecKeychainItemDelete", I32, P),
+    sig!("SecKeychainItemFreeAttributesAndData", I32, P, P),
+    sig!("SecKeychainItemModifyAttributesAndData", I32, P, P, U32, P),
+    sig!("AudioUnitGetParameter", I32, P, U32, U32, U32, P),
+    sig!("MusicDeviceMIDIEvent", I32, P, U32, U32, U32, U32),
+    sig!("MusicDeviceSysEx", I32, P, P, U32),
+    sig!("PMCreatePageFormat", I32, P),
+    sig!("PMCreateSession", I32, P),
+    sig!("PMGetPageFormatPaper", I32, P, P),
+    sig!("PMPaperGetPPDPaperName", I32, P, P),
+    sig!("PMRelease", I32, P),
+    sig!("PMSessionDefaultPageFormat", I32, P, P),
+    vsig!("CFStringCreateWithFormat", P, P, P, P),
 ];
 
 /// The commonest refusal by far, and the least interesting: a symbol that is a
@@ -4766,22 +4931,6 @@ const LONG_DOUBLE: &str =
 /// Symbols that are described and deliberately not callable, in no particular
 /// order for the same reason as [`SIGNATURES`].
 pub static REFUSED: &[(&str, &str)] = &[
-    // The CoreFoundation constructors whose *argument* is a table of callbacks
-    // rather than a callback. Refused only against the host's CoreFoundation:
-    // with this tree's own, `shims::corefoundation` copies the structure out and
-    // substitutes the pointers inside it, and a shim is consulted first.
-    (
-        "CFAllocatorCreate",
-        "its context structure holds guest function pointers the host would call as arm64",
-    ),
-    (
-        "CFRunLoopSourceCreate",
-        "its context structure holds guest function pointers the host would call as arm64",
-    ),
-    (
-        "CFRunLoopTimerCreate",
-        "its context structure holds guest function pointers the host would call as arm64",
-    ),
     // `CFUUIDBytes CFUUIDGetUUIDBytes(CFUUIDRef)` returns sixteen bytes by
     // value, in two integer registers, and the marshaller has no type wider
     // than a doubleword to describe that with. Implemented all the same - the
@@ -4798,7 +4947,6 @@ pub static REFUSED: &[(&str, &str)] = &[
     // native backend calls both directly, with no marshaller in the way.
     ("CFAbsoluteTimeGetGregorianDate", AGGREGATE),
     ("CFGregorianDateGetAbsoluteTime", AGGREGATE),
-    ("CGRectContainsPoint", AGGREGATE),
     ("CGRectInset", AGGREGATE),
     ("NSMouseInRect", AGGREGATE),
     ("NSRectFill", AGGREGATE),
@@ -4975,12 +5123,6 @@ pub static REFUSED: &[(&str, &str)] = &[
     // on the caller's stack; AAPCS64 has the caller copy it and pass a pointer.
     // Both are "in memory" and they are still not the same thing.
     ("audit_token_to_pid", AGGREGATE),
-    // `void IODispatchCalloutFromMessage(void *unused, mach_msg_header_t *msg,
-    // void *reference)` - the IOKit notification pump.
-    (
-        "IODispatchCalloutFromMessage",
-        "calls a guest function pointer carried inside a Mach message the host would read",
-    ),
     // `void malloc_zone_register(malloc_zone_t *)` - hands libsystem_malloc a
     // structure of **guest** function pointers and asks it to allocate through
     // them.
@@ -5057,6 +5199,12 @@ mod tests {
             // A `CGPoint` written out as its two `double`s.
             "CGDisplayMoveCursorToPoint",
             "CGWarpMouseCursorPosition",
+            "CGEventSetLocation",
+            "CGPointCreateDictionaryRepresentation",
+            "NSEqualPoints",
+            "NSEqualSizes",
+            "CFDataGetBytes",
+            "CFArrayContainsValue",
         ];
         // Clang treats these names as its three-argument builtins. The runtime
         // table describes compiler-rt's four-argument generic functions.

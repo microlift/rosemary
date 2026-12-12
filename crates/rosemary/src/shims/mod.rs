@@ -23,6 +23,8 @@ pub mod coregraphics;
 pub mod curl;
 pub mod err;
 pub mod extension;
+pub mod fenv;
+pub(crate) mod fill;
 pub(crate) mod host;
 pub mod intdiv;
 pub mod ioctl;
@@ -197,13 +199,16 @@ fn macos_callback_shim_for(name: &str) -> Option<CallbackShim> {
     iokit::shim_for(name).or_else(|| coremedia::callback_shim_for(name))
 }
 
-/// The two variadics whose format string is an `NSString`, and so are Foundation's.
+/// The variadics whose format string is an `NSString`, and so are Foundation's.
 fn foundation_variadic(name: &str) -> Option<Shim> {
     match name {
         "NSLog" => Some(bind!("NSLog" => nslog::nslog)),
         // The other `NSString`-format variadic, and the one a Cocoa game reports a
         // fatal error through. See [`nslog::run_alert_panel`].
         "NSRunAlertPanel" => Some(bind!("NSRunAlertPanel" => nslog::run_alert_panel)),
+        "CFStringCreateWithFormat" => {
+            Some(bind!("CFStringCreateWithFormat" => nslog::cfstring_create_with_format))
+        }
         _ => None,
     }
 }
@@ -285,6 +290,7 @@ pub fn resolve(symbol: &str) -> Option<Resolved> {
                 .or_else(|| math::shim_for(name))
                 .or_else(|| err::shim_for(name))
                 .or_else(|| extension::shim_for(name))
+                .or_else(|| fenv::shim_for(name))
                 .or_else(|| intdiv::shim_for(name))
                 .or_else(|| process::shim_for(name))
                 .or_else(|| stackprobe::shim_for(name))
@@ -328,6 +334,7 @@ pub fn is_shimmed(symbol: &str) -> bool {
     if math::shim_for(name).is_some()
         || err::shim_for(name).is_some()
         || extension::shim_for(name).is_some()
+        || fenv::shim_for(name).is_some()
         || intdiv::shim_for(name).is_some()
         || process::shim_for(name).is_some()
         || stackprobe::shim_for(name).is_some()
