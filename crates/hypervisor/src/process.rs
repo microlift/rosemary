@@ -275,15 +275,58 @@ pub(crate) fn execve(k: &mut Kernel, a: &Args) -> SysResult {
     exec_in_place(k, &path, &argv, &envp)
 }
 
+/// End the process's threads other than the calling one, and forget the
+/// thread pools they served, as xnu does before it replaces an image. One
+/// still in a host call could write its results into the new image, so this
+/// returns only once they are gone.
+fn end_other_threads(k: &mut Kernel) -> Result<(), i32> {
+    const KICK_PERIOD: std::time::Duration = std::time::Duration::from_millis(1);
+    const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(10);
+    let process = k.process.clone();
+    if process.execing.swap(true, Ordering::SeqCst) {
+        // The other exec ends this thread before it can look at the error.
+        return Err(libc::EINTR);
+    }
+    crate::kevent::stop_watcher(&process);
+    crate::workloop::stop_watcher(&process);
+    let gone = k.wait(|k| {
+        let start = std::time::Instant::now();
+        while process.threads.load(Ordering::Acquire) > 1 {
+            if process.is_exiting() || start.elapsed() > GIVE_UP {
+                return false;
+            }
+            // Again each time: a thread may be starting another, or be
+            // between its own check and a host wait.
+            crate::suspend::end_others(process.pid, &k.control);
+            process.workq.wake_all();
+            crate::workloop::wake_all(&process);
+            {
+                let _family = process.family.lock();
+                process.family.child_exited.notify_all();
+            }
+            std::thread::sleep(KICK_PERIOD);
+        }
+        true
+    });
+    if !gone {
+        if !process.is_exiting() {
+            eprintln!(
+                "rosemary-hv: pid {}: exec could not end the other threads",
+                process.pid
+            );
+            request_exit(&process, signaled(SIGKILL));
+        }
+        return Err(EJUSTRETURN);
+    }
+    process.workq.reset();
+    process.workloops.reset();
+    Ok(())
+}
+
 fn exec_in_place(k: &mut Kernel, path: &str, argv: &[String], envp: &[String]) -> SysResult {
     // Fail what can fail before the old image is gone, as xnu does.
     check_executable(path)?;
-    // FIXME (ACCURACY): xnu ends a process's other threads at exec; they
-    // run on host threads this one cannot stop yet, so exec waits for none.
-    if k.process.threads.load(Ordering::Relaxed) > 1 {
-        eprintln!("[hv] refusing execve with other guest threads alive");
-        return Err(libc::ENOTSUP);
-    }
+    end_other_threads(k)?;
     // FIXME (ACCURACY): Mach port rights survive, since every guest process
     // shares the companion's port names.
     k.process.fds.lock().unwrap().close_on_exec();
@@ -308,6 +351,9 @@ fn exec_in_place(k: &mut Kernel, path: &str, argv: &[String], envp: &[String]) -
         eprintln!("[hv] exec {path}: pc {:#x}, sp {:#x}", image.pc, image.sp);
     }
     k.signals.reset_for_exec();
+    k.is_main = true;
+    k.workq = None;
+    k.process.execing.store(false, Ordering::SeqCst);
     k.restart_user(image.pc, image.sp);
     Err(EJUSTRETURN)
 }
@@ -832,10 +878,6 @@ fn spawn_in_place(
     actions: &[FileAction],
 ) -> SysResult {
     check_executable(path)?;
-    if k.process.threads.load(Ordering::Relaxed) > 1 {
-        eprintln!("[hv] refusing posix_spawn(POSIX_SPAWN_SETEXEC) with other guest threads alive");
-        return Err(libc::ENOTSUP);
-    }
     let process = k.process.clone();
     {
         let mut fds = process.fds.lock().unwrap();
@@ -1021,11 +1063,7 @@ pub fn finish(k: &mut Kernel) {
         drop(family);
         parent.family.child_exited.notify_all();
         if keep && parent.signals.disposition(SIGCHLD as usize) == Disposition::Catch {
-            // FIXME (ACCURACY): no signal reaches another process's handler.
-            eprintln!(
-                "[hv] pid {}: SIGCHLD not delivered to its handler",
-                parent.pid
-            );
+            post(k, &parent, SIGCHLD);
         }
     }
     if let Some(stub) = process.stub.lock().unwrap().take() {
@@ -1096,7 +1134,7 @@ fn wait_child(
             if options & WNOHANG != 0 {
                 return Ok(None);
             }
-            if k.process.is_exiting() {
+            if k.control.is_ending() || k.control.has_signal() {
                 return Err(libc::EINTR);
             }
             state = family
@@ -1190,10 +1228,39 @@ fn stops_by_default(signo: i32) -> bool {
     )
 }
 
+/// Do to `target` what signal `signo`, which it left at its default, does.
+pub(crate) fn default_action(target: &Arc<Process>, signo: i32) {
+    if ignored_by_default(signo) {
+        return;
+    }
+    if stops_by_default(signo) {
+        // FIXME (ACCURACY): stopping a process is not implemented.
+        eprintln!(
+            "[hv] refusing to stop pid {} with signal {signo}",
+            target.pid
+        );
+        return;
+    }
+    request_exit(target, signaled(signo));
+}
+
+/// Have the threads of `process` that wait for a child look at their signals.
+fn wake_parents(process: &Process) {
+    // One that has looked and is yet to wait still holds the lock.
+    drop(process.family.lock());
+    process.family.child_exited.notify_all();
+}
+
+/// Leave caught signal `signo` for one of `target`'s threads to take.
+fn post(k: &Kernel, target: &Arc<Process>, signo: i32) {
+    if let Some(thread) = crate::suspend::for_process_signal(target.pid, &k.control, signo as usize)
+    {
+        thread.post_signal(signo as usize, k.process.pid);
+        wake_parents(target);
+    }
+}
+
 /// Send `signo` to guest process `target` from the calling thread's.
-/// A caught signal is delivered only to the calling thread of the target
-/// itself; that is the only thread known to be at a point it can run a
-/// handler from.
 fn signal(k: &mut Kernel, target: &Arc<Process>, signo: i32) -> SysResult {
     if signo == 0 {
         return Ok((0, 0));
@@ -1218,26 +1285,10 @@ fn signal(k: &mut Kernel, target: &Arc<Process>, signo: i32) -> SysResult {
             request_exit(target, signaled(signo));
             Ok((0, 0))
         }
-        Disposition::Catch if Arc::ptr_eq(target, &k.process) => {
-            let sender = k.process.pid;
-            if crate::signal::raise_user(k, signo as usize, sender) {
-                Err(EJUSTRETURN)
-            } else {
-                // FIXME (ACCURACY): a blocked signal is not kept pending.
-                eprintln!(
-                    "[hv] dropping blocked signal {signo} sent to pid {}",
-                    target.pid
-                );
-                Ok((0, 0))
-            }
-        }
         Disposition::Catch => {
-            // FIXME (ACCURACY): no signal reaches another process's handler.
-            eprintln!(
-                "[hv] refusing signal {signo} to pid {}: its handler cannot be run",
-                target.pid
-            );
-            Err(libc::ENOTSUP)
+            k.control.set_blocked(k.signals.mask());
+            post(k, target, signo);
+            Ok((0, 0))
         }
     }
 }
@@ -1249,11 +1300,11 @@ fn signal_from_host(process: &Arc<Process>, signo: i32) {
         Disposition::Default if ignored_by_default(signo) => {}
         Disposition::Default => request_exit(process, signaled(signo)),
         Disposition::Catch => {
-            // FIXME (ACCURACY): no signal reaches a handler asynchronously.
-            eprintln!(
-                "[hv] pid {}: dropping signal {signo} from the host: its handler cannot be run",
-                process.pid
-            );
+            if let Some(thread) = crate::suspend::any_for_signal(process.pid, signo as usize) {
+                // FIXME (ACCURACY): the host does not say who sent it.
+                thread.post_signal(signo as usize, 0);
+                wake_parents(process);
+            }
         }
     }
 }
@@ -1275,6 +1326,8 @@ pub(crate) fn kill(k: &mut Kernel, a: &Args) -> SysResult {
     let Some(group) = group else {
         return match lookup(pid) {
             Some(target) => signal(k, &target, signo),
+            // The first process's pid is the companion's, which outlives it.
+            None if pid == std::process::id() as i32 => Err(libc::ESRCH),
             None => host_kill(pid, signo),
         };
     };

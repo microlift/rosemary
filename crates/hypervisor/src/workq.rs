@@ -189,7 +189,12 @@ unsafe extern "C" {
 }
 
 impl Workqueue {
-    /// Wake every parked thread, to see its process is exiting.
+    /// Forget every request and setting, as exec leaves a process no workqueue.
+    pub fn reset(&self) {
+        *self.lock() = State::default();
+    }
+
+    /// Wake every parked thread, to see that it is ending.
     pub fn wake_all(&self) {
         let _state = self.lock();
         self.ready.notify_all();
@@ -253,6 +258,10 @@ pub(crate) fn request_workloop_thread(process: &Arc<Process>, id: u64, pp: u64) 
 fn request_service(process: &Arc<Process>, request: Request) {
     let spawn = {
         let mut state = process.workq.lock();
+        // Asked for by a watcher of the image exec replaced.
+        if !state.open {
+            return;
+        }
         state.pending.push_front(request);
         process.workq.grant(&mut state)
     };
@@ -556,13 +565,14 @@ fn finish_item(k: &Kernel, item: Request) {
 fn park_and_run(k: &mut Kernel) {
     let process = k.process.clone();
     let workq = &process.workq;
+    let control = k.control.clone();
     loop {
         let (next, spawn) = k.wait(|_| {
             let mut state = workq.lock();
             state.idle += 1;
             let spawn = workq.grant(&mut state);
             let deadline = Instant::now() + WQ_REDUCE_POOL_WINDOW;
-            while state.ready.is_empty() && !process.is_exiting() {
+            while state.ready.is_empty() && !control.is_ending() {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
@@ -574,7 +584,7 @@ fn park_and_run(k: &mut Kernel) {
             (next, spawn)
         });
         spawn_all(&process, spawn);
-        if process.is_exiting() {
+        if control.is_ending() {
             // The run loop ends the thread before it reaches guest code.
             return;
         }

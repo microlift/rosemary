@@ -1,5 +1,6 @@
-//! `thread_suspend`, `thread_resume`, `thread_get_state` and `thread_set_state`
-//! on the guest's own threads.
+//! `thread_suspend`, `thread_resume`, `thread_get_state`, `thread_set_state`
+//! and `thread_info`'s identifiers, on the guest's own threads, and the signals
+//! sent to them.
 //!
 //! A guest thread's port names the host thread running it, so the host kernel
 //! would stop the companion wherever it is, holding whatever lock it holds,
@@ -8,8 +9,8 @@
 //! a syscall stays blocked, and its user state is the one it published on
 //! entering the kernel, since only a vCPU's own thread can read it.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
 use std::time::Duration;
 
 use crate::arm::spsr;
@@ -17,6 +18,7 @@ use crate::hvf::{self, HV_REG_FPCR, HV_REG_FPSR, HV_SIMD_FP_REGS, sys};
 use crate::kernel::Kernel;
 use crate::numbers::{bsd, mach};
 use crate::pool::Seat;
+use crate::signal::{NSIG, sigmask};
 use crate::vcpu::Vcpu;
 
 /// `thread_act` MIG routines answered here.
@@ -24,6 +26,7 @@ const THREAD_GET_STATE: u32 = 3603;
 const THREAD_SET_STATE: u32 = 3604;
 const THREAD_SUSPEND: u32 = 3605;
 const THREAD_RESUME: u32 = 3606;
+const THREAD_INFO: u32 = 3612;
 
 const KERN_SUCCESS: u32 = 0;
 const KERN_INVALID_ARGUMENT: u32 = 4;
@@ -36,6 +39,9 @@ const ARM_NEON_STATE64: u32 = 17;
 const ARM_THREAD_STATE64_COUNT: u32 = 68;
 const ARM_UNIFIED_THREAD_STATE_COUNT: u32 = 70;
 const ARM_NEON_STATE64_COUNT: u32 = 132;
+/// From `<mach/thread_info.h>`: the flavor, and its size in words.
+const THREAD_IDENTIFIER_INFO: u32 = 4;
+const THREAD_IDENTIFIER_INFO_COUNT: u32 = 6;
 /// `arm_unified_thread_state`: a flavor and count header before the state.
 const UNIFIED_HEADER: usize = 8;
 /// `__DARWIN_ARM_THREAD_STATE64_FLAGS_NO_PTRAUTH`.
@@ -74,6 +80,8 @@ pub struct UserState {
     q: [u128; HV_SIMD_FP_REGS as usize],
     fpsr: u64,
     fpcr: u64,
+    /// `TPIDRRO_EL0`, which only the thread itself sets: never restored.
+    tsd_base: u64,
 }
 
 impl UserState {
@@ -87,6 +95,7 @@ impl UserState {
             q: core::array::from_fn(|r| v.simd(r as u32)),
             fpsr: v.reg(HV_REG_FPSR),
             fpcr: v.reg(HV_REG_FPCR),
+            tsd_base: v.sys(sys::TPIDRRO_EL0),
         }
     }
 
@@ -158,6 +167,8 @@ pub struct Control {
     pid: i32,
     /// Its process's exit flag: once set, the thread runs no guest code.
     exiting: Arc<AtomicBool>,
+    /// Set when another thread of its process replaced the image, which ends this one.
+    ended: AtomicBool,
     /// The host thread's port, to interrupt a host call it waits in.
     host_port: u32,
     /// Suspensions plus the brief holds of state readers; nonzero parks it.
@@ -169,6 +180,12 @@ pub struct Control {
     pending: AtomicBool,
     inner: Mutex<Inner>,
     changed: Condvar,
+    /// Signals sent to the thread and not taken yet, as a `sigset_t`.
+    signals: AtomicU32,
+    /// The signals it blocks, as of entering the kernel.
+    blocked: AtomicU32,
+    /// Who sent each pending signal, by its number.
+    senders: [AtomicI32; NSIG],
 }
 
 #[derive(Default)]
@@ -178,11 +195,42 @@ struct Inner {
     state: Option<UserState>,
 }
 
+/// `struct thread_identifier_info`.
+#[repr(C)]
+#[derive(Default)]
+struct ThreadIdentifierInfo {
+    thread_id: u64,
+    thread_handle: u64,
+    dispatch_qaddr: u64,
+}
+
 /// The guest's threads, by the port name the guest knows each by.
 static THREADS: Mutex<Vec<(u32, Arc<Control>)>> = Mutex::new(Vec::new());
 
 unsafe extern "C" {
     fn thread_abort_safely(thread: u32) -> i32;
+    fn thread_info(
+        thread: u32,
+        flavor: u32,
+        info: *mut ThreadIdentifierInfo,
+        count: *mut u32,
+    ) -> u32;
+    fn __pthread_kill(thread: u32, signo: i32) -> i32;
+}
+
+/// Sent to a host thread to fail its BSD wait with `EINTR`: an abort alone
+/// only makes such a wait start over. Harmless if it arrives at no wait.
+const INTERRUPT_SIGNAL: i32 = libc::SIGURG;
+
+/// Make [`INTERRUPT_SIGNAL`] interrupt host calls and do nothing else.
+pub fn install_interrupt_signal() {
+    extern "C" fn nothing(_: i32) {}
+    // SAFETY: an all-zero `sigaction` is valid: no flags, so no SA_RESTART.
+    let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
+    action.sa_sigaction = nothing as *const () as libc::sighandler_t;
+    // SAFETY: `action` is initialized and its handler is async-signal-safe.
+    let r = unsafe { libc::sigaction(INTERRUPT_SIGNAL, &action, core::ptr::null_mut()) };
+    assert_eq!(r, 0, "SIGURG can be caught");
 }
 
 impl Control {
@@ -192,6 +240,7 @@ impl Control {
             seat: vcpu.seat().clone(),
             pid: process.pid,
             exiting: process.exiting.clone(),
+            ended: AtomicBool::new(false),
             host_port: own_port(),
             holds: AtomicU32::new(0),
             phase: AtomicU8::new(IN_KERNEL),
@@ -199,6 +248,9 @@ impl Control {
             pending: AtomicBool::new(false),
             inner: Mutex::new(Inner::default()),
             changed: Condvar::new(),
+            signals: AtomicU32::new(0),
+            blocked: AtomicU32::new(0),
+            senders: [const { AtomicI32::new(0) }; NSIG],
         });
         THREADS.lock().unwrap().push((own_port(), control.clone()));
         control
@@ -216,19 +268,24 @@ impl Control {
         self.inner.lock().unwrap()
     }
 
+    /// Whether the thread must run no more guest code.
+    pub fn is_ending(&self) -> bool {
+        self.exiting.load(Ordering::SeqCst) || self.ended.load(Ordering::SeqCst)
+    }
+
     /// Called by the thread itself just before running guest code: parks
-    /// while held, and loads any state a holder set. Returns false if its
-    /// process has exited, when it must run no guest code.
+    /// while held, and loads any state a holder set. Returns false if the
+    /// thread is ending, when it must run no guest code.
     pub fn enter_guest(&self, v: &Vcpu) -> bool {
         self.phase.store(IN_GUEST, Ordering::SeqCst);
         // Read after the phase is published: an exit sets the flag first,
         // then waits for every thread to be out of guest code.
-        if self.exiting.load(Ordering::SeqCst) {
+        if self.is_ending() {
             return false;
         }
         if self.holds.load(Ordering::SeqCst) != 0 || self.pending.load(Ordering::Acquire) {
             self.park(v);
-            if self.exiting.load(Ordering::SeqCst) {
+            if self.is_ending() {
                 return false;
             }
         }
@@ -242,7 +299,7 @@ impl Control {
         let mut inner = self.lock();
         self.phase.store(PARKED, Ordering::SeqCst);
         loop {
-            if self.exiting.load(Ordering::SeqCst) {
+            if self.is_ending() {
                 break;
             }
             if self.pending.swap(false, Ordering::AcqRel) {
@@ -313,6 +370,75 @@ impl Control {
         self.changed.notify_all();
     }
 
+    /// Leave signal `signo` from process `sender` for the thread to take on its
+    /// way back to guest code. One already pending absorbs it.
+    pub fn post_signal(&self, signo: usize, sender: i32) {
+        if self.signals.load(Ordering::SeqCst) & sigmask(signo) == 0 {
+            self.senders[signo].store(sender, Ordering::SeqCst);
+            self.signals.fetch_or(sigmask(signo), Ordering::SeqCst);
+        }
+        // The thread itself takes it on its way out of the kernel.
+        if self.host_port != own_port() && self.has_signal() {
+            self.hurry();
+            signal_waits();
+        }
+    }
+
+    /// The pending signals the thread does not block.
+    fn unblocked(&self) -> u32 {
+        self.signals.load(Ordering::SeqCst) & !self.blocked.load(Ordering::SeqCst)
+    }
+
+    /// Whether a signal waits for the thread to take it.
+    pub fn has_signal(&self) -> bool {
+        self.unblocked() != 0
+    }
+
+    /// Called by the thread itself when its signal mask may have changed.
+    pub fn set_blocked(&self, mask: u32) {
+        self.blocked.store(mask, Ordering::SeqCst);
+    }
+
+    /// Called by the thread itself: the next signal to act on and its sender.
+    pub fn take_signal(&self) -> Option<(usize, i32)> {
+        let signo = match self.unblocked() {
+            0 => return None,
+            set => set.trailing_zeros() as usize + 1,
+        };
+        let sender = self.senders[signo].load(Ordering::SeqCst);
+        self.signals.fetch_and(!sigmask(signo), Ordering::SeqCst);
+        Some((signo, sender))
+    }
+
+    /// The lowest signal [`take_signal`](Self::take_signal) would take.
+    pub fn next_signal(&self) -> Option<usize> {
+        match self.unblocked() {
+            0 => None,
+            set => Some(set.trailing_zeros() as usize + 1),
+        }
+    }
+
+    /// Called by the thread itself: wait for a signal it does not block.
+    pub fn wait_for_signal(&self) {
+        let mut inner = self.lock();
+        while !self.has_signal() && !self.is_ending() {
+            inner = self.changed.wait(inner).unwrap();
+        }
+    }
+
+    /// Get the thread to where it takes its signals: out of guest code, or out
+    /// of the host call it waits in.
+    fn hurry(&self) {
+        if self.phase.load(Ordering::SeqCst) == IN_GUEST {
+            if let Some(vcpu) = self.seat.vcpu() {
+                // SAFETY: as in `hold`.
+                unsafe { hvf::hv_vcpus_exit(&vcpu, 1) };
+            }
+            return;
+        }
+        self.interrupt();
+    }
+
     /// Wake the thread from whatever it waits in, so it notices that its
     /// process has exited: a park, or a host call (which then fails EINTR).
     fn interrupt(&self) {
@@ -326,10 +452,103 @@ impl Control {
         }
         // The calling thread notices on its own, and is in no wait.
         if self.host_port != own_port() {
-            // SAFETY: aborts only an interruptible wait of one of our own threads.
-            unsafe { thread_abort_safely(self.host_port) };
+            // SAFETY: aborts only an interruptible wait of one of our own
+            // threads, and sends it a signal whose handler does nothing.
+            unsafe {
+                thread_abort_safely(self.host_port);
+                __pthread_kill(self.host_port, INTERRUPT_SIGNAL);
+            }
         }
     }
+}
+
+/// Set while [`hurry_signalled`] has threads to see to.
+static SIGNALS_WAIT: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Longest pause between two attempts at getting a thread to take a signal.
+const HURRY_PERIOD_CAP: Duration = Duration::from_millis(64);
+
+/// Have [`hurry_signalled`] watch over the signals just posted: a thread about
+/// to wait when it was interrupted waits all the same.
+fn signal_waits() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        std::thread::Builder::new()
+            .name("hv-signals".into())
+            .spawn(hurry_signalled)
+            .expect("a thread for signals");
+    });
+    *SIGNALS_WAIT.0.lock().unwrap() = true;
+    SIGNALS_WAIT.1.notify_one();
+}
+
+/// Interrupt every thread that has a signal to take until none has.
+fn hurry_signalled() {
+    let (wanted, changed) = &SIGNALS_WAIT;
+    loop {
+        let mut waiting = wanted.lock().unwrap();
+        while !*waiting {
+            waiting = changed.wait(waiting).unwrap();
+        }
+        *waiting = false;
+        drop(waiting);
+        let mut period = KICK_PERIOD;
+        loop {
+            std::thread::sleep(period);
+            let threads: Vec<Arc<Control>> = THREADS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, c)| c.has_signal() && !c.is_ending())
+                .map(|(_, c)| c.clone())
+                .collect();
+            if threads.is_empty() {
+                break;
+            }
+            threads.iter().for_each(|c| c.hurry());
+            period = (period * 2).min(HURRY_PERIOD_CAP);
+        }
+    }
+}
+
+/// A thread of process `pid` for a signal sent to the process: `own` if it is one
+/// and does not block it, else as [`any_for_signal`].
+pub fn for_process_signal(pid: i32, own: &Arc<Control>, signo: usize) -> Option<Arc<Control>> {
+    match own.pid == pid && own.blocked.load(Ordering::SeqCst) & sigmask(signo) == 0 {
+        true => Some(own.clone()),
+        false => any_for_signal(pid, signo),
+    }
+}
+
+/// A thread of process `pid` that does not block `signo`, else any of its threads.
+pub fn any_for_signal(pid: i32, signo: usize) -> Option<Arc<Control>> {
+    let threads = THREADS.lock().unwrap();
+    let members = || {
+        threads
+            .iter()
+            .map(|(_, c)| c)
+            .filter(|c| c.pid == pid && !c.is_ending())
+    };
+    members()
+        .find(|c| c.blocked.load(Ordering::SeqCst) & sigmask(signo) == 0)
+        // FIXME (ACCURACY): it waits for that thread to unblock it, where xnu
+        // gives it to the first one that does.
+        .or_else(|| members().next())
+        .cloned()
+}
+
+/// `__pthread_kill(thread_port, signo)`: the thread may be another process's.
+pub fn pthread_kill(k: &mut Kernel, port: u32, signo: i32) -> Result<(u64, u64), i32> {
+    if !(0..NSIG as i32).contains(&signo) {
+        return Err(libc::EINVAL);
+    }
+    let target = lookup(port).ok_or(libc::ESRCH)?;
+    if signo != 0 {
+        // The mask the caller set since it entered the kernel counts.
+        k.control.set_blocked(k.signals.mask());
+        target.post_signal(signo as usize, k.process.pid);
+    }
+    Ok((0, 0))
 }
 
 /// The threads of process `pid` other than `except`, held out of guest code
@@ -366,6 +585,18 @@ pub fn interrupt_all(pid: i32, except: Option<&Arc<Control>>) {
     let threads = THREADS.lock().unwrap();
     for (_, control) in threads.iter() {
         if control.pid == pid && except.is_none_or(|e| !Arc::ptr_eq(control, e)) {
+            control.interrupt();
+        }
+    }
+}
+
+/// End every thread of process `pid` but `except`: each runs no more guest
+/// code, and is woken from what it waits in to find that out.
+pub fn end_others(pid: i32, except: &Arc<Control>) {
+    let threads = THREADS.lock().unwrap();
+    for (_, control) in threads.iter() {
+        if control.pid == pid && !Arc::ptr_eq(control, except) {
+            control.ended.store(true, Ordering::SeqCst);
             control.interrupt();
         }
     }
@@ -427,13 +658,16 @@ pub fn may_block(number: u64) -> bool {
 
 /// Whether [`routine`] may answer a request with this id.
 pub fn answers(id: u32) -> bool {
-    (THREAD_GET_STATE..=THREAD_RESUME).contains(&id)
+    (THREAD_GET_STATE..=THREAD_RESUME).contains(&id) || id == THREAD_INFO
 }
 
 /// Answer a `thread_act` request addressed to a guest thread's port,
 /// returning the reply's code and out arguments. `None` leaves it to the host.
 pub fn routine(k: &mut Kernel, port: u32, id: u32, req: &[u8]) -> Option<(u32, Vec<u8>)> {
     if !answers(id) {
+        return None;
+    }
+    if id == THREAD_INFO && field(req, REQ_FLAVOR) != Some(THREAD_IDENTIFIER_INFO) {
         return None;
     }
     let target = lookup(port)?;
@@ -483,8 +717,45 @@ pub fn routine(k: &mut Kernel, port: u32, id: u32, req: &[u8]) -> Option<(u32, V
                 result
             }
         }
+        THREAD_INFO => {
+            let tsd_base = if own {
+                k.vcpu.sys(sys::TPIDRRO_EL0)
+            } else {
+                let inner = k.wait(|_| target.hold(true));
+                let tsd_base = inner.state.as_ref().unwrap().tsd_base;
+                target.release(inner);
+                tsd_base
+            };
+            identifiers(port, tsd_base, field(req, REQ_COUNT).unwrap_or(0))
+        }
         _ => unreachable!(),
     })
+}
+
+/// `THREAD_IDENTIFIER_INFO` of the guest thread behind `port`: its handle is
+/// its own TSD base, where the host would report the companion's.
+fn identifiers(port: u32, tsd_base: u64, count: u32) -> (u32, Vec<u8>) {
+    if count < THREAD_IDENTIFIER_INFO_COUNT {
+        return (KERN_INVALID_ARGUMENT, Vec::new());
+    }
+    let mut host = ThreadIdentifierInfo::default();
+    let mut host_count = THREAD_IDENTIFIER_INFO_COUNT;
+    // SAFETY: an out-structure of `host_count` words.
+    let kr = unsafe { thread_info(port, THREAD_IDENTIFIER_INFO, &mut host, &mut host_count) };
+    if kr != KERN_SUCCESS {
+        return (kr, Vec::new());
+    }
+    // Guest and companion run the same libpthread, so the queue's slot is as
+    // far from the handle in both.
+    let dispatch_qaddr = match tsd_base {
+        0 => 0,
+        _ => tsd_base.wrapping_add(host.dispatch_qaddr.wrapping_sub(host.thread_handle)),
+    };
+    let mut reply = THREAD_IDENTIFIER_INFO_COUNT.to_le_bytes().to_vec();
+    for value in [host.thread_id, tsd_base, dispatch_qaddr] {
+        reply.extend(value.to_le_bytes());
+    }
+    (KERN_SUCCESS, reply)
 }
 
 fn field(req: &[u8], at: usize) -> Option<u32> {
@@ -547,6 +818,7 @@ mod tests {
             q: core::array::from_fn(|r| r as u128 * 5 + 2),
             fpsr: 0x10,
             fpcr: 0x400_0000,
+            tsd_base: 0x9000,
         }
     }
 

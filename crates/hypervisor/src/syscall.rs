@@ -141,6 +141,9 @@ pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
     stop
 }
 
+/// The size of the `svc` a call is made with.
+const SVC_SIZE: u64 = 4;
+
 /// `__pthread_canceled` actions.
 const PTHREAD_CANCEL_TEST: i32 = 0;
 const PTHREAD_CANCEL_ENABLE: i32 = 1;
@@ -189,7 +192,11 @@ fn dispatch_inner(k: &mut Kernel) -> Option<Stop> {
             },
         };
         if k.options().trace_syscalls {
-            eprintln!("[hv] mach {} -> {kr:#x}", names::mach(trap));
+            eprintln!(
+                "[hv] {} mach {} -> {kr:#x}",
+                k.process.pid,
+                names::mach(trap)
+            );
         }
         // Mach traps return a kern_return_t in x0 and no error flag.
         k.vcpu.set_reg(0, kr);
@@ -233,7 +240,8 @@ fn dispatch_inner(k: &mut Kernel) -> Option<Stop> {
     };
     if k.options().trace_syscalls {
         eprintln!(
-            "[hv] {}({:#x}, {:#x}, {:#x}, {:#x}) -> {result:x?}",
+            "[hv] {} {}({:#x}, {:#x}, {:#x}, {:#x}) -> {result:x?}",
+            k.process.pid,
             names::bsd(number),
             a.x[0],
             a.x[1],
@@ -241,7 +249,12 @@ fn dispatch_inner(k: &mut Kernel) -> Option<Stop> {
             a.x[3]
         );
     }
-    if result != Err(EJUSTRETURN) {
+    k.control.set_blocked(k.signals.mask());
+    if result == Err(libc::EINTR) && crate::signal::restarts(k, number) {
+        // The registers still hold the call; its `svc` is one instruction back.
+        let after = k.vcpu.sys(sys::ELR_EL1);
+        k.vcpu.set_sys(sys::ELR_EL1, after - SVC_SIZE);
+    } else if result != Err(EJUSTRETURN) {
         k.set_syscall_result(result);
     }
     None
@@ -519,6 +532,8 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
             bsd::SYS_sigprocmask | bsd::SYS___pthread_sigmask => crate::signal::sigprocmask(k, a),
             bsd::SYS_sigaltstack => crate::signal::sigaltstack(k, a),
             bsd::SYS_sigreturn => crate::signal::sigreturn(k, a),
+            bsd::SYS_sigsuspend | bsd::SYS_sigsuspend_nocancel => crate::signal::sigsuspend(k, a),
+            bsd::SYS___pthread_kill => crate::suspend::pthread_kill(k, a.int(0) as u32, a.int(1)),
             // Nothing marks a thread canceled (`__pthread_markcancel` is not
             // implemented), so the test finds no cancellation pending.
             bsd::SYS___pthread_canceled => match a.int(0) {

@@ -1,11 +1,7 @@
-//! Signals for a guest's own faults, delivered as xnu's arm64 `sendsig`
-//! does: a frame on the guest's stack and a jump to the trampoline its
-//! `sigaction` registered, undone by `sigreturn`.
-//!
-//! FIXME (ACCURACY): only synchronous signals are delivered: faults, and a
-//! caught signal a thread sends its own process. A caught signal another
-//! process or the host sends is refused (see `crate::process::signal`);
-//! one whose default action ends the process does end it.
+//! Signals, delivered as xnu's arm64 `sendsig` does: a frame on the guest's
+//! stack and a jump to the trampoline its `sigaction` registered, undone by
+//! `sigreturn`. One a thread did not raise itself waits in its
+//! [`Control`](crate::suspend::Control) until it is next about to run guest code.
 
 use std::sync::Mutex;
 
@@ -27,8 +23,12 @@ const SIG_IGN: u64 = 1;
 
 const SA_ONSTACK: i32 = 0x1;
 const SA_RESETHAND: i32 = 0x4;
+const SA_RESTART: i32 = 0x2;
 const SA_NODEFER: i32 = 0x10;
 const SA_SIGINFO: i32 = 0x40;
+/// `SA_VALIDATE_SIGRETURN_FROM_SIGTRAMP`, which libc adds to every `sigaction` and
+/// xnu does not report back.
+const SA_VALIDATE_SIGRETURN: i32 = 0x400;
 const SA_NOCLDWAIT: i32 = 0x20;
 const SIGCHLD: usize = 20;
 /// `si_code` of a signal `kill` sent.
@@ -103,7 +103,7 @@ const FRAME_UCONTEXT: usize = FRAME_SIGINFO + SIGINFO_SIZE.next_multiple_of(16);
 const FRAME_MCONTEXT: usize = FRAME_UCONTEXT + UCONTEXT_SIZE.next_multiple_of(16);
 const FRAME_SIZE: usize = FRAME_MCONTEXT + MCONTEXT_SIZE;
 
-fn sigmask(signo: usize) -> u32 {
+pub(crate) fn sigmask(signo: usize) -> u32 {
     1 << (signo - 1)
 }
 
@@ -209,6 +209,8 @@ impl AltStack {
 pub struct ThreadSignals {
     mask: u32,
     altstack: AltStack,
+    /// The mask `sigsuspend` replaced, to be back after the handler it waits for.
+    suspended: Option<u32>,
 }
 
 impl ThreadSignals {
@@ -217,7 +219,7 @@ impl ThreadSignals {
     pub fn inherited(&self) -> Self {
         ThreadSignals {
             mask: self.mask,
-            altstack: AltStack::default(),
+            ..Default::default()
         }
     }
 
@@ -230,7 +232,7 @@ impl ThreadSignals {
     pub fn with_mask(mask: u32) -> Self {
         ThreadSignals {
             mask: mask & !cantmask(),
-            altstack: AltStack::default(),
+            ..Default::default()
         }
     }
 
@@ -239,18 +241,97 @@ impl ThreadSignals {
     }
 }
 
-/// Deliver caught signal `signo` that process `sender` sent to the calling
-/// thread, as xnu does before `kill` returns. Returns false if the thread
-/// blocks it, when it would stay pending.
-pub fn raise_user(k: &mut Kernel, signo: usize, sender: i32) -> bool {
+/// Act on the signals sent to the calling thread, which is about to return to EL0.
+pub fn deliver(k: &mut Kernel) {
+    while let Some((signo, sender)) = k.control.take_signal() {
+        match k.process.signals.disposition(signo) {
+            Disposition::Ignore => {}
+            Disposition::Catch => {
+                if !enter_handler(k, signo, sender) {
+                    // No room for the frame: xnu ends the process here too.
+                    crate::process::request_exit(
+                        &k.process,
+                        crate::process::signaled(libc::SIGILL),
+                    );
+                    return;
+                }
+                k.control.set_blocked(k.signals.mask);
+            }
+            Disposition::Default => {
+                crate::process::default_action(&k.process, signo as i32);
+            }
+        }
+    }
+    // A `sigsuspend` whose signal ran no handler.
+    if let Some(mask) = k.signals.suspended.take() {
+        k.signals.mask = mask;
+    }
+}
+
+/// Whether call `number`, interrupted by the signal the calling thread is to take
+/// next, is made again after its handler: what xnu's `ERESTART` means.
+pub fn restarts(k: &Kernel, number: u32) -> bool {
+    use crate::numbers::bsd;
+    let restartable = matches!(
+        number,
+        bsd::SYS_read
+            | bsd::SYS_read_nocancel
+            | bsd::SYS_readv
+            | bsd::SYS_readv_nocancel
+            | bsd::SYS_pread
+            | bsd::SYS_pread_nocancel
+            | bsd::SYS_write
+            | bsd::SYS_write_nocancel
+            | bsd::SYS_writev
+            | bsd::SYS_writev_nocancel
+            | bsd::SYS_pwrite
+            | bsd::SYS_pwrite_nocancel
+            | bsd::SYS_recvfrom
+            | bsd::SYS_recvfrom_nocancel
+            | bsd::SYS_recvmsg
+            | bsd::SYS_recvmsg_nocancel
+            | bsd::SYS_sendto
+            | bsd::SYS_sendto_nocancel
+            | bsd::SYS_sendmsg
+            | bsd::SYS_sendmsg_nocancel
+            | bsd::SYS_accept
+            | bsd::SYS_accept_nocancel
+            | bsd::SYS_wait4
+            | bsd::SYS_wait4_nocancel
+            | bsd::SYS_waitid
+            | bsd::SYS_waitid_nocancel
+            | bsd::SYS_open
+            | bsd::SYS_open_nocancel
+            | bsd::SYS_flock
+            | bsd::SYS_fcntl
+            | bsd::SYS_fcntl_nocancel
+            | bsd::SYS_ioctl
+    );
+    restartable
+        && k.control
+            .next_signal()
+            .is_some_and(|signo| k.process.signals.0.lock().unwrap()[signo].flags & SA_RESTART != 0)
+}
+
+/// `sigsuspend(mask)`: wait for a signal with `mask` blocked instead.
+pub fn sigsuspend(k: &mut Kernel, a: &Args) -> SysResult {
+    let mask = a.x[0] as u32 & !cantmask();
+    k.signals.suspended = Some(k.signals.mask);
+    k.signals.mask = mask;
+    k.control.set_blocked(mask);
+    let control = k.control.clone();
+    k.wait(|_| control.wait_for_signal());
+    Err(libc::EINTR)
+}
+
+/// Enter the handler of caught signal `signo`, which process `sender` sent.
+fn enter_handler(k: &mut Kernel, signo: usize, sender: i32) -> bool {
     let mut info = [0u8; SIGINFO_SIZE];
     put32(&mut info, 0, signo as u32);
     put32(&mut info, 8, SI_USER as u32);
     put32(&mut info, SIGINFO_PID, sender as u32);
     // SAFETY: no arguments.
     put32(&mut info, SIGINFO_UID, unsafe { libc::getuid() });
-    // The syscall's own result is written first: the handler returns to it.
-    k.set_syscall_result(Ok((0, 0)));
     send(k, signo, &info, 0, 0)
 }
 
@@ -307,7 +388,7 @@ pub fn sigaction(k: &mut Kernel, a: &Args) -> SysResult {
         let mut b = [0u8; SIGACTION_SIZE];
         put64(&mut b, 0, old.handler);
         put32(&mut b, 8, old.mask);
-        put32(&mut b, 12, old.flags as u32);
+        put32(&mut b, 12, (old.flags & !SA_VALIDATE_SIGRETURN) as u32);
         copy_out(k, osa, &b)?;
     }
     Ok((0, 0))
@@ -418,7 +499,8 @@ fn send(k: &mut Kernel, signo: usize, info: &[u8; SIGINFO_SIZE], far: u64, esr: 
 
     let uc = FRAME_UCONTEXT;
     put32(&mut b, uc + UC_ONSTACK, u32::from(was_on_alt || onto_alt));
-    put32(&mut b, uc + UC_SIGMASK, k.signals.mask);
+    let returns_to = k.signals.suspended.take().unwrap_or(k.signals.mask);
+    put32(&mut b, uc + UC_SIGMASK, returns_to);
     put64(&mut b, uc + UC_STACK, altstack.sp);
     put64(&mut b, uc + UC_STACK + 8, altstack.size);
     let stack_flags = if was_on_alt || onto_alt {

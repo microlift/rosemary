@@ -221,6 +221,11 @@ impl Workloop {
 }
 
 impl Workloops {
+    /// Forget every workloop, once no thread uses one, as exec does.
+    pub fn reset(&self) {
+        self.table.lock().unwrap().clear();
+    }
+
     fn get(&self, id: u64) -> Option<Arc<Workloop>> {
         self.table.lock().unwrap().get(&id).cloned()
     }
@@ -663,6 +668,7 @@ pub(crate) fn kevent_id(k: &mut Kernel, a: &Args) -> SysResult {
     let process = k.process.clone();
     // SAFETY: names this host thread, which runs the guest thread, without a new reference.
     let caller = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
+    let control = k.control.clone();
     let mut errors = Vec::new();
     for c in changes.chunks_mut(KEVENT_QOS_SIZE) {
         let c: &mut Event = c.try_into().unwrap();
@@ -679,7 +685,7 @@ pub(crate) fn kevent_id(k: &mut Kernel, a: &Args) -> SysResult {
                 let state = wl
                     .woken
                     .wait_while(wl.lock(), |s| {
-                        s.knotes.get(&key).is_some_and(Knote::holds_waiter) && !process.is_exiting()
+                        s.knotes.get(&key).is_some_and(Knote::holds_waiter) && !control.is_ending()
                     })
                     .unwrap();
                 kick(&process, &wl, state);
@@ -791,8 +797,10 @@ pub fn deliver(
         .lock()
         .unwrap()
         .knotes_to_guest(&mut list, KEVENT_QOS_SIZE);
-    if copy_out(k, id_slot, &id.to_le_bytes()).is_err() || copy_out(k, kevent_list, &list).is_err()
-    {
+    let copied =
+        copy_out(k, id_slot, &id.to_le_bytes()).is_ok() && copy_out(k, kevent_list, &list).is_ok();
+    // An ending thread never reaches guest code, and its stack may be gone.
+    if !copied && !k.control.is_ending() {
         eprintln!("[hv] could not deliver workloop events");
     }
     Some(crate::kevent::Delivery {
@@ -803,7 +811,7 @@ pub fn deliver(
 }
 
 /// Unbind the workloop from thread `thread`, which stopped servicing it.
-/// Wake every thread waiting on a sync knote of `process`, which is exiting.
+/// Wake every thread waiting on a sync knote of `process`, to see that it is ending.
 pub fn wake_all(process: &Process) {
     let workloops: Vec<_> = process
         .workloops

@@ -7,7 +7,7 @@
 //! from.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use crate::kernel::{Kernel, Process};
 
@@ -79,27 +79,36 @@ pub fn note(k: &Kernel, number: Option<u64>) {
     }
 }
 
-/// Start the watchdog that prints the table once the delay has passed.
-pub fn start(process: &Arc<Process>) {
+/// Start the watchdog that prints every process's table once the delay has passed.
+pub fn start() {
     let Some(secs) = delay() else { return };
-    let process = Arc::clone(process);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(secs));
-        let table = process.pending.lock().unwrap().clone();
-        for (tid, p) in table {
-            let name = if (p.number as i32) < 0 {
-                crate::syscall::names::mach((p.number as i32).unsigned_abs())
-            } else {
-                crate::syscall::names::bsd(p.number as u32)
-            };
-            eprintln!("[hv] thread {tid:#x} in {name}");
-            let frames = crate::kernel::frame_chain(&mut process.space(), p.fp);
-            for ret in [p.pc, p.lr].into_iter().chain(frames) {
-                let symbol = crate::kernel::shared_cache_symbol(&process, ret).unwrap_or_default();
-                eprintln!("    {ret:#018x} {symbol}");
-            }
-        }
+        crate::process::all().iter().for_each(|p| print(p));
     });
+}
+
+fn print(process: &Process) {
+    let table = process.pending.lock().unwrap().clone();
+    let threads = process.threads.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "[hv] pid {}: {} of {threads} threads in the kernel",
+        process.pid,
+        table.len()
+    );
+    for (tid, p) in table {
+        let name = if (p.number as i32) < 0 {
+            crate::syscall::names::mach((p.number as i32).unsigned_abs())
+        } else {
+            crate::syscall::names::bsd(p.number as u32)
+        };
+        eprintln!("[hv] thread {tid:#x} in {name}");
+        let frames = crate::kernel::frame_chain(&mut process.space(), p.fp);
+        for ret in [p.pc, p.lr].into_iter().chain(frames) {
+            let symbol = crate::kernel::shared_cache_symbol(process, ret).unwrap_or_default();
+            eprintln!("    {ret:#018x} {symbol}");
+        }
+    }
 }
 
 /// `ROSEMARY_HV_PROBE=<addr>[,<addr>...]`: print the guest's registers and

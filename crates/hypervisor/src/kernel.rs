@@ -158,6 +158,8 @@ pub struct Process {
     pub family: crate::process::Family,
     /// Set once the process exits: its threads run no more guest code.
     pub exiting: Arc<AtomicBool>,
+    /// Set while a thread replaces the image, and so ends all others.
+    pub execing: AtomicBool,
     /// The host process standing in for this one, for all but the first.
     pub stub: Mutex<Option<crate::stub::Stub>>,
 }
@@ -200,6 +202,7 @@ impl Process {
             priority: Default::default(),
             family,
             exiting: Arc::default(),
+            execing: AtomicBool::new(false),
             stub: Mutex::new(None),
         }
     }
@@ -288,6 +291,7 @@ impl Kernel {
     pub fn boot(options: Options, fds: crate::fd::FdTable) -> Result<Self, BootError> {
         // Before the pool or any thread exists, so they land above the zone.
         crate::vm::reserve_guest_zone();
+        crate::suspend::install_interrupt_signal();
         let config = hvf::VmConfig::new();
         let mut max_ipa = 0;
         // SAFETY: valid out-pointer.
@@ -319,7 +323,7 @@ impl Kernel {
             crate::process::Family::initial(),
         ));
         crate::process::register(&process);
-        crate::stacks::start(&process);
+        crate::stacks::start();
         crate::stats::start_reporter();
         let mut main = Self::new_thread(process);
         main.is_main = true;
@@ -525,8 +529,9 @@ impl Kernel {
         // to through the vector page's `eret`, or it stopped inside EL1 code
         // that must run on from its own PC.
         let mut at_return = true;
+        self.control.set_blocked(self.signals.mask());
         loop {
-            if self.process.is_exiting() {
+            if self.control.is_ending() {
                 return Stop::ThreadExited;
             }
             if self.vcpu.seat().take_yield() && crate::pool::contended() {
@@ -536,8 +541,13 @@ impl Kernel {
             if let Err(e) = self.vcpu.attach() {
                 return Stop::Crashed(e.to_string());
             }
+            if at_return && self.control.has_signal() {
+                crate::signal::deliver(self);
+                self.control.set_blocked(self.signals.mask());
+                continue;
+            }
             if !self.control.enter_guest(&self.vcpu) {
-                // Its process exited while it was out of guest code.
+                // It was ended while out of guest code.
                 self.control.leave_guest();
                 return Stop::ThreadExited;
             }
