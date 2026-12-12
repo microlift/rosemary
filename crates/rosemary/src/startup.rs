@@ -3,6 +3,7 @@ use crate::vm::VmError;
 
 /// Run every initializer, in order.
 pub fn run_initializers(exec: &dyn Execution) -> Result<usize, VmError> {
+    crate::dyld::load_host_frameworks(exec.report());
     let (argc, argv, envp, apple) = exec.main_args();
     let mut ran = 0;
     // Reverse load order: see the module note.

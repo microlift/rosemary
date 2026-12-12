@@ -1620,6 +1620,7 @@ fn run_initializers(image: &'static Image) -> std::result::Result<(), String> {
     let Some(exec) = crate::exec::active() else {
         return Err("no execution backend is active".to_string());
     };
+    load_host_frameworks(&image.report);
     let (argc, argv, envp, apple) = exec.main_args();
     let initializers: Vec<u64> = image
         .report
@@ -2372,6 +2373,21 @@ fn open_native(path: &str) -> Option<u64> {
         native.push((handle, path.to_string()));
     }
     Some(handle)
+}
+
+/// Load the host frameworks the images of `report` link against, before any of
+/// their code runs, as dyld would. Binding loads only those a symbol is looked up
+/// in, and a framework's own initializers may have to come before another's first
+/// use: AppKit's give CoreText's objects their Objective-C classes.
+pub(crate) fn load_host_frameworks(report: &LinkReport) {
+    if !cfg!(target_os = "macos") || crate::frameworks::using_builtin() {
+        return;
+    }
+    let names = report.images.iter().flat_map(|i| &i.dependencies);
+    for name in names.filter(|n| crate::frameworks::is_system_framework_path(n)) {
+        // One this system no longer has was reported when its symbols were bound.
+        let _ = open_native(name);
+    }
 }
 
 /// Whether the guest may reach the host's own library at `path`. Every symbol

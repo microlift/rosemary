@@ -433,6 +433,12 @@ impl<S: MachSpec + 'static> Loader<S> {
             let mut image_report = ImageReport {
                 name: m.obj.install_name().unwrap_or(&m.path).to_string(),
                 path: m.path.clone(),
+                dependencies: m
+                    .obj
+                    .dependencies()
+                    .iter()
+                    .map(|d| d.install_name.to_string())
+                    .collect(),
                 base: m.base,
                 slide: m.slide,
                 encoding,
