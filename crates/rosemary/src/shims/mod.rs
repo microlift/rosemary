@@ -23,6 +23,7 @@ pub mod coregraphics;
 pub mod curl;
 pub mod err;
 pub mod extension;
+pub mod fenv;
 pub(crate) mod fill;
 pub(crate) mod host;
 pub mod intdiv;
@@ -289,6 +290,7 @@ pub fn resolve(symbol: &str) -> Option<Resolved> {
                 .or_else(|| math::shim_for(name))
                 .or_else(|| err::shim_for(name))
                 .or_else(|| extension::shim_for(name))
+                .or_else(|| fenv::shim_for(name))
                 .or_else(|| intdiv::shim_for(name))
                 .or_else(|| process::shim_for(name))
                 .or_else(|| stackprobe::shim_for(name))
@@ -332,6 +334,7 @@ pub fn is_shimmed(symbol: &str) -> bool {
     if math::shim_for(name).is_some()
         || err::shim_for(name).is_some()
         || extension::shim_for(name).is_some()
+        || fenv::shim_for(name).is_some()
         || intdiv::shim_for(name).is_some()
         || process::shim_for(name).is_some()
         || stackprobe::shim_for(name).is_some()
