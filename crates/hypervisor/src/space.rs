@@ -19,9 +19,16 @@ use crate::slide::SlideInfo;
 
 /// Base of the kernel half (TTBR1), where the vector page lives.
 pub const KERNEL_BASE: u64 = 0xffff_ff80_0000_0000;
-/// Lowest address an unhinted allocation picks: above a 64-bit image's 4 GiB
-/// page zero. Fixed mappings may still go lower, which is the point.
-pub const ANYWHERE_MIN: u64 = 0x1_0000_0000;
+/// One past a 64-bit image's page zero: a hint below it is not taken, as in
+/// xnu. Fixed mappings may still go lower, which is the point.
+pub const PAGE_ZERO_END: u64 = 0x1_0000_0000;
+/// Where the shared region goes. Everything below is left to mappings that
+/// ask for their address: a 32-bit guest's memory, and images that load at
+/// fixed addresses just above it (Wine reserves up to `0x2_0000_0000`).
+pub const SHARED_REGION_BASE: u64 = 0x3_0000_0000;
+/// Lowest address an unhinted allocation picks: above the shared region
+/// (`SHARED_REGION_SIZE_ARM64` is 10 GiB) and the main stack.
+pub const ANYWHERE_MIN: u64 = 0x6_0000_0000;
 /// One past the highest user address TTBR0 translates.
 pub fn user_end() -> u64 {
     1 << crate::arm::va_bits()
@@ -747,7 +754,7 @@ impl GuestSpace {
 
     /// Whether VMAs cover every byte of `[start, end)`, with no gap.
     /// Whether `va` is an address the guest could read, as opposed to an
-    /// integer: `__PAGEZERO` maps the low 4 GiB with no access.
+    /// integer: nothing maps the low 4 GiB unless the guest asked for it.
     pub fn is_guest_pointer(&self, va: u64) -> bool {
         self.vma_at(va).is_some_and(|(_, vma)| vma.prot.read)
     }
@@ -816,7 +823,7 @@ impl GuestSpace {
 
     /// Whether a hinted allocation may go at `start`: in the guest's zone.
     pub fn hint_ok(&self, start: u64, size: u64) -> bool {
-        start >= ANYWHERE_MIN
+        start >= PAGE_ZERO_END
             && start
                 .checked_add(size)
                 .is_some_and(|end| end <= GUEST_ZONE_END)

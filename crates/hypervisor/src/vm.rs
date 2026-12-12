@@ -4,7 +4,7 @@
 
 use crate::kernel::Kernel;
 use crate::phys::PhysError;
-use crate::space::{ANYWHERE_MIN, Backing, GUEST_ZONE_END, Inherit};
+use crate::space::{ANYWHERE_MIN, Backing, GUEST_ZONE_END, Inherit, PAGE_ZERO_END};
 use machish::memory::Prot;
 
 pub const KERN_SUCCESS: u32 = 0;
@@ -580,7 +580,7 @@ pub fn reserve_guest_zone() {
     const VM_FLAGS_FIXED: i32 = 0;
     const VM_PROT_NONE: i32 = 0;
     const VM_INHERIT_NONE: u32 = 2;
-    for (start, end) in crate::phys::host_holes(ANYWHERE_MIN, GUEST_ZONE_END) {
+    for (start, end) in crate::phys::host_holes(PAGE_ZERO_END, GUEST_ZONE_END) {
         let mut at = start;
         // SAFETY: claims free address space in our own task.
         let kr = unsafe {
@@ -786,7 +786,7 @@ fn range_create(k: &mut Kernel, flavor: u32, recipes: &[u8]) -> Result<(), u32> 
             && min < max
             && min.is_multiple_of(USER_PAGE_SIZE)
             && max.is_multiple_of(USER_PAGE_SIZE)
-            && min >= ANYWHERE_MIN
+            && min >= PAGE_ZERO_END
             && max <= GUEST_ZONE_END;
         if !valid {
             return Err(KERN_INVALID_ARGUMENT);

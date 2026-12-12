@@ -12,7 +12,7 @@ use crate::space::{Backing, GuestSpace};
 type Spec = NativelyExecutable<Arm64>;
 
 /// Top of the main thread's stack, where xnu puts it for arm64 processes.
-pub const USER_STACK_TOP: u64 = 0x1_6fe0_0000;
+pub const USER_STACK_TOP: u64 = 0x5_fe00_0000;
 const USER_STACK_SIZE: u64 = 8 << 20;
 /// An unmapped page below the stack so overflow faults.
 const STACK_GUARD: u64 = 0x4000;
@@ -56,7 +56,9 @@ struct Loaded {
     dylinker: Option<String>,
 }
 
-/// xnu always slides the dynamic linker, whether or not it is `MH_PIE`.
+/// Places an image where the kernel chooses rather than where it prefers: the
+/// dynamic linker, which xnu always slides, and a `MH_PIE` executable, whose
+/// preferred address is among those left to the guest's fixed mappings.
 /// machish places every later segment run relative to the first, so making
 /// only the first reservation movable slides the whole image.
 struct SlideFirst<'a> {
@@ -96,14 +98,14 @@ impl AddressSpace for SlideFirst<'_> {
     }
 }
 
-fn load(space: &mut GuestSpace, path: &str, slide: bool) -> Result<Loaded, ExecError> {
+fn load(space: &mut GuestSpace, path: &str) -> Result<Loaded, ExecError> {
     let file = std::fs::read(path).map_err(|e| ExecError::Io(path.into(), e))?;
     let spec = NativelyExecutable(Arm64);
     let err = |e| ExecError::Macho(path.into(), e);
     let bytes = machish::fat::select(&file, &spec).map_err(err)?;
     let obj = MachObject::<Spec>::parse(bytes, spec).map_err(err)?;
 
-    let mapped = if slide {
+    let mapped = if obj.is_pie() || obj.filetype == machish::spec::constants::MH_DYLINKER {
         map_segments(
             &obj,
             &mut SlideFirst {
@@ -118,18 +120,11 @@ fn load(space: &mut GuestSpace, path: &str, slide: bool) -> Result<Loaded, ExecE
     protect_segments(&obj, space, mapped.slide, ProtectionPolicy::Strict).map_err(err)?;
 
     let mut dylinker = None;
+    // Page zero stays unmapped, so low addresses fault: the kernel chooses no
+    // address there. FIXME (ACCURACY): xnu also refuses fixed mappings there.
     for cmd in &obj.commands {
-        match cmd {
-            // machish leaves page zero unmapped; here it must exist so low
-            // addresses fault rather than becoming available to mmap.
-            LoadCommand::Segment(seg) if seg.is_page_zero() && seg.vmsize > 0 => {
-                let start = seg.vmaddr.wrapping_add(mapped.slide);
-                if space.is_free(start, seg.vmsize) {
-                    space.insert(start, seg.vmsize, Prot::NONE, Backing::Anon);
-                }
-            }
-            LoadCommand::Dylinker(p) => dylinker = Some((*p).to_string()),
-            _ => {}
+        if let LoadCommand::Dylinker(p) = cmd {
+            dylinker = Some((*p).to_string());
         }
     }
     Ok(Loaded {
@@ -159,10 +154,10 @@ pub fn exec(
     argv: &[String],
     envp: &[String],
 ) -> Result<Exec, ExecError> {
-    let main = load(space, path, false)?;
+    let main = load(space, path)?;
     let (pc, dyld) = match &main.dylinker {
         Some(dyld_path) => {
-            let dyld = load(space, dyld_path, true)?;
+            let dyld = load(space, dyld_path)?;
             (
                 dyld.entry_address.ok_or(ExecError::NoEntryPoint)?,
                 Some((dyld_path.clone(), dyld.base)),

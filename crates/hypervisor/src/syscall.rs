@@ -2,14 +2,14 @@
 //! through the kernel, except for the ones that act on the guest's own
 //! address space or thread state.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 
 use machish::memory::Prot;
 
 use crate::hvf::sys;
 use crate::kernel::{Kernel, Stop};
 use crate::numbers::{bsd, mach};
-use crate::space::{ANYWHERE_MIN, Access, Backing, Fault, GuestSpace, Inherit};
+use crate::space::{ANYWHERE_MIN, Access, Backing, Fault, GuestSpace, Inherit, SHARED_REGION_BASE};
 
 /// arm64 xnu's platform syscall: `x16` holds this and `x3` the call.
 const PLATFORM_SYSCALL: u64 = 0x8000_0000;
@@ -811,15 +811,14 @@ fn sysctl(k: &mut Kernel, a: &Args) -> SysResult {
         .chunks(4)
         .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    if name == HV_TSO_OID {
-        return tso_sysctl(k, a.x[2], a.x[3], a.x[4], a.x[5]);
+    if let Some(own) = HvSysctl::ALL.iter().find(|s| name == s.oid()) {
+        return own.call(k, a.x[2], a.x[3], a.x[4], a.x[5]);
     }
     if name == SYSCTL_NAME2OID && a.x[4] != 0 {
         let wanted = copy_in(k, a.x[4], a.x[5] as usize)?;
-        if wanted.strip_suffix(&[0]).unwrap_or(&wanted)
-            == starnix::ordering::HV_TSO_SYSCTL.to_bytes()
-        {
-            let oid: Vec<u8> = HV_TSO_OID.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let wanted = wanted.strip_suffix(&[0]).unwrap_or(&wanted);
+        if let Some(own) = HvSysctl::named(wanted) {
+            let oid: Vec<u8> = own.oid().iter().flat_map(|c| c.to_le_bytes()).collect();
             return copy_old(k, a.x[2], a.x[3], &oid);
         }
     }
@@ -834,8 +833,8 @@ fn sysctl(k: &mut Kernel, a: &Args) -> SysResult {
 
 fn sysctlbyname(k: &mut Kernel, a: &Args) -> SysResult {
     let name = copy_in(k, a.x[0], a.x[1] as usize)?;
-    if name == starnix::ordering::HV_TSO_SYSCTL.to_bytes() {
-        return tso_sysctl(k, a.x[2], a.x[3], a.x[4], a.x[5]);
+    if let Some(own) = HvSysctl::named(&name) {
+        return own.call(k, a.x[2], a.x[3], a.x[4], a.x[5]);
     }
     let name = CString::new(name).map_err(|_| libc::EINVAL)?;
     // SAFETY: all pointers are bounce buffers sized as passed.
@@ -849,8 +848,43 @@ const SYSCTL_NAME2OID: [libc::c_int; 2] = [0, 3];
 /// A top-level number past xnu's `CTL_MAXID`, so no host sysctl can share it.
 const CTL_ROSEMARY: libc::c_int = 0x100;
 const ROSEMARY_HV: libc::c_int = 1;
-const ROSEMARY_HV_TSO: libc::c_int = 1;
-const HV_TSO_OID: [libc::c_int; 3] = [CTL_ROSEMARY, ROSEMARY_HV, ROSEMARY_HV_TSO];
+
+/// The sysctls only this kernel has, each by its last OID component.
+#[derive(Clone, Copy)]
+enum HvSysctl {
+    Tso = 1,
+    PageSize = 2,
+}
+
+impl HvSysctl {
+    const ALL: [HvSysctl; 2] = [HvSysctl::Tso, HvSysctl::PageSize];
+
+    fn name(self) -> &'static CStr {
+        match self {
+            HvSysctl::Tso => starnix::ordering::HV_TSO_SYSCTL,
+            HvSysctl::PageSize => starnix::system::HV_PAGE_SIZE_SYSCTL,
+        }
+    }
+
+    fn named(name: &[u8]) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.name().to_bytes() == name)
+    }
+
+    fn oid(self) -> [libc::c_int; 3] {
+        [CTL_ROSEMARY, ROSEMARY_HV, self as libc::c_int]
+    }
+
+    fn call(self, k: &mut Kernel, oldp: u64, oldlenp: u64, newp: u64, newlen: u64) -> SysResult {
+        match self {
+            HvSysctl::Tso => tso_sysctl(k, oldp, oldlenp, newp, newlen),
+            HvSysctl::PageSize if newp != 0 => Err(libc::EPERM),
+            HvSysctl::PageSize => {
+                let size = crate::arm::page_size() as i32;
+                copy_old(k, oldp, oldlenp, &size.to_le_bytes())
+            }
+        }
+    }
+}
 
 /// Answer a read-only sysctl with `value`, as xnu's `SYSCTL_OUT` does.
 fn copy_old(k: &mut Kernel, oldp: u64, oldlenp: u64, value: &[u8]) -> SysResult {
@@ -1324,6 +1358,8 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
     /// `struct shared_file_mapping_slide_np`.
     const MAPPING_SIZE: usize = 48;
     const PROT_MASK: i32 = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+    /// Where xnu puts the region, and so the address caches are linked at.
+    const SHARED_REGION_BASE_ARM64: u64 = 0x1_8000_0000;
     // Held throughout, so a second caller sees the region mapped or not at all.
     let shared_region = k.process.clone();
     let mut shared_region = shared_region.shared_region.lock().unwrap();
@@ -1349,8 +1385,11 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
             half(f, 4) as usize,
             u64::from(half(f, 8)),
         );
-        // dyld sets the slide on the first file only; the whole region moves by it.
-        let slide = *region_slide.get_or_insert(file_slide);
+        // dyld sets the slide on the first file only; the whole region moves
+        // by it, from this kernel's base for the region rather than xnu's.
+        // dyld asks where the cache landed afterwards.
+        let slide = *region_slide
+            .get_or_insert(file_slide + (SHARED_REGION_BASE - SHARED_REGION_BASE_ARM64));
         if fd == -1 {
             // No file: dyld's dynamic data, copied from its memory at the "file offset".
             for m in mappings.chunks(MAPPING_SIZE).skip(next).take(count) {
