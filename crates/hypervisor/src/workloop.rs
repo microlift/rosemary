@@ -349,6 +349,9 @@ fn apply_host(process: &Arc<Process>, id: u64, state: &mut State, c: &Event) -> 
         put(&mut change, KEV_FFLAGS, &0u32.to_le_bytes());
     }
     let mut error = [0; KEVENT_QOS_SIZE];
+    // Held from before the knote can fire until its route is known: the
+    // watcher drops an event without one.
+    let mut routes = kq.routes.lock().unwrap();
     let n = host_kevent(
         kq.fd.as_raw_fd(),
         &change,
@@ -358,7 +361,6 @@ fn apply_host(process: &Arc<Process>, id: u64, state: &mut State, c: &Event) -> 
     if n == 1 && u64_at(&error, KEV_DATA) != 0 {
         return Err(u64_at(&error, KEV_DATA) as i32);
     }
-    let mut routes = kq.routes.lock().unwrap();
     if flags & EV_DELETE != 0 {
         state.host_knotes.remove(&key);
         routes.remove(&token);
