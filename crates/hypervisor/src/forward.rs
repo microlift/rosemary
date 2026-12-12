@@ -31,6 +31,9 @@ const MTYPE_SIZE: u64 = 8;
 /// `guardid_t`, the guard a guarded descriptor's calls must present.
 const GUARDID_SIZE: u64 = 8;
 
+/// The `proc_info` call that sets the thread's name, among others.
+const PROC_INFO_CALL_SETCONTROL: u64 = 5;
+
 /// `_IOC` encoding of an ioctl command: parameter length and direction.
 const IOCPARM_SHIFT: u64 = 16;
 const IOCPARM_MASK: u64 = 0x1fff;
@@ -91,7 +94,7 @@ const fn waits(args: &'static [Arg]) -> Option<Call> {
     Some(Call { args, blocks: true })
 }
 
-fn table(number: u32) -> Option<Call> {
+fn table(number: u32, a: &Args) -> Option<Call> {
     match number {
         bsd::SYS_getattrlist => call(&[Path, In(Fixed(ATTRLIST_SIZE)), Out(Of(3)), Scalar, Scalar]),
         bsd::SYS_fgetattrlist | bsd::SYS_getattrlistbulk => {
@@ -113,6 +116,10 @@ fn table(number: u32) -> Option<Call> {
         bsd::SYS_statfs64 => call(&[Path, Out(Fixed(STATFS64_SIZE))]),
         bsd::SYS_getfsstat64 => call(&[Out(Of(1)), Scalar, Scalar]),
         bsd::SYS_getdirentries64 => call(&[Scalar, OutRet(Of(2)), Scalar, Out(Fixed(OFF_SIZE))]),
+        // It only reads the buffer, which may be read-only.
+        bsd::SYS_proc_info if a.x[0] == PROC_INFO_CALL_SETCONTROL => {
+            call(&[Scalar, Scalar, Scalar, Scalar, In(Of(5)), Scalar])
+        }
         bsd::SYS_proc_info => call(&[Scalar, Scalar, Scalar, Scalar, InOut(Of(5)), Scalar]),
         bsd::SYS_unlink | bsd::SYS_rmdir | bsd::SYS_shm_unlink => call(&[Path]),
         bsd::SYS_rename | bsd::SYS_symlink | bsd::SYS_link => call(&[Path, Path]),
@@ -239,7 +246,7 @@ fn table(number: u32) -> Option<Call> {
 
 /// Forward `number` if the table describes it, or `None` if it does not.
 pub(crate) fn forward(k: &mut Kernel, number: u32, a: &Args) -> Option<SysResult> {
-    let call = table(number)?;
+    let call = table(number, a)?;
     Some(if call.blocks {
         crate::workq::blocking(k, |k| bounce(k, call.args, a, |h| syscall(number, h)))
     } else {
@@ -432,4 +439,21 @@ fn trace_buffers(args: &[Arg], a: &Args, buffers: &[(usize, Vec<u8>)]) {
         }
     }
     eprintln!("{line}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_name_may_be_read_only() {
+        const PROC_INFO_CALL_PIDINFO: u64 = 2;
+        let buffer = |call| {
+            let mut a = Args { x: [0; 8] };
+            a.x[0] = call;
+            table(bsd::SYS_proc_info, &a).unwrap().args[4]
+        };
+        assert!(matches!(buffer(PROC_INFO_CALL_SETCONTROL), In(_)));
+        assert!(matches!(buffer(PROC_INFO_CALL_PIDINFO), InOut(_)));
+    }
 }
