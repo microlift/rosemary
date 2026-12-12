@@ -1739,6 +1739,10 @@ fn port_construct(k: &mut Kernel, a: &Args) -> u64 {
         eprintln!("[hv] unimplemented mach_port_construct with MPO_SERVICE_PORT");
         return KERN_INVALID_ARGUMENT;
     }
+    if k.process.relay.get().is_some() {
+        let flags = crate::relay::constructible_flags(flags);
+        options[..4].copy_from_slice(&flags.to_le_bytes());
+    }
     let mut name = 0u32;
     // SAFETY: `options` is a bounce buffer of the structure's full size.
     let kr = unsafe { mach_port_construct(a.x[0] as u32, options.as_mut_ptr(), a.x[2], &mut name) };

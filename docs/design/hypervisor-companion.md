@@ -289,7 +289,8 @@ it on the companion would put every guest process there, as Rosemary's backgroun
 program it serves.
 
 What is still shared or missing, each marked `FIXME (ACCURACY)` in `process.rs`: Mach port names, umask,
-resource limits and credentials are the companion's, as is the task port a host service is sent; a nice value is recorded and reported but
+resource limits and credentials are the companion's, as is the task port a host service is sent (its
+messages to services do leave from its stub); a nice value is recorded and reported but
 not enforced, and the other process-wide Darwin policies (GPU, role, game mode) are refused for children; stopping a process is refused;
 `wait4` reports no stopped children and no resource usage; spawn port actions, `POSIX_SPAWN_START_SUSPENDED` and the persona, coalition and MAC extensions are refused. When the
 first process exits while others still run, its host parent only sees it end once they all have.

@@ -108,6 +108,30 @@ Port names are per task, so the kernel implements Mach IPC itself, as Darling do
 This is the largest piece of the design and the slowest path, since every message to the host crosses a
 process boundary twice. It is accepted for safety: no guest IPC ever acts on the companion's own task.
 
+### What runs today: the relay
+
+Guests still share the companion's port namespace, but a child's messages to host services already leave
+from its stub (`relay.rs`). Otherwise launchservicesd registers the companion as the application, and the
+child can never become active or take keyboard focus.
+
+* The companion packs the message, its rights and its memory into a **parcel** for the stub, which sends it
+  and reports how that went. Messages to the kernel, to other guests, and from the first guest process, which
+  has no stub, are sent directly.
+* Rights to the guest's own ports are replaced by rights to ports of the stub's (`relay/ports.rs`), which
+  passes on what it receives there. The guest's answers return the same way. The original audit trailer
+  travels as auxiliary data, so the guest sees who really sent a message.
+* Rights sent to launchd are not replaced, because other guests look them up and must find the port itself.
+
+Rules of the kernel and libxpc that shape this:
+
+* A service may require that the sender of a request made the right to answer it, on a real reply port
+  (`MPO_REPLY_PORT`). The kernel kills a sender that breaks this, so the stub answers at ports of its own.
+* A right to another task's special reply port can be used but not moved on.
+* The receive right of a connection port moves only once. The stub keeps those it receives, and a process
+  with a relay makes plain ports instead.
+* libxpc ties a connection to the first task that sends on it, and a daemon may crash on a message from a
+  second one. The companion therefore never retries a send that the stub could not make.
+
 ## Memory shared with the host
 
 Shared memory a host service hands a guest (a logd firehose buffer, WindowServer's connection memory,
@@ -144,10 +168,12 @@ in xnu (the shared region is per process but backed by one set of copied pages).
 4. Stubs: pid, exit status, signals and identity-dependent calls. **Partly done** (`stub.rs`): pid, exit
    status, and host signals to the stub ending or being ignored by the guest. Caught signals are delivered, whichever
    process sends them. `task_info(TASK_AUDIT_TOKEN)` on a child's own task
-   answers with its stub's token (libxpc traps at startup unless its pid is `getpid()`'s); other
-   identity-dependent calls still run in the companion and describe it or the stub.
-5. Mach IPC: guest namespaces and queues, proxies for host ports through the stubs. Not started: every guest
-   process shares the companion's port namespace (`FIXME (ACCURACY)`). Until then, a process that sends its
+   answers with its stub's token (libxpc traps at startup unless its pid is `getpid()`'s); messages to
+   host services leave from the stub; other identity-dependent calls still run in the companion and describe
+   it or the stub.
+5. Mach IPC: guest namespaces and queues, proxies for host ports through the stubs. **Partly done**
+   (`relay.rs`): see "What runs today". Every guest process still
+   shares the companion's port namespace (`FIXME (ACCURACY)`). Until then, a process that sends its
    task port to another guest sends a port the kernel holds for it instead (`task_port.rs`). That port answers
    `pid_for_task`, `task_suspend`, `mach_vm_*` and `mach_port_extract_right` for the process it names; other
    requests fail with `KERN_NOT_SUPPORTED`. Wine's server controls its clients through it.

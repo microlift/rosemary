@@ -4,6 +4,9 @@
 //! with the guest's status. Signals the host sends it are passed to the
 //! companion, which delivers them to the guest process.
 //!
+//! It also sends the guest process's messages to host services, for
+//! [`crate::relay`].
+//!
 //! The companion and a stub share a socket: the companion writes the guest's
 //! wait status when it exits, and the stub writes the number of each signal
 //! it catches. See "The stub" in docs/design/hypervisor-processes.md.
@@ -11,6 +14,9 @@
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
+
+use crate::relay::Relay;
 
 /// The argument that starts `rosemary-hv` as a stub.
 pub const STUB_FLAG: &str = "--stub";
@@ -46,11 +52,6 @@ fn audit_token_of(pid: i32) -> Result<[u32; AUDIT_TOKEN_WORDS], i32> {
     Ok(token)
 }
 
-/// The companion's own audit token, which messages it sends carry.
-pub fn own_audit_token() -> Result<[u32; AUDIT_TOKEN_WORDS], i32> {
-    audit_token_of(std::process::id() as i32)
-}
-
 /// `POSIX_SPAWN_CLOEXEC_DEFAULT`: the stub inherits only its socket.
 const POSIX_SPAWN_CLOEXEC_DEFAULT: libc::c_short = 0x4000;
 const NSIG: i32 = 32;
@@ -80,11 +81,17 @@ pub struct Stub {
 }
 
 impl Stub {
-    /// Start a stub for the guest program at `path`, named so in `ps`.
-    pub fn spawn(path: &str) -> Result<Self, i32> {
+    /// Start a stub for the guest program at `path`, named so in `ps`, that sends
+    /// the program's messages to the host.
+    pub fn spawn(path: &str) -> Result<(Self, Relay), i32> {
+        let companion = std::env::current_exe().map_err(|_| libc::ENOENT)?;
+        Self::spawn_from(&companion, path)
+    }
+
+    /// As [`spawn`](Self::spawn), with the companion's executable at `exe`.
+    pub fn spawn_from(exe: &Path, path: &str) -> Result<(Self, Relay), i32> {
         let (ours, theirs) =
             UnixStream::pair().map_err(|e| e.raw_os_error().unwrap_or(libc::EAGAIN))?;
-        let exe = std::env::current_exe().map_err(|_| libc::ENOENT)?;
         let cstr = |s: &str| std::ffi::CString::new(s).map_err(|_| libc::EINVAL);
         let exe = cstr(exe.to_str().ok_or(libc::ENOENT)?)?;
         let args = [cstr("rosemary-hv")?, cstr(STUB_FLAG)?, cstr(path)?];
@@ -94,7 +101,7 @@ impl Stub {
         let mut pid = 0;
         // SAFETY: the attribute and action objects are initialized before
         // use and destroyed after; every string outlives the call.
-        let r = unsafe {
+        let (r, relay) = unsafe {
             let mut actions: libc::posix_spawn_file_actions_t = core::ptr::null_mut();
             let mut attr: libc::posix_spawnattr_t = core::ptr::null_mut();
             libc::posix_spawn_file_actions_init(&mut actions);
@@ -116,17 +123,21 @@ impl Stub {
                     | libc::POSIX_SPAWN_SETSIGDEF as libc::c_short
                     | libc::POSIX_SPAWN_SETSIGMASK as libc::c_short,
             );
-            let r = libc::posix_spawn(
-                &mut pid,
-                exe.as_ptr(),
-                &actions,
-                &attr,
-                argv.as_ptr(),
-                envp.as_ptr(),
-            );
+            let relay = Relay::for_spawn(&mut attr);
+            let r = match relay {
+                Ok(_) => libc::posix_spawn(
+                    &mut pid,
+                    exe.as_ptr(),
+                    &actions,
+                    &attr,
+                    argv.as_ptr(),
+                    envp.as_ptr(),
+                ),
+                Err(e) => e,
+            };
             libc::posix_spawn_file_actions_destroy(&mut actions);
             libc::posix_spawnattr_destroy(&mut attr);
-            r
+            (r, relay)
         };
         drop(theirs);
         if r != 0 {
@@ -141,11 +152,12 @@ impl Stub {
                 libc::waitpid(pid, &mut status, 0);
             }
         })?;
-        Ok(Stub {
+        let stub = Stub {
             pid,
             socket: ours,
             audit_token,
-        })
+        };
+        Ok((stub, relay?))
     }
 
     pub fn pid(&self) -> i32 {
@@ -198,6 +210,9 @@ pub fn main() -> ! {
             // SAFETY: installs an async-signal-safe handler.
             unsafe { libc::signal(signo, on_signal as *const () as libc::sighandler_t) };
         }
+    }
+    if let Err(kr) = crate::relay::serve() {
+        eprintln!("rosemary-hv: a stub cannot send its guest's messages ({kr:#x})");
     }
     let mut status = [0u8; 4];
     loop {

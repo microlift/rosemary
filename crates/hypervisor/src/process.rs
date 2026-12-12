@@ -392,7 +392,7 @@ fn new_child(
     parent: &Arc<Process>,
     space: crate::space::GuestSpace,
     fds: FdTable,
-    stub: crate::stub::Stub,
+    (stub, relay): (crate::stub::Stub, crate::relay::Relay),
     signals: crate::signal::Actions,
 ) -> Arc<Process> {
     let pid = stub.pid();
@@ -424,6 +424,7 @@ fn new_child(
         eprintln!("[hv] signals sent to pid {pid} will not reach it: errno {e}");
     }
     *process.stub.lock().unwrap() = Some(stub);
+    let _ = process.relay.set(relay);
     parent
         .family
         .lock()

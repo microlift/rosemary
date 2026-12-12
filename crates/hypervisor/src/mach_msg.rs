@@ -12,51 +12,52 @@ use machish::memory::Prot;
 
 use crate::arm::page_size;
 use crate::kernel::Kernel;
+use crate::relay::{self, Message, Outcome};
 use crate::space::{ANYWHERE_MIN, Access, Backing};
 use crate::task_port::Answer;
 
 /// `MACH64_MSG_VECTOR`: `data` is an array of message vectors, not a message.
-const MACH64_MSG_VECTOR: u64 = 1 << 32;
-const MACH_SEND_MSG: u64 = 0x1;
+pub(crate) const MACH64_MSG_VECTOR: u64 = 1 << 32;
+pub(crate) const MACH_SEND_MSG: u64 = 0x1;
 pub(crate) const MACH_RCV_MSG: u64 = 0x2;
 pub const MACH_RCV_LARGE: u64 = 0x4;
 pub const MACH_RCV_TIMEOUT: u64 = 0x100;
 pub const MACH_RCV_TOO_LARGE: u32 = 0x1000_4004;
 
-const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
-const HEADER_SIZE: usize = 24;
+pub(crate) const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
+pub(crate) const HEADER_SIZE: usize = 24;
 /// `mach_msg_header_t.msgh_id`.
-const MSGH_ID: usize = 20;
-const BODY_SIZE: usize = 4;
+pub(crate) const MSGH_ID: usize = 20;
+pub(crate) const BODY_SIZE: usize = 4;
 /// `mach_msg_type_descriptor_t.type` is the last byte of each descriptor's second word.
 const DESCRIPTOR_TYPE: usize = 11;
 /// A port descriptor's `disposition`.
-const DESCRIPTOR_DISPOSITION: usize = 10;
-const MACH_MSG_TYPE_COPY_SEND: u8 = 19;
-const MACH_MSG_TYPE_MAKE_SEND: u8 = 20;
-const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
-const MACH_MSG_OOL_DESCRIPTOR: u8 = 1;
+pub(crate) const DESCRIPTOR_DISPOSITION: usize = 10;
+pub(crate) const MACH_MSG_TYPE_COPY_SEND: u8 = 19;
+pub(crate) const MACH_MSG_TYPE_MAKE_SEND: u8 = 20;
+pub(crate) const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
+pub(crate) const MACH_MSG_OOL_DESCRIPTOR: u8 = 1;
 const MACH_MSG_OOL_PORTS_DESCRIPTOR: u8 = 2;
 const MACH_MSG_OOL_VOLATILE_DESCRIPTOR: u8 = 3;
 const MACH_MSG_GUARDED_PORT_DESCRIPTOR: u8 = 4;
-const PORT_DESCRIPTOR_SIZE: usize = 12;
-const DESCRIPTOR_SIZE: usize = 16;
+pub(crate) const PORT_DESCRIPTOR_SIZE: usize = 12;
+pub(crate) const DESCRIPTOR_SIZE: usize = 16;
 /// Out-of-line descriptor fields (64-bit layout).
-const OOL_DEALLOCATE: usize = 8;
+pub(crate) const OOL_DEALLOCATE: usize = 8;
 const OOL_SIZE: usize = 12;
 /// `mach_msg_trailer_t.msgh_trailer_size`, just past `msgh_size`.
-const TRAILER_SIZE_FIELD: usize = 4;
+pub(crate) const TRAILER_SIZE_FIELD: usize = 4;
 
 const MACH_SEND_INVALID_MEMORY: u32 = 0x1000_000c;
 const MACH_SEND_INVALID_TYPE: u32 = 0x1000_000f;
-const MACH_SEND_INVALID_DATA: u32 = 0x1000_0002;
+pub(crate) const MACH_SEND_INVALID_DATA: u32 = 0x1000_0002;
 /// Upper bound on one bounced message buffer.
 const MAX_MESSAGE: usize = 64 << 20;
 const MACH_RCV_INVALID_DATA: u32 = 0x1000_4008;
-const MACH_MSG_SUCCESS: u32 = 0;
+pub(crate) const MACH_MSG_SUCCESS: u32 = 0;
 
 unsafe extern "C" {
-    fn mach_msg2_trap(
+    pub(crate) fn mach_msg2_trap(
         data: *mut u8,
         options: u64,
         msgh_bits_and_send_size: u64,
@@ -68,18 +69,19 @@ unsafe extern "C" {
     ) -> i32;
     static mach_task_self_: u32;
     fn mach_vm_deallocate(task: u32, address: u64, size: u64) -> i32;
+    pub(crate) fn mach_msg_destroy(msg: *mut u8);
 }
 
-fn u32_at(b: &[u8], o: usize) -> u32 {
+pub(crate) fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
-fn u64_at(b: &[u8], o: usize) -> u64 {
+pub(crate) fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
 /// The byte range of each descriptor in a complex message, with its type.
-fn descriptors(msg: &[u8]) -> Option<Vec<(usize, u8)>> {
+pub(crate) fn descriptors(msg: &[u8]) -> Option<Vec<(usize, u8)>> {
     let count = u32_at(msg.get(..HEADER_SIZE + BODY_SIZE)?, HEADER_SIZE) as usize;
     let mut at = HEADER_SIZE + BODY_SIZE;
     let mut out = Vec::with_capacity(count);
@@ -96,7 +98,7 @@ fn descriptors(msg: &[u8]) -> Option<Vec<(usize, u8)>> {
 }
 
 /// Element size of an out-of-line descriptor's region, as a count of bytes per unit.
-fn ool_unit(ty: u8) -> Option<u64> {
+pub(crate) fn ool_unit(ty: u8) -> Option<u64> {
     match ty {
         MACH_MSG_OOL_DESCRIPTOR | MACH_MSG_OOL_VOLATILE_DESCRIPTOR => Some(1),
         MACH_MSG_OOL_PORTS_DESCRIPTOR => Some(4),
@@ -322,16 +324,68 @@ fn name_sender(k: &Kernel, destination: u32, desc: &mut [u8]) {
     }
 }
 
+/// Offer the message in `data`, with trap arguments `x`, to the stub of a guest child.
+fn offer(k: &Kernel, x: &[u64; 8], data: &[u8], aux: &[u8]) -> Outcome {
+    let Some(relay) = k.process.relay.get() else {
+        return Outcome::NotTaken;
+    };
+    relay.send(x, &Message::new(x, data, aux), || k.control.is_ending())
+}
+
+/// Hand the guest back the message it sent from `address`, which the host could not
+/// deliver and returned in `msg`.
+fn give_back(k: &mut Kernel, address: u64, msg: &mut [u8]) {
+    let len = msg.len();
+    // What cannot be copied out is lost to the guest, as it is in xnu.
+    if finish_receive(k, msg, len).is_ok() {
+        let _ = k.space().copy_out(address, msg, Access::Write);
+    }
+}
+
+/// Receive into `buf` with the trap arguments `x`, which do not send, what may be a
+/// message that the guest's stub passes on.
+fn receive_from_anyone(
+    x: &[u64; 8],
+    buf: &mut [u8],
+    stub: &[u32; crate::stub::AUDIT_TOKEN_WORDS],
+) -> u32 {
+    // The guest may have left those of an earlier send, which a plain receive ignores.
+    let x = relay::receive_only(x);
+    let mut aux = [0; relay::ORIGIN_SIZE];
+    let mut vectors = [0; MACH_MSGV_MAX_COUNT * MSGV_SIZE];
+    let rcv_size = x[6] as u32;
+    let parts = [
+        (buf.as_mut_ptr() as u64, rcv_size),
+        (aux.as_mut_ptr() as u64, aux.len() as u32),
+    ];
+    for (vector, (address, size)) in vectors.chunks_mut(MSGV_SIZE).zip(parts) {
+        vector[MSGV_DATA..MSGV_DATA + 8].copy_from_slice(&address.to_le_bytes());
+        vector[MSGV_RCV_SIZE..MSGV_RCV_SIZE + 4].copy_from_slice(&size.to_le_bytes());
+    }
+    let priority = x[6] >> 32 << 32;
+    // SAFETY: the vectors name two live buffers, each as long as they say.
+    let kr = unsafe {
+        mach_msg2_trap(
+            vectors.as_mut_ptr(),
+            x[1] | MACH64_MSG_VECTOR,
+            x[2],
+            x[3],
+            x[4],
+            x[5],
+            priority | MACH_MSGV_MAX_COUNT as u64,
+            x[7],
+        )
+    } as u32;
+    if kr == MACH_MSG_SUCCESS {
+        relay::restore_sender(buf, &aux, stub);
+    }
+    kr
+}
+
 /// Move the out-of-line regions of the message the host received into `msg`
 /// into guest memory, and return the bytes to copy out: header, body and trailer.
 fn finish_receive(k: &mut Kernel, msg: &mut [u8], rcv_size: usize) -> Result<usize, u32> {
     let msgh_size = u32_at(msg, 4) as usize;
-    if u32_at(msg, MSGH_ID) == crate::xpc::PIPE_REPLY_ID
-        && let Some(child) = crate::process::child_audit_token(k)
-        && let Ok(companion) = crate::stub::own_audit_token()
-    {
-        crate::xpc::readdress(msg, &companion, &child);
-    }
     if u32_at(msg, 0) & MACH_MSGH_BITS_COMPLEX != 0 {
         let descs = descriptors(&msg[..msgh_size.min(msg.len())]).ok_or(MACH_RCV_INVALID_DATA)?;
         for (at, ty) in descs {
@@ -364,7 +418,7 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
     let options = x[1];
     let send_size = (x[2] >> 32) as u32;
     let rcv_size = x[6] as u32;
-    let sending = options & MACH_SEND_MSG != 0;
+    let mut sending = options & MACH_SEND_MSG != 0;
     let receiving = options & MACH_RCV_MSG != 0;
 
     let len =
@@ -380,6 +434,27 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
             return u64::from(kr);
         }
     }
+    let mut x = *x;
+    if sending {
+        let msg = &mut buf[..send_size as usize];
+        match offer(k, &x, msg, &[]) {
+            Outcome::NotTaken => {}
+            Outcome::Sent => {
+                sent(k, std::mem::take(&mut outgoing), true, MACH_MSG_SUCCESS);
+                if !receiving {
+                    return u64::from(MACH_MSG_SUCCESS);
+                }
+                x = relay::receive_only(&x);
+                sending = false;
+            }
+            Outcome::Failed(kr) => return u64::from(kr),
+            Outcome::Refused(kr, mut message) => {
+                sent(k, outgoing, true, kr);
+                give_back(k, data, &mut message.data);
+                return u64::from(kr);
+            }
+        }
+    }
     let id = (x[4] >> 32) as u32;
     let bounce = if sending {
         crate::iokit::prepare(k, id, &mut buf[..send_size as usize])
@@ -392,21 +467,19 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
         None
     };
 
-    // The header travels in registers, so only the buffer address changes.
-    // SAFETY: `buf` holds `len` bytes, at least both sizes passed.
-    let kr = unsafe {
-        mach_msg2_trap(
-            buf.as_mut_ptr(),
-            options,
-            x[2],
-            x[3],
-            x[4],
-            x[5],
-            x[6],
-            x[7],
-        )
-    } as u32;
+    let kr = match crate::process::child_audit_token(k) {
+        Some(stub) if receiving && !sending => receive_from_anyone(&x, &mut buf, &stub),
+        // The header travels in registers, so only the buffer address changes.
+        // SAFETY: `buf` holds `len` bytes, at least both sizes passed.
+        _ => unsafe {
+            mach_msg2_trap(buf.as_mut_ptr(), x[1], x[2], x[3], x[4], x[5], x[6], x[7]) as u32
+        },
+    };
     sent(k, outgoing, sending, kr);
+    if sending && relay::returns_message(kr) {
+        give_back(k, data, &mut buf[..send_size as usize]);
+        return u64::from(kr);
+    }
     // A driver may have mapped memory where it freed memory still in stage
     // 2, and the reply is how the guest would learn the address.
     if sending && crate::iokit::is_iokit(id) && !is_send_error(kr) {
@@ -461,11 +534,12 @@ fn is_send_error(kr: u32) -> bool {
     (MACH_SEND_ERROR_BASE..MACH_RCV_ERROR_BASE).contains(&kr)
 }
 
-/// Release what a sent message asked to deallocate, once the host took it.
+/// Release what a sent message asked to deallocate, once the host took it. One it
+/// returned has new copies.
 fn sent(k: &mut Kernel, outgoing: Outgoing, sending: bool, kr: u32) {
     let Outgoing { regions, release } = outgoing;
     drop(regions);
-    if sending && kr == MACH_MSG_SUCCESS {
+    if sending && (kr == MACH_MSG_SUCCESS || relay::returns_message(kr)) {
         for (addr, size) in release {
             k.space().unmap(addr, size);
         }
@@ -473,10 +547,10 @@ fn sent(k: &mut Kernel, outgoing: Outgoing, sending: bool, kr: u32) {
 }
 
 /// `mach_msg_vector_t`: data, receive address, send size, receive size.
-const MSGV_SIZE: usize = 24;
-const MSGV_DATA: usize = 0;
+pub(crate) const MSGV_SIZE: usize = 24;
+pub(crate) const MSGV_DATA: usize = 0;
 const MSGV_RCV_ADDR: usize = 8;
-const MSGV_SEND_SIZE: usize = 16;
+pub(crate) const MSGV_SEND_SIZE: usize = 16;
 const MSGV_RCV_SIZE: usize = 20;
 /// `MACH_MSGV_MAX_COUNT`: the message and its auxiliary data.
 const MACH_MSGV_MAX_COUNT: usize = 2;
@@ -488,7 +562,7 @@ const AUX_SIZE_FIELD: usize = 0;
 /// `mach_msg_vector_t`, and the send and receive sizes are vector counts.
 fn vector_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
     let options = x[1];
-    let sending = options & MACH_SEND_MSG != 0;
+    let mut sending = options & MACH_SEND_MSG != 0;
     let receiving = options & MACH_RCV_MSG != 0;
     let send_count = if sending { (x[2] >> 32) as usize } else { 0 };
     let rcv_count = if receiving { x[6] as u32 as usize } else { 0 };
@@ -557,28 +631,81 @@ fn vector_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
             .copy_from_slice(&rcv_addr.to_le_bytes());
         buffers.push(buf);
     }
+    let mut arguments = *x;
+    if sending {
+        let size = |i| field(&vectors, i, MSGV_SEND_SIZE) as usize;
+        let aux = match send_count {
+            MACH_MSGV_MAX_COUNT => buffers[1][..size(1)].to_vec(),
+            _ => Vec::new(),
+        };
+        let msg = &mut buffers[MACH_MSGV_IDX_MSG][..size(MACH_MSGV_IDX_MSG)];
+        match offer(k, x, msg, &aux) {
+            Outcome::NotTaken => {}
+            Outcome::Sent => {
+                sent(k, std::mem::take(&mut outgoing), true, MACH_MSG_SUCCESS);
+                if !receiving {
+                    return u64::from(MACH_MSG_SUCCESS);
+                }
+                arguments = relay::receive_only(x);
+                sending = false;
+            }
+            Outcome::Failed(kr) => return u64::from(kr),
+            Outcome::Refused(kr, mut message) => {
+                sent(k, outgoing, true, kr);
+                let address = field(&vectors, MACH_MSGV_IDX_MSG, MSGV_DATA);
+                give_back(k, address, &mut message.data);
+                return u64::from(kr);
+            }
+        }
+    }
+    let stub = crate::process::child_audit_token(k).filter(|_| receiving);
+    if stub.is_some() && count == 1 {
+        // The stub says who sent a message in the part the guest leaves out.
+        let mut aux = vec![0; relay::ORIGIN_SIZE];
+        let mut vector = [0; MSGV_SIZE];
+        vector[MSGV_DATA..MSGV_DATA + 8].copy_from_slice(&(aux.as_mut_ptr() as u64).to_le_bytes());
+        vector[MSGV_RCV_SIZE..].copy_from_slice(&(aux.len() as u32).to_le_bytes());
+        host_vectors.extend(vector);
+        buffers.push(aux);
+        arguments[6] += 1;
+    }
     // SAFETY: every vector names a live buffer of at least its sizes.
     let kr = unsafe {
         mach_msg2_trap(
             host_vectors.as_mut_ptr(),
-            options,
-            x[2],
-            x[3],
-            x[4],
-            x[5],
-            x[6],
-            x[7],
+            arguments[1],
+            arguments[2],
+            arguments[3],
+            arguments[4],
+            arguments[5],
+            arguments[6],
+            arguments[7],
         )
     } as u32;
     sent(k, outgoing, sending, kr);
+    if sending && relay::returns_message(kr) {
+        let size = field(&vectors, MACH_MSGV_IDX_MSG, MSGV_SEND_SIZE) as usize;
+        let address = field(&vectors, MACH_MSGV_IDX_MSG, MSGV_DATA);
+        give_back(k, address, &mut buffers[MACH_MSGV_IDX_MSG][..size]);
+        return u64::from(kr);
+    }
     if !receiving || (kr != MACH_MSG_SUCCESS && kr != MACH_RCV_TOO_LARGE) {
         return u64::from(kr);
     }
+    if kr == MACH_MSG_SUCCESS
+        && let Some(stub) = stub
+        && let [msg, aux, ..] = &mut buffers[..]
+        && relay::restore_sender(msg, aux, &stub)
+    {
+        // The guest is to see no auxiliary data.
+        aux.fill(0);
+        let size = MSGV_SIZE + MSGV_RCV_SIZE;
+        host_vectors[size..size + 4].fill(0);
+    }
     // The kernel reports received sizes in the vectors.
     for i in 0..count {
-        let at = i * MSGV_SIZE;
-        vectors[at + MSGV_RCV_SIZE..at + MSGV_RCV_SIZE + 4]
-            .copy_from_slice(&host_vectors[at + MSGV_RCV_SIZE..at + MSGV_RCV_SIZE + 4]);
+        let at = i * MSGV_SIZE + MSGV_RCV_SIZE;
+        vectors[at..at + 4].copy_from_slice(&host_vectors[at..at + 4]);
     }
     if k.space().copy_out(x[0], &vectors, Access::Write).is_err() {
         return u64::from(MACH_RCV_INVALID_DATA);

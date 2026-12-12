@@ -162,6 +162,8 @@ pub struct Process {
     pub execing: AtomicBool,
     /// The host process standing in for this one, for all but the first.
     pub stub: Mutex<Option<crate::stub::Stub>>,
+    /// How its stub sends its messages to host services, for a process that has one.
+    pub relay: std::sync::OnceLock<crate::relay::Relay>,
 }
 
 impl Process {
@@ -204,6 +206,7 @@ impl Process {
             exiting: Arc::default(),
             execing: AtomicBool::new(false),
             stub: Mutex::new(None),
+            relay: std::sync::OnceLock::new(),
         }
     }
 
