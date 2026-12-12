@@ -198,13 +198,16 @@ fn macos_callback_shim_for(name: &str) -> Option<CallbackShim> {
     iokit::shim_for(name).or_else(|| coremedia::callback_shim_for(name))
 }
 
-/// The two variadics whose format string is an `NSString`, and so are Foundation's.
+/// The variadics whose format string is an `NSString`, and so are Foundation's.
 fn foundation_variadic(name: &str) -> Option<Shim> {
     match name {
         "NSLog" => Some(bind!("NSLog" => nslog::nslog)),
         // The other `NSString`-format variadic, and the one a Cocoa game reports a
         // fatal error through. See [`nslog::run_alert_panel`].
         "NSRunAlertPanel" => Some(bind!("NSRunAlertPanel" => nslog::run_alert_panel)),
+        "CFStringCreateWithFormat" => {
+            Some(bind!("CFStringCreateWithFormat" => nslog::cfstring_create_with_format))
+        }
         _ => None,
     }
 }

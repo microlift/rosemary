@@ -279,6 +279,153 @@ fn display_link_nominal_period(
     Ok(())
 }
 
+/// Call host `f` with the one or two rectangles the guest passed.
+macro_rules! rects_to {
+    ($name:ident, $doc:literal, [$($offset:literal),+], $ty:ty, $store:expr) => {
+        #[doc = $doc]
+        fn $name(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+            let host = host_or_refuse(symbol)?;
+            // SAFETY: every symbol [`shim_for`] routes here has this prototype,
+            // resolved out of a framework this process has loaded.
+            let f: $ty = unsafe { core::mem::transmute::<u64, $ty>(host) };
+            let out = f($(rect_argument(symbol, ctx, mem, $offset)?),+);
+            $store(symbol, ctx, mem, out)
+        }
+    };
+}
+
+/// Return a one-byte boolean.
+fn store_bool(_: &str, ctx: &mut RegisterContext, _: &mut dyn GuestMemory, out: u8) -> Result<()> {
+    ctx.rax = u64::from(out);
+    Ok(())
+}
+
+/// Return a rectangle through the hidden buffer in `rdi`.
+fn store_rect(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    out: CgRect,
+) -> Result<()> {
+    let buffer = ctx.rdi;
+    mem.write_bytes(buffer, &out.to_le_bytes(), symbol)?;
+    ctx.rax = buffer;
+    Ok(())
+}
+
+rects_to!(
+    rect_predicate,
+    "`bool CGRectIsEmpty(CGRect)` and the predicates like it.",
+    [0],
+    extern "C" fn(CgRect) -> u8,
+    store_bool
+);
+rects_to!(
+    rect_pair_predicate,
+    "`BOOL NSIntersectsRect(NSRect, NSRect)` and the predicates like it.",
+    [0, 32],
+    extern "C" fn(CgRect, CgRect) -> u8,
+    store_bool
+);
+rects_to!(
+    rect_pair_combine,
+    "`CGRect CGRectUnion(CGRect, CGRect)` and `NSIntersectionRect`.",
+    [0, 32],
+    extern "C" fn(CgRect, CgRect) -> CgRect,
+    store_rect
+);
+
+/// `bool CGRectContainsPoint(CGRect, CGPoint)`, the point in `xmm0` and `xmm1`.
+fn rect_contains_point(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let host = host_or_refuse(symbol)?;
+    let rect = rect_argument(symbol, ctx, mem, 0)?;
+    // SAFETY: the symbol [`shim_for`] matched has this prototype, a `CGPoint`
+    // being two floating-point registers on both ABIs.
+    let f: extern "C" fn(CgRect, f64, f64) -> u8 =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(CgRect, f64, f64) -> u8>(host) };
+    let (x, y) = (ctx.xmm[0][0], ctx.xmm[1][0]);
+    ctx.rax = u64::from(f(rect, f64::from_bits(x), f64::from_bits(y)));
+    Ok(())
+}
+
+/// `CGRect CGPathGetBoundingBox(CGPathRef)`, the path in `rsi` after the hidden buffer.
+fn path_bounding_box(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let host = host_or_refuse(symbol)?;
+    // SAFETY: the symbol [`shim_for`] matched has this prototype.
+    let f: extern "C" fn(u64) -> CgRect =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(u64) -> CgRect>(host) };
+    store_rect(symbol, ctx, mem, f(ctx.rsi))
+}
+
+/// `void CGPathAddRect(CGMutablePathRef, const CGAffineTransform *, CGRect)`
+fn path_add_rect(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let host = host_or_refuse(symbol)?;
+    let rect = rect_argument(symbol, ctx, mem, 0)?;
+    // SAFETY: as above; the transform is six `double`s on both ABIs.
+    let f: extern "C" fn(u64, u64, CgRect) =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(u64, u64, CgRect)>(host) };
+    f(ctx.rdi, ctx.rsi, rect);
+    Ok(())
+}
+
+/// `CGImageRef CGImageCreateWithImageInRect(CGImageRef, CGRect)`
+fn image_in_rect(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let host = host_or_refuse(symbol)?;
+    let rect = rect_argument(symbol, ctx, mem, 0)?;
+    // SAFETY: as above.
+    let f: extern "C" fn(u64, CgRect) -> u64 =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(u64, CgRect) -> u64>(host) };
+    ctx.rax = f(ctx.rdi, rect);
+    Ok(())
+}
+
+/// `void NSFrameRectWithWidth(NSRect, CGFloat)`
+fn frame_rect_with_width(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let host = host_or_refuse(symbol)?;
+    let rect = rect_argument(symbol, ctx, mem, 0)?;
+    // SAFETY: as above.
+    let f: extern "C" fn(CgRect, f64) =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(CgRect, f64)>(host) };
+    f(rect, f64::from_bits(ctx.xmm[0][0]));
+    Ok(())
+}
+
+/// `NSRange`, as both ABIs carry one: two integer registers.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NsRange {
+    location: u64,
+    length: u64,
+}
+
+/// `NSRange NSIntersectionRange(NSRange, NSRange)`
+fn intersection_range(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    _mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let host = host_or_refuse(symbol)?;
+    let range = |location, length| NsRange { location, length };
+    // SAFETY: as above.
+    let f: extern "C" fn(NsRange, NsRange) -> NsRange =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(NsRange, NsRange) -> NsRange>(host) };
+    let out = f(range(ctx.rdi, ctx.rsi), range(ctx.rdx, ctx.rcx));
+    (ctx.rax, ctx.rdx) = (out.location, out.length);
+    Ok(())
+}
+
 /// One of this module's implementations, in the shape [`crate::shims`] wants.
 pub type Shim = crate::shims::Shim;
 
@@ -317,6 +464,23 @@ pub fn shim_for(name: &str) -> Option<Shim> {
         "CGRectGetMinY" => Some(bind!("CGRectGetMinY" => rect_accessor)),
         "CGRectGetMidY" => Some(bind!("CGRectGetMidY" => rect_accessor)),
         "CGRectGetMaxY" => Some(bind!("CGRectGetMaxY" => rect_accessor)),
+        "CGRectIsEmpty" => Some(bind!("CGRectIsEmpty" => rect_predicate)),
+        "CGRectIsInfinite" => Some(bind!("CGRectIsInfinite" => rect_predicate)),
+        "CGRectIsNull" => Some(bind!("CGRectIsNull" => rect_predicate)),
+        "NSIsEmptyRect" => Some(bind!("NSIsEmptyRect" => rect_predicate)),
+        "NSContainsRect" => Some(bind!("NSContainsRect" => rect_pair_predicate)),
+        "NSIntersectsRect" => Some(bind!("NSIntersectsRect" => rect_pair_predicate)),
+        "CGRectContainsRect" => Some(bind!("CGRectContainsRect" => rect_pair_predicate)),
+        "CGRectContainsPoint" => Some(bind!("CGRectContainsPoint" => rect_contains_point)),
+        "CGRectUnion" => Some(bind!("CGRectUnion" => rect_pair_combine)),
+        "NSIntersectionRect" => Some(bind!("NSIntersectionRect" => rect_pair_combine)),
+        "CGPathGetBoundingBox" => Some(bind!("CGPathGetBoundingBox" => path_bounding_box)),
+        "CGPathAddRect" => Some(bind!("CGPathAddRect" => path_add_rect)),
+        "CGImageCreateWithImageInRect" => {
+            Some(bind!("CGImageCreateWithImageInRect" => image_in_rect))
+        }
+        "NSFrameRectWithWidth" => Some(bind!("NSFrameRectWithWidth" => frame_rect_with_width)),
+        "NSIntersectionRange" => Some(bind!("NSIntersectionRange" => intersection_range)),
         _ => None,
     }
 }
@@ -346,6 +510,30 @@ mod tests {
 
     /// Against the host, so the claim is about CoreGraphics rather than about this
     /// module's arithmetic.
+    #[test]
+    fn a_point_is_tested_against_the_rect_on_the_stack() {
+        let Some(_) = crate::host::symbol("CGRectContainsPoint") else {
+            return;
+        };
+        let rect = CgRect {
+            x: 10.0,
+            y: 20.0,
+            width: 30.0,
+            height: 40.0,
+        }
+        .to_le_bytes();
+        let contains = |x: f64, y: f64| {
+            let mut ctx = RegisterContext::new();
+            ctx.rsp = rect.as_ptr() as u64;
+            (ctx.xmm[0][0], ctx.xmm[1][0]) = (x.to_bits(), y.to_bits());
+            let mut mem = crate::vm::GuestView::new(Vec::new());
+            rect_contains_point("_CGRectContainsPoint", &mut ctx, &mut mem).expect("callable");
+            ctx.rax
+        };
+        assert_eq!(contains(11.0, 59.0), 1);
+        assert_eq!(contains(59.0, 11.0), 0, "x and y swapped");
+    }
+
     #[test]
     fn the_main_displays_bounds_land_in_the_guests_buffer() {
         let Some(_) = crate::host::symbol("CGDisplayBounds") else {

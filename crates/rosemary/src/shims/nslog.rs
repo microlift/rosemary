@@ -145,6 +145,31 @@ pub fn render_format(
     render(&fmt, &mut args).map(Some)
 }
 
+/// Service `CFStringCreateWithFormat(allocator, formatOptions, format, ...)`.
+///
+/// FIXME (ACCURACY): the options' locale is not consulted, as `NSLog`'s is not.
+pub fn cfstring_create_with_format(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let allocator = ctx.rdi;
+    let text = render_format(symbol, ctx, &*mem, ctx.rdx, 3)?;
+    ctx.rax = match (text, dlsym("CFStringCreateWithBytes")) {
+        (Some(text), Some(create)) => {
+            // SAFETY: CoreFoundation's own, called with its declared signature;
+            // it copies the bytes.
+            unsafe {
+                let f: unsafe extern "C" fn(u64, *const u8, isize, u32, u8) -> u64 =
+                    core::mem::transmute(create);
+                f(allocator, text.as_ptr(), text.len() as isize, UTF8, 0)
+            }
+        }
+        _ => 0,
+    };
+    Ok(())
+}
+
 /// `bytes` as an autoreleased `NSString`, with every `%` doubled.
 pub fn escaped_string(bytes: &[u8]) -> Option<u64> {
     let mut escaped = Vec::with_capacity(bytes.len());
