@@ -1,8 +1,8 @@
 //! Per-process descriptor tables. Every guest process lives in the one
 //! companion process, so a guest descriptor names an entry of its process's
 //! table, which holds a host descriptor of the companion's. Entries that a
-//! fork or `dup` made share one host descriptor, as xnu's share one open
-//! file; the host descriptor is closed with the last entry naming it.
+//! fork made share one host descriptor. A `dup` has its own host descriptor
+//! for the same open file, so kqueue can register each descriptor separately.
 //!
 //! A syscall whose arguments include a descriptor must say which in
 //! [`fd_args`], or translate them itself; one that makes a descriptor must
@@ -61,6 +61,15 @@ impl HostFd {
 
     pub fn raw(&self) -> RawFd {
         self.fd
+    }
+
+    fn duplicate(&self) -> Result<Arc<Self>, i32> {
+        // SAFETY: self keeps the descriptor live.
+        let fd = unsafe { libc::fcntl(self.fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(host_errno());
+        }
+        Ok(Self::new(fd, self.kind, None))
     }
 
     pub fn guard(&self) -> Option<Guard> {
@@ -331,14 +340,22 @@ impl FdTable {
         }
     }
 
-    /// `dup` and `fcntl(F_DUPFD)`: another entry for the same host descriptor.
+    /// `dup` and `fcntl(F_DUPFD)`: another descriptor for the same open file.
     pub fn dup(&mut self, guest: i32, min: usize, cloexec: bool) -> Result<i32, i32> {
         let file = self.slot(guest)?.file.clone();
         if file.guard().is_some_and(|g| g.flags & GUARD_DUP != 0) {
             eprintln!("[hv] refusing dup of guarded descriptor {guest}");
             return Err(libc::EPERM);
         }
-        self.install_file(file, cloexec, min)
+        let at = self.lowest_free(min)?;
+        self.put(
+            at,
+            Slot {
+                file: file.duplicate()?,
+                cloexec,
+            },
+        );
+        Ok(at as i32)
     }
 
     /// `dup2(from, to)`: `to` names what `from` does, closing what it named.
@@ -360,7 +377,7 @@ impl FdTable {
         self.put(
             to_index,
             Slot {
-                file,
+                file: file.duplicate()?,
                 cloexec: false,
             },
         );
@@ -1105,6 +1122,23 @@ mod tests {
             open.descriptors() as u64,
             max_files_per_proc().min(usize::MAX as u64)
         );
+    }
+
+    #[test]
+    fn events_name_the_registered_duplicate() {
+        const KEVENT_SIZE: usize = 32;
+        let (r, w) = host_pipe();
+        let mut fds = FdTable::default();
+        let original = fds.install(r, Kind::Plain, None).unwrap();
+        fds.install(w, Kind::Plain, None).unwrap();
+        let duplicate = fds.dup(original, 0, false).unwrap();
+        let mut event = [0; KEVENT_SIZE];
+        event[..8].copy_from_slice(&(duplicate as u64).to_le_bytes());
+        event[KEV_FILTER..KEV_FILTER + 2].copy_from_slice(&EVFILT_READ.to_le_bytes());
+        let files = fds.knotes_to_host(&mut event, KEVENT_SIZE).unwrap();
+        assert_ne!(files[0].raw(), fds.host(original).unwrap());
+        fds.knotes_to_guest(&mut event, KEVENT_SIZE);
+        assert_eq!(ident(&event), duplicate as u64);
     }
 
     #[test]

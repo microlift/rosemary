@@ -1806,6 +1806,11 @@ mod tests {
         apply_file_actions(&actions, &mut fds, &Cwd::default(), true).unwrap();
         assert!(!fds.is_open(0), "not named by an action");
         assert!(!fds.is_open(1));
-        assert_eq!(fds.host(4), Ok(pipe[1]));
+        let fd = fds.host(4).unwrap();
+        // SAFETY: fd is owned by fds and F_GETFL takes no other arguments.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE,
+            libc::O_WRONLY
+        );
     }
 }
