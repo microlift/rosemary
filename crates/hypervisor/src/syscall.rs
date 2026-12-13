@@ -316,28 +316,38 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
         match number {
             bsd::SYS_read | bsd::SYS_read_nocancel => {
                 let mut buf = out_buffer(a.x[2])?;
-                let n = host(libc::read(a.int(0), buf.as_mut_ptr().cast(), buf.len()) as i64)?;
+                let n = crate::workq::blocking(k, |_| {
+                    host(libc::read(a.int(0), buf.as_mut_ptr().cast(), buf.len()) as i64)
+                })?;
                 copy_out(k, a.x[1], &buf[..n.0 as usize])?;
                 Ok(n)
             }
             bsd::SYS_pread | bsd::SYS_pread_nocancel => {
                 let mut buf = out_buffer(a.x[2])?;
-                let n =
+                let n = crate::workq::blocking(k, |_| {
                     host(
                         libc::pread(a.int(0), buf.as_mut_ptr().cast(), buf.len(), a.x[3] as i64)
                             as i64,
-                    )?;
+                    )
+                })?;
                 copy_out(k, a.x[1], &buf[..n.0 as usize])?;
                 Ok(n)
             }
             bsd::SYS_write | bsd::SYS_write_nocancel => {
                 let buf = copy_in(k, a.x[1], a.x[2] as usize)?;
-                host(libc::write(a.int(0), buf.as_ptr().cast(), buf.len()) as i64)
+                crate::workq::blocking(k, |_| {
+                    host(libc::write(a.int(0), buf.as_ptr().cast(), buf.len()) as i64)
+                })
             }
             bsd::SYS_writev | bsd::SYS_writev_nocancel => writev(k, a.int(0), a.x[1], a.x[2]),
             bsd::SYS_pwrite => {
                 let buf = copy_in(k, a.x[1], a.x[2] as usize)?;
-                host(libc::pwrite(a.int(0), buf.as_ptr().cast(), buf.len(), a.x[3] as i64) as i64)
+                crate::workq::blocking(k, |_| {
+                    host(
+                        libc::pwrite(a.int(0), buf.as_ptr().cast(), buf.len(), a.x[3] as i64)
+                            as i64,
+                    )
+                })
             }
             bsd::SYS_open | bsd::SYS_open_nocancel => {
                 let p = path(k, a.x[0])?;
@@ -636,8 +646,10 @@ fn writev(k: &mut Kernel, fd: i32, iov: u64, count: u64) -> SysResult {
             iov_len: b.len(),
         })
         .collect();
-    // SAFETY: every iovec names a live bounce buffer of its length.
-    host(unsafe { libc::writev(fd, host_iov.as_ptr(), count as i32) } as i64)
+    crate::workq::blocking(k, |_| {
+        // SAFETY: every iovec names a live bounce buffer of its length.
+        host(unsafe { libc::writev(fd, host_iov.as_ptr(), count as i32) } as i64)
+    })
 }
 
 /// `struct msghdr` for 64-bit callers: name, namelen, iov, iovlen,

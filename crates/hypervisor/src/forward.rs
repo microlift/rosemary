@@ -219,9 +219,9 @@ fn table(number: u32, a: &Args) -> Option<Call> {
             InOut(Fixed(INT_SIZE)),
         ]),
         bsd::SYS_getlogin => call(&[Out(Of(1)), Scalar]),
+        bsd::SYS_flock => waits(&[Scalar, Scalar]),
         bsd::SYS_fsync
         | bsd::SYS_fsync_nocancel
-        | bsd::SYS_flock
         | bsd::SYS_ftruncate
         | bsd::SYS_fchmod
         | bsd::SYS_fchown
