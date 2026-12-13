@@ -39,11 +39,13 @@ pub struct Swap {
 /// kernel maps and protects memory in, an `int`. Any other kernel answers `ENOENT`.
 pub const HV_PAGE_SIZE_SYSCTL: &core::ffi::CStr = c"rosemary.hv.page_size";
 
+#[static_init::dynamic]
+static PROTECTION_GRANULE: u64 = sys::protection_granule().unwrap_or_else(page_size);
+
 /// The smallest range the kernel maps and protects, which may be finer than
 /// the [`page_size`] processes are told to lay themselves out by.
 pub fn protection_granule() -> u64 {
-    static GRANULE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *GRANULE.get_or_init(|| sys::protection_granule().unwrap_or_else(page_size))
+    *PROTECTION_GRANULE
 }
 
 pub fn page_size() -> u64 {
