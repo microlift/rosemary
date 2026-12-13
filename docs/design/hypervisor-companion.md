@@ -214,6 +214,11 @@ headers, which the SDK does not ship:
   `ipc_entry_name_mask` does) the owner. `NOTE_WL_END_OWNERSHIP` only ends the caller's own ownership: a sync owner
   that hands the queue to the next waiter and then deletes its own knote must not clear the new owner. Getting
   this wrong let a servicer start on a queue a waiter held, and libdispatch crashed with "Invalid wlh state".
+* A stale change that would add a knote adds none, even when `NOTE_WL_IGNORE_ESTALE` hides the error. libdispatch
+  adds a pre-woken knote for the owner it sees (`SYNC_WAKE | DISCOVER_OWNER | IGNORE_ESTALE`); keeping it after the
+  owner left made that thread's next `SYNC_WAIT` return at once, with its stack frame still queued.
+* A stale `NOTE_WL_END_OWNERSHIP` change fails but still ends the caller's ownership. An owner does not keep a
+  workloop alive: with no knotes, servicer or `kevent_id` call left, the workloop and its owner are forgotten.
 * A workloop is serviced by one thread at a time, and by none while it has an owner. The upcall sets
   `WQ_FLAG_THREAD_WORKLOOP` (`0x400000`). The event list sits below `pthread_t` as for kevent threads, with the
   workloop id in the 8 bytes below it, and the stack starts below the id.
@@ -226,7 +231,8 @@ shared by all workloops. Each is registered `EV_UDATA_SPECIFIC` under a token of
 routes fired events back to the workloop, where they need a servicer like a thread request does. The route table is
 held across the registration: a knote whose port already has a message fires at once, and the watcher drops an
 event it has no route for. Deleting a knote
-drops its queued events. `EVFILT_MACHPORT` with `MACH_RCV_MSG` (Mach channels, XPC) receives its message at delivery, as
+drops its queued events. The host drops a oneshot as it fires, but the guest can still delete or re-arm it until its
+event is delivered. `EVFILT_MACHPORT` with `MACH_RCV_MSG` (Mach channels, XPC) receives its message at delivery, as
 on the workqueue kqueue. The bound servicer cannot itself become a sync waiter yet. The QoS is one bit,
 `1 << (qos - 1)`, at bit 8, and bits 25 (event manager) and 29 (scheduler priority) erase it.
 
