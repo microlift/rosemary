@@ -652,6 +652,12 @@ pub(crate) fn call(k: &mut Kernel, number: u32, a: &Args) -> Option<SysResult> {
         bsd::SYS_close | bsd::SYS_close_nocancel => fds.close(a.int(0)).map(|()| (0, 0)),
         bsd::SYS_dup => fds.dup(a.int(0), 0, false).map(ok_fd),
         bsd::SYS_dup2 => fds.dup2(a.int(0), a.int(1)).map(ok_fd),
+        bsd::SYS_ioctl => match a.x[1] {
+            cmd @ (libc::FIOCLEX | libc::FIONCLEX) => fds
+                .set_cloexec(a.int(0), cmd == libc::FIOCLEX)
+                .map(|()| (0, 0)),
+            _ => return None,
+        },
         bsd::SYS_fcntl | bsd::SYS_fcntl_nocancel => match a.int(1) {
             cmd @ (F_DUPFD | F_DUPFD_CLOEXEC) => {
                 let min = usize::try_from(a.int(2)).map_err(|_| libc::EINVAL);
