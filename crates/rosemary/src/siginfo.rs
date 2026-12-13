@@ -262,6 +262,15 @@ pub(crate) fn is_ours(handler: u64) -> bool {
     handler == arrived as *const () as u64
 }
 
+/// Allow immediate delivery while a guest's host call waits or raises a signal.
+#[inline(always)]
+pub(crate) fn during_host_call<R>(call: impl FnOnce() -> R) -> R {
+    match crate::thread::current().filter(|state| state.context_ptr().is_some()) {
+        Some(state) => state.signals().during(state, call),
+        None => call(),
+    }
+}
+
 /// One thread's part in this.
 pub(crate) struct ThreadSignals {
     /// The thread is in a host call the guest made, so its published context is
@@ -300,10 +309,12 @@ impl ThreadSignals {
     /// Run `call`, a host call the guest whose registers are `ctx` made. A signal
     /// it waits through reaches its handler without it returning.
     #[inline(always)]
-    pub fn during<R>(&self, state: &ThreadState, call: impl FnOnce() -> R) -> R {
+    fn during<R>(&self, state: &ThreadState, call: impl FnOnce() -> R) -> R {
+        let was_in_host = self.in_host.get();
         self.resume(state, true);
         let result = call();
-        self.enter_guest();
+        self.in_host.set(was_in_host);
+        compiler_fence(Ordering::SeqCst);
         result
     }
 

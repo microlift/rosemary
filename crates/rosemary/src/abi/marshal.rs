@@ -284,6 +284,20 @@ pub fn call_types(
         symbol: symbol.to_string(),
         reason: "no prototype places this signature's overflowing arguments",
     })?;
+    let invoke_integer = || {
+        // SAFETY: the ABI and selected tail describe the native function at host.
+        let call = || unsafe { call_int_tail(host, &ints, &fps, tail) };
+        match symbol.strip_prefix('_').unwrap_or(symbol) {
+            // These calls can block or raise a signal before returning. Their
+            // ABI implementations run without the JIT's runtime locks.
+            "kill" | "raise" | "pthread_kill" | "pause" | "sigsuspend" | "accept" | "connect"
+            | "poll" | "select" | "nanosleep" | "usleep" | "sleep" | "write" | "pwrite"
+            | "writev" | "send" | "sendto" | "sendmsg" | "wait" | "waitpid" | "sem_wait" => {
+                crate::siginfo::during_host_call(call)
+            }
+            _ => call(),
+        }
+    };
     match ret {
         // SAFETY: `host` is a host function address a `SymbolProvider` resolved
         // via `dlsym`, i.e. a real native arm64 C function. The prototypes below
@@ -303,10 +317,10 @@ pub fn call_types(
             ctx.xmm[0] = [v.to_bits(), 0];
         }
         ArgType::None => {
-            unsafe { call_int_tail(host, &ints, &fps, tail) };
+            invoke_integer();
         }
         _ => {
-            let v = unsafe { call_int_tail(host, &ints, &fps, tail) };
+            let v = invoke_integer();
             ctx.rax = int_ret(ret, convert.result(v));
         }
     }

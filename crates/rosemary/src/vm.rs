@@ -824,6 +824,7 @@ impl Vm {
         if state.depth.get() >= MAX_DEPTH {
             return Err(VmError::TooDeep { pc: entry });
         }
+        let in_host = state.signals().enter_guest();
         ctx.rsp = rsp;
         ctx.rip = entry;
         // The guest reads thread-specific data off `%gs` without calling
@@ -862,7 +863,6 @@ impl Vm {
         // Publish the register context for the duration, for the same shape of
         // reason and a different reader.
         let outer_context = state.publish_context(&mut ctx);
-        let in_host = state.signals().enter_guest();
         // Publish the VM for the duration: a thunk called from inside a host
         // function has no other way to find it. See `crate::thunk`.
         let result = crate::thunk::with_current(self, || self.run_loop(state, &mut ctx));
@@ -1217,10 +1217,7 @@ impl Vm {
         {
             return self.transfer_to_guest(target, ctx);
         }
-        match state {
-            Some(state) => state.signals().during(state, || self.call_site(site, ctx)),
-            None => self.call_site(site, ctx),
-        }
+        self.call_site(site, ctx)
     }
 
     /// Retire every translation, and keep this thread from linking into one.

@@ -43,9 +43,9 @@ impl Bounce {
 /// Run `call` on `buffer`, or on a [`Bounce`] for it.
 fn fill(buffer: *mut c_void, len: usize, call: impl FnOnce(*mut c_void) -> isize) -> isize {
     let Some(mut bounce) = Bounce::new(buffer, len) else {
-        return call(buffer);
+        return crate::siginfo::during_host_call(|| call(buffer));
     };
-    let filled = call(bounce.bytes.as_mut_ptr().cast());
+    let filled = crate::siginfo::during_host_call(|| call(bounce.bytes.as_mut_ptr().cast()));
     if filled > 0 {
         bounce.deliver(filled as usize);
     }
@@ -63,10 +63,10 @@ unsafe fn fill_vector(
     call: impl FnOnce(*const libc::iovec) -> isize,
 ) -> isize {
     let Some(count) = usize::try_from(count).ok().filter(|n| *n <= IOV_MAX) else {
-        return call(iov);
+        return crate::siginfo::during_host_call(|| call(iov));
     };
     if iov.is_null() || count == 0 {
-        return call(iov);
+        return crate::siginfo::during_host_call(|| call(iov));
     }
     // SAFETY: the caller's guarantee.
     let mut buffers = unsafe { std::slice::from_raw_parts(iov, count) }.to_vec();
@@ -75,14 +75,14 @@ unsafe fn fill_vector(
         .map(|b| Bounce::new(b.iov_base, b.iov_len))
         .collect();
     if bounces.iter().all(Option::is_none) {
-        return call(iov);
+        return crate::siginfo::during_host_call(|| call(iov));
     }
     for (buffer, bounce) in buffers.iter_mut().zip(&mut bounces) {
         if let Some(bounce) = bounce {
             buffer.iov_base = bounce.bytes.as_mut_ptr().cast();
         }
     }
-    let filled = call(buffers.as_ptr());
+    let filled = crate::siginfo::during_host_call(|| call(buffers.as_ptr()));
     let mut left = usize::try_from(filled).unwrap_or(0);
     for (buffer, bounce) in buffers.iter().zip(&bounces) {
         if let Some(bounce) = bounce {
@@ -180,7 +180,7 @@ mod calls {
         }
         "_recvmsg" => fn recvmsg(fd: c_int, message: *mut MsgHdr, flags: c_int) via next {
             if message.is_null() {
-                return unsafe { next(fd, message, flags) };
+                return crate::siginfo::during_host_call(|| unsafe { next(fd, message, flags) });
             }
             // SAFETY: the guest's own `struct msghdr`.
             let original = unsafe { *message };
