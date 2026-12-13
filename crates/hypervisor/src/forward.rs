@@ -37,7 +37,15 @@ const IOCPARM_SHIFT: u64 = 16;
 const IOCPARM_MASK: u64 = 0x1fff;
 /// The direction bit of a command whose argument the kernel writes.
 const IOC_OUT: u64 = 0x4000_0000;
-const IOC_INOUT: u64 = 0xc000_0000;
+const IOC_IN: u64 = 0x8000_0000;
+const IOC_INOUT: u64 = IOC_IN | IOC_OUT;
+const IOC_VOID: u64 = 0x2000_0000;
+
+/// Darwin packs the pointer in `struct ifconf` at four-byte alignment.
+const IFCONF_PTR: usize = size_of::<i32>();
+const IFCONF_SIZE: usize = IFCONF_PTR + size_of::<u64>();
+const SIOCGIFCONF: u64 =
+    IOC_INOUT | ((IFCONF_SIZE as u64) << IOCPARM_SHIFT) | (b'i' as u64) << 8 | 36;
 
 #[derive(Clone, Copy)]
 enum Len {
@@ -52,8 +60,6 @@ enum Len {
     Deref32(usize),
     /// The count another argument points to, times an element size.
     Deref32Times(usize, u64),
-    /// The parameter length encoded in an ioctl command argument.
-    Ioctl(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -193,7 +199,7 @@ fn table(number: u32, a: &Args) -> Option<Call> {
         bsd::SYS_csrctl => call(&[Scalar, InOut(Of(2)), Scalar]),
         bsd::SYS_memorystatus_control => call(&[Scalar, Scalar, Scalar, InOut(Of(4)), Scalar]),
         bsd::SYS_fileport_makeport => call(&[Scalar, Out(Fixed(INT_SIZE))]),
-        bsd::SYS_ioctl => call(&[Scalar, Scalar, InOut(Ioctl(1))]),
+
         bsd::SYS_connect | bsd::SYS_connect_nocancel | bsd::SYS_bind => {
             waits(&[Scalar, In(Of(2)), Scalar])
         }
@@ -244,6 +250,9 @@ fn table(number: u32, a: &Args) -> Option<Call> {
 
 /// Forward `number` if the table describes it, or `None` if it does not.
 pub(crate) fn forward(k: &mut Kernel, number: u32, a: &Args) -> Option<SysResult> {
+    if number == bsd::SYS_ioctl {
+        return Some(ioctl(k, a));
+    }
     let mut a = *a;
     let bounded = match number {
         bsd::SYS_sendto
@@ -287,6 +296,73 @@ pub(crate) fn forward(k: &mut Kernel, number: u32, a: &Args) -> Option<SysResult
     })
 }
 
+fn ioctl(k: &mut Kernel, a: &Args) -> SysResult {
+    let command = a.x[1] & u64::from(u32::MAX);
+    if command == SIOCGIFCONF {
+        let mut ifconf = copy_in(k, a.x[2], IFCONF_SIZE)?;
+        let guest = u64::from_ne_bytes(ifconf[IFCONF_PTR..].try_into().unwrap());
+        let len = i32::from_ne_bytes(ifconf[..IFCONF_PTR].try_into().unwrap());
+        let capacity = usize::try_from(len)
+            .map_err(|_| libc::EINVAL)?
+            .min(MAX_BOUNCE);
+        let mut buf = if guest == 0 {
+            Vec::new()
+        } else {
+            vec![0; capacity]
+        };
+        if guest != 0 {
+            ifconf[..IFCONF_PTR].copy_from_slice(&(capacity as i32).to_ne_bytes());
+            ifconf[IFCONF_PTR..].copy_from_slice(&(buf.as_mut_ptr() as u64).to_ne_bytes());
+        }
+        let mut host = a.x;
+        host[2] = ifconf.as_mut_ptr() as u64;
+        let ret = syscall(bsd::SYS_ioctl, &host)?;
+        let written = i32::from_ne_bytes(ifconf[..IFCONF_PTR].try_into().unwrap()).max(0) as usize;
+        if guest != 0 {
+            copy_out(k, guest, &buf[..written.min(buf.len())])?;
+        }
+        copy_out(k, a.x[2], &ifconf[..IFCONF_PTR])?;
+        return Ok((ret, 0));
+    }
+
+    let len = (command >> IOCPARM_SHIFT) & IOCPARM_MASK;
+    let arg = match (command & (IOC_VOID | IOC_INOUT), len) {
+        (IOC_VOID | IOC_IN, 0) => Scalar,
+        _ if flat_ioctl(command) => match command & IOC_INOUT {
+            IOC_IN => In(Fixed(len)),
+            IOC_OUT => Out(Fixed(len)),
+            IOC_INOUT => InOut(Fixed(len)),
+            _ => return Err(libc::ENOTTY),
+        },
+        // The encoding describes only the outer structure.
+        _ => {
+            eprintln!("[hv] unimplemented ioctl {command:#x}");
+            return Err(libc::ENOTTY);
+        }
+    };
+    bounce(k, &[Scalar, Scalar, arg], a, |h| syscall(bsd::SYS_ioctl, h))
+}
+
+fn flat_ioctl(command: u64) -> bool {
+    matches!(
+        command,
+        libc::FIONREAD
+            | libc::FIODTYPE
+            | libc::FIONBIO
+            | libc::FIOASYNC
+            | libc::FIOSETOWN
+            | libc::FIOGETOWN
+            | libc::TIOCGWINSZ
+            | libc::TIOCSWINSZ
+            | libc::TIOCGPGRP
+            | libc::TIOCSPGRP
+            | libc::TIOCGETA
+            | libc::TIOCSETA
+            | libc::TIOCSETAW
+            | libc::TIOCSETAF
+    )
+}
+
 fn syscall(number: u32, host: &[u64; 8]) -> Result<u64, i32> {
     // SAFETY: `bounce` hands over arguments whose pointers all name host
     // copies at least as large as the call may touch.
@@ -299,12 +375,9 @@ fn length(k: &mut Kernel, len: Len, a: &Args) -> Result<u64, i32> {
         Of(i) => a.x[i],
         Times(i, size) => a.x[i].checked_mul(size).ok_or(libc::EINVAL)?,
         Plus(i, n) => a.x[i].checked_add(n).ok_or(libc::EINVAL)?,
-        Deref32(i) if a.x[i] == 0 => 0,
         Deref32(i) | Deref32Times(i, _) if a.x[i] == 0 => 0,
         Deref32(i) => read_u32(k, a.x[i])?,
         Deref32Times(i, size) => read_u32(k, a.x[i])? * size,
-        Ioctl(i) if a.x[i] & IOC_INOUT == 0 => 0,
-        Ioctl(i) => (a.x[i] >> IOCPARM_SHIFT) & IOCPARM_MASK,
     };
     if n > MAX_BOUNCE as u64 {
         return Err(libc::E2BIG);
@@ -433,8 +506,6 @@ fn bounce(
     let ret = ret?;
     for (i, buf) in &buffers {
         let n = match args[*i] {
-            // The kernel writes nothing back, and the argument may be read-only.
-            InOut(Ioctl(at)) if a.x[at] & IOC_OUT == 0 => continue,
             Out(_) | InOut(_) => buf.len(),
             OutRet(_) => (ret as usize).min(buf.len()),
             OutSized(at) => returned_length(&buffers, at)?.min(buf.len()),
