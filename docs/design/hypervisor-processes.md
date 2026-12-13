@@ -163,7 +163,8 @@ in xnu (the shared region is per process but backed by one set of copied pages).
    (`pool.rs`): every guest thread keeps its own host thread and borrows a vCPU only while it runs, so no
    scheduler is needed.
 3. Kernel fork, exec and posix_spawn inside the VM, with a pid table and no stubs yet (guests see their own
-   pids). **Done** (`process.rs`), with per-process descriptor tables (`fd.rs`), working directories,
+   pids). **Done** (`process.rs`), with per-process descriptor tables (`fd.rs`),
+   record locks (`locks.rs`, as the host sees one owner for every guest's), working directories,
    process groups and sessions, `wait4` and `waitid`.
 4. Stubs: pid, exit status, signals and identity-dependent calls. **Partly done** (`stub.rs`): pid, exit
    status, and host signals to the stub ending or being ignored by the guest. Caught signals are delivered, whichever

@@ -581,19 +581,6 @@ fn fcntl(k: &mut Kernel, a: &Args) -> SysResult {
                 copy_out(k, a.x[2], &s)?;
                 Ok(r)
             }
-            libc::F_GETLK | libc::F_SETLK => {
-                let mut lock = copy_in(k, a.x[2], size_of::<libc::flock>())?;
-                let r = host(i64::from(libc::fcntl(fd, cmd, lock.as_mut_ptr())))?;
-                copy_out(k, a.x[2], &lock)?;
-                Ok(r)
-            }
-            // Waits for the lock: the workqueue may need another thread meanwhile.
-            libc::F_SETLKW => {
-                let mut lock = copy_in(k, a.x[2], size_of::<libc::flock>())?;
-                crate::workq::blocking(k, |_| {
-                    host(i64::from(libc::fcntl(fd, cmd, lock.as_mut_ptr())))
-                })
-            }
             F_RDADVISE => {
                 let mut advice = copy_in(k, a.x[2], RADVISORY_SIZE)?;
                 host(i64::from(libc::fcntl(fd, cmd, advice.as_mut_ptr())))

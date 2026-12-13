@@ -96,6 +96,7 @@ struct Slot {
 pub struct FdTable {
     slots: Vec<Option<Slot>>,
     limit: NofileLimit,
+    lock_owner: crate::locks::Owner,
 }
 
 /// `_RLIMIT_POSIX_FLAG`, which libc ors into the resource; xnu ignores it.
@@ -230,7 +231,20 @@ impl FdTable {
         if self.slots.len() <= at {
             self.slots.resize(at + 1, None);
         }
+        self.vacate(at);
         self.slots[at] = Some(slot);
+    }
+
+    /// Free entry `at`, if it is in use: every close of a descriptor comes here.
+    fn vacate(&mut self, at: usize) {
+        if let Some(slot) = self.slots[at].take() {
+            crate::locks::closed(self.lock_owner, slot.file);
+        }
+    }
+
+    /// Whom the process's record locks belong to.
+    pub fn lock_owner(&self) -> crate::locks::Owner {
+        self.lock_owner
     }
 
     fn slot(&self, guest: i32) -> Result<&Slot, i32> {
@@ -302,7 +316,7 @@ impl FdTable {
             eprintln!("[hv] refusing close of guarded descriptor {guest}");
             return Err(libc::EPERM);
         }
-        self.slots[guest as usize] = None;
+        self.vacate(guest as usize);
         Ok(())
     }
 
@@ -310,7 +324,7 @@ impl FdTable {
     pub fn guarded_close(&mut self, guest: i32, id: u64) -> Result<(), i32> {
         match self.slot(guest)?.file.guard() {
             Some(guard) if guard.id == id => {
-                self.slots[guest as usize] = None;
+                self.vacate(guest as usize);
                 Ok(())
             }
             _ => Err(libc::EPERM),
@@ -378,33 +392,35 @@ impl FdTable {
         FdTable {
             slots,
             limit: self.limit,
+            lock_owner: Default::default(),
         }
     }
 
     /// exec's close of close-on-exec descriptors. Guarded descriptors are
     /// close-on-exec in xnu whatever their flag says.
     pub fn close_on_exec(&mut self) {
-        for slot in &mut self.slots {
-            if slot
+        for at in 0..self.slots.len() {
+            if self.slots[at]
                 .as_ref()
                 .is_some_and(|s| s.cloexec || s.file.guard().is_some())
             {
-                *slot = None;
+                self.vacate(at);
             }
         }
     }
 
     /// `POSIX_SPAWN_CLOEXEC_DEFAULT`: close every descriptor not in `keep`.
     pub fn retain_only(&mut self, keep: &[i32]) {
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if !keep.contains(&(i as i32)) {
-                *slot = None;
+        for at in 0..self.slots.len() {
+            if !keep.contains(&(at as i32)) {
+                self.vacate(at);
             }
         }
     }
 
     /// Drop every entry, as a process's exit does.
     pub fn clear(&mut self) {
+        (0..self.slots.len()).for_each(|at| self.vacate(at));
         self.slots.clear();
     }
 
@@ -648,6 +664,11 @@ pub(crate) fn call(k: &mut Kernel, number: u32, a: &Args) -> Option<SysResult> {
             F_SETFD => fds
                 .set_cloexec(a.int(0), a.int(2) & libc::FD_CLOEXEC != 0)
                 .map(|()| (0, 0)),
+            cmd @ (libc::F_GETLK | libc::F_SETLK | libc::F_SETLKW) => {
+                let (file, owner) = (fds.file(a.int(0)), fds.lock_owner());
+                drop(fds);
+                file.and_then(|file| crate::locks::fcntl(k, owner, file, cmd, a.x[2]))
+            }
             _ => return None,
         },
         bsd::SYS_pipe => {

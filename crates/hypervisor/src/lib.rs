@@ -17,6 +17,7 @@ pub mod hvf;
 mod iokit;
 pub mod kernel;
 mod kevent;
+mod locks;
 mod mac;
 mod mach_msg;
 #[allow(dead_code)]
