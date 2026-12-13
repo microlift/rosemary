@@ -407,7 +407,7 @@ fn change_host_knote(kq: &HostKqueue, change: &Event) -> Result<(), i32> {
 /// Register, change or delete a knote of another filter on workloop `id`.
 fn apply_host(process: &Arc<Process>, id: u64, state: &mut State, c: &Event) -> Result<(), i32> {
     let mut change = *c;
-    process
+    let _files = process
         .fds
         .lock()
         .unwrap()

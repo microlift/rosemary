@@ -77,6 +77,7 @@ fn quarantine_getinfo(k: &mut Kernel, call: u64, arg: u64) -> SysResult {
     let mut buf = vec![0u8; len.min(QTN_INFO_MAX) as usize];
     let mut host_len = buf.len() as u64;
     let mut path;
+    let file;
     let target = if call == QTN_GETINFO_PATH {
         path = k
             .space()
@@ -85,7 +86,8 @@ fn quarantine_getinfo(k: &mut Kernel, call: u64, arg: u64) -> SysResult {
         path.push(0);
         path.as_ptr() as u64
     } else {
-        k.process.fds.lock().unwrap().host(target as i32)? as u64
+        file = k.process.fds.lock().unwrap().file(target as i32)?;
+        file.raw() as u64
     };
     let mut block = QtnGetInfo {
         target,

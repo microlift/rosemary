@@ -254,24 +254,24 @@ impl FdTable {
             .ok_or(libc::EBADF)
     }
 
-    /// The host descriptor guest descriptor `guest` names.
-    pub fn host(&self, guest: i32) -> Result<RawFd, i32> {
-        Ok(self.slot(guest)?.file.raw())
-    }
-
     pub fn file(&self, guest: i32) -> Result<Arc<HostFd>, i32> {
         Ok(self.slot(guest)?.file.clone())
     }
 
-    /// Translate an argument that may also be `AT_FDCWD` or -1.
-    pub fn translate(&self, guest: i32) -> Result<RawFd, i32> {
-        if guest == AT_FDCWD || guest == NO_FD {
-            return Ok(guest);
-        }
-        self.host(guest)
+    #[cfg(test)]
+    pub fn host(&self, guest: i32) -> Result<RawFd, i32> {
+        Ok(self.slot(guest)?.file.raw())
     }
 
-    /// The lowest guest descriptor naming `host`, to report a host event's.
+    /// Translate an argument that may also be `AT_FDCWD` or -1.
+    fn translate(&self, guest: i32) -> Result<Option<Arc<HostFd>>, i32> {
+        match guest {
+            AT_FDCWD | NO_FD => Ok(None),
+            _ => self.file(guest).map(Some),
+        }
+    }
+
+    /// The guest descriptor naming `host`, to report a host event.
     pub fn guest_of(&self, host: RawFd) -> Option<i32> {
         self.slots
             .iter()
@@ -460,13 +460,15 @@ const CMSG_ALIGN: usize = 4;
 impl FdTable {
     /// Translate the descriptor idents of `events`, each `size` bytes, to
     /// the host's.
-    pub fn knotes_to_host(&self, events: &mut [u8], size: usize) -> Result<(), i32> {
+    pub fn knotes_to_host(&self, events: &mut [u8], size: usize) -> Result<Vec<Arc<HostFd>>, i32> {
+        let mut files = Vec::new();
         for e in events.chunks_mut(size).filter(|e| names_fd(e)) {
             let guest = i32::try_from(ident(e)).map_err(|_| libc::EBADF)?;
-            let host = self.host(guest)? as u64;
-            e[KEV_IDENT..KEV_IDENT + 8].copy_from_slice(&host.to_le_bytes());
+            let file = self.file(guest)?;
+            e[KEV_IDENT..KEV_IDENT + 8].copy_from_slice(&(file.raw() as u64).to_le_bytes());
+            files.push(file);
         }
-        Ok(())
+        Ok(files)
     }
 
     /// Translate the descriptor idents of events the host returned back.
@@ -479,8 +481,15 @@ impl FdTable {
     }
 
     /// Translate the descriptors `sendmsg` passes in `control` to the host's.
-    pub fn rights_to_host(&self, control: &mut [u8]) -> Result<(), i32> {
-        for_rights(control, |fd| self.host(fd))
+    pub fn rights_to_host(&self, control: &mut [u8]) -> Result<Vec<Arc<HostFd>>, i32> {
+        let mut files = Vec::new();
+        for_rights(control, |fd| {
+            let file = self.file(fd)?;
+            let host = file.raw();
+            files.push(file);
+            Ok(host)
+        })?;
+        Ok(files)
     }
 
     /// Install the descriptors `recvmsg` received in `control`, as the
@@ -737,7 +746,12 @@ pub(crate) fn call(k: &mut Kernel, number: u32, a: &Args) -> Option<SysResult> {
 
 /// Translate the descriptor arguments of BSD call `number` to the host's
 /// before it is made.
-pub(crate) fn translate_args(k: &Kernel, number: u32, a: &mut Args) -> Result<(), i32> {
+pub(crate) fn translate_args(
+    k: &Kernel,
+    number: u32,
+    a: &mut Args,
+) -> Result<[Option<Arc<HostFd>>; 8], i32> {
+    let mut files = std::array::from_fn(|_| None);
     let fds = k.process.fds.lock().unwrap();
     let extra: &[usize] = match number {
         bsd::SYS_fcntl | bsd::SYS_fcntl_nocancel => &[0],
@@ -746,9 +760,12 @@ pub(crate) fn translate_args(k: &Kernel, number: u32, a: &mut Args) -> Result<()
         _ => &[],
     };
     for &i in fd_args(number).iter().chain(extra) {
-        a.x[i] = i64::from(fds.translate(a.int(i))?) as u64;
+        let guest = a.int(i);
+        let file = fds.translate(guest)?;
+        a.x[i] = i64::from(file.as_ref().map_or(guest, |file| file.raw())) as u64;
+        files[i] = file;
     }
-    Ok(())
+    Ok(files)
 }
 
 /// Install the host descriptor a successful call `number` made in the
@@ -861,6 +878,7 @@ fn poll(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
     )?;
     let mut host = guest.clone();
     let mut invalid = Vec::new();
+    let mut files = Vec::new();
     {
         let fds = k.process.fds.lock().unwrap();
         for (i, p) in host.chunks_mut(POLLFD_SIZE).enumerate() {
@@ -869,8 +887,11 @@ fn poll(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
             if fd < 0 {
                 continue;
             }
-            match fds.host(fd) {
-                Ok(h) => p[..4].copy_from_slice(&h.to_le_bytes()),
+            match fds.file(fd) {
+                Ok(file) => {
+                    p[..4].copy_from_slice(&file.raw().to_le_bytes());
+                    files.push(file);
+                }
                 Err(_) => {
                     p[..4].copy_from_slice(&(-1i32).to_le_bytes());
                     invalid.push(i);
@@ -932,18 +953,19 @@ fn select(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
     {
         let fds = k.process.fds.lock().unwrap();
         for (set, guest) in wanted {
-            pairs.push((set, guest, fds.host(guest)?));
+            pairs.push((set, guest, fds.file(guest)?));
         }
     }
     let host_nfds = pairs
         .iter()
-        .map(|&(_, _, h)| h as usize + 1)
+        .map(|(_, _, h)| h.raw() as usize + 1)
         .max()
         .unwrap_or(0);
     let host_words = host_nfds.div_ceil(NFDBITS).max(1);
     let mut host_sets: [Vec<u32>; 3] = std::array::from_fn(|_| vec![0; host_words]);
-    for &(set, _, h) in &pairs {
-        host_sets[set][h as usize / NFDBITS] |= 1 << (h as usize % NFDBITS);
+    for (set, _, file) in &pairs {
+        let h = file.raw() as usize;
+        host_sets[*set][h / NFDBITS] |= 1 << (h % NFDBITS);
     }
     let mut timeout = match a.x[4] {
         0 => None,
@@ -971,10 +993,10 @@ fn select(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
     for (i, set) in guest_sets.iter_mut().enumerate() {
         let Some(bits) = set else { continue };
         bits.fill(0);
-        for &(s, guest, h) in pairs.iter().filter(|&&(s, _, _)| s == i) {
-            debug_assert_eq!(s, i);
-            if host_sets[i][h as usize / NFDBITS] & (1 << (h as usize % NFDBITS)) != 0 {
-                bits[guest as usize / NFDBITS] |= 1 << (guest as usize % NFDBITS);
+        for (_, guest, file) in pairs.iter().filter(|(s, _, _)| *s == i) {
+            let (guest, h) = (*guest as usize, file.raw() as usize);
+            if host_sets[i][h / NFDBITS] & (1 << (h % NFDBITS)) != 0 {
+                bits[guest / NFDBITS] |= 1 << (guest % NFDBITS);
             }
         }
         let bytes: Vec<u8> = bits.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1123,8 +1145,8 @@ mod tests {
     #[test]
     fn translate_passes_at_fdcwd_through() {
         let t = FdTable::default();
-        assert_eq!(t.translate(AT_FDCWD), Ok(AT_FDCWD));
-        assert_eq!(t.translate(NO_FD), Ok(NO_FD));
-        assert_eq!(t.translate(3), Err(libc::EBADF));
+        assert!(matches!(t.translate(AT_FDCWD), Ok(None)));
+        assert!(matches!(t.translate(NO_FD), Ok(None)));
+        assert!(matches!(t.translate(3), Err(libc::EBADF)));
     }
 }

@@ -232,7 +232,7 @@ fn dispatch_inner(k: &mut Kernel) -> Option<Stop> {
         let guest_args = a;
         match crate::fd::translate_args(k, number, &mut a) {
             Err(e) => Err(e),
-            Ok(()) => {
+            Ok(_files) => {
                 let result = bsd(k, number, &a)?;
                 crate::fd::install_result(k, number, &guest_args, result)
             }
@@ -663,8 +663,7 @@ const MSG_CONTROLLEN: usize = 40;
 const MSG_FLAGS: usize = 44;
 
 /// `sendmsg`/`recvmsg(fd, msg, flags)`: the name, every iovec and the
-/// control buffer are bounced. Descriptors in `SCM_RIGHTS` need no
-/// translation, since guest descriptors are the host's.
+/// control buffer are bounced. Translate descriptors carried in `SCM_RIGHTS`.
 fn message(k: &mut Kernel, fd: i32, msg: u64, flags: i32, receive: bool) -> SysResult {
     let hdr = copy_in(k, msg, MSGHDR_SIZE)?;
     let u64_at = |at: usize| u64::from_le_bytes(hdr[at..at + 8].try_into().unwrap());
@@ -722,7 +721,8 @@ fn message(k: &mut Kernel, fd: i32, msg: u64, flags: i32, receive: bool) -> SysR
     host_msg.msg_control = ptr_or_null(&mut control_buf);
     host_msg.msg_controllen = control_buf.len() as libc::socklen_t;
     if !receive {
-        k.process
+        let _files = k
+            .process
             .fds
             .lock()
             .unwrap()
@@ -1331,7 +1331,8 @@ fn kevent(k: &mut Kernel, a: &Args) -> SysResult {
     } else {
         Vec::new()
     };
-    k.process
+    let _files = k
+        .process
         .fds
         .lock()
         .unwrap()
@@ -1441,7 +1442,7 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
     let mut region_slide = None;
     for f in files.chunks(FILE_SIZE) {
         let (fd, count, file_slide) = (
-            k.process.fds.lock().unwrap().translate(half(f, 0) as i32)?,
+            half(f, 0) as i32,
             half(f, 4) as usize,
             u64::from(half(f, 8)),
         );
@@ -1468,7 +1469,8 @@ fn shared_region_map(k: &mut Kernel, a: &Args) -> SysResult {
             next += count;
             continue;
         }
-        let file = dup_file(fd)?;
+        let host_fd = k.process.fds.lock().unwrap().file(fd)?;
+        let file = dup_file(host_fd.raw())?;
         for m in mappings.chunks(MAPPING_SIZE).skip(next).take(count) {
             let (address, size, offset) = (word(m, 0), word(m, 8), word(m, 16));
             let (slide_size, slide_start) = (word(m, 24), word(m, 32));

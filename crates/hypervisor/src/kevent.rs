@@ -275,7 +275,8 @@ pub(crate) fn kevent_qos_call(k: &mut Kernel, a: &Args) -> SysResult {
     let workq = flags & KEVENT_FLAG_WORKQ != 0;
     let mut changes = copy_in(k, a.x[1], nchanges * KEVENT_QOS_SIZE)?;
     check_changes(&changes, workq)?;
-    k.process
+    let _files = k
+        .process
         .fds
         .lock()
         .unwrap()
