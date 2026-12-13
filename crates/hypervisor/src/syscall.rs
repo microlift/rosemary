@@ -126,14 +126,16 @@ fn vm_map_trap(k: &mut Kernel, addr_ptr: u64, size: u64, mask: u64, flags: u64, 
 /// Service the `svc #0x80` that trapped. `None` resumes the guest.
 pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
     let number = k.vcpu.reg(16);
-    let delivers = delivers_messages(number, k.vcpu.reg(1));
     let timer = crate::stats::start();
     crate::stacks::plant_probes(k);
     crate::stacks::note(k, Some(number));
-    let stop = dispatch_inner(k);
+    let args = Args {
+        x: core::array::from_fn(|i| k.vcpu.reg(i as u32)),
+    };
+    let stop = dispatch_inner(k, number, args);
     crate::stacks::note(k, None);
     crate::stats::syscall(number, timer);
-    if delivers {
+    if delivers_messages(number, args.x[1]) {
         let timer = crate::stats::start();
         k.space().drop_host_copies();
         crate::stats::event(crate::stats::Event::DropHostCopies, timer);
@@ -167,11 +169,7 @@ fn delivers_messages(number: u64, x1: u64) -> bool {
     )
 }
 
-fn dispatch_inner(k: &mut Kernel) -> Option<Stop> {
-    let mut a = Args {
-        x: core::array::from_fn(|i| k.vcpu.reg(i as u32)),
-    };
-    let number = k.vcpu.reg(16);
+fn dispatch_inner(k: &mut Kernel, number: u64, mut a: Args) -> Option<Stop> {
     if crate::suspend::may_block(number) {
         k.control.publish(&k.vcpu);
     }

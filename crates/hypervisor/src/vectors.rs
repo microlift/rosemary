@@ -14,8 +14,8 @@ pub const VECTOR_LOWER_SYNC: u16 = 8;
 /// with `hvc #FLUSHED`.
 pub const FLUSH_OFFSET: u64 = 0x900;
 pub const FLUSHED: u16 = 16;
-/// Offset of a broadcast invalidation of the pages whose numbers (VA >> 12)
-/// are in x0-x7, all ASIDs, that reports completion with `hvc #INVALIDATED`.
+/// Start of the broadcast invalidation stub, whose TLBI instructions run
+/// from x7 down to x0 so a short batch can enter partway through.
 pub const INVALIDATE_OFFSET: u64 = 0x980;
 pub const INVALIDATE_PAGES: usize = 8;
 pub const INVALIDATED: u16 = 17;
@@ -39,14 +39,14 @@ core::arch::global_asm!(
     "hvc #16",
     "b .",
     ".p2align 7",
-    "tlbi vaae1is, x0",
-    "tlbi vaae1is, x1",
-    "tlbi vaae1is, x2",
-    "tlbi vaae1is, x3",
-    "tlbi vaae1is, x4",
-    "tlbi vaae1is, x5",
-    "tlbi vaae1is, x6",
     "tlbi vaae1is, x7",
+    "tlbi vaae1is, x6",
+    "tlbi vaae1is, x5",
+    "tlbi vaae1is, x4",
+    "tlbi vaae1is, x3",
+    "tlbi vaae1is, x2",
+    "tlbi vaae1is, x1",
+    "tlbi vaae1is, x0",
     "dsb ish",
     "isb",
     "hvc #17",
@@ -70,6 +70,13 @@ pub fn code() -> &'static [u8] {
     }
 }
 
+/// Enter where the first of `pages` operands in x0 through x(pages-1)
+/// is used. Each invalidation still applies to all ASIDs.
+pub fn invalidate_offset(pages: usize) -> u64 {
+    debug_assert!((1..=INVALIDATE_PAGES).contains(&pages));
+    INVALIDATE_OFFSET + 4 * (INVALIDATE_PAGES - pages) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +95,12 @@ mod tests {
         const HVC_INVALIDATED: u32 = 0xd400_0002 | ((INVALIDATED as u32) << 5);
         let after_tlbis = INVALIDATE_OFFSET + 4 * (INVALIDATE_PAGES as u64 + 2);
         assert_eq!(word(after_tlbis), HVC_INVALIDATED);
+        const TLBI_VAAE1IS_X0: u32 = 0xd508_8360;
+        for pages in 1..=INVALIDATE_PAGES {
+            assert_eq!(
+                word(invalidate_offset(pages)),
+                TLBI_VAAE1IS_X0 | (pages - 1) as u32
+            );
+        }
     }
 }

@@ -8,7 +8,7 @@
 
 use crate::kernel::Kernel;
 use crate::numbers::{bsd, mach};
-use crate::space::{Access, Fault};
+use crate::space::{Access, Fault, GuestSpace};
 use crate::syscall::{Args, SysResult};
 
 /// Which arguments of each wait or wake call are guest addresses.
@@ -66,43 +66,45 @@ pub fn forward(k: &Kernel, number: u32, a: &Args) -> Option<SysResult> {
     let mut args = a.x;
     // A waiter's words stay on their pages until it returns.
     let pin = waits(number);
-    let mut pinned = Vec::new();
-    let unpin = |pinned: &[u64]| {
+    if !addresses.is_empty() {
         let mut space = k.space();
-        for &va in pinned {
-            space.unpin(va);
-        }
-    };
-    for &i in addresses {
-        if args[i] == 0 {
-            // psynch passes no mutex for some condition variable operations.
-            continue;
-        }
-        let host = if pin {
-            let host = pinned_address(k, args[i]);
-            if host.is_ok() {
-                pinned.push(args[i]);
+        for (n, &i) in addresses.iter().enumerate() {
+            let va = a.x[i];
+            if va == 0 {
+                // psynch passes no mutex for some condition variable operations.
+                continue;
             }
-            host
-        } else {
-            host_address(k, args[i])
-        };
-        match host {
-            Ok(host) => args[i] = host,
-            // A private wake hashes the address without touching memory, so
-            // an unmapped word just has no waiters.
-            Err(_) if number == bsd::SYS_ulock_wake => return Some(Err(libc::ENOENT)),
-            Err(_) => {
-                unpin(&pinned);
-                return Some(Err(libc::EFAULT));
+            match resolve_address(&mut space, va, pin) {
+                Ok(host) => args[i] = host,
+                Err(_) => {
+                    if pin {
+                        unpin_addresses(&mut space, a, &addresses[..n]);
+                    }
+                    // A private wake hashes the address without touching memory.
+                    return Some(Err(if number == bsd::SYS_ulock_wake {
+                        libc::ENOENT
+                    } else {
+                        libc::EFAULT
+                    }));
+                }
             }
         }
     }
     // SAFETY: every address argument now points at live host memory backing
     // the guest's word; the rest are scalars.
     let result = unsafe { host_syscall(number, &args) }.map(|x0| (x0, 0));
-    unpin(&pinned);
+    if pin && !addresses.is_empty() {
+        unpin_addresses(&mut k.space(), a, addresses);
+    }
     Some(result)
+}
+
+fn unpin_addresses(space: &mut GuestSpace, args: &Args, addresses: &[usize]) {
+    for &i in addresses {
+        if args.x[i] != 0 {
+            space.unpin(args.x[i]);
+        }
+    }
 }
 
 /// Mach traps that take only scalars and port names, which the guest
@@ -163,13 +165,15 @@ pub(crate) unsafe fn host_mach_trap(trap: u32, args: &[u64; 8]) -> u64 {
     x0
 }
 
-/// The host address of guest `va` for a thread to wait on, its page
-/// pinned (see [`crate::space::GuestSpace::pin`]) until the caller unpins it.
-fn pinned_address(k: &Kernel, va: u64) -> Result<u64, Fault> {
-    let mut space = k.space();
-    let page = space.pin(va)?;
+/// Resolve a guest word, optionally pinning it until the caller unpins it.
+fn resolve_address(space: &mut GuestSpace, va: u64, pin: bool) -> Result<u64, Fault> {
+    let page = if pin {
+        space.pin(va)?
+    } else {
+        space.touch(va, Access::Read)?
+    };
     let host = space.phys().host_ptr(page).ok_or(Fault::Unmapped(va));
-    if host.is_err() {
+    if pin && host.is_err() {
         space.unpin(va);
     }
     Ok(host? as u64 + (va & (crate::arm::page_size() - 1)))
@@ -177,10 +181,7 @@ fn pinned_address(k: &Kernel, va: u64) -> Result<u64, Fault> {
 
 /// The host address of guest `va`, populating its page if needed.
 pub(crate) fn host_address(k: &Kernel, va: u64) -> Result<u64, Fault> {
-    let mut space = k.space();
-    let page = space.touch(va, Access::Read)?;
-    let host = space.phys().host_ptr(page).ok_or(Fault::Unmapped(va))?;
-    Ok(host as u64 + (va & (crate::arm::page_size() - 1)))
+    resolve_address(&mut k.space(), va, false)
 }
 
 /// Make BSD syscall `number` on the host exactly as the guest made it,

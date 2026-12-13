@@ -435,12 +435,10 @@ impl GuestSpace {
         }
         let granule = crate::arm::granule();
         let leaf_shift = crate::arm::page_shift();
+        let mut phys = self.phys();
         for shift in granule.level_shifts() {
             let index = ((va >> shift) as usize) & (crate::arm::table_entries() - 1);
-            let host = self
-                .phys()
-                .host_ptr(table)
-                .expect("table outside guest memory") as *mut u64;
+            let host = phys.host_ptr(table).expect("table outside guest memory") as *mut u64;
             // SAFETY: tables are whole pool pages; `index` is below `table_entries()`.
             let slot = unsafe { host.add(index) };
             if shift == leaf_shift {
@@ -455,7 +453,7 @@ impl GuestSpace {
             if !create {
                 return Ok(None);
             }
-            let next = self.phys().alloc_page().map_err(|_| Fault::OutOfMemory)?;
+            let next = phys.alloc_page().map_err(|_| Fault::OutOfMemory)?;
             // SAFETY: as above.
             unsafe { slot.write(next | pte::VALID | pte::TABLE_OR_PAGE) };
             table = next;

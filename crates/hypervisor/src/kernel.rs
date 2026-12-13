@@ -443,37 +443,45 @@ impl Kernel {
             INVALIDATING.fetch_add(1, Ordering::AcqRel);
             space.take_stale_tlb()
         };
-        let result = self.broadcast(&stale);
+        let result = if stale.is_empty() {
+            Ok(())
+        } else {
+            let timer = crate::stats::start();
+            let result = self.broadcast(&stale);
+            crate::stats::event(crate::stats::Event::TlbInvalidate, timer);
+            result
+        };
         INVALIDATING.fetch_sub(1, Ordering::AcqRel);
         // After a failure the pages stay out of the pool: a TLB may still reach them.
-        if result.is_ok() {
+        if result.is_ok() && !stale.freed.is_empty() {
             self.space().reclaim(stale.freed);
         }
         result
     }
 
     fn broadcast(&mut self, stale: &crate::space::StaleTlb) -> Result<(), String> {
-        if stale.is_empty() {
-            return Ok(());
-        }
-        crate::stats::count(crate::stats::Event::TlbInvalidate);
         if stale.all {
             return self.run_el1_stub(vectors::FLUSH_OFFSET, vectors::FLUSHED);
         }
-        let saved: [u64; vectors::INVALIDATE_PAGES] =
-            core::array::from_fn(|r| self.vcpu.reg(r as u32));
+        let mut saved = [0; vectors::INVALIDATE_PAGES];
+        let saved = &mut saved[..stale.pages.len().min(vectors::INVALIDATE_PAGES)];
+        for (r, value) in saved.iter_mut().enumerate() {
+            *value = self.vcpu.reg(r as u32);
+        }
         let mut result = Ok(());
         for chunk in stale.pages.chunks(vectors::INVALIDATE_PAGES) {
-            // Short chunks repeat their last page, which is harmless.
-            for r in 0..vectors::INVALIDATE_PAGES {
-                self.vcpu.set_reg(r as u32, chunk[r.min(chunk.len() - 1)]);
+            for (r, &page) in chunk.iter().enumerate() {
+                self.vcpu.set_reg(r as u32, page);
             }
-            result = self.run_el1_stub(vectors::INVALIDATE_OFFSET, vectors::INVALIDATED);
+            result = self.run_el1_stub(
+                vectors::invalidate_offset(chunk.len()),
+                vectors::INVALIDATED,
+            );
             if result.is_err() {
                 break;
             }
         }
-        for (r, value) in saved.into_iter().enumerate() {
+        for (r, &value) in saved.iter().enumerate() {
             self.vcpu.set_reg(r as u32, value);
         }
         result
@@ -649,16 +657,23 @@ impl Kernel {
                 // Bound first: the space lock must be released before
                 // describing a fault, which takes it again.
                 let timer = crate::stats::start();
-                let mut touched = self.space().touch(far, access);
+                let touch = |k: &Self| {
+                    let mut space = k.space();
+                    space.touch(far, access).map(|_| space.last_touch())
+                };
+                let mut touched = touch(self);
                 if let Err(Fault::Unmapped(va)) = touched
                     && crate::vm::adopt(self, va)
                 {
                     crate::stats::count(crate::stats::Event::FaultAdopt);
-                    touched = self.space().touch(far, access);
+                    touched = touch(self);
                 }
-                let Err(fault) = touched else {
-                    crate::stats::event(self.space().last_touch(), timer);
-                    return None;
+                let fault = match touched {
+                    Ok(event) => {
+                        crate::stats::event(event, timer);
+                        return None;
+                    }
+                    Err(fault) => fault,
                 };
                 crate::stats::event(crate::stats::Event::FaultSignal, timer);
                 // Above the zone, only a host mapping the companion could
