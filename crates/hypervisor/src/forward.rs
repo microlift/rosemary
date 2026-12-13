@@ -118,6 +118,8 @@ fn table(number: u32, a: &Args) -> Option<Call> {
         }
         bsd::SYS_fstatfs64 => call(&[Scalar, Out(Fixed(STATFS64_SIZE))]),
         bsd::SYS_statfs64 => call(&[Path, Out(Fixed(STATFS64_SIZE))]),
+        bsd::SYS_pathconf => call(&[Path, Scalar]),
+        bsd::SYS_fpathconf => call(&[Scalar, Scalar]),
         bsd::SYS_getfsstat64 => call(&[Out(Of(1)), Scalar, Scalar]),
         bsd::SYS_getdirentries64 => call(&[Scalar, OutRet(Of(2)), Scalar, Out(Fixed(OFF_SIZE))]),
         // It only reads the buffer, which may be read-only.
@@ -482,8 +484,9 @@ fn bounce(
             Path => {
                 let mut s = k
                     .space()
-                    .read_cstr(guest, MAXPATHLEN)
-                    .map_err(|_| libc::EFAULT)?;
+                    .read_cstr_bounded(guest, MAXPATHLEN)
+                    .map_err(|_| libc::EFAULT)?
+                    .ok_or(libc::ENAMETOOLONG)?;
                 s.push(0);
                 s
             }

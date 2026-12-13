@@ -1378,16 +1378,29 @@ impl GuestSpace {
 
     /// A NUL-terminated string at `va`, up to `max` bytes.
     pub fn read_cstr(&mut self, va: u64, max: usize) -> Result<Vec<u8>, Fault> {
+        self.read_cstr_bounded(va, max)?
+            .ok_or(Fault::Protection(va))
+    }
+
+    /// Returns `None` when the readable prefix contains no NUL within `max` bytes.
+    pub(crate) fn read_cstr_bounded(
+        &mut self,
+        va: u64,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, Fault> {
         let mut out = Vec::new();
         let mut byte = [0u8];
         while out.len() < max {
-            self.copy_in(va + out.len() as u64, &mut byte)?;
+            let at = va
+                .checked_add(out.len() as u64)
+                .ok_or(Fault::Unmapped(va))?;
+            self.copy_in(at, &mut byte)?;
             if byte[0] == 0 {
-                return Ok(out);
+                return Ok(Some(out));
             }
             out.push(byte[0]);
         }
-        Err(Fault::Protection(va))
+        Ok(None)
     }
 
     pub fn read_u64(&mut self, va: u64) -> Result<u64, Fault> {
