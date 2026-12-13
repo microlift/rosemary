@@ -224,6 +224,7 @@ pub struct GuestSpace {
     /// The kernel half's root table, which every space shares.
     ttbr1: HvIpa,
     asid: u16,
+    has_run: bool,
     vmas: BTreeMap<u64, Vma>,
     /// Live translations changed or removed since the last invalidation.
     stale_tlb: StaleTlb,
@@ -264,6 +265,17 @@ pub(crate) fn page_range(start: u64, size: u64) -> Option<(u64, u64)> {
     (end <= user_end()).then(|| (page_down(start), end))
 }
 
+impl Drop for GuestSpace {
+    fn drop(&mut self) {
+        if !self.has_run {
+            self.teardown();
+            let stale = self.take_stale_tlb();
+            self.reclaim(stale.freed);
+            free_asid(self.asid);
+        }
+    }
+}
+
 impl GuestSpace {
     /// The first space of a VM, which owns the kernel half's tables.
     pub fn new(phys: PhysMemory) -> Result<Self, PhysError> {
@@ -292,6 +304,7 @@ impl GuestSpace {
             ttbr0,
             ttbr1,
             asid,
+            has_run: false,
             vmas: BTreeMap::new(),
             stale_tlb: StaleTlb::default(),
             stale_pending: Arc::default(),
@@ -303,6 +316,15 @@ impl GuestSpace {
             last_touch: crate::stats::Event::FaultResolved,
             pinned: HashMap::new(),
         })
+    }
+
+    /// Once a vCPU can cache translations, reclaim through teardown and a TLB flush.
+    pub(crate) fn mark_running(&mut self) {
+        self.has_run = true;
+    }
+
+    pub(crate) fn has_run(&self) -> bool {
+        self.has_run
     }
 
     /// The physical memory behind every guest space.
@@ -587,17 +609,11 @@ impl GuestSpace {
         child.purgeable = self.purgeable.clone();
         child.shm_attachments = self.shm_attachments.clone();
         let vmas: Vec<(u64, Vma)> = self.vmas.iter().map(|(&s, v)| (s, v.clone())).collect();
-        let mut made_cow = false;
         for (start, vma) in vmas {
             if vma.inherit == Inherit::None {
                 continue;
             }
-            if self.share_into(&mut child, start, &vma, false)? {
-                made_cow = true;
-            }
-        }
-        if made_cow {
-            self.invalidate_all();
+            self.share_into(&mut child, start, &vma, false)?;
         }
         Ok(child)
     }
@@ -605,15 +621,14 @@ impl GuestSpace {
     /// Give `child` the mapping `vma` at `start` and its populated pages, as
     /// `vma.inherit` says. With `pristine`, a writable copied mapping passes
     /// on no pages: the child reads its own from the backing, unchanged by
-    /// anything this space wrote. Returns whether a leaf here became
-    /// copy-on-write.
+    /// anything this space wrote.
     fn share_into(
         &mut self,
         child: &mut GuestSpace,
         start: u64,
         vma: &Vma,
         pristine: bool,
-    ) -> Result<bool, PhysError> {
+    ) -> Result<(), PhysError> {
         child.vmas.insert(start, vma.clone());
         let copy = vma.inherit == Inherit::Copy;
         // A writable file mapping, and any page of one that was written, is
@@ -623,9 +638,8 @@ impl GuestSpace {
         let reread =
             pristine && copy && vma.prot.write && matches!(vma.backing, Backing::File { .. });
         if matches!(vma.backing, Backing::HostCopy { .. }) || reread {
-            return Ok(false);
+            return Ok(());
         }
-        let mut made_cow = false;
         for (va, entry) in self.leaves(start, vma.end) {
             if entry & pte::VALID == 0 {
                 continue;
@@ -642,6 +656,10 @@ impl GuestSpace {
                 // A waiter's page must not move under it, as a parent's
                 // write to a copy-on-write page would move it: the child
                 // gets its copy now instead.
+                let slot = child
+                    .walk(va, true)
+                    .map_err(|_| PhysError::OutOfMemory)?
+                    .ok_or(PhysError::OutOfMemory)?;
                 let leaf_prot = vma.backing.leaf_prot(vma.prot);
                 let copy_ipa = {
                     let mut phys = self.phys();
@@ -652,10 +670,6 @@ impl GuestSpace {
                     unsafe { core::ptr::copy_nonoverlapping(from, to, page_size() as usize) };
                     new
                 };
-                let slot = child
-                    .walk(va, true)
-                    .map_err(|_| PhysError::OutOfMemory)?
-                    .ok_or(PhysError::OutOfMemory)?;
                 // SAFETY: a live level-3 slot of the child, which no vCPU runs yet.
                 unsafe { slot.write(Self::leaf(copy_ipa, leaf_prot) | (entry & pte::WRITTEN)) };
                 continue;
@@ -675,7 +689,7 @@ impl GuestSpace {
                     // this space's threads run again.
                     unsafe { slot.write(cow) };
                 }
-                made_cow = true;
+                self.invalidate_all();
                 cow
             } else {
                 entry
@@ -688,7 +702,7 @@ impl GuestSpace {
             unsafe { slot.write(shared_entry) };
             self.phys().share_page(entry & pte::ADDR_MASK);
         }
-        Ok(made_cow)
+        Ok(())
     }
 
     /// Keep the page holding `va` where it is while a thread waits on it
@@ -726,10 +740,7 @@ impl GuestSpace {
             .map(|(&s, v)| (s, v.clone()))
             .collect();
         for (at, vma) in vmas {
-            if self.share_into(child, at, &vma, true)? {
-                // Pages made copy-on-write here; the caller flushes.
-                self.invalidate_all();
-            }
+            self.share_into(child, at, &vma, true)?;
         }
         Ok(())
     }

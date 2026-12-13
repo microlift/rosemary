@@ -441,10 +441,12 @@ fn new_child(
 /// Run `process`'s first thread on a new host thread: `setup` prepares it
 /// there, and its result is returned before the thread runs guest code.
 fn start_thread(
+    k: &mut Kernel,
     process: Arc<Process>,
     setup: impl FnOnce(&mut Kernel) -> Result<(), i32> + Send + 'static,
 ) -> Result<(), i32> {
     let (started, result) = mpsc::channel::<Result<(), i32>>();
+    let child = process.clone();
     let spawned = std::thread::Builder::new()
         .name("guest thread".into())
         .spawn(move || {
@@ -462,6 +464,9 @@ fn start_thread(
             end_thread(&mut thread, stop);
         });
     if spawned.is_err() {
+        child.family.lock().stillborn = true;
+        request_exit(&child, exited(CRASH_EXIT_CODE));
+        finish_process(k, child);
         return Err(libc::EAGAIN);
     }
     result.recv().unwrap_or(Err(libc::EAGAIN))
@@ -492,7 +497,7 @@ pub(crate) fn fork(k: &mut Kernel) -> SysResult {
     let fds = parent.fds.lock().unwrap().fork();
     let child = new_child(&parent, space, fds, stub, parent.signals.copy());
     let pid = child.pid;
-    start_thread(child, move |thread| {
+    start_thread(k, child, move |thread| {
         image.restore(thread);
         thread.signals = signals;
         // xnu's child returns (its pid, 1); libsystem's fork returns 0 for it.
@@ -845,7 +850,7 @@ pub(crate) fn posix_spawn(k: &mut Kernel, a: &Args) -> SysResult {
         k.signals.mask()
     };
     let trace = k.options().trace_syscalls;
-    start_thread(child, move |thread| {
+    start_thread(k, child, move |thread| {
         thread.signals = ThreadSignals::with_mask(mask);
         let program = open_program(thread, &path, &argv)?;
         let image = {
@@ -1013,7 +1018,10 @@ fn exit_companion(status: i32) -> ! {
 /// flushes the TLB of the process's translations. Tells its parent and
 /// its stub how it ended.
 pub fn finish(k: &mut Kernel) {
-    let process = k.process.clone();
+    finish_process(k, k.process.clone());
+}
+
+fn finish_process(k: &mut Kernel, process: Arc<Process>) {
     if process.family.finished.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -1033,14 +1041,17 @@ pub fn finish(k: &mut Kernel) {
 
     let asid = {
         let mut space = process.space();
-        let asid = space.asid();
-        space.teardown();
-        asid
+        space.has_run().then(|| {
+            space.teardown();
+            space.asid()
+        })
     };
-    match k.flush_tlb_for(&process) {
-        Ok(()) => crate::space::free_asid(asid),
-        // Its pages stay out of the pool and its ASID unused: a TLB may still reach them.
-        Err(why) => eprintln!("[hv] pid {}: leaking its memory: {why}", process.pid),
+    if let Some(asid) = asid {
+        match k.flush_tlb_for(&process) {
+            Ok(()) => crate::space::free_asid(asid),
+            // A TLB may still reach the pages, so keep them and the ASID reserved.
+            Err(why) => eprintln!("[hv] pid {}: leaking its memory: {why}", process.pid),
+        }
     }
     process.fds.lock().unwrap().clear();
     *process.cwd.dir.lock().unwrap() = None;

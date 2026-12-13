@@ -528,6 +528,7 @@ impl Kernel {
     }
 
     pub fn run(&mut self) -> Stop {
+        let mut started = false;
         // Whether the thread's user state is in ELR/SPSR/SP_EL0, to return
         // to through the vector page's `eret`, or it stopped inside EL1 code
         // that must run on from its own PC.
@@ -548,6 +549,10 @@ impl Kernel {
                 crate::signal::deliver(self);
                 self.control.set_blocked(self.signals.mask());
                 continue;
+            }
+            if !started {
+                self.space().mark_running();
+                started = true;
             }
             if !self.control.enter_guest(&self.vcpu) {
                 // It was ended while out of guest code.
