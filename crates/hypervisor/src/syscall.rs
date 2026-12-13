@@ -804,8 +804,11 @@ fn sysctl_common(
     newlen: u64,
     call: impl FnOnce(*mut libc::c_void, *mut usize, *mut libc::c_void, usize) -> i32,
 ) -> SysResult {
-    let mut oldlen = if oldlenp != 0 {
-        k.space().read_u64(oldlenp).map_err(|_| libc::EFAULT)? as usize
+    let mut oldlen = if oldp != 0 && oldlenp != 0 {
+        k.space()
+            .read_u64(oldlenp)
+            .map_err(|_| libc::EFAULT)?
+            .min(MAX_BOUNCE as u64) as usize
     } else {
         0
     };
