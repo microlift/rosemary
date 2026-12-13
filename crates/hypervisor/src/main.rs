@@ -52,7 +52,9 @@ fn main() {
         );
     }
     let envp: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
-    let image = match hypervisor::exec::exec(&mut kernel.space(), &path, &argv, &envp) {
+    let image = match hypervisor::exec::Program::open(&path, &argv)
+        .and_then(|program| hypervisor::exec::exec(&mut kernel.space(), &program, &envp))
+    {
         Ok(i) => i,
         Err(e) => {
             eprintln!("rosemary-hv: exec failed: {e}");

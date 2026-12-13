@@ -22,6 +22,8 @@ const STACK_ALIGN: u64 = 16;
 pub enum ExecError {
     Io(String, std::io::Error),
     Macho(String, machish::Error),
+    /// Neither a Mach-O nor a script with an interpreter.
+    BadScript(String),
     /// An `LC_MAIN` image with no dynamic linker to call `main`.
     NoDynamicLinker,
     NoEntryPoint,
@@ -33,6 +35,7 @@ impl std::fmt::Display for ExecError {
         match self {
             ExecError::Io(p, e) => write!(f, "{p}: {e}"),
             ExecError::Macho(p, e) => write!(f, "{p}: {e:?}"),
+            ExecError::BadScript(p) => write!(f, "{p}: names no usable interpreter"),
             ExecError::NoDynamicLinker => {
                 f.write_str("LC_MAIN executable without LC_LOAD_DYLINKER")
             }
@@ -53,7 +56,6 @@ struct Loaded {
     base: u64,
     entry: Option<machish::image::EntryPoint>,
     entry_address: Option<u64>,
-    dylinker: Option<String>,
 }
 
 /// Places an image where the kernel chooses rather than where it prefers: the
@@ -98,12 +100,110 @@ impl AddressSpace for SlideFirst<'_> {
     }
 }
 
-fn load(space: &mut GuestSpace, path: &str) -> Result<Loaded, ExecError> {
-    let file = std::fs::read(path).map_err(|e| ExecError::Io(path.into(), e))?;
-    let spec = NativelyExecutable(Arm64);
-    let err = |e| ExecError::Macho(path.into(), e);
-    let bytes = machish::fat::select(&file, &spec).map_err(err)?;
-    let obj = MachObject::<Spec>::parse(bytes, spec).map_err(err)?;
+/// An executable file this kernel has read, and can run as far as its headers say.
+struct Image {
+    path: String,
+    file: Vec<u8>,
+}
+
+impl Image {
+    fn new(path: &str, file: Vec<u8>) -> Result<Self, ExecError> {
+        let image = Image {
+            path: path.into(),
+            file,
+        };
+        image.parse()?;
+        Ok(image)
+    }
+
+    fn parse(&self) -> Result<MachObject<'_, Spec>, ExecError> {
+        let spec = NativelyExecutable(Arm64);
+        machish::fat::select(&self.file, &spec)
+            .and_then(|bytes| MachObject::parse(bytes, spec))
+            .map_err(|e| ExecError::Macho(self.path.clone(), e))
+    }
+}
+
+/// What to run for an `execve`, read and checked while the caller's old image can
+/// still take an error.
+pub struct Program {
+    main: Image,
+    dylinker: Option<Image>,
+    argv: Vec<String>,
+}
+
+impl Program {
+    /// Read the executable at `path`, or the interpreter it names if it is a script.
+    pub fn open(path: &str, argv: &[String]) -> Result<Self, ExecError> {
+        let file = read_executable(path)?;
+        let (main, argv) = if file.starts_with(SCRIPT_MAGIC) {
+            let mut args =
+                interpreter(&file).ok_or_else(|| ExecError::BadScript(path.to_string()))?;
+            let interpreter = args[0].clone();
+            let file = read_executable(&interpreter)?;
+            // As in xnu, a script cannot be another's interpreter.
+            if file.starts_with(SCRIPT_MAGIC) {
+                return Err(ExecError::BadScript(interpreter));
+            }
+            // The script's path takes the place of the caller's argv[0].
+            args.push(path.to_string());
+            args.extend(argv.iter().skip(1).cloned());
+            (Image::new(&interpreter, file)?, args)
+        } else {
+            (Image::new(path, file)?, argv.to_vec())
+        };
+        let obj = main.parse()?;
+        let named = obj.commands.iter().rev().find_map(|cmd| match cmd {
+            LoadCommand::Dylinker(p) => Some((*p).to_string()),
+            _ => None,
+        });
+        let dylinker = match named {
+            Some(p) => Some(Image::new(&p, read_executable(&p)?)?),
+            None => None,
+        };
+        Ok(Program {
+            main,
+            dylinker,
+            argv,
+        })
+    }
+}
+
+/// Read a regular file the caller may execute.
+fn read_executable(path: &str) -> Result<Vec<u8>, ExecError> {
+    let err = |e| ExecError::Io(path.into(), e);
+    let c_path = std::ffi::CString::new(path).map_err(|e| err(e.into()))?;
+    // SAFETY: a NUL-terminated path.
+    if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
+        return Err(err(std::io::Error::last_os_error()));
+    }
+    if !std::path::Path::new(path).is_file() {
+        return Err(err(std::io::Error::from_raw_os_error(libc::EACCES)));
+    }
+    std::fs::read(path).map_err(err)
+}
+
+const SCRIPT_MAGIC: &[u8] = b"#!";
+/// `IMG_SHSIZE`: how far into a script its first line must end.
+const SCRIPT_LINE_MAX: usize = 512;
+
+/// The interpreter a script's first line names and the arguments it gives it, as
+/// `exec_shell_imgact` reads them: a `#` ends the line as a newline does.
+fn interpreter(script: &[u8]) -> Option<Vec<String>> {
+    let head = &script[SCRIPT_MAGIC.len()..script.len().min(SCRIPT_LINE_MAX)];
+    let end = head.iter().position(|&b| matches!(b, b'#' | b'\n'))?;
+    let words: Vec<String> = std::str::from_utf8(&head[..end])
+        .ok()?
+        .split([' ', '\t'])
+        .filter(|w| !w.is_empty())
+        .map(String::from)
+        .collect();
+    (!words.is_empty()).then_some(words)
+}
+
+fn load(space: &mut GuestSpace, image: &Image) -> Result<Loaded, ExecError> {
+    let obj = image.parse()?;
+    let err = |e| ExecError::Macho(image.path.clone(), e);
 
     let mapped = if obj.is_pie() || obj.filetype == machish::spec::constants::MH_DYLINKER {
         map_segments(
@@ -119,19 +219,12 @@ fn load(space: &mut GuestSpace, path: &str) -> Result<Loaded, ExecError> {
     .map_err(err)?;
     protect_segments(&obj, space, mapped.slide, ProtectionPolicy::Strict).map_err(err)?;
 
-    let mut dylinker = None;
     // Page zero stays unmapped, so low addresses fault: the kernel chooses no
     // address there. FIXME (ACCURACY): xnu also refuses fixed mappings there.
-    for cmd in &obj.commands {
-        if let LoadCommand::Dylinker(p) = cmd {
-            dylinker = Some((*p).to_string());
-        }
-    }
     Ok(Loaded {
         base: mapped.base,
         entry: mapped.entry_command,
         entry_address: mapped.entry,
-        dylinker,
     })
 }
 
@@ -147,20 +240,15 @@ fn random_word() -> u64 {
     u64::from_le_bytes(b)
 }
 
-/// Load `path` and its dynamic linker and build the stack xnu would.
-pub fn exec(
-    space: &mut GuestSpace,
-    path: &str,
-    argv: &[String],
-    envp: &[String],
-) -> Result<Exec, ExecError> {
-    let main = load(space, path)?;
-    let (pc, dyld) = match &main.dylinker {
-        Some(dyld_path) => {
-            let dyld = load(space, dyld_path)?;
+/// Load `program` and its dynamic linker and build the stack xnu would.
+pub fn exec(space: &mut GuestSpace, program: &Program, envp: &[String]) -> Result<Exec, ExecError> {
+    let main = load(space, &program.main)?;
+    let (pc, dyld) = match &program.dylinker {
+        Some(image) => {
+            let dyld = load(space, image)?;
             (
                 dyld.entry_address.ok_or(ExecError::NoEntryPoint)?,
-                Some((dyld_path.clone(), dyld.base)),
+                Some((image.path.clone(), dyld.base)),
             )
         }
         None => match main.entry {
@@ -178,7 +266,7 @@ pub fn exec(
     }
     space.insert(stack_bottom, USER_STACK_SIZE, Prot::RW, Backing::Anon);
 
-    let mut apple = vec![format!("executable_path={path}")];
+    let mut apple = vec![format!("executable_path={}", program.main.path)];
     apple.push(format!(
         "main_stack=0x{USER_STACK_TOP:x},0x{USER_STACK_SIZE:x},0x0,0x0"
     ));
@@ -194,8 +282,15 @@ pub fn exec(
     // runs on this host thread.
     // SAFETY: returns a send right to the calling thread.
     apple.push(format!("th_port=0x{:x}", unsafe { mach_thread_self() }));
-    let sp = build_stack(space, main.base, dyld.is_some(), argv, envp, &apple)
-        .ok_or(ExecError::Stack)?;
+    let sp = build_stack(
+        space,
+        main.base,
+        dyld.is_some(),
+        &program.argv,
+        envp,
+        &apple,
+    )
+    .ok_or(ExecError::Stack)?;
     Ok(Exec {
         pc,
         sp,
@@ -258,4 +353,54 @@ fn build_stack(
         .copy_out(sp, &bytes, crate::space::Access::Write)
         .ok()?;
     Some(sp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_a_script_line_as_macos_does() {
+        let want = |w: &[&str]| Some(w.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            interpreter(b"#! /bin/sh  a b\t c  \nx"),
+            want(&["/bin/sh", "a", "b", "c"])
+        );
+        assert_eq!(interpreter(b"#!/bin/sh a#b c\n"), want(&["/bin/sh", "a"]));
+        assert_eq!(interpreter(b"#!/bin/sh"), None);
+        assert_eq!(interpreter(b"#!  \n"), None);
+        let mut long = vec![b'a'; SCRIPT_LINE_MAX];
+        long[..2].copy_from_slice(SCRIPT_MAGIC);
+        long.push(b'\n');
+        assert_eq!(interpreter(&long), None);
+    }
+
+    #[test]
+    fn runs_a_script_through_its_interpreter() {
+        let dir = std::env::temp_dir().join(format!("rosemary-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, text: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let argv = ["zero", "one"].map(String::from);
+        let good = script("good", "#!/bin/sh -e\n");
+        let program = Program::open(&good, &argv).unwrap();
+        assert_eq!(program.main.path, "/bin/sh");
+        assert_eq!(program.argv, ["/bin/sh", "-e", &good, "one"]);
+        let nested = script("nested", &format!("#!{good}\n"));
+        assert!(matches!(
+            Program::open(&nested, &argv),
+            Err(ExecError::BadScript(_))
+        ));
+        let text = script("text", "echo hi\n");
+        assert!(matches!(
+            Program::open(&text, &argv),
+            Err(ExecError::Macho(..))
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

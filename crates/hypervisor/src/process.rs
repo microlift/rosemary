@@ -239,29 +239,19 @@ fn guest_path(k: &Kernel, at: u64) -> Result<String, i32> {
     String::from_utf8(path).map_err(|_| libc::ENOENT)
 }
 
-/// What exec checks before giving up the old image, as xnu does: the file
-/// exists, is a regular file and may be executed.
-fn check_executable(path: &str) -> Result<(), i32> {
-    let c_path = std::ffi::CString::new(path).map_err(|_| libc::EINVAL)?;
-    // SAFETY: a NUL-terminated path.
-    if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
-        return Err(std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EACCES));
-    }
-    if !std::path::Path::new(path).is_file() {
-        return Err(libc::EACCES);
-    }
-    Ok(())
-}
-
 fn exec_errno(e: &crate::exec::ExecError) -> i32 {
     use crate::exec::ExecError;
     match e {
         ExecError::Io(_, e) => e.raw_os_error().unwrap_or(libc::EIO),
-        ExecError::Macho(..) | ExecError::NoDynamicLinker | ExecError::NoEntryPoint => {
-            libc::ENOEXEC
-        }
+        // A Mach-O for other processors, which a shell must not take for a script.
+        ExecError::Macho(
+            _,
+            machish::Error::NoMatchingSlice { .. } | machish::Error::WrongCpuType { .. },
+        ) => libc::EBADARCH,
+        ExecError::Macho(..)
+        | ExecError::BadScript(_)
+        | ExecError::NoDynamicLinker
+        | ExecError::NoEntryPoint => libc::ENOEXEC,
         ExecError::Stack => libc::ENOMEM,
     }
 }
@@ -272,7 +262,18 @@ pub(crate) fn execve(k: &mut Kernel, a: &Args) -> SysResult {
     let path = guest_path(k, a.x[0])?;
     let argv = strings(k, a.x[1])?;
     let envp = strings(k, a.x[2])?;
-    exec_in_place(k, &path, &argv, &envp)
+    let program = open_program(k, &path, &argv)?;
+    exec_in_place(k, &path, &program, &envp)
+}
+
+/// Read what `path` runs, failing as exec does before it gives up the old image.
+fn open_program(k: &Kernel, path: &str, argv: &[String]) -> Result<crate::exec::Program, i32> {
+    crate::exec::Program::open(path, argv).map_err(|e| {
+        if k.options().trace_syscalls {
+            eprintln!("[hv] exec of {path} failed: {e}");
+        }
+        exec_errno(&e)
+    })
 }
 
 /// End the process's threads other than the calling one, and forget the
@@ -323,9 +324,12 @@ fn end_other_threads(k: &mut Kernel) -> Result<(), i32> {
     Ok(())
 }
 
-fn exec_in_place(k: &mut Kernel, path: &str, argv: &[String], envp: &[String]) -> SysResult {
-    // Fail what can fail before the old image is gone, as xnu does.
-    check_executable(path)?;
+fn exec_in_place(
+    k: &mut Kernel,
+    path: &str,
+    program: &crate::exec::Program,
+    envp: &[String],
+) -> SysResult {
     end_other_threads(k)?;
     crate::task_port::retire(k.process.pid);
     // FIXME (ACCURACY): Mach port rights survive, since every guest process
@@ -337,7 +341,7 @@ fn exec_in_place(k: &mut Kernel, path: &str, argv: &[String], envp: &[String]) -
         *k.process.shared_region.lock().unwrap() = None;
         *k.process.pthread.lock().unwrap() = PthreadLayout::default();
         k.process.signals.reset_caught();
-        crate::exec::exec(&mut space, path, argv, envp)
+        crate::exec::exec(&mut space, program, envp)
     };
     let image = match image {
         Ok(image) => image,
@@ -843,10 +847,10 @@ pub(crate) fn posix_spawn(k: &mut Kernel, a: &Args) -> SysResult {
     let trace = k.options().trace_syscalls;
     start_thread(child, move |thread| {
         thread.signals = ThreadSignals::with_mask(mask);
-        check_executable(&path)?;
+        let program = open_program(thread, &path, &argv)?;
         let image = {
             let mut space = thread.space();
-            crate::exec::exec(&mut space, &path, &argv, &envp)
+            crate::exec::exec(&mut space, &program, &envp)
         }
         .map_err(|e| {
             if trace {
@@ -879,7 +883,9 @@ fn spawn_in_place(
     attr: &SpawnAttr,
     actions: &[FileAction],
 ) -> SysResult {
-    check_executable(path)?;
+    // FIXME (ACCURACY): a relative path is looked up before the file actions
+    // change directory.
+    let program = open_program(k, path, argv)?;
     let process = k.process.clone();
     {
         let mut fds = process.fds.lock().unwrap();
@@ -903,7 +909,7 @@ fn spawn_in_place(
     if attr.flags & (POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSID) != 0 {
         eprintln!("[hv] FIXME: posix_spawn(POSIX_SPAWN_SETEXEC) ignores process group flags");
     }
-    exec_in_place(k, path, argv, envp)
+    exec_in_place(k, path, &program, envp)
 }
 
 impl Cwd {
