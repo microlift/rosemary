@@ -1154,11 +1154,12 @@ static SHARED_FILES: std::sync::Mutex<Vec<SharedFile>> = std::sync::Mutex::new(V
 impl SharedFile {
     /// Where `size` bytes at `off` of the file `st` describes are.
     fn find(st: &libc::stat, off: u64, size: u64) -> Option<crate::hvf::HvIpa> {
+        let end = off.checked_add(size)?;
         let files = SHARED_FILES.lock().unwrap();
         let file = files.iter().find(|f| {
             (f.device, f.inode) == (st.st_dev, st.st_ino)
                 && f.range.start <= off
-                && off + size <= f.range.end
+                && end <= f.range.end
         })?;
         Some(file.ipa + (off - file.range.start))
     }
@@ -1218,6 +1219,7 @@ fn map_shared_file(
         return refuse(k, "offset is not host-page aligned");
     }
     let host_size = size.next_multiple_of(HOST_PAGE);
+    let end = off.checked_add(host_size).ok_or(libc::EINVAL)?;
     // SAFETY: a new shared mapping in our own task, kept for the guest's use.
     let host_addr = unsafe {
         libc::mmap(
@@ -1236,18 +1238,20 @@ fn map_shared_file(
     }
     let host_ptr = core::ptr::NonNull::new(host_addr.cast::<u8>()).unwrap();
     let mut space = k.space();
-    let ipa = match space.phys().insert_host_file(host_ptr, host_size) {
+    let inserted = space.phys().insert_host_file(host_ptr, host_size);
+    let ipa = match inserted {
         Ok(ipa) => ipa,
         Err(e) => {
             // SAFETY: the mapping made above, unused.
             unsafe { libc::munmap(host_addr, host_size as usize) };
+            drop(space);
             return refuse(k, &e.to_string());
         }
     };
     SHARED_FILES.lock().unwrap().push(SharedFile {
         device: st.st_dev,
         inode: st.st_ino,
-        range: off..off + host_size,
+        range: off..end,
         ipa,
     });
     let (at, size) = place(&mut space, addr, size, flags & libc::MAP_FIXED != 0)?;
