@@ -158,14 +158,23 @@ pub fn signal(
     let signum = ctx.rdi as u32 as i32;
     let handler = outbound(symbol, ctx.rsi, callbacks)?;
 
+    let installed = (1..32)
+        .contains(&signum)
+        .then(|| crate::siginfo::installed(signum));
+
     // SAFETY: `handler` is a function pointer the host will call as arm64 -
     // which is what `outbound` just guaranteed it is, either a thunk this
     // runtime compiled or one of the kernel's own sentinels. The signal
     // *number* is Darwin's, which is why this does not go straight to `libc`.
     let previous = unsafe { darwin::signal::signal(signum, handler) };
-    ctx.rax = match take_recorded(signum) {
-        Some(recorded) => recorded.handler,
-        None => inbound(previous, callbacks),
+    ctx.rax = if previous == u64::MAX {
+        previous
+    } else if let Some(recorded) = take_recorded(signum) {
+        recorded.handler
+    } else if crate::siginfo::is_ours(previous) {
+        installed.map_or(previous, |action| action.handler)
+    } else {
+        inbound(previous, callbacks)
     };
     Ok(())
 }

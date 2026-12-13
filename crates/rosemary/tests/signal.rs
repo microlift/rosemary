@@ -150,7 +150,8 @@ fn an_asynchronous_sa_siginfo_handler_sees_and_edits_the_interrupted_registers()
          blocked: handled 1 signal 30 30 on_alt 1 near 1\n\
          read 1 x\n\
          running: handled 100\n\
-         edited rbx 42, left blocked 1\n",
+         edited rbx 42, left blocked 1\n\
+         signal returned guest handler 1\n",
         "stderr: {err}"
     );
 }

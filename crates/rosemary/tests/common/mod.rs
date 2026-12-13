@@ -1432,6 +1432,9 @@ int main(void) {
     sigset_t now;
     sigprocmask(0, 0, &now);
     printf("edited rbx %llu, left blocked %d\n", rbx, sigismember(&now, SIGUSR2));
+
+    void (*saved)(int) = signal(SIGUSR1, SIG_IGN);
+    printf("signal returned guest handler %d\n", saved == (void (*)(int))note);
     return 0;
 }
 "#;
