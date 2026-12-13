@@ -11,6 +11,7 @@ pub const KERN_SUCCESS: u32 = 0;
 pub const KERN_INVALID_ADDRESS: u32 = 1;
 pub const KERN_NO_SPACE: u32 = 3;
 pub const KERN_INVALID_ARGUMENT: u32 = 4;
+const KERN_RESOURCE_SHORTAGE: u32 = 6;
 pub const KERN_NOT_SUPPORTED: u32 = 46;
 pub const VM_FLAGS_ANYWHERE: u64 = 0x1;
 pub const VM_FLAGS_OVERWRITE: u64 = 0x4000;
@@ -264,8 +265,23 @@ pub fn routine(k: &mut Kernel, id: u32, req: &[u8]) -> Option<(u32, Vec<u8>)> {
         // source readable and the destination writable.
         MACH_VM_COPY => (|| {
             let (src, size, dest) = (u64_at(a)?, u64_at(a + 8)?, u64_at(a + 16)?);
-            let mut data = vec![0u8; usize::try_from(size).ok()?];
             let mut space = k.space();
+            let range_mapped = |at: u64| {
+                at.checked_add(size)
+                    .is_some_and(|end| end <= crate::space::user_end() && space.covers(at, end))
+            };
+            if size != 0 && (!range_mapped(src) || !range_mapped(dest)) {
+                return Some(Err(KERN_INVALID_ADDRESS));
+            }
+            // FIXME (ACCURACY): large copies need a page snapshot instead of a bounce buffer.
+            if size > crate::syscall::MAX_BOUNCE as u64 {
+                return Some(Err(KERN_RESOURCE_SHORTAGE));
+            }
+            let mut data = Vec::new();
+            if data.try_reserve_exact(size as usize).is_err() {
+                return Some(Err(KERN_RESOURCE_SHORTAGE));
+            }
+            data.resize(size as usize, 0);
             let copied = space
                 .copy_in(src, &mut data)
                 .and_then(|()| space.copy_out(dest, &data, crate::space::Access::Write));
