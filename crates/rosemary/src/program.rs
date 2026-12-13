@@ -11,7 +11,7 @@ use machish::spec::arch::X86_64;
 
 use microlift::arch::x86_64::context::RegisterContext;
 use microlift::core::exit::MemorySegment;
-use microlift::core::optimize::Optimizations;
+use microlift::core::optimize::{Optimization, Optimizations};
 use microlift::core::specialize::Specialization;
 use microlift::core::{AddressMode, Atomic128Mode, LifterConfig, VmResumptionPoints};
 
@@ -826,7 +826,9 @@ pub fn lifter_config_base() -> LifterConfig {
         side_stack: crate::jit::side_stack(),
         // Or give each entry a function of its own. See [`crate::jit::direct_entries`].
         direct_entries: crate::jit::direct_entries(),
-        optimizations: Optimizations::all(),
+        // A guest may handle the `SIGFPE` of a divide error. See [`crate::siginfo::trap`].
+        optimizations: Optimizations::all()
+            .without(Optimization::UnsafeImpreciseDivisionExceptions),
         // `exit_trampoline_address` is left at its default `None`, and that
         // is a decision rather than an omission.
         ..LifterConfig::default()

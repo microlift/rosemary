@@ -24,15 +24,28 @@ pub fn is_exit(va: u64) -> bool {
     *STUB == va
 }
 
+/// The address a signal handler entered by [`crate::siginfo::trap`] returns to,
+/// standing in for Darwin's `_sigtramp`.
+///
+/// FIXME (ACCURACY): it has no unwind information, so an exception thrown by the
+/// handler does not reach the code the signal interrupted.
+pub fn sigreturn() -> u64 {
+    *STUB + 1
+}
+
+pub fn is_sigreturn(va: u64) -> bool {
+    sigreturn() == va
+}
+
 /// Whether `va` is guest code this module owns.
 #[inline(always)]
 pub fn contains(va: u64) -> bool {
-    is_exit(va)
+    is_exit(va) || is_sigreturn(va)
 }
 
 /// The region to lift in order to execute the stub at `va`.
 pub fn lift_region(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
-    if !is_exit(va) {
+    if !contains(va) {
         return None;
     }
     let bytes = [INT3];
@@ -42,7 +55,10 @@ pub fn lift_region(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
 
 /// `va` as a name, for a diagnostic. See [`crate::program::Program::locate`].
 pub fn locate(va: u64) -> Option<String> {
-    is_exit(va).then(|| "<return stub>".to_string())
+    if is_exit(va) {
+        return Some("<return stub>".to_string());
+    }
+    is_sigreturn(va).then(|| "<signal return stub>".to_string())
 }
 
 /// Map the page and fill it with breakpoints.
@@ -90,6 +106,7 @@ mod tests {
             va..va + 1,
             "the region is the one instruction"
         );
-        assert!(super::lift_region(va + 1).is_none());
+        assert!(super::lift_region(super::sigreturn()).is_some());
+        assert!(super::lift_region(va + 2).is_none());
     }
 }

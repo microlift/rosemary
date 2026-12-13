@@ -1,8 +1,8 @@
 mod common;
 
 use common::{
-    SIGNAL_C, async_siginfo_fixture, build_native, run_guest, run_native, siginfo_fixture,
-    signal_fixture,
+    SIGNAL_C, async_siginfo_fixture, build_native, build_x86_64, run_guest, run_native,
+    siginfo_fixture, signal_fixture, trap_fixture,
 };
 
 const EXPECTED: &str = "\
@@ -102,10 +102,9 @@ fn the_untranslated_binary_agrees_line_for_line() {
 }
 
 #[test]
-fn a_synchronous_sa_siginfo_handler_is_recorded_and_never_delivered() {
-    // The boundary. A handler for a signal an instruction raises would need the
-    // registers at that instruction, inside a translation with no map back to
-    // them, so it is recorded and not installed.
+fn a_synchronous_signal_sent_by_raise_takes_the_default_disposition() {
+    // The boundary. An SA_SIGINFO handler for a signal an instruction raises is
+    // recorded and not installed, and runs only for a guest `ud2` or `int3`.
     //
     // The installation succeeds, because refusing it kills a program during
     // start-up for a handler a run that never faults never calls. What must not
@@ -154,4 +153,101 @@ fn an_asynchronous_sa_siginfo_handler_sees_and_edits_the_interrupted_registers()
          edited rbx 42, left blocked 1\n",
         "stderr: {err}"
     );
+}
+
+const TRAP_EXPECTED: &str = "\
+queried is mine 1 flags 41
+queried is mine 1 flags 41
+signal 4 4 code 1 addr 0 rip 0 trapno 6
+rbx 22 r12 44 xmm7 22 carry 1 on_alt 1 masked 0 blocked 1
+after: rbx 77 xmm7 22
+signal 5 5 code 1 addr 1 rip 1 trapno 3
+rbx 22 r12 44 xmm7 22 carry 1 on_alt 0 masked 0 blocked 1
+after: rbx 77 xmm7 22
+signal 8 8 code 7 addr 0 rip 0 trapno 0
+rbx 22 r12 44 xmm7 22 carry 1 on_alt 0 masked 0 blocked 1
+after: rbx 77 xmm7 22
+signal 8 8 code 7 addr 0 rip 0 trapno 0
+rbx 22 r12 44 xmm7 22 carry 1 on_alt 0 masked 0 blocked 1
+after: rbx 77 xmm7 22
+signal 4 4 code 1 addr 0 rip 0 trapno 6
+rbx 22 r12 44 xmm7 22 carry 1 on_alt 0 masked 0 blocked 1
+after: rbx 77 xmm7 22
+reset 0
+previous is mine 1
+saving the mask: left blocked 0
+setjmp: blocked 1
+_setjmp: blocked 0
+";
+
+#[test]
+fn a_trapping_instruction_enters_the_guests_handler_with_its_registers() {
+    let Some(path) = trap_fixture() else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = run_guest(&path, &[]);
+    assert_eq!(status, Some(0), "stderr: {err}");
+    assert_eq!(out, TRAP_EXPECTED, "stderr: {err}");
+
+    if let Some(native) = run_native(&path) {
+        assert_eq!(native, (Some(0), TRAP_EXPECTED.to_string()));
+    }
+}
+
+#[test]
+fn an_ignored_breakpoint_is_stepped_over_and_an_unhandled_one_is_named() {
+    // Not compared with Rosetta, which takes an ignored one again forever.
+    const SOURCE: &str = r#"
+#include <signal.h>
+#include <stdio.h>
+int main(void) {
+    signal(SIGTRAP, SIG_IGN);
+    __asm__ volatile("int3");
+    puts("stepped over");
+    fflush(stdout);
+    signal(SIGTRAP, SIG_DFL);
+    __asm__ volatile("int3");
+    puts("not reached");
+}
+"#;
+    let Some(path) = build_x86_64("ignored_trap", SOURCE, &[]) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = run_guest(&path, &[]);
+    assert_ne!(status, Some(0));
+    assert_eq!(out, "stepped over\n", "stderr: {err}");
+    assert!(err.contains("breakpoint"), "stderr: {err}");
+}
+
+#[test]
+fn a_one_shot_handler_takes_one_divide_error() {
+    // The second is told by what it does: under Rosetta `sigaction` still reports a
+    // handler that has been reset.
+    const SOURCE: &str = r#"
+#include <signal.h>
+#include <stdio.h>
+#include <sys/ucontext.h>
+static void skip(int sig, siginfo_t *info, void *raw) {
+    ((ucontext_t *)raw)->uc_mcontext->__ss.__rip += 2;
+}
+static void divide(void) {
+    __asm__ volatile("xor %%ecx, %%ecx\n xor %%edx, %%edx\n divl %%ecx" ::: "eax", "ecx", "edx", "cc");
+}
+int main(void) {
+    struct sigaction sa = { .sa_sigaction = skip, .sa_flags = SA_SIGINFO | SA_RESETHAND };
+    sigaction(SIGFPE, &sa, 0);
+    divide();
+    puts("once");
+    fflush(stdout);
+    divide();
+    puts("twice");
+}
+"#;
+    let Some(path) = build_x86_64("one_shot", SOURCE, &[]) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = run_guest(&path, &[]);
+    assert_ne!(status, Some(0));
+    assert_eq!(out, "once\n", "stderr: {err}");
+    assert!(err.contains("divide-error"), "stderr: {err}");
 }

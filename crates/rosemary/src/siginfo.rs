@@ -5,6 +5,9 @@
 //! code: inside an import, or between two regions. A signal that finds the thread
 //! anywhere else waits for the next such point, which the thread is hurried to.
 //!
+//! An instruction that raises a signal by leaving translated code has stated its
+//! registers on the way out, so [`trap`] enters its handler at once.
+//!
 //! FIXME (ACCURACY): a loop that neither calls an import nor leaves its linked
 //! regions never gets there, so its signals wait until it does.
 
@@ -12,11 +15,20 @@ use std::cell::{Cell, UnsafeCell};
 use std::mem::{MaybeUninit, offset_of};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, compiler_fence};
 
-use darwin::signal::{Disposition, Siginfo, Ucontext, flag, signum};
+use darwin::signal::{Code, Disposition, Siginfo, Ucontext, flag, signum};
 use microlift::arch::x86_64::context::RegisterContext;
+use microlift::core::exit::ExitReason;
 
 use crate::thread::ThreadState;
 use crate::vm::Vm;
+
+/// `#DE`, `#BP` and `#UD`, as `__trapno` reports them.
+const T_DIVIDE_ERROR: u16 = 0;
+const T_INT3: u16 = 3;
+const T_INVALID_OPCODE: u16 = 6;
+
+/// The length of `int3`, which is a trap: it reports the address after itself.
+const INT3_LENGTH: u64 = 1;
 
 /// Darwin's signals are 1 to `NSIG - 1`.
 const NSIG: usize = 32;
@@ -24,13 +36,15 @@ const NSIG: usize = 32;
 /// What the x86-64 ABI lets a leaf function use below `rsp`.
 const RED_ZONE: u64 = 128;
 
+const SIG_IGN: u64 = 1;
 const SS_ONSTACK: i32 = 0x1;
 const SS_DISABLE: i32 = 0x4;
 
 /// Signals an instruction raises.
 ///
-/// FIXME (ACCURACY): their handlers are recorded and never run. One would need
-/// the registers at the faulting instruction, which is inside translated code.
+/// FIXME (ACCURACY): their handlers are recorded and run only by [`trap`]. A memory
+/// fault would need the registers at an instruction inside translated code, and one
+/// of these sent by `raise` cannot be told from a host library's own trap.
 const SYNCHRONOUS: [i32; 5] = [
     signum::SIGILL,
     signum::SIGTRAP,
@@ -422,11 +436,59 @@ fn run(
     info: &Siginfo,
     mask: u32,
 ) -> u32 {
-    let altstack = state.signals().altstack.get();
     let in_host = state.signals().in_host.get();
     // SAFETY: this thread's own published context. Nothing else runs on the thread
     // until this returns, and a host call has read its arguments already.
-    let before = unsafe { Registers::of(&*ctx) };
+    let interrupted = unsafe { &*ctx };
+    let before = Registers::of(interrupted);
+    let fxsave = crate::fxsave::image(interrupted);
+    let es = ExceptionState::default();
+    let at = push(state, interrupted, es, action, info, mask);
+    let rsp = push_return(at, crate::retstub::address());
+
+    let mut args = RegisterContext::new();
+    set_arguments(&mut args, signum, at);
+    if let Err(err) = vm.jump_to(action.handler, args, rsp) {
+        vm.set_pending(err);
+        return mask;
+    }
+
+    // SAFETY: the frame is still the handler's to have changed, and `ctx` is as above.
+    let (frame, ctx) = unsafe { (&*(at as usize as *const Frame), &mut *ctx) };
+    let mut after = frame.mcontext.ss;
+    if in_host {
+        // FIXME (ACCURACY): a handler that redirects a thread blocked in a call has
+        // the call finish first, and then return where it was going to.
+        after.rip = before.rip;
+        after.rsp = before.rsp;
+    }
+    if after != before {
+        after.load(ctx);
+    }
+    if frame.mcontext.fs.fxsave != fxsave {
+        load_fxsave(ctx, &frame.mcontext.fs.fxsave);
+    }
+    frame.ucontext.sigmask
+}
+
+fn load_fxsave(ctx: &mut RegisterContext, area: &[u8; crate::fxsave::AREA]) {
+    if let Err(reason) = crate::fxsave::restore(ctx, area) {
+        eprintln!("rosemary: a signal handler left a bad FPU state: {reason}");
+    }
+}
+
+/// Write the [`Frame`] for a handler of `action` over the registers in `ctx`, on the
+/// stack the handler runs on, and answer with its address.
+fn push(
+    state: &ThreadState,
+    ctx: &RegisterContext,
+    es: ExceptionState,
+    action: &Disposition,
+    info: &Siginfo,
+    mask: u32,
+) -> u64 {
+    let altstack = state.signals().altstack.get();
+    let before = Registers::of(ctx);
     let on_it = altstack.holds(before.rsp);
     let onto_it =
         !on_it && action.flags & flag::SA_ONSTACK != 0 && altstack.flags & SS_DISABLE == 0;
@@ -436,17 +498,15 @@ fn run(
     };
     let at = (top - size_of::<Frame>() as u64) & !(align_of::<Frame>() as u64 - 1);
     let frame = at as usize as *mut Frame;
-    // SAFETY: as above.
-    let fxsave = unsafe { crate::fxsave::image(&*ctx) };
     // SAFETY: the guest's stack, which the kernel would write to just the same.
     unsafe {
         frame.write(Frame {
             mcontext: Mcontext {
-                es: ExceptionState::default(),
+                es,
                 ss: before,
                 fs: FloatState {
                     reserved: [0; 2],
-                    fxsave,
+                    fxsave: crate::fxsave::image(ctx),
                     reserved1: 0,
                 },
             },
@@ -467,37 +527,95 @@ fn run(
             siginfo: *info,
         })
     };
+    at
+}
+
+/// Push the address the handler of the frame at `at` returns to, answering with the
+/// stack pointer it is entered with.
+fn push_return(at: u64, address: u64) -> u64 {
     let rsp = at - size_of::<u64>() as u64;
-    // SAFETY: as above.
-    unsafe { (rsp as usize as *mut u64).write(crate::retstub::address()) };
+    // SAFETY: below the frame, on the guest's stack.
+    unsafe { (rsp as usize as *mut u64).write(address) };
+    rsp
+}
 
-    let mut args = RegisterContext::new();
-    args.rdi = signum as u64;
-    args.rsi = at + offset_of!(Frame, siginfo) as u64;
-    args.rdx = at + offset_of!(Frame, ucontext) as u64;
-    if let Err(err) = vm.jump_to(action.handler, args, rsp) {
-        vm.set_pending(err);
-        return mask;
-    }
+/// The arguments of a handler whose frame is at `at`.
+fn set_arguments(ctx: &mut RegisterContext, signum: i32, at: u64) {
+    ctx.rdi = signum as u64;
+    ctx.rsi = at + offset_of!(Frame, siginfo) as u64;
+    ctx.rdx = at + offset_of!(Frame, ucontext) as u64;
+}
 
-    // SAFETY: the frame is still the handler's to have changed, and `ctx` is as above.
-    let (frame, ctx) = unsafe { (&*frame, &mut *ctx) };
-    let mut after = frame.mcontext.ss;
-    if in_host {
-        // FIXME (ACCURACY): a handler that redirects a thread blocked in a call has
-        // the call finish first, and then return where it was going to.
-        after.rip = before.rip;
-        after.rsp = before.rsp;
+/// What an exit means as a signal: its number and code, the trap number, and how far
+/// past the instruction the thread stops.
+fn raised_by(exit: ExitReason) -> Option<(i32, Code, u16, u64)> {
+    Some(match exit {
+        ExitReason::Ud2 | ExitReason::InvalidInstruction => {
+            (signum::SIGILL, Code::IllegalOpcode, T_INVALID_OPCODE, 0)
+        }
+        ExitReason::Breakpoint => (signum::SIGTRAP, Code::Breakpoint, T_INT3, INT3_LENGTH),
+        ExitReason::DivideError => (signum::SIGFPE, Code::IntegerDivide, T_DIVIDE_ERROR, 0),
+        _ => return None,
+    })
+}
+
+/// Continue the guest in its handler for the signal the instruction at `ctx.rip`
+/// raised, answering whether there is anything to continue.
+///
+/// The handler runs in the same entry as the code it interrupts, so it can leave with
+/// `siglongjmp`. Returning takes it to [`sigreturn`].
+pub(crate) fn trap(
+    vm: &Vm,
+    state: &ThreadState,
+    ctx: &mut RegisterContext,
+    exit: ExitReason,
+) -> bool {
+    let Some((signum, code, trapno, length)) = raised_by(exit) else {
+        return false;
+    };
+    let mask = darwin::signal::block(0);
+    let action = crate::signal::disposition(signum, vm);
+    if action.handler == SIG_IGN {
+        // As on macOS, an ignored fault is taken again, forever.
+        ctx.rip += length;
+        return true;
     }
-    if after != before {
-        after.load(ctx);
+    if !vm.program.is_guest_address(action.handler) {
+        return false;
     }
-    if frame.mcontext.fs.fxsave != fxsave
-        && let Err(reason) = crate::fxsave::restore(ctx, &frame.mcontext.fs.fxsave)
-    {
-        eprintln!("rosemary: a signal {signum} handler left a bad FPU state: {reason}");
+    if mask & bit(signum) != 0 {
+        // A blocked fault is taken again forever, too. A blocked trap is left pending,
+        // which this cannot do, so it is refused.
+        return length == 0;
     }
-    frame.ucontext.sigmask
+    crate::signal::reset_if_one_shot(signum, &action);
+
+    ctx.rip += length;
+    let info = Siginfo::raised(signum, code, ctx.rip);
+    let es = ExceptionState {
+        trapno,
+        ..Default::default()
+    };
+    let at = push(state, ctx, es, &action, &info, mask);
+    set_arguments(ctx, signum, at);
+    ctx.df = 0;
+    ctx.rip = action.handler;
+    ctx.rsp = push_return(at, crate::retstub::sigreturn());
+    state.rsp.set(ctx.rsp);
+    darwin::signal::set_mask(mask | handler_mask(signum, &action));
+    true
+}
+
+/// Continue from what a handler [`trap`] entered left in its frame, which its return
+/// put on top of the stack.
+pub(crate) fn sigreturn(state: &ThreadState, ctx: &mut RegisterContext) {
+    // SAFETY: only `trap` hands out the address this is reached through.
+    let frame = unsafe { &*(ctx.rsp as usize as *const Frame) };
+    let mask = frame.ucontext.sigmask;
+    load_fxsave(ctx, &frame.mcontext.fs.fxsave);
+    frame.mcontext.ss.load(ctx);
+    state.rsp.set(ctx.rsp);
+    darwin::signal::set_mask(mask);
 }
 
 #[cfg(test)]

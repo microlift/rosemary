@@ -1,6 +1,8 @@
 use microlift::arch::x86_64::context::RegisterContext;
 use static_init::dynamic;
 
+use darwin::signal::{Disposition, flag, signum};
+
 use crate::abi::{AbiError, Callbacks, GuestMemory, Result};
 use crate::shims::bind;
 use crate::siginfo::AltStack;
@@ -89,7 +91,8 @@ fn say_undeliverable(signum: i32) {
     eprintln!(
         "rosemary: sigaction(signal {signum}): SA_SIGINFO handler recorded but not installed \
          - a ucontext_t would need the guest's registers at an interrupted PC, which the \
-         recompiler cannot report; the signal keeps its previous disposition"
+         recompiler reports only for ud2, int3 and divide errors; raised any other way, the \
+         signal keeps its previous disposition"
     );
 }
 
@@ -114,6 +117,37 @@ fn inbound(handler: u64, callbacks: &dyn Callbacks) -> u64 {
     callbacks.unsubstitute(handler)
 }
 
+fn take_recorded(signum: i32) -> Option<SigAction> {
+    let mut recorded = recorded().lock().unwrap_or_else(|e| e.into_inner());
+    recorded.remove(&signum)
+}
+
+/// What the guest last installed for `signum`, with its own address for the handler.
+pub(crate) fn disposition(signum: i32, callbacks: &dyn Callbacks) -> Disposition {
+    let recorded = recorded().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(action) = recorded.get(&signum) {
+        return (*action).into();
+    }
+    let mut now = Disposition::default();
+    // SAFETY: a query.
+    unsafe { darwin::signal::sigaction(signum, None, Some(&mut now)) };
+    now.handler = inbound(now.handler, callbacks);
+    now
+}
+
+/// Put the default back for a handler installed to run once, which Darwin disregards
+/// for `SIGILL` and `SIGTRAP`.
+pub(crate) fn reset_if_one_shot(signum: i32, action: &Disposition) {
+    let one_shot = action.flags & flag::SA_RESETHAND != 0;
+    if !one_shot || matches!(signum, signum::SIGILL | signum::SIGTRAP) {
+        return;
+    }
+    if take_recorded(signum).is_none() {
+        // SAFETY: the default disposition.
+        unsafe { darwin::signal::sigaction(signum, Some(Disposition::default()), None) };
+    }
+}
+
 /// `void (*signal(int sig, void (*handler)(int)))(int)`
 pub fn signal(
     symbol: &str,
@@ -129,7 +163,10 @@ pub fn signal(
     // runtime compiled or one of the kernel's own sentinels. The signal
     // *number* is Darwin's, which is why this does not go straight to `libc`.
     let previous = unsafe { darwin::signal::signal(signum, handler) };
-    ctx.rax = inbound(previous, callbacks);
+    ctx.rax = match take_recorded(signum) {
+        Some(recorded) => recorded.handler,
+        None => inbound(previous, callbacks),
+    };
     Ok(())
 }
 
@@ -190,17 +227,21 @@ pub fn sigaction(
 
     // A query - or an ordinary installation - for a signal whose last
     // disposition this runtime took rather than installed.
-    if old_va != 0
-        && let Some(previous) = recorded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&signum)
-    {
-        mem.write(old_va, &previous.to_bytes())
-            .map_err(|_| AbiError::Memory {
-                symbol: symbol.to_string(),
-                addr: old_va,
-            })?;
+    let previous = match act {
+        Some(_) => take_recorded(signum),
+        None => {
+            let recorded = recorded().lock().unwrap_or_else(|e| e.into_inner());
+            recorded.get(&signum).copied()
+        }
+    };
+    if let Some(previous) = previous {
+        if old_va != 0 {
+            mem.write(old_va, &previous.to_bytes())
+                .map_err(|_| AbiError::Memory {
+                    symbol: symbol.to_string(),
+                    addr: old_va,
+                })?;
+        }
         let rc = match act {
             None => 0,
             // SAFETY: as the call below - `a.handler` is a sentinel or a

@@ -1,7 +1,8 @@
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use starnix::signal::{Code, Info, Machine};
+pub use starnix::signal::Code;
+use starnix::signal::{Info, Machine};
 
 use crate::translation::DarwinTranslation;
 
@@ -148,6 +149,7 @@ pub fn unraisable(darwin: i32) -> bool {
 /// Darwin's `sa_flags` the runtime itself looks at.
 pub mod flag {
     pub const SA_ONSTACK: u32 = 0x0001;
+    pub const SA_RESETHAND: u32 = 0x0004;
     pub const SA_NODEFER: u32 = 0x0010;
     pub const SA_SIGINFO: u32 = 0x0040;
 }
@@ -157,7 +159,7 @@ use flag::SA_SIGINFO;
 const FLAGS: [(u32, c_int); 7] = [
     (flag::SA_ONSTACK, libc::SA_ONSTACK),
     (0x0002, libc::SA_RESTART),
-    (0x0004, libc::SA_RESETHAND),
+    (flag::SA_RESETHAND, libc::SA_RESETHAND),
     (0x0008, libc::SA_NOCLDSTOP),
     (flag::SA_NODEFER, libc::SA_NODEFER),
     (0x0020, libc::SA_NOCLDWAIT),
@@ -409,6 +411,16 @@ pub struct Siginfo {
 }
 
 impl Siginfo {
+    /// What the kernel reports for a signal the instruction at `addr` raised.
+    pub fn raised(darwin: i32, code: Code, addr: u64) -> Siginfo {
+        let info = Info {
+            code,
+            addr: addr as usize,
+            ..Default::default()
+        };
+        Siginfo::new(darwin, &info)
+    }
+
     pub(crate) fn new(darwin: i32, info: &Info) -> Siginfo {
         let status = match info.code {
             Code::Killed | Code::Dumped | Code::Stopped | Code::Trapped => {

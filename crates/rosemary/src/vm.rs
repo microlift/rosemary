@@ -1063,17 +1063,11 @@ impl Vm {
             // one `int3` there: the function it called is finished.
             ExitReason::Breakpoint if crate::retstub::is_exit(ctx.rip) => Ok(Some(ctx.rax)),
 
-            // Any other breakpoint is the guest's own `int3` - a debugger trap,
-            // an assertion, a sanitizer's - and what it wants is a `SIGTRAP`
-            // delivered to a handler this runtime has no path to yet.
-            ExitReason::Breakpoint => panic!(
-                "rosemary: guest breakpoint at {:#x}{}, which this runtime cannot deliver",
-                ctx.rip,
-                self.program
-                    .locate(ctx.rip)
-                    .map(|at| format!(" ({at})"))
-                    .unwrap_or_default()
-            ),
+            // A signal handler returned.
+            ExitReason::Breakpoint if crate::retstub::is_sigreturn(ctx.rip) => {
+                crate::siginfo::sigreturn(crate::thread::ensure()?, ctx);
+                Ok(None)
+            }
 
             // Control fell out of the *bottom* of the region.
             ExitReason::None => Ok(None),
@@ -1138,11 +1132,15 @@ impl Vm {
                 Ok(None)
             }
 
-            _ => Err(VmError::Trap {
-                reason: exit,
-                code: ctx.exit_code,
-                pc: ctx.rip,
-            }),
+            // An instruction that raises a signal, or one nothing here services.
+            _ => match crate::siginfo::trap(self, crate::thread::ensure()?, ctx, exit) {
+                true => Ok(None),
+                false => Err(VmError::Trap {
+                    reason: exit,
+                    code: ctx.exit_code,
+                    pc: ctx.rip,
+                }),
+            },
         }
     }
 
