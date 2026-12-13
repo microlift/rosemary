@@ -18,6 +18,9 @@ const SIGBUS: usize = 10;
 const SIGSEGV: usize = 11;
 const SIGSTOP: usize = 17;
 
+pub(crate) const TRAP_BRKPT: i32 = 1;
+pub(crate) const ILL_ILLOPC: i32 = 1;
+
 const SIG_DFL: u64 = 0;
 const SIG_IGN: u64 = 1;
 
@@ -460,6 +463,17 @@ pub fn raise_fault(k: &mut Kernel, fault: Fault, far: u64, esr: u64) -> bool {
         Fault::Protection(_) => (SIGBUS, BUS_ADRERR),
         Fault::OutOfMemory | Fault::Io(_) => return false,
     };
+    synchronous(k, signo, code, far, esr)
+}
+
+/// Enter a synchronous trap handler or terminate with the signal's wait status.
+pub(crate) fn raise_trap(k: &mut Kernel, signo: i32, code: i32, addr: u64, esr: u64) {
+    if !synchronous(k, signo as usize, code, addr, esr) {
+        crate::process::request_exit(&k.process, crate::process::signaled(signo));
+    }
+}
+
+fn synchronous(k: &mut Kernel, signo: usize, code: i32, far: u64, esr: u64) -> bool {
     let mut info = [0u8; SIGINFO_SIZE];
     put32(&mut info, 0, signo as u32);
     put32(&mut info, 8, code as u32);
@@ -486,11 +500,14 @@ fn send(k: &mut Kernel, signo: usize, info: &[u8; SIGINFO_SIZE], far: u64, esr: 
     let onto_alt =
         !was_on_alt && action.flags & SA_ONSTACK != 0 && altstack.flags & SS_DISABLE == 0;
     let top = if onto_alt {
-        altstack.sp + altstack.size
+        altstack.sp.checked_add(altstack.size)
     } else {
-        sp - RED_ZONE
+        sp.checked_sub(RED_ZONE)
     };
-    let frame = (top - FRAME_SIZE as u64) & !15;
+    let Some(frame) = top.and_then(|top| top.checked_sub(FRAME_SIZE as u64)) else {
+        return false;
+    };
+    let frame = frame & !15;
 
     let mut b = vec![0u8; FRAME_SIZE];
     put64(&mut b, 0, v.reg(29));

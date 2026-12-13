@@ -629,6 +629,13 @@ impl Kernel {
         let esr = self.vcpu.sys(sys::ESR_EL1);
         match esr_class(esr) {
             ec::SVC64 => syscall::dispatch(self),
+            ec::DABT_LOWER
+                if esr_iss(esr) & crate::arm::ISS_FSC_MASK == crate::arm::ISS_FSC_ALIGNMENT =>
+            {
+                let far = self.vcpu.sys(sys::FAR_EL1) & 0x00ff_ffff_ffff_ffff;
+                crate::signal::raise_trap(self, libc::SIGBUS, libc::BUS_ADRALN, far, esr);
+                None
+            }
             class @ (ec::DABT_LOWER | ec::IABT_LOWER) => {
                 // Top byte ignore leaves the tag in FAR; translation never sees it.
                 let far = self.vcpu.sys(sys::FAR_EL1) & 0x00ff_ffff_ffff_ffff;
@@ -676,6 +683,17 @@ impl Kernel {
                 }
             }
             ec::BRK64 if crate::stacks::hit_probe(self, esr_iss(esr) & 0xffff) => None,
+            class @ (ec::BRK64 | ec::UNKNOWN | ec::SYS64 | ec::PC_ALIGN | ec::SP_ALIGN) => {
+                let pc = self.vcpu.sys(sys::ELR_EL1);
+                let (signo, code, addr) = match class {
+                    ec::BRK64 => (libc::SIGTRAP, crate::signal::TRAP_BRKPT, pc),
+                    ec::PC_ALIGN => (libc::SIGBUS, libc::BUS_ADRALN, pc),
+                    ec::SP_ALIGN => (libc::SIGBUS, libc::BUS_ADRALN, self.vcpu.sys(sys::SP_EL0)),
+                    _ => (libc::SIGILL, crate::signal::ILL_ILLOPC, pc),
+                };
+                crate::signal::raise_trap(self, signo, code, addr, esr);
+                None
+            }
             class => Some(Stop::Crashed(format!(
                 "unhandled EL0 exception class {class:#x} (ESR {esr:#x})\n{}",
                 self.describe_state()
