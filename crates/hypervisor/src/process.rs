@@ -211,7 +211,7 @@ fn is_initial(process: &Process) -> bool {
 }
 
 /// A NULL-terminated guest array of C strings.
-fn strings(k: &Kernel, mut at: u64) -> Result<Vec<String>, i32> {
+fn strings(k: &Kernel, mut at: u64) -> Result<Vec<Vec<u8>>, i32> {
     let mut out = Vec::new();
     let mut total = 0;
     let mut space = k.space();
@@ -225,7 +225,7 @@ fn strings(k: &Kernel, mut at: u64) -> Result<Vec<String>, i32> {
         if total > ARG_MAX {
             return Err(libc::E2BIG);
         }
-        out.push(String::from_utf8_lossy(&s).into_owned());
+        out.push(s);
         at += 8;
     }
     Ok(out)
@@ -267,7 +267,7 @@ pub(crate) fn execve(k: &mut Kernel, a: &Args) -> SysResult {
 }
 
 /// Read what `path` runs, failing as exec does before it gives up the old image.
-fn open_program(k: &Kernel, path: &str, argv: &[String]) -> Result<crate::exec::Program, i32> {
+fn open_program(k: &Kernel, path: &str, argv: &[Vec<u8>]) -> Result<crate::exec::Program, i32> {
     crate::exec::Program::open(path, argv).map_err(|e| {
         if k.options().trace_syscalls {
             eprintln!("[hv] exec of {path} failed: {e}");
@@ -328,7 +328,7 @@ fn exec_in_place(
     k: &mut Kernel,
     path: &str,
     program: &crate::exec::Program,
-    envp: &[String],
+    envp: &[Vec<u8>],
 ) -> SysResult {
     end_other_threads(k)?;
     crate::task_port::retire(k.process.pid);
@@ -883,8 +883,8 @@ pub(crate) fn posix_spawn(k: &mut Kernel, a: &Args) -> SysResult {
 fn spawn_in_place(
     k: &mut Kernel,
     path: &str,
-    argv: &[String],
-    envp: &[String],
+    argv: &[Vec<u8>],
+    envp: &[Vec<u8>],
     attr: &SpawnAttr,
     actions: &[FileAction],
 ) -> SysResult {

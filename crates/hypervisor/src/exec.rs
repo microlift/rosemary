@@ -129,16 +129,15 @@ impl Image {
 pub struct Program {
     main: Image,
     dylinker: Option<Image>,
-    argv: Vec<String>,
+    argv: Vec<Vec<u8>>,
 }
 
 impl Program {
     /// Read the executable at `path`, or the interpreter it names if it is a script.
-    pub fn open(path: &str, argv: &[String]) -> Result<Self, ExecError> {
+    pub fn open(path: &str, argv: &[Vec<u8>]) -> Result<Self, ExecError> {
         let file = read_executable(path)?;
         let (main, argv) = if file.starts_with(SCRIPT_MAGIC) {
-            let mut args =
-                interpreter(&file).ok_or_else(|| ExecError::BadScript(path.to_string()))?;
+            let args = interpreter(&file).ok_or_else(|| ExecError::BadScript(path.to_string()))?;
             let interpreter = args[0].clone();
             let file = read_executable(&interpreter)?;
             // As in xnu, a script cannot be another's interpreter.
@@ -146,7 +145,8 @@ impl Program {
                 return Err(ExecError::BadScript(interpreter));
             }
             // The script's path takes the place of the caller's argv[0].
-            args.push(path.to_string());
+            let mut args: Vec<Vec<u8>> = args.into_iter().map(String::into_bytes).collect();
+            args.push(path.as_bytes().to_vec());
             args.extend(argv.iter().skip(1).cloned());
             (Image::new(&interpreter, file)?, args)
         } else {
@@ -241,7 +241,11 @@ fn random_word() -> u64 {
 }
 
 /// Load `program` and its dynamic linker and build the stack xnu would.
-pub fn exec(space: &mut GuestSpace, program: &Program, envp: &[String]) -> Result<Exec, ExecError> {
+pub fn exec(
+    space: &mut GuestSpace,
+    program: &Program,
+    envp: &[Vec<u8>],
+) -> Result<Exec, ExecError> {
     let main = load(space, &program.main)?;
     let (pc, dyld) = match &program.dylinker {
         Some(image) => {
@@ -307,16 +311,14 @@ fn build_stack(
     space: &mut GuestSpace,
     main_header: u64,
     with_header: bool,
-    argv: &[String],
-    envp: &[String],
+    argv: &[Vec<u8>],
+    envp: &[Vec<u8>],
     apple: &[String],
 ) -> Option<u64> {
     let mut top = USER_STACK_TOP;
-    let mut push_str = |space: &mut GuestSpace, s: &str| -> Option<u64> {
+    let mut push_str = |space: &mut GuestSpace, s: &[u8]| -> Option<u64> {
         top -= s.len() as u64 + 1;
-        space
-            .copy_out(top, s.as_bytes(), crate::space::Access::Write)
-            .ok()?;
+        space.copy_out(top, s, crate::space::Access::Write).ok()?;
         space
             .copy_out(top + s.len() as u64, &[0], crate::space::Access::Write)
             .ok()?;
@@ -332,7 +334,7 @@ fn build_stack(
         .collect::<Option<_>>()?;
     let apple_ptrs: Vec<u64> = apple
         .iter()
-        .map(|s| push_str(space, s))
+        .map(|s| push_str(space, s.as_bytes()))
         .collect::<Option<_>>()?;
 
     let mut words = Vec::new();
@@ -386,11 +388,14 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path.to_str().unwrap().to_string()
         };
-        let argv = ["zero", "one"].map(String::from);
+        let argv = [b"zero".to_vec(), b"one\xff".to_vec()];
         let good = script("good", "#!/bin/sh -e\n");
         let program = Program::open(&good, &argv).unwrap();
         assert_eq!(program.main.path, "/bin/sh");
-        assert_eq!(program.argv, ["/bin/sh", "-e", &good, "one"]);
+        assert_eq!(
+            program.argv,
+            [b"/bin/sh".as_slice(), b"-e", good.as_bytes(), b"one\xff"]
+        );
         let nested = script("nested", &format!("#!{good}\n"));
         assert!(matches!(
             Program::open(&nested, &argv),
