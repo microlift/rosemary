@@ -878,16 +878,18 @@ fn poll(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
             }
         }
     }
-    let args = [host.as_mut_ptr() as u64, a.x[1], a.x[2], 0, 0, 0, 0, 0];
+    let timeout = if invalid.is_empty() { a.x[2] } else { 0 };
+    let args = [host.as_mut_ptr() as u64, a.x[1], timeout, 0, 0, 0, 0, 0];
     // SAFETY: a host array of `count` pollfds.
     let mut n = unsafe { crate::sync::host_syscall(number, &args) }?;
     let mut out = guest;
+    let mut invalid = invalid.into_iter().peekable();
     for (i, (o, h)) in out
         .chunks_mut(POLLFD_SIZE)
         .zip(host.chunks(POLLFD_SIZE))
         .enumerate()
     {
-        let revents = if invalid.contains(&i) {
+        let revents = if invalid.next_if_eq(&i).is_some() {
             n += 1;
             POLLNVAL
         } else {
