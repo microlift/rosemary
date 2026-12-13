@@ -556,6 +556,7 @@ pub fn fd_args(number: u32) -> &'static [usize] {
         | bsd::SYS_writev
         | bsd::SYS_writev_nocancel
         | bsd::SYS_pwrite
+        | bsd::SYS_pwrite_nocancel
         | bsd::SYS_lseek
         | bsd::SYS_fstat64
         | bsd::SYS_fstatat64

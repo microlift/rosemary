@@ -5,11 +5,9 @@
 
 use crate::kernel::Kernel;
 use crate::numbers::{bsd, mach};
-use crate::syscall::{Args, SysResult, copy_in, copy_out};
+use crate::syscall::{Args, MAX_BOUNCE, SysResult, copy_in, copy_out, write_length};
 
 const MAXPATHLEN: usize = 1024;
-/// Upper bound on one bounced buffer, so a bogus length cannot exhaust the host.
-const MAX_BOUNCE: u64 = 64 << 20;
 
 /// `sizeof(struct attrlist)`.
 const ATTRLIST_SIZE: u64 = 24;
@@ -246,11 +244,46 @@ fn table(number: u32, a: &Args) -> Option<Call> {
 
 /// Forward `number` if the table describes it, or `None` if it does not.
 pub(crate) fn forward(k: &mut Kernel, number: u32, a: &Args) -> Option<SysResult> {
-    let call = table(number, a)?;
+    let mut a = *a;
+    let bounded = match number {
+        bsd::SYS_sendto
+        | bsd::SYS_sendto_nocancel
+        | bsd::SYS_guarded_write_np
+        | bsd::SYS_guarded_pwrite_np => {
+            let i = if matches!(number, bsd::SYS_sendto | bsd::SYS_sendto_nocancel) {
+                2
+            } else {
+                3
+            };
+            a.x[i] = match write_length(a.int(0), a.x[i], MAX_BOUNCE) {
+                Ok(len) => len as u64,
+                Err(e) => return Some(Err(e)),
+            };
+            None
+        }
+        bsd::SYS_getfsstat64 | bsd::SYS_getaudit_addr => Some(1),
+        bsd::SYS_recvfrom
+        | bsd::SYS_recvfrom_nocancel
+        | bsd::SYS_getdirentries64
+        | bsd::SYS_listxattr
+        | bsd::SYS_flistxattr => Some(2),
+        bsd::SYS_getattrlist
+        | bsd::SYS_fgetattrlist
+        | bsd::SYS_getattrlistbulk
+        | bsd::SYS_getxattr
+        | bsd::SYS_fgetxattr
+        | bsd::SYS_readlinkat => Some(3),
+        bsd::SYS_getattrlistat => Some(4),
+        _ => None,
+    };
+    if let Some(i) = bounded {
+        a.x[i] = a.x[i].min(MAX_BOUNCE as u64);
+    }
+    let call = table(number, &a)?;
     Some(if call.blocks {
-        crate::workq::blocking(k, |k| bounce(k, call.args, a, |h| syscall(number, h)))
+        crate::workq::blocking(k, |k| bounce(k, call.args, &a, |h| syscall(number, h)))
     } else {
-        bounce(k, call.args, a, |h| syscall(number, h))
+        bounce(k, call.args, &a, |h| syscall(number, h))
     })
 }
 
@@ -273,7 +306,7 @@ fn length(k: &mut Kernel, len: Len, a: &Args) -> Result<u64, i32> {
         Ioctl(i) if a.x[i] & IOC_INOUT == 0 => 0,
         Ioctl(i) => (a.x[i] >> IOCPARM_SHIFT) & IOCPARM_MASK,
     };
-    if n > MAX_BOUNCE {
+    if n > MAX_BOUNCE as u64 {
         return Err(libc::E2BIG);
     }
     Ok(n)

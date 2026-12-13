@@ -33,7 +33,7 @@ const IOVEC_SIZE: usize = 16;
 /// `recvmsg` flag: received descriptors are close-on-exec.
 const MSG_CMSG_CLOEXEC: i32 = 0x40000;
 /// Upper bound on one bounced buffer, so a bogus length cannot exhaust the host.
-const MAX_BOUNCE: usize = 64 << 20;
+pub(crate) const MAX_BOUNCE: usize = 64 << 20;
 
 const KERN_SUCCESS: u64 = 0;
 const KERN_INVALID_ADDRESS: u64 = 1;
@@ -315,7 +315,7 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
     unsafe {
         match number {
             bsd::SYS_read | bsd::SYS_read_nocancel => {
-                let mut buf = out_buffer(a.x[2])?;
+                let mut buf = out_buffer(a.x[2].min(MAX_BOUNCE as u64))?;
                 let n = crate::workq::blocking(k, |_| {
                     host(libc::read(a.int(0), buf.as_mut_ptr().cast(), buf.len()) as i64)
                 })?;
@@ -323,7 +323,7 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
                 Ok(n)
             }
             bsd::SYS_pread | bsd::SYS_pread_nocancel => {
-                let mut buf = out_buffer(a.x[2])?;
+                let mut buf = out_buffer(a.x[2].min(MAX_BOUNCE as u64))?;
                 let n = crate::workq::blocking(k, |_| {
                     host(
                         libc::pread(a.int(0), buf.as_mut_ptr().cast(), buf.len(), a.x[3] as i64)
@@ -334,14 +334,14 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
                 Ok(n)
             }
             bsd::SYS_write | bsd::SYS_write_nocancel => {
-                let buf = copy_in(k, a.x[1], a.x[2] as usize)?;
+                let buf = copy_in(k, a.x[1], write_length(a.int(0), a.x[2], MAX_BOUNCE)?)?;
                 crate::workq::blocking(k, |_| {
                     host(libc::write(a.int(0), buf.as_ptr().cast(), buf.len()) as i64)
                 })
             }
             bsd::SYS_writev | bsd::SYS_writev_nocancel => writev(k, a.int(0), a.x[1], a.x[2]),
-            bsd::SYS_pwrite => {
-                let buf = copy_in(k, a.x[1], a.x[2] as usize)?;
+            bsd::SYS_pwrite | bsd::SYS_pwrite_nocancel => {
+                let buf = copy_in(k, a.x[1], a.x[2].min(MAX_BOUNCE as u64) as usize)?;
                 crate::workq::blocking(k, |_| {
                     host(
                         libc::pwrite(a.int(0), buf.as_ptr().cast(), buf.len(), a.x[3] as i64)
@@ -620,6 +620,29 @@ fn fcntl(k: &mut Kernel, a: &Args) -> SysResult {
     }
 }
 
+/// A record-oriented socket must send its whole message in one call.
+pub(crate) fn write_length(fd: i32, len: u64, capacity: usize) -> Result<usize, i32> {
+    if len <= capacity as u64 {
+        return Ok(len as usize);
+    }
+    let mut kind = 0i32;
+    let mut size = size_of::<i32>() as libc::socklen_t;
+    // SAFETY: the two output pointers name local values of the requested sizes.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut kind as *mut i32).cast(),
+            &mut size,
+        )
+    };
+    if rc == 0 && kind != libc::SOCK_STREAM {
+        return Err(libc::EMSGSIZE);
+    }
+    Ok(capacity)
+}
+
 /// `writev(fd, iov, count)`: the guest's buffers are bounced, and the host
 /// call made with an `iovec` array naming them, so the write stays one call.
 fn writev(k: &mut Kernel, fd: i32, iov: u64, count: u64) -> SysResult {
@@ -632,12 +655,13 @@ fn writev(k: &mut Kernel, fd: i32, iov: u64, count: u64) -> SysResult {
     let mut buffers = Vec::with_capacity(count);
     for entry in raw.chunks(IOVEC_SIZE) {
         let base = u64::from_le_bytes(entry[..8].try_into().unwrap());
-        let len = u64::from_le_bytes(entry[8..].try_into().unwrap()) as usize;
-        total = total.checked_add(len).ok_or(libc::EINVAL)?;
-        if total > MAX_BOUNCE {
-            return Err(libc::E2BIG);
-        }
+        let requested = u64::from_le_bytes(entry[8..].try_into().unwrap());
+        let len = write_length(fd, requested, MAX_BOUNCE - total)?;
+        total += len;
         buffers.push(copy_in(k, base, len)?);
+        if len as u64 != requested {
+            break;
+        }
     }
     let host_iov: Vec<libc::iovec> = buffers
         .iter()
@@ -648,7 +672,7 @@ fn writev(k: &mut Kernel, fd: i32, iov: u64, count: u64) -> SysResult {
         .collect();
     crate::workq::blocking(k, |_| {
         // SAFETY: every iovec names a live bounce buffer of its length.
-        host(unsafe { libc::writev(fd, host_iov.as_ptr(), count as i32) } as i64)
+        host(unsafe { libc::writev(fd, host_iov.as_ptr(), host_iov.len() as i32) } as i64)
     })
 }
 
@@ -690,13 +714,22 @@ fn message(k: &mut Kernel, fd: i32, msg: u64, flags: i32, receive: bool) -> SysR
     let mut total = 0usize;
     for entry in raw.chunks(IOVEC_SIZE) {
         let base = u64::from_le_bytes(entry[..8].try_into().unwrap());
-        let len = u64::from_le_bytes(entry[8..].try_into().unwrap()) as usize;
-        total = total.checked_add(len).ok_or(libc::EINVAL)?;
-        if total > MAX_BOUNCE {
-            return Err(libc::E2BIG);
+        let requested = u64::from_le_bytes(entry[8..].try_into().unwrap());
+        let capacity = MAX_BOUNCE - total;
+        let len = if receive {
+            requested.min(capacity as u64) as usize
+        } else {
+            write_length(fd, requested, capacity)?
+        };
+        if len != 0 && base == 0 {
+            return Err(libc::EFAULT);
         }
+        total += len;
         guest_iov.push((base, len));
         buffers.push(bounce(k, base, len)?);
+        if len as u64 != requested {
+            break;
+        }
     }
     let mut host_iov: Vec<libc::iovec> = buffers
         .iter_mut()
@@ -717,7 +750,7 @@ fn message(k: &mut Kernel, fd: i32, msg: u64, flags: i32, receive: bool) -> SysR
     host_msg.msg_name = ptr_or_null(&mut name_buf);
     host_msg.msg_namelen = name_buf.len() as libc::socklen_t;
     host_msg.msg_iov = host_iov.as_mut_ptr();
-    host_msg.msg_iovlen = count as i32;
+    host_msg.msg_iovlen = host_iov.len() as i32;
     host_msg.msg_control = ptr_or_null(&mut control_buf);
     host_msg.msg_controllen = control_buf.len() as libc::socklen_t;
     if !receive {
