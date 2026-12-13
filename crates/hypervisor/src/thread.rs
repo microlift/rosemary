@@ -80,7 +80,6 @@ unsafe extern "C" {
     fn mach_thread_self() -> u32;
     fn mach_port_deallocate(task: u32, name: u32) -> i32;
     fn semaphore_signal(semaphore: u32) -> i32;
-    fn thread_suspend(thread: u32) -> i32;
     fn __ulock_wake(operation: u32, addr: *mut u8, wake_value: u64) -> i32;
 }
 
@@ -180,12 +179,11 @@ pub fn create(k: &mut Kernel, a: &Args) -> SysResult {
                     }
                 }
             }
-            let _ = started.send(Ok(kport));
             if suspended {
-                // The creator resumes it with thread_resume on its port.
-                // SAFETY: suspends the calling thread through its own port.
-                unsafe { thread_suspend(kport) };
+                // Before the creator hears of it and can resume it.
+                thread.control.suspend_self();
             }
+            let _ = started.send(Ok(kport));
             let regs = [pthread, u64::from(kport), func, func_arg, stack, flags];
             thread.enter_user(layout.thread_start, stack, &regs);
             let stop = thread.run();

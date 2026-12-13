@@ -365,6 +365,13 @@ impl Control {
         }
     }
 
+    /// Called by the thread itself: stop before it next runs guest code, until a
+    /// `thread_resume`.
+    pub fn suspend_self(&self) {
+        self.holds.fetch_add(1, Ordering::SeqCst);
+        self.lock().suspends += 1;
+    }
+
     fn release(&self, _inner: MutexGuard<'_, Inner>) {
         self.holds.fetch_sub(1, Ordering::SeqCst);
         self.changed.notify_all();
@@ -709,8 +716,7 @@ pub fn routine(k: &mut Kernel, port: u32, id: u32, req: &[u8]) -> Option<(u32, V
         THREAD_SUSPEND => {
             if own {
                 // It stops on its way back to EL0, after this reply.
-                target.holds.fetch_add(1, Ordering::SeqCst);
-                target.lock().suspends += 1;
+                target.suspend_self();
             } else {
                 let mut inner = k.wait(|_| target.hold(false));
                 inner.suspends += 1;
