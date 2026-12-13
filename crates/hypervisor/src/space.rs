@@ -257,6 +257,13 @@ fn page_up(v: u64) -> u64 {
     v.next_multiple_of(page_size())
 }
 
+pub(crate) fn page_range(start: u64, size: u64) -> Option<(u64, u64)> {
+    let end = start
+        .checked_add(size)?
+        .checked_next_multiple_of(page_size())?;
+    (end <= user_end()).then(|| (page_down(start), end))
+}
+
 impl GuestSpace {
     /// The first space of a VM, which owns the kernel half's tables.
     pub fn new(phys: PhysMemory) -> Result<Self, PhysError> {
@@ -752,7 +759,6 @@ impl GuestSpace {
         (va < vma.end).then(|| (start, vma.clone()))
     }
 
-    /// Whether VMAs cover every byte of `[start, end)`, with no gap.
     /// Whether `va` is an address the guest could read, as opposed to an
     /// integer: nothing maps the low 4 GiB unless the guest asked for it.
     pub fn is_guest_pointer(&self, va: u64) -> bool {
@@ -778,6 +784,7 @@ impl GuestSpace {
             .map(|(&s, v)| (s, v.clone()))
     }
 
+    /// Whether VMAs cover every byte of `[start, end)`, with no gap.
     pub fn covers(&self, start: u64, end: u64) -> bool {
         let mut at = start;
         while at < end {
@@ -927,7 +934,9 @@ impl GuestSpace {
 
     /// Remove every mapping in `[start, start+size)`.
     pub fn unmap(&mut self, start: u64, size: u64) {
-        let (start, end) = (page_down(start), page_up(start + size));
+        let Some((start, end)) = page_range(start, size).filter(|_| size != 0) else {
+            return;
+        };
         self.split(start);
         self.split(end);
         let doomed: Vec<(u64, Vma)> = self
@@ -1105,7 +1114,10 @@ impl GuestSpace {
 
     /// Change the protection of every mapping in `[start, start+size)`.
     pub fn protect(&mut self, start: u64, size: u64, prot: Prot) -> Result<(), Fault> {
-        let (start, end) = (page_down(start), page_up(start + size));
+        let (start, end) = page_range(start, size).ok_or(Fault::Unmapped(start))?;
+        if size == 0 {
+            return Ok(());
+        }
         let mut va = start;
         while va < end {
             if self.vma_at(va).is_none() {

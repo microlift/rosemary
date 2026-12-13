@@ -497,10 +497,19 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
             bsd::SYS_csops | bsd::SYS_csops_audittoken => forward_csops(k, number, a),
             bsd::SYS_mmap => mmap(k, a),
             bsd::SYS_munmap => {
-                k.space().unmap(a.x[0], a.x[1]);
+                let [start, size, ..] = a.x;
+                if size == 0 || !start.is_multiple_of(crate::arm::page_size()) {
+                    return Err(libc::EINVAL);
+                }
+                crate::space::page_range(start, size).ok_or(libc::EINVAL)?;
+                k.space().unmap(start, size);
                 Ok((0, 0))
             }
             bsd::SYS_mprotect => {
+                if !a.x[0].is_multiple_of(crate::arm::page_size()) {
+                    return Err(libc::EINVAL);
+                }
+                crate::space::page_range(a.x[0], a.x[1]).ok_or(libc::EINVAL)?;
                 k.space()
                     .protect(a.x[0], a.x[1], prot_from_bits(a.int(2)))
                     .map_err(|_| libc::ENOMEM)?;
@@ -1037,10 +1046,13 @@ fn place(space: &mut GuestSpace, hint: u64, size: u64, fixed: bool) -> Result<(u
         if !hint.is_multiple_of(crate::arm::page_size()) {
             return Err(libc::EINVAL);
         }
+        crate::space::page_range(hint, size).ok_or(libc::ENOMEM)?;
         space.unmap(hint, size);
         return Ok((hint, size));
     }
-    let size = size.next_multiple_of(crate::arm::USER_PAGE_SIZE);
+    let size = size
+        .checked_next_multiple_of(crate::arm::USER_PAGE_SIZE)
+        .ok_or(libc::ENOMEM)?;
     if hint != 0 && hint.is_multiple_of(crate::arm::USER_PAGE_SIZE) && space.hint_ok(hint, size) {
         return Ok((hint, size));
     }
@@ -1056,7 +1068,18 @@ fn mmap(k: &mut Kernel, a: &Args) -> SysResult {
     if len == 0 || off % crate::arm::page_size() != 0 {
         return Err(libc::EINVAL);
     }
-    let size = len.next_multiple_of(crate::arm::page_size());
+    let size = len
+        .checked_next_multiple_of(crate::arm::page_size())
+        .ok_or(libc::ENOMEM)?;
+    if size > crate::space::user_end() {
+        return Err(libc::ENOMEM);
+    }
+    if flags & libc::MAP_FIXED != 0 {
+        if !addr.is_multiple_of(crate::arm::page_size()) {
+            return Err(libc::EINVAL);
+        }
+        crate::space::page_range(addr, size).ok_or(libc::ENOMEM)?;
+    }
     let prot = prot_from_bits(prot_bits);
     if flags & libc::MAP_ANON != 0 {
         let mut space = k.space();
