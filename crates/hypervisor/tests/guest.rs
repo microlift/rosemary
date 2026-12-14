@@ -43,3 +43,8 @@ fn a_copied_remap_can_replace_its_source() {
 fn exec_of_a_non_executable_mach_o_returns_enoexec() {
     run_guest("exec_format.c", &[]);
 }
+
+#[test]
+fn waitpid_reports_the_signal_of_an_unhandled_memory_fault() {
+    run_guest("fault_status.c", &[]);
+}
