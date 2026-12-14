@@ -349,20 +349,24 @@ fn bsd_call(k: &mut Kernel, number: u32, a: &Args) -> SysResult {
             }
             bsd::SYS_open | bsd::SYS_open_nocancel => {
                 let p = path(k, a.x[0])?;
-                host(i64::from(libc::open(
-                    p.as_ptr(),
-                    a.int(1),
-                    a.x[2] as libc::c_uint,
-                )))
+                crate::workq::blocking(k, |_| {
+                    host(i64::from(libc::open(
+                        p.as_ptr(),
+                        a.int(1),
+                        a.x[2] as libc::c_uint,
+                    )))
+                })
             }
             bsd::SYS_openat | bsd::SYS_openat_nocancel => {
                 let p = path(k, a.x[1])?;
-                host(i64::from(libc::openat(
-                    a.int(0),
-                    p.as_ptr(),
-                    a.int(2),
-                    a.x[3] as libc::c_uint,
-                )))
+                crate::workq::blocking(k, |_| {
+                    host(i64::from(libc::openat(
+                        a.int(0),
+                        p.as_ptr(),
+                        a.int(2),
+                        a.x[3] as libc::c_uint,
+                    )))
+                })
             }
             bsd::SYS_shared_region_check_np => match { *k.process.shared_region.lock().unwrap() } {
                 Some(region) => {
