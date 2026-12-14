@@ -613,6 +613,7 @@ fn fcntl(k: &mut Kernel, a: &Args) -> SysResult {
             | libc::F_SETFL
             | libc::F_DUPFD
             | libc::F_DUPFD_CLOEXEC
+            | libc::F_RDAHEAD
             | libc::F_NOCACHE
             | libc::F_FULLFSYNC
             | F_ADDSIGS
