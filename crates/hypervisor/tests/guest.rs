@@ -23,3 +23,18 @@ fn a_blocked_signal_uses_the_disposition_at_delivery() {
 fn the_first_thread_to_unblock_a_process_signal_takes_it() {
     run_guest("blocked_signal.c", &["worker"]);
 }
+
+#[test]
+fn a_private_memory_entry_mapping_is_independent() {
+    run_guest("private_mapping.c", &["map"]);
+}
+
+#[test]
+fn a_copied_remap_is_independent_of_the_host_mapping() {
+    run_guest("private_mapping.c", &["remap"]);
+}
+
+#[test]
+fn a_copied_remap_can_replace_its_source() {
+    run_guest("private_mapping.c", &["overwrite"]);
+}
