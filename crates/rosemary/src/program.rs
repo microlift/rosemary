@@ -1033,15 +1033,7 @@ impl<M: Regions> Program<M> {
                 .promotion_for(site)
                 .filter(|_| !self.is_guest_address(site.resolved));
             match promoted {
-                Some(p) => {
-                    let import = crate::abi::fast_import(site, &p);
-                    config.register_fast_import_from(
-                        va,
-                        &import.provider,
-                        import.symbol,
-                        import.abi,
-                    )
-                }
+                Some(p) => config.register_fast(va, crate::abi::fast_import(site, &p)),
                 // Everything a fast import cannot express - a variadic, a
                 // callback taker, a shim, a signature the marshaller refuses -
                 // becomes a bridged call. See [`crate::bridge`].

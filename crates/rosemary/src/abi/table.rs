@@ -1,4 +1,6 @@
+use microlift::core::aggregate::{Aggregate, AggregateSignature, Shape};
 use static_init::dynamic;
+use std::sync::Arc;
 
 use super::ArgType as T;
 
@@ -36,6 +38,7 @@ impl FunctionAbi {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lookup {
     Known(&'static FunctionAbi),
+    Aggregate(&'static AggregateAbi),
     /// Described, and deliberately not callable. The payload is why.
     Refused(&'static str),
     Unknown,
@@ -94,14 +97,15 @@ fn data_family(name: &str) -> Option<&'static str> {
 fn lookup_exact(name: &str) -> Lookup {
     match index().get(name) {
         Some(Described::Known(abi)) => Lookup::Known(abi),
+        Some(Described::Aggregate(abi)) => Lookup::Aggregate(abi),
         Some(Described::Refused(reason)) => Lookup::Refused(reason),
         None => Lookup::Unknown,
     }
 }
 
 /// What the table says about one name: a callable signature, or a refusal.
-#[derive(Clone, Copy)]
 enum Described {
+    Aggregate(Box<AggregateAbi>),
     Known(&'static FunctionAbi),
     Refused(&'static str),
 }
@@ -113,6 +117,9 @@ fn index() -> &'static std::collections::HashMap<&'static str, Described> {
         let mut map = std::collections::HashMap::with_capacity(SIGNATURES.len() + REFUSED.len());
         for (name, reason) in REFUSED {
             map.insert(*name, Described::Refused(reason));
+        }
+        for abi in aggregate_signatures() {
+            map.insert(abi.name, Described::Aggregate(Box::new(abi)));
         }
         // Signatures last, so a name in both tables gets the callable answer.
         for abi in SIGNATURES {
@@ -211,10 +218,170 @@ const U64: T = T::UnsignedDoubleword;
 const F32: T = T::SinglePrecisionFp;
 const F64: T = T::DoublePrecisionFp;
 const P: T = T::Pointer;
+const I8: T = T::SignedByte;
 const U8: T = T::UnsignedByte;
 const I16: T = T::SignedHalfword;
 const U16: T = T::UnsignedHalfword;
 const BOOL: T = U8;
+
+/// Fixed C signatures without callbacks or guest reentry.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AggregateAbi {
+    pub name: &'static str,
+    pub shapes: Vec<Shape>,
+    pub fast: Option<Arc<AggregateSignature>>,
+}
+
+pub(crate) fn cm_time() -> Shape {
+    Shape::Struct(Aggregate::from_fields(&[I64, I32, U32, I64]))
+}
+
+fn aggregate_signatures() -> Vec<AggregateAbi> {
+    let mut rows = Vec::new();
+    let mut add = |names: &[&'static str], shapes: Vec<Shape>| {
+        let fast = AggregateSignature::new(&shapes).map(Arc::new);
+        for &name in names {
+            rows.push(AggregateAbi {
+                name,
+                shapes: shapes.clone(),
+                fast: fast.clone(),
+            });
+        }
+    };
+    let structure = |fields: &[T]| Shape::Struct(Aggregate::from_fields(fields));
+    let rect = || structure(&[F64; 4]);
+    let point = || structure(&[F64; 2]);
+    let range = || structure(&[U64; 2]);
+    let uuid = || structure(&[U8; 16]);
+    let date = || structure(&[I32, I8, I8, I8, I8, F64]);
+    use Shape::Scalar as S;
+
+    add(&["__sincosf_stret"], vec![structure(&[F32; 2]), S(F32)]);
+    add(&["__sincos_stret"], vec![point(), S(F64)]);
+    add(
+        &["__mulsc3"],
+        vec![structure(&[F32; 2]), S(F32), S(F32), S(F32), S(F32)],
+    );
+    add(&["__divdc3"], vec![point(), S(F64), S(F64), S(F64), S(F64)]);
+    add(&["CGDisplayBounds"], vec![rect(), S(U32)]);
+    add(&["CGDisplayScreenSize"], vec![point(), S(U32)]);
+    add(
+        &[
+            "CGEventGetLocation",
+            "CVImageBufferGetEncodedSize",
+            "CVImageBufferGetDisplaySize",
+        ],
+        vec![point(), S(P)],
+    );
+    add(
+        &["CGEventCreateMouseEvent"],
+        vec![S(P), S(P), S(U32), point(), S(U32)],
+    );
+    add(&["CGContextClearRect"], vec![S(V), S(P), rect()]);
+    add(&["CGContextDrawImage"], vec![S(V), S(P), rect(), S(P)]);
+    add(&["CGPathAddRect"], vec![S(V), S(P), S(P), rect()]);
+    add(&["CGImageCreateWithImageInRect"], vec![S(P), S(P), rect()]);
+    add(
+        &["CGPathGetBoundingBox", "CTFontGetBoundingBox"],
+        vec![rect(), S(P)],
+    );
+    add(
+        &["CTFontGetBoundingRectsForGlyphs"],
+        vec![rect(), S(P), S(U32), S(P), S(P), S(I64)],
+    );
+    add(
+        &[
+            "CGRectGetHeight",
+            "CGRectGetWidth",
+            "CGRectGetMinX",
+            "CGRectGetMidX",
+            "CGRectGetMaxX",
+            "CGRectGetMinY",
+            "CGRectGetMidY",
+            "CGRectGetMaxY",
+        ],
+        vec![S(F64), rect()],
+    );
+    add(
+        &[
+            "CGRectIsEmpty",
+            "CGRectIsInfinite",
+            "CGRectIsNull",
+            "NSIsEmptyRect",
+        ],
+        vec![S(BOOL), rect()],
+    );
+    add(
+        &[
+            "NSContainsRect",
+            "NSIntersectsRect",
+            "CGRectContainsRect",
+            "CGRectEqualToRect",
+            "NSEqualRects",
+        ],
+        vec![S(BOOL), rect(), rect()],
+    );
+    add(&["CGRectContainsPoint"], vec![S(BOOL), rect(), point()]);
+    add(&["NSPointInRect"], vec![S(BOOL), point(), rect()]);
+    add(&["NSMouseInRect"], vec![S(BOOL), point(), rect(), S(BOOL)]);
+    add(
+        &["NSRectFill", "NSFrameRect", "NSEraseRect", "NSRectClip"],
+        vec![S(V), rect()],
+    );
+    add(&["NSFrameRectWithWidth"], vec![S(V), rect(), S(F64)]);
+    add(
+        &[
+            "CGRectUnion",
+            "NSUnionRect",
+            "CGRectIntersection",
+            "NSIntersectionRect",
+        ],
+        vec![rect(), rect(), rect()],
+    );
+    add(
+        &["CGRectInset", "NSInsetRect", "CGRectOffset", "NSOffsetRect"],
+        vec![rect(), rect(), S(F64), S(F64)],
+    );
+    add(&["CGRectIntegral", "NSIntegralRect"], vec![rect(), rect()]);
+    add(&["NSIntersectionRange"], vec![range(), range(), range()]);
+    add(
+        &["CFStringFind"],
+        vec![structure(&[I64; 2]), S(P), S(P), S(U64)],
+    );
+    add(
+        &["CFAbsoluteTimeGetGregorianDate"],
+        vec![date(), S(F64), S(P)],
+    );
+    add(
+        &["CFGregorianDateGetAbsoluteTime"],
+        vec![S(F64), date(), S(P)],
+    );
+    add(
+        &["CTFontCreateForString"],
+        vec![S(P), S(P), S(P), structure(&[I64; 2])],
+    );
+    add(&["CFUUIDGetUUIDBytes"], vec![uuid(), S(P)]);
+    add(&["CFUUIDCreateFromUUIDBytes"], vec![S(P), S(P), uuid()]);
+    add(
+        &["CVDisplayLinkGetNominalOutputVideoRefreshPeriod"],
+        vec![structure(&[I64, I32, I32]), S(P)],
+    );
+    add(&["CMTimeMake"], vec![cm_time(), S(I64), S(I32)]);
+    add(&["CMTimeGetSeconds"], vec![S(F64), cm_time()]);
+    add(
+        &[
+            "CMSampleBufferGetPresentationTimeStamp",
+            "CMSampleBufferGetDecodeTimeStamp",
+            "CMSampleBufferGetDuration",
+        ],
+        vec![cm_time(), S(P)],
+    );
+    add(
+        &["CAFrameRateRangeMake"],
+        vec![structure(&[F32; 3]), S(F32), S(F32), S(F32)],
+    );
+    rows
+}
 
 /// Known signatures, in no particular order - [`index`] builds the lookup. Names must
 /// be unique; `signatures_are_unique` says so.
@@ -1216,9 +1383,6 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CVDisplayLinkCreateWithCGDisplay", I32, U32, P),
     sig!("CVDisplayLinkGetActualOutputVideoRefreshPeriod", F64, P),
     sig!("CVDisplayLinkGetCurrentCGDisplay", U32, P),
-    // `CVTime` by value: sixteen bytes, both eightbytes integer, and the two
-    // ABIs *agree* - `rax`/`rdx` on one side, `x0`/`x1` on the other.
-    sig!("CVDisplayLinkGetNominalOutputVideoRefreshPeriod", V, P),
     sig!("CVDisplayLinkRelease", V, P),
     sig!("CVDisplayLinkRetain", P, P),
     sig!("CVDisplayLinkSetCurrentCGDisplay", I32, P, U32),
@@ -4357,9 +4521,6 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGFontGetCapHeight", I32, P),
     sig!("CTFontCopyCharacterSet", P, P),
     sig!("CTFontCopyVariation", P, P),
-    // `CTFontRef CTFontCreateForString(CTFontRef, CFStringRef, CFRange)`, the
-    // range flattened as `CFStringGetBytes` has it.
-    sig!("CTFontCreateForString", P, P, P, I64, I64),
     sig!("CTFontCollectionCreateFromAvailableFonts", P, P),
     sig!("CTFontCollectionCreateMatchingFontDescriptors", P, P),
     sig!("NSColorSpaceFromDepth", P, I32),
@@ -4899,13 +5060,7 @@ const DATA: &str = "a data import, read through its slot and never called";
 /// Describing the signature would be easy and calling it would be wrong.
 const THROWS: &str = "throws a C++ exception, which cannot be raised across the JIT boundary";
 
-/// A struct by value, in a *C* function.
-///
-/// [`crate::abi::aggregate`] marshals these, and an Objective-C method reaches it -
-/// because a method carries its own type encoding, which describes the struct's members
-/// and their offsets.
-const AGGREGATE: &str =
-    "passes or returns a struct by value, which this table has no way to describe";
+const AGGREGATE: &str = "passes or returns a struct without a supported layout";
 
 /// Takes a `std::string` and is not a string operation.
 ///
@@ -4931,29 +5086,13 @@ const LONG_DOUBLE: &str =
 /// Symbols that are described and deliberately not callable, in no particular
 /// order for the same reason as [`SIGNATURES`].
 pub static REFUSED: &[(&str, &str)] = &[
-    // `CFUUIDBytes CFUUIDGetUUIDBytes(CFUUIDRef)` returns sixteen bytes by
-    // value, in two integer registers, and the marshaller has no type wider
-    // than a doubleword to describe that with. Implemented all the same - the
-    // native backend calls it directly, with no marshaller in the way.
-    ("CFUUIDGetUUIDBytes", AGGREGATE),
-    ("CFStringFind", AGGREGATE),
     // Seventeen parameters: an allocator and the sixteen bytes of a UUID.
     (
         "CFUUIDGetConstantUUIDWithBytes",
         "seventeen parameters, more than the marshaller can place",
     ),
-    // `CFGregorianDate` is four narrow integers and a `double`, which travel in
-    // an integer register and a vector one. Implemented all the same - the
-    // native backend calls both directly, with no marshaller in the way.
-    ("CFAbsoluteTimeGetGregorianDate", AGGREGATE),
-    ("CFGregorianDateGetAbsoluteTime", AGGREGATE),
-    ("CGRectInset", AGGREGATE),
-    ("NSMouseInRect", AGGREGATE),
-    ("NSRectFill", AGGREGATE),
     ("CGContextBeginTransparencyLayerWithRect", AGGREGATE),
     ("NSDrawNinePartImage", AGGREGATE),
-    ("CTFontGetBoundingBox", AGGREGATE),
-    ("CTFontGetBoundingRectsForGlyphs", AGGREGATE),
     // `NSApp` is data like the rest of this block, and the least obvious of
     // them.
     ("NSApp", DATA),
@@ -5164,10 +5303,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn aggregate_imports_use_the_table_without_shims() {
+        use crate::abi::{Classification, classify};
+        for abi in aggregate_signatures() {
+            let symbol = format!("_{}", abi.name);
+            assert!(crate::shims::resolve(&symbol).is_none(), "{symbol}");
+            assert_eq!(classify(0, &symbol), Classification::Fast, "{symbol}");
+        }
+    }
+
     /// A name appears once, which is the one thing [`index`] cannot notice.
     #[test]
     fn signatures_are_unique() {
         let mut seen = std::collections::HashSet::new();
+        for abi in aggregate_signatures() {
+            assert!(seen.insert(abi.name), "{} is described twice", abi.name);
+        }
         for abi in SIGNATURES {
             assert!(seen.insert(abi.name), "{} is described twice", abi.name);
         }

@@ -251,6 +251,7 @@ enum Route {
     Unsatisfied,
     Shim(crate::shims::Resolved),
     Call(&'static FunctionAbi),
+    Aggregate(&'static table::AggregateAbi),
     /// Described, but variadic and with no shim to read its arguments.
     Variadic,
     Refused(&'static str),
@@ -269,6 +270,7 @@ pub fn plan(symbol: &str, tag: u64, host: u64) -> Plan {
         match table::lookup(tag, symbol) {
             Lookup::Known(abi) if abi.variadic => Route::Variadic,
             Lookup::Known(abi) => Route::Call(abi),
+            Lookup::Aggregate(abi) => Route::Aggregate(abi),
             Lookup::Refused(reason) => Route::Refused(reason),
             Lookup::Unknown => Route::Unknown,
         }
@@ -309,6 +311,9 @@ fn call_route(
 ) -> Result<()> {
     match route {
         Route::Shim(shim) => shim.call(ctx, mem, callbacks),
+        Route::Aggregate(abi) => {
+            marshal::call_shapes(symbol, &abi.shapes, host, ctx, mem, &marshal::Verbatim)
+        }
         Route::Call(abi) => marshal::call_with(symbol, abi, host, ctx, mem, callbacks),
         Route::Unsatisfied => Err(AbiError::Unsatisfied {
             symbol: symbol.to_string(),
@@ -503,18 +508,17 @@ const INTERRUPTIBLE: &[&str] = &[
 
 /// Decide how `symbol` will be reached, without calling anything.
 pub fn classify(tag: u64, symbol: &str) -> Classification {
-    // A shimmed symbol is slow whatever its signature says, because
-    // [`crate::ImportPolicy`] refuses to promote one.
-    if crate::shims::is_shimmed(symbol) {
-        let Some(abi) = promotable_abi(symbol) else {
-            return Classification::Slow;
-        };
-        return match guest_call_abi().can_fast_call(abi.types) && marshal::is_marshallable(abi) {
-            true => Classification::Fast,
-            false => Classification::Slow,
-        };
-    }
-    match table::lookup(tag, symbol) {
+    let lookup = table::lookup(tag, symbol);
+    match lookup {
+        _ if crate::shims::is_shimmed(symbol) => {
+            if promotable_abi(symbol).is_some_and(can_inline) {
+                Classification::Fast
+            } else {
+                Classification::Slow
+            }
+        }
+        Lookup::Aggregate(abi) if abi.fast.is_some() => Classification::Fast,
+        Lookup::Aggregate(_) => Classification::Slow,
         Lookup::Known(abi) if abi.variadic => Classification::Slow,
         // A fast import is inlined by the lifter, which passes the guest's
         // registers straight through - including the function pointer that has
@@ -524,29 +528,37 @@ pub fn classify(tag: u64, symbol: &str) -> Classification {
         Lookup::Known(_) if INTERRUPTIBLE.contains(&symbol.trim_start_matches('_')) => {
             Classification::Slow
         }
-        Lookup::Known(abi) => {
-            if guest_call_abi().can_fast_call(abi.types) && marshal::is_marshallable(abi) {
-                Classification::Fast
-            } else {
-                Classification::Slow
-            }
-        }
+        Lookup::Known(abi) if can_inline(abi) => Classification::Fast,
+        Lookup::Known(_) => Classification::Slow,
         Lookup::Refused(reason) => Classification::Refused(reason),
         Lookup::Unknown => Classification::Unknown,
     }
+}
+
+fn can_inline(abi: &FunctionAbi) -> bool {
+    guest_call_abi_ref().can_fast_call(abi.types) && marshal::is_marshallable(abi)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PromotedAbi {
+    Scalar(&'static FunctionAbi),
+    Aggregate(
+        &'static str,
+        &'static std::sync::Arc<microlift::core::aggregate::AggregateSignature>,
+    ),
 }
 
 /// An import as an inlined native call
 #[derive(Clone, Copy, Debug)]
 pub struct Promotion {
     /// The signature microlift reproduces, built from the entry's own row.
-    pub abi: &'static FunctionAbi,
+    pub abi: PromotedAbi,
     /// The address to call: the host's own, or a substituting function of this
     /// runtime's.
     pub address: u64,
 }
 
-/// `name` as an inlined native call, if this host has a table that says so.
+/// A shim that can be called directly at this resolution.
 pub fn promotion(name: &str, resolved: u64) -> Option<Promotion> {
     crate::objc::fast::promotion(name, resolved)
         .or_else(|| crate::shims::function(name)?.promotion(resolved))
@@ -562,8 +574,12 @@ pub fn site_promotion(site: &crate::program::ImportSite) -> Option<Promotion> {
         return promotion(&site.symbol, site.resolved);
     }
     match table::lookup(site.tag, &site.symbol) {
+        Lookup::Aggregate(abi) => Some(Promotion {
+            abi: PromotedAbi::Aggregate(abi.name, abi.fast.as_ref()?),
+            address: site.resolved,
+        }),
         Lookup::Known(abi) => Some(Promotion {
-            abi,
+            abi: PromotedAbi::Scalar(abi),
             address: site.resolved,
         }),
         _ => None,
@@ -595,11 +611,21 @@ pub fn fast_import(
     site: &crate::program::ImportSite,
     promotion: &Promotion,
 ) -> microlift::core::FastImport {
-    microlift::core::FastImport::new(
-        provider(site, promotion),
-        dynamic_symbol(promotion.abi, promotion.address),
-        guest_call_abi(),
-    )
+    use microlift::core::FastImport;
+    let provider = provider(site, promotion);
+    match promotion.abi {
+        PromotedAbi::Scalar(abi) => FastImport::new(
+            provider,
+            dynamic_symbol(abi, promotion.address),
+            guest_call_abi(),
+        ),
+        PromotedAbi::Aggregate(name, signature) => FastImport::aggregate(
+            provider,
+            name,
+            promotion.address as usize,
+            signature.clone(),
+        ),
+    }
 }
 
 /// The `DynamicSymbol` microlift wants for a fast import.
