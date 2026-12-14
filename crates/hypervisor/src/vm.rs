@@ -45,11 +45,7 @@ fn remap(
     src: u64,
     copy: bool,
 ) -> Result<(u64, Prot), u32> {
-    use crate::arm::page_size;
-    let (src, end) = (
-        src & !(page_size() - 1),
-        (src + size).next_multiple_of(page_size()),
-    );
+    let (src, end) = crate::space::page_range(src, size).ok_or(KERN_INVALID_ADDRESS)?;
     let pieces = |k: &Kernel| -> Result<Vec<(u64, u64, u64, crate::space::Vma)>, u32> {
         let space = k.space();
         let mut out = Vec::new();
@@ -76,18 +72,45 @@ fn remap(
         write: p.write && v.prot.write,
         exec: p.exec && v.prot.exec,
     });
-    let mut contents = Vec::new();
     if copy {
-        contents = vec![0u8; (end - src) as usize];
+        let len = end - src;
+        let overlaps = flags & VM_FLAGS_ANYWHERE == 0
+            && flags & VM_FLAGS_OVERWRITE != 0
+            && at < end
+            && at.saturating_add(len) > src;
+        // Only an overlapping overwrite needs the entire snapshot before mapping.
+        let mut buf = Vec::new();
+        if overlaps {
+            buf.try_reserve_exact(len as usize)
+                .map_err(|_| KERN_RESOURCE_SHORTAGE)?;
+            buf.resize(len as usize, 0);
+            k.space()
+                .copy_in(src, &mut buf)
+                .map_err(|_| KERN_INVALID_ADDRESS)?;
+        } else {
+            buf.resize(crate::arm::page_size() as usize, 0);
+        }
+        let at = map(k, at, len, mask, flags, Prot::NONE)?;
         let mut space = k.space();
-        for (va, piece_end, _, vma) in &pieces {
-            if matches!(vma.backing, Backing::Anon) && vma.prot != Prot::NONE {
-                let range = (va - src) as usize..(piece_end - src) as usize;
-                space
-                    .copy_in(*va, &mut contents[range])
-                    .map_err(|_| KERN_INVALID_ADDRESS)?;
+        for off in (0..len).step_by(buf.len()) {
+            if !overlaps && space.copy_in(src + off, &mut buf).is_err() {
+                space.unmap(at, len);
+                return Err(KERN_INVALID_ADDRESS);
+            }
+            if space
+                .copy_out(at + off, &buf, crate::space::Access::Load)
+                .is_err()
+            {
+                space.unmap(at, len);
+                return Err(KERN_RESOURCE_SHORTAGE);
             }
         }
+        for (va, piece_end, _, vma) in pieces {
+            space
+                .protect(at + (va - src), piece_end - va, vma.prot)
+                .map_err(|_| KERN_INVALID_ADDRESS)?;
+        }
+        return Ok((at, prot));
     }
     let at = map(k, at, end - src, mask, flags, Prot::NONE)?;
     let mut space = k.space();
@@ -95,7 +118,7 @@ fn remap(
     for (va, piece_end, start, vma) in pieces {
         let dest = at + (va - src);
         let backing = match vma.backing {
-            Backing::Anon => Backing::Anon,
+            Backing::Anon => return Err(KERN_INVALID_ADDRESS),
             // FIXME (ACCURACY): pages written through a private file
             // mapping are read from the file again, not carried over.
             Backing::File {
@@ -114,14 +137,7 @@ fn remap(
                 host: host + (va - start),
             },
         };
-        let anon = matches!(backing, Backing::Anon);
         space.insert(dest, piece_end - va, vma.prot, backing);
-        if anon {
-            let range = (va - src) as usize..(piece_end - src) as usize;
-            space
-                .copy_out(dest, &contents[range], crate::space::Access::Load)
-                .map_err(|_| KERN_NO_SPACE)?;
-        }
     }
     Ok((at, prot))
 }
