@@ -14,8 +14,6 @@ use crate::syscall::{Args, EJUSTRETURN, SysResult, copy_in, copy_out};
 /// Signal numbers are 1 to `NSIG - 1`.
 pub const NSIG: usize = 32;
 const SIGKILL: usize = 9;
-const SIGBUS: usize = 10;
-const SIGSEGV: usize = 11;
 const SIGSTOP: usize = 17;
 
 pub(crate) const TRAP_BRKPT: i32 = 1;
@@ -458,15 +456,23 @@ pub fn sigaltstack(k: &mut Kernel, a: &Args) -> SysResult {
 }
 
 /// Raise the signal a guest fault maps to, as xnu's `ux_exception` would:
-/// an unmapped address is `SIGSEGV`, a forbidden access `SIGBUS`. Returns
-/// false when the thread has no handler it can run, which ends the process.
-pub fn raise_fault(k: &mut Kernel, fault: Fault, far: u64, esr: u64) -> bool {
+/// an unmapped address is `SIGSEGV`, a forbidden access `SIGBUS`.
+/// Only internal failures are left to the caller.
+pub fn raise_fault(k: &mut Kernel, fault: Fault, access: Access, far: u64, esr: u64) -> bool {
     let (signo, code) = match fault {
-        Fault::Unmapped(_) => (SIGSEGV, SEGV_MAPERR),
-        Fault::Protection(_) => (SIGBUS, BUS_ADRERR),
+        Fault::Unmapped(_) => (libc::SIGSEGV, SEGV_MAPERR),
+        Fault::Protection(_) => (libc::SIGBUS, BUS_ADRERR),
         Fault::OutOfMemory | Fault::Io(_) => return false,
     };
-    synchronous(k, signo, code, far, esr)
+    if !synchronous(k, signo as usize, code, far, esr) {
+        eprintln!(
+            "rosemary-hv: pid {}: guest {access:?} fault: {fault:?} (ESR {esr:#x})\n{}",
+            k.process.pid,
+            k.describe_state()
+        );
+        crate::process::request_exit(&k.process, crate::process::signaled(signo));
+    }
+    true
 }
 
 /// Enter a synchronous trap handler or terminate with the signal's wait status.

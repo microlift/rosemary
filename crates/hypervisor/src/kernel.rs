@@ -692,7 +692,7 @@ impl Kernel {
                     String::new()
                 };
                 match fault {
-                    _ if crate::signal::raise_fault(self, fault, far, esr) => None,
+                    _ if crate::signal::raise_fault(self, fault, access, far, esr) => None,
                     fault => Some(Stop::Crashed(format!(
                         "guest {access:?} fault: {fault:?} (ESR {esr:#x}){host}\n{}",
                         self.describe_state()
