@@ -328,7 +328,8 @@ pub fn routine(k: &mut Kernel, id: u32, req: &[u8]) -> Option<(u32, Vec<u8>)> {
             let m = MAP_ARGS;
             let (at, size, mask, flags) =
                 (u64_at(m)?, u64_at(m + 8)?, u64_at(m + 16)?, u32_at(m + 24)?);
-            let (offset, cur, max) = (u64_at(m + 28)?, u32_at(m + 40)?, u32_at(m + 44)?);
+            let (offset, copy) = (u64_at(m + 28)?, u32_at(m + 36)? != 0);
+            let (cur, max) = (u32_at(m + 40)?, u32_at(m + 44)?);
             let inherit = u32_at(m + 48)?;
             let prot = prot_from_bits(cur as i32);
             let flags = u64::from(flags);
@@ -336,7 +337,7 @@ pub fn routine(k: &mut Kernel, id: u32, req: &[u8]) -> Option<(u32, Vec<u8>)> {
                 MEMORY_OBJECT_NULL => map(k, at, size, mask, flags, prot),
                 object => {
                     let max = prot_from_bits(max as i32);
-                    map_entry(k, object, offset, at, size, mask, flags, prot, max)
+                    map_entry(k, object, offset, copy, at, size, mask, flags, prot, max)
                 }
             };
             let mapped = mapped.and_then(|at| {
@@ -501,6 +502,7 @@ fn map_entry(
     k: &mut Kernel,
     object: u32,
     offset: u64,
+    copy: bool,
     at: u64,
     size: u64,
     mask: u64,
@@ -525,7 +527,7 @@ fn map_entry(
             VM_FLAGS_ANYWHERE,
             object,
             offset,
-            0,
+            i32::from(copy),
             data(prot),
             data(max),
             VM_INHERIT_NONE,
