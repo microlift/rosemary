@@ -106,6 +106,26 @@ pub struct Vma {
     pub prot: Prot,
     pub backing: Backing,
     pub inherit: Inherit,
+    shared: Option<Arc<SharedPages>>,
+}
+
+/// Pages first faulted after fork. The mapping keeps a reference even if
+/// the only process with a populated leaf exits before another faults.
+#[derive(Debug)]
+struct SharedPages {
+    phys: std::sync::Weak<Mutex<PhysMemory>>,
+    pages: Mutex<BTreeMap<u64, HvIpa>>,
+}
+
+impl Drop for SharedPages {
+    fn drop(&mut self) {
+        if let Some(phys) = self.phys.upgrade() {
+            let mut phys = phys.lock().unwrap_or_else(|e| e.into_inner());
+            for &ipa in self.pages.get_mut().unwrap().values() {
+                phys.free_page(ipa);
+            }
+        }
+    }
 }
 
 impl Backing {
@@ -627,8 +647,33 @@ impl GuestSpace {
         vma: &Vma,
         pristine: bool,
     ) -> Result<(), PhysError> {
-        child.vmas.insert(start, vma.clone());
         let copy = vma.inherit == Inherit::Copy;
+        let mut inherited = vma.clone();
+        if vma.inherit == Inherit::Share
+            && matches!(vma.backing, Backing::Anon)
+            && vma.shared.is_none()
+        {
+            let shared = Arc::new(SharedPages {
+                phys: Arc::downgrade(&self.phys),
+                pages: Mutex::new(BTreeMap::new()),
+            });
+            self.vmas.get_mut(&start).unwrap().shared = Some(shared.clone());
+            inherited.shared = Some(shared);
+        } else if copy && let Some(shared) = inherited.shared.take() {
+            // minherit changed to COPY. Include pages only a sibling has touched.
+            let pages: Vec<_> = shared
+                .pages
+                .lock()
+                .unwrap()
+                .range(start..vma.end)
+                .map(|(&va, _)| va)
+                .collect();
+            for va in pages {
+                self.touch(va, Access::Load)
+                    .map_err(|_| PhysError::OutOfMemory)?;
+            }
+        }
+        child.vmas.insert(start, inherited);
         // A writable file mapping, and any page of one that was written, is
         // read afresh, as exec would map it.
         // FIXME (ACCURACY): anonymous memory in the shared region holds
@@ -650,10 +695,9 @@ impl GuestSpace {
                 // Read afresh from the file in the child, as it was mapped.
                 continue;
             }
-            if copy && self.pinned.contains_key(&va) {
-                // A waiter's page must not move under it, as a parent's
-                // write to a copy-on-write page would move it: the child
-                // gets its copy now instead.
+            if copy && (vma.shared.is_some() || self.pinned.contains_key(&va)) {
+                // Neither a waiter nor an existing shared mapping can follow
+                // the parent to a new page on a copy-on-write fault.
                 let slot = child
                     .walk(va, true)
                     .map_err(|_| PhysError::OutOfMemory)?
@@ -672,7 +716,13 @@ impl GuestSpace {
                 unsafe { slot.write(Self::leaf(copy_ipa, leaf_prot) | (entry & pte::WRITTEN)) };
                 continue;
             }
-            let shared_entry = if copy && entry & pte::COW == 0 {
+            let shared_entry = if vma.inherit == Inherit::Share && entry & pte::COW != 0 {
+                // A previous private fork must stay isolated from this shared pair.
+                let ipa = self
+                    .touch(va, Access::Load)
+                    .map_err(|_| PhysError::OutOfMemory)?;
+                Self::leaf(ipa, vma.backing.leaf_prot(vma.prot)) | pte::WRITTEN
+            } else if copy && entry & pte::COW == 0 {
                 let leaf_prot = vma.backing.leaf_prot(vma.prot);
                 let cow = Self::leaf(
                     entry & pte::ADDR_MASK,
@@ -698,7 +748,7 @@ impl GuestSpace {
                 .ok_or(PhysError::OutOfMemory)?;
             // SAFETY: a live level-3 slot of the child, which no vCPU runs yet.
             unsafe { slot.write(shared_entry) };
-            self.phys().share_page(entry & pte::ADDR_MASK);
+            self.phys().share_page(shared_entry & pte::ADDR_MASK);
         }
         Ok(())
     }
@@ -882,10 +932,8 @@ impl GuestSpace {
         self.vmas.insert(
             at,
             Vma {
-                end: vma.end,
-                prot: vma.prot,
                 backing: tail_backing,
-                inherit: vma.inherit,
+                ..vma
             },
         );
     }
@@ -901,6 +949,7 @@ impl GuestSpace {
                 prot,
                 backing,
                 inherit,
+                shared: None,
             },
         );
     }
@@ -1198,6 +1247,18 @@ impl GuestSpace {
             Backing::HostCopy { .. } => crate::stats::Event::FaultHostCopy,
         };
         let ipa = match &vma.backing {
+            Backing::Anon if let Some(shared) = &vma.shared => {
+                let mut pages = shared.pages.lock().unwrap();
+                let mut phys = self.phys();
+                let ipa = match pages.entry(page) {
+                    std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        *e.insert(phys.alloc_page().map_err(|_| Fault::OutOfMemory)?)
+                    }
+                };
+                phys.share_page(ipa);
+                ipa
+            }
             Backing::Anon => self.phys().alloc_page().map_err(|_| Fault::OutOfMemory)?,
             Backing::File {
                 file,
@@ -1335,7 +1396,13 @@ impl GuestSpace {
                 Some(slot) => (unsafe { slot.read() } & pte::VALID) == 0,
                 None => true,
             };
-            if !(untouched && matches!(vma.backing, Backing::Anon)) {
+            if !untouched
+                || !matches!(vma.backing, Backing::Anon)
+                || vma
+                    .shared
+                    .as_ref()
+                    .is_some_and(|shared| shared.pages.lock().unwrap().contains_key(&page_down(at)))
+            {
                 self.copy_out(at, &ZERO_PAGE[..n as usize], Access::Write)?;
             }
             at += n;
