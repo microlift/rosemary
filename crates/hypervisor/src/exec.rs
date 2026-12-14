@@ -6,6 +6,7 @@ use machish::memory::{AddressSpace, Placement, Prot, ProtectionPolicy};
 use machish::raw::Word;
 use machish::spec::NativelyExecutable;
 use machish::spec::arch::Arm64;
+use machish::spec::constants::{MH_DYLINKER, MH_EXECUTE};
 
 use crate::space::{Backing, GuestSpace};
 
@@ -107,12 +108,25 @@ struct Image {
 }
 
 impl Image {
-    fn new(path: &str, file: Vec<u8>) -> Result<Self, ExecError> {
+    fn new(path: &str, file: Vec<u8>, expected: u32) -> Result<Self, ExecError> {
         let image = Image {
             path: path.into(),
             file,
         };
-        image.parse()?;
+        let obj = image.parse()?;
+        if obj.filetype != expected {
+            return Err(ExecError::Macho(
+                path.into(),
+                machish::Error::UnsupportedFiletype(obj.filetype),
+            ));
+        }
+        match obj.entry() {
+            None => return Err(ExecError::NoEntryPoint),
+            Some(machish::image::EntryPoint::Main { .. }) if expected == MH_DYLINKER => {
+                return Err(ExecError::NoDynamicLinker);
+            }
+            _ => {}
+        }
         Ok(image)
     }
 
@@ -148,9 +162,9 @@ impl Program {
             let mut args: Vec<Vec<u8>> = args.into_iter().map(String::into_bytes).collect();
             args.push(path.as_bytes().to_vec());
             args.extend(argv.iter().skip(1).cloned());
-            (Image::new(&interpreter, file)?, args)
+            (Image::new(&interpreter, file, MH_EXECUTE)?, args)
         } else {
-            (Image::new(path, file)?, argv.to_vec())
+            (Image::new(path, file, MH_EXECUTE)?, argv.to_vec())
         };
         let obj = main.parse()?;
         let named = obj.commands.iter().rev().find_map(|cmd| match cmd {
@@ -158,7 +172,10 @@ impl Program {
             _ => None,
         });
         let dylinker = match named {
-            Some(p) => Some(Image::new(&p, read_executable(&p)?)?),
+            Some(p) => Some(Image::new(&p, read_executable(&p)?, MH_DYLINKER)?),
+            None if matches!(obj.entry(), Some(machish::image::EntryPoint::Main { .. })) => {
+                return Err(ExecError::NoDynamicLinker);
+            }
             None => None,
         };
         Ok(Program {
@@ -205,7 +222,7 @@ fn load(space: &mut GuestSpace, image: &Image) -> Result<Loaded, ExecError> {
     let obj = image.parse()?;
     let err = |e| ExecError::Macho(image.path.clone(), e);
 
-    let mapped = if obj.is_pie() || obj.filetype == machish::spec::constants::MH_DYLINKER {
+    let mapped = if obj.is_pie() || obj.filetype == MH_DYLINKER {
         map_segments(
             &obj,
             &mut SlideFirst {
