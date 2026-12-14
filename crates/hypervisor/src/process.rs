@@ -469,7 +469,8 @@ fn start_thread(
         finish_process(k, child);
         return Err(libc::EAGAIN);
     }
-    result.recv().unwrap_or(Err(libc::EAGAIN))
+    // Restoring ACTLR_EL1 in a forked child needs a vCPU before it can reply.
+    k.wait(|_| result.recv().unwrap_or(Err(libc::EAGAIN)))
 }
 
 /// `fork()` (and `vfork()`, which may be a fork): a child process with a
