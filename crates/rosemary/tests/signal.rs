@@ -252,3 +252,44 @@ int main(void) {
     assert_eq!(out, "once\n", "stderr: {err}");
     assert!(err.contains("divide-error"), "stderr: {err}");
 }
+
+#[test]
+fn a_joining_thread_handles_a_signal_before_the_worker_exits() {
+    const SOURCE: &str = r#"
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <unistd.h>
+
+static _Atomic int handled;
+
+static void mark(int signo, siginfo_t *info, void *ctx) {
+    atomic_store(&handled, 1);
+}
+
+static void *worker(void *joining) {
+    usleep(200000);
+    if (pthread_kill(joining, SIGUSR1))
+        return (void *)1;
+    for (int i = 0; i < 200 && !atomic_load(&handled); i++)
+        usleep(10000);
+    return atomic_load(&handled) ? NULL : (void *)2;
+}
+
+int main(void) {
+    struct sigaction act = { .sa_sigaction = mark, .sa_flags = SA_SIGINFO };
+    pthread_t thread;
+    void *result;
+    if (sigaction(SIGUSR1, &act, NULL) ||
+        pthread_create(&thread, NULL, worker, pthread_self()) ||
+        pthread_join(thread, &result))
+        return 3;
+    return (int)(long)result;
+}
+"#;
+    let Some(path) = build_x86_64("signal_during_join", SOURCE, &["-O1"]) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, _, err) = run_guest(&path, &[]);
+    assert_eq!(status, Some(0), "stderr: {err}");
+}
