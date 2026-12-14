@@ -20,6 +20,8 @@ pub struct GuestThread {
     /// Address of the innermost live [`RegisterContext`] on this thread, or zero when
     /// the thread is not inside guest code.
     context: AtomicU64,
+    /// The host's handle, for [`forward_signal`].
+    pthread: libc::pthread_t,
     /// The guest stack, which is *not* the host stack this thread was created
     /// with - see [`crate::shims::machthread`] for why that matters to anything
     /// asking `pthread_get_stackaddr_np`.
@@ -143,6 +145,18 @@ pub fn by_tid(tid: i32) -> Option<&'static GuestThread> {
     None
 }
 
+/// Pass Darwin's signal `signum` on to a guest thread, when the host gave it to a
+/// thread that is not one. Async-signal-safe.
+pub(crate) fn forward_signal(signum: i32) {
+    let guest = TABLE
+        .iter()
+        .find_map(|slot| by_key(slot.key.load(Ordering::Acquire)));
+    if let (Some(guest), Some(host)) = (guest, darwin::signal::signal_to_host(signum)) {
+        // SAFETY: a thread in the table has not ended.
+        unsafe { libc::pthread_kill(guest.pthread, host) };
+    }
+}
+
 /// Call `f` with the [`key`] of every registered guest thread.
 ///
 /// A thread that ends mid-walk is reported and then fails to suspend, which is the
@@ -212,6 +226,7 @@ pub struct ThreadState {
     /// Where this thread's indirect calls went last time. See
     /// [`crate::dispatch::IndirectCache`].
     indirect: crate::dispatch::IndirectCache,
+    signals: crate::siginfo::ThreadSignals,
 }
 
 impl ThreadState {
@@ -226,6 +241,8 @@ impl ThreadState {
                 tid
             },
             context: AtomicU64::new(0),
+            // SAFETY: names the calling thread.
+            pthread: unsafe { libc::pthread_self() },
             stack: stack.range(),
         });
         ThreadState {
@@ -241,6 +258,7 @@ impl ThreadState {
             caught: RefCell::new(Vec::new()),
             code: CodeWindow::new(),
             indirect: crate::dispatch::IndirectCache::new(),
+            signals: crate::siginfo::ThreadSignals::new(),
         }
     }
 
@@ -255,6 +273,18 @@ impl ThreadState {
     /// Restore what [`ThreadState::publish_context`] displaced.
     pub(crate) fn restore_context(&self, previous: u64) {
         self.published.context.store(previous, Ordering::Release);
+    }
+
+    /// What [`publish_context`](Self::publish_context) last published, for a signal
+    /// handler that changes it.
+    pub(crate) fn context_ptr(&self) -> Option<*mut RegisterContext> {
+        let at = self.published.context.load(Ordering::Acquire);
+        (at != 0).then_some(at as usize as *mut RegisterContext)
+    }
+
+    /// This thread's guest signals.
+    pub(crate) fn signals(&self) -> &crate::siginfo::ThreadSignals {
+        &self.signals
     }
 
     /// This thread's view of the code cache.

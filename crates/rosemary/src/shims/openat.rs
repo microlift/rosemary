@@ -487,16 +487,13 @@ mod tests {
         }
     }
 
-    /// The point of the whole rewrite, asked of the classifier the lifter reads: each
-    /// is `Fast`, which is what makes the call an inlined one.
+    /// None is a shim, and `sem_open`, which never waits, is an inlined call. The
+    /// other two can, so a signal handler may have to run during one.
     #[test]
-    fn both_names_classify_as_fast_imports() {
-        for name in ["_open", "_openat", "_sem_open"] {
-            assert_eq!(
-                crate::abi::classify(0, name),
-                crate::abi::Classification::Fast,
-                "{name} must be a fast import"
-            );
+    fn opens_classify_by_whether_they_can_be_interrupted() {
+        use crate::abi::Classification::{Fast, Slow};
+        for (name, expected) in [("_open", Slow), ("_openat", Slow), ("_sem_open", Fast)] {
+            assert_eq!(crate::abi::classify(0, name), expected, "{name}");
             assert!(
                 !super::super::is_shimmed(name),
                 "{name} is no longer a shim"

@@ -9,8 +9,12 @@ use crate::vm::VmError;
 /// The frame `IRETQ` pops: `RIP`, `CS`, `RFLAGS`, `RSP`, `SS`.
 const FRAME_WORDS: usize = 5;
 
-/// The `RFLAGS` bits the context keeps.
+/// The `RFLAGS` bits the context keeps, and two that never change.
 mod flag {
+    /// Reserved, and always set.
+    pub const ONE: u64 = 1 << 1;
+    /// Interrupts, which user code always runs with enabled.
+    pub const IF: u64 = 1 << 9;
     pub const CF: u64 = 1 << 0;
     pub const PF: u64 = 1 << 2;
     pub const AF: u64 = 1 << 4;
@@ -22,8 +26,24 @@ mod flag {
     pub const OF: u64 = 1 << 11;
 }
 
+/// The context's flags as an `RFLAGS` image.
+pub(crate) fn flags(ctx: &RegisterContext) -> u64 {
+    [
+        (ctx.cf != 0, flag::CF),
+        (ctx.pf(), flag::PF),
+        (ctx.af(), flag::AF),
+        (ctx.zf != 0, flag::ZF),
+        (ctx.sf != 0, flag::SF),
+        (ctx.df != 0, flag::DF),
+        (ctx.of != 0, flag::OF),
+    ]
+    .into_iter()
+    .filter(|(set, _)| *set)
+    .fold(flag::ONE | flag::IF, |image, (_, bit)| image | bit)
+}
+
 /// Put the arithmetic flags and `DF` from an `RFLAGS` image into the context.
-fn set_flags(ctx: &mut RegisterContext, rflags: u64) {
+pub(crate) fn set_flags(ctx: &mut RegisterContext, rflags: u64) {
     let bit = |mask: u64| u8::from(rflags & mask != 0);
     ctx.cf = bit(flag::CF);
     ctx.set_pf(rflags & flag::PF != 0);

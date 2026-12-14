@@ -11,7 +11,7 @@ use machish::spec::arch::X86_64;
 
 use microlift::arch::x86_64::context::RegisterContext;
 use microlift::core::exit::MemorySegment;
-use microlift::core::optimize::Optimizations;
+use microlift::core::optimize::{Optimization, Optimizations};
 use microlift::core::specialize::Specialization;
 use microlift::core::{AddressMode, Atomic128Mode, LifterConfig, VmResumptionPoints};
 
@@ -258,8 +258,13 @@ impl ImportSite {
             .get_or_init(|| crate::abi::site_promotion(self))
     }
 
+    /// Whether the guest may patch the function this import was linked to, in place.
+    pub(crate) fn patchable(&self) -> bool {
+        self.binding.bound.is_some_and(crate::trampoline::is_open)
+    }
+
     /// What the guest rebound this import to, if its slot no longer holds what
-    /// the link left there.
+    /// the link left there, or what is there is now the guest's own code.
     pub(crate) fn rebound(&self) -> Option<u64> {
         let bound = self.binding.bound?;
         // SAFETY: a sealed slot is an aligned pointer in a writable segment of
@@ -270,7 +275,7 @@ impl ImportSite {
             (*(self.binding.slot as usize as *const std::sync::atomic::AtomicU64))
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
-        (now != bound).then_some(now)
+        (now != bound || crate::trampoline::patched(now)).then_some(now)
     }
 }
 
@@ -606,7 +611,7 @@ impl Program<machish::memory::MmapSpace> {
             bytes.as_slice(),
             path,
             extra,
-            machish::memory::MmapSpace::new(),
+            machish::memory::MmapSpace::new().granularity(starnix::system::protection_granule()),
         )
     }
 }
@@ -821,7 +826,9 @@ pub fn lifter_config_base() -> LifterConfig {
         side_stack: crate::jit::side_stack(),
         // Or give each entry a function of its own. See [`crate::jit::direct_entries`].
         direct_entries: crate::jit::direct_entries(),
-        optimizations: Optimizations::all(),
+        // A guest may handle the `SIGFPE` of a divide error. See [`crate::siginfo::trap`].
+        optimizations: Optimizations::all()
+            .without(Optimization::UnsafeImpreciseDivisionExceptions),
         // `exit_trampoline_address` is left at its default `None`, and that
         // is a decision rather than an omission.
         ..LifterConfig::default()
@@ -1026,15 +1033,7 @@ impl<M: Regions> Program<M> {
                 .promotion_for(site)
                 .filter(|_| !self.is_guest_address(site.resolved));
             match promoted {
-                Some(p) => {
-                    let import = crate::abi::fast_import(site, &p);
-                    config.register_fast_import_from(
-                        va,
-                        &import.provider,
-                        import.symbol,
-                        import.abi,
-                    )
-                }
+                Some(p) => config.register_fast(va, crate::abi::fast_import(site, &p)),
                 // Everything a fast import cannot express - a variadic, a
                 // callback taker, a shim, a signature the marshaller refuses -
                 // becomes a bridged call. See [`crate::bridge`].

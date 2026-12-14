@@ -1,4 +1,6 @@
+use microlift::core::aggregate::{Aggregate, AggregateSignature, Shape};
 use static_init::dynamic;
+use std::sync::Arc;
 
 use super::ArgType as T;
 
@@ -36,6 +38,7 @@ impl FunctionAbi {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lookup {
     Known(&'static FunctionAbi),
+    Aggregate(&'static AggregateAbi),
     /// Described, and deliberately not callable. The payload is why.
     Refused(&'static str),
     Unknown,
@@ -94,14 +97,15 @@ fn data_family(name: &str) -> Option<&'static str> {
 fn lookup_exact(name: &str) -> Lookup {
     match index().get(name) {
         Some(Described::Known(abi)) => Lookup::Known(abi),
+        Some(Described::Aggregate(abi)) => Lookup::Aggregate(abi),
         Some(Described::Refused(reason)) => Lookup::Refused(reason),
         None => Lookup::Unknown,
     }
 }
 
 /// What the table says about one name: a callable signature, or a refusal.
-#[derive(Clone, Copy)]
 enum Described {
+    Aggregate(Box<AggregateAbi>),
     Known(&'static FunctionAbi),
     Refused(&'static str),
 }
@@ -113,6 +117,9 @@ fn index() -> &'static std::collections::HashMap<&'static str, Described> {
         let mut map = std::collections::HashMap::with_capacity(SIGNATURES.len() + REFUSED.len());
         for (name, reason) in REFUSED {
             map.insert(*name, Described::Refused(reason));
+        }
+        for abi in aggregate_signatures() {
+            map.insert(abi.name, Described::Aggregate(Box::new(abi)));
         }
         // Signatures last, so a name in both tables gets the callable answer.
         for abi in SIGNATURES {
@@ -211,10 +218,170 @@ const U64: T = T::UnsignedDoubleword;
 const F32: T = T::SinglePrecisionFp;
 const F64: T = T::DoublePrecisionFp;
 const P: T = T::Pointer;
+const I8: T = T::SignedByte;
 const U8: T = T::UnsignedByte;
 const I16: T = T::SignedHalfword;
 const U16: T = T::UnsignedHalfword;
 const BOOL: T = U8;
+
+/// Fixed C signatures without callbacks or guest reentry.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AggregateAbi {
+    pub name: &'static str,
+    pub shapes: Vec<Shape>,
+    pub fast: Option<Arc<AggregateSignature>>,
+}
+
+pub(crate) fn cm_time() -> Shape {
+    Shape::Struct(Aggregate::from_fields(&[I64, I32, U32, I64]))
+}
+
+fn aggregate_signatures() -> Vec<AggregateAbi> {
+    let mut rows = Vec::new();
+    let mut add = |names: &[&'static str], shapes: Vec<Shape>| {
+        let fast = AggregateSignature::new(&shapes).map(Arc::new);
+        for &name in names {
+            rows.push(AggregateAbi {
+                name,
+                shapes: shapes.clone(),
+                fast: fast.clone(),
+            });
+        }
+    };
+    let structure = |fields: &[T]| Shape::Struct(Aggregate::from_fields(fields));
+    let rect = || structure(&[F64; 4]);
+    let point = || structure(&[F64; 2]);
+    let range = || structure(&[U64; 2]);
+    let uuid = || structure(&[U8; 16]);
+    let date = || structure(&[I32, I8, I8, I8, I8, F64]);
+    use Shape::Scalar as S;
+
+    add(&["__sincosf_stret"], vec![structure(&[F32; 2]), S(F32)]);
+    add(&["__sincos_stret"], vec![point(), S(F64)]);
+    add(
+        &["__mulsc3"],
+        vec![structure(&[F32; 2]), S(F32), S(F32), S(F32), S(F32)],
+    );
+    add(&["__divdc3"], vec![point(), S(F64), S(F64), S(F64), S(F64)]);
+    add(&["CGDisplayBounds"], vec![rect(), S(U32)]);
+    add(&["CGDisplayScreenSize"], vec![point(), S(U32)]);
+    add(
+        &[
+            "CGEventGetLocation",
+            "CVImageBufferGetEncodedSize",
+            "CVImageBufferGetDisplaySize",
+        ],
+        vec![point(), S(P)],
+    );
+    add(
+        &["CGEventCreateMouseEvent"],
+        vec![S(P), S(P), S(U32), point(), S(U32)],
+    );
+    add(&["CGContextClearRect"], vec![S(V), S(P), rect()]);
+    add(&["CGContextDrawImage"], vec![S(V), S(P), rect(), S(P)]);
+    add(&["CGPathAddRect"], vec![S(V), S(P), S(P), rect()]);
+    add(&["CGImageCreateWithImageInRect"], vec![S(P), S(P), rect()]);
+    add(
+        &["CGPathGetBoundingBox", "CTFontGetBoundingBox"],
+        vec![rect(), S(P)],
+    );
+    add(
+        &["CTFontGetBoundingRectsForGlyphs"],
+        vec![rect(), S(P), S(U32), S(P), S(P), S(I64)],
+    );
+    add(
+        &[
+            "CGRectGetHeight",
+            "CGRectGetWidth",
+            "CGRectGetMinX",
+            "CGRectGetMidX",
+            "CGRectGetMaxX",
+            "CGRectGetMinY",
+            "CGRectGetMidY",
+            "CGRectGetMaxY",
+        ],
+        vec![S(F64), rect()],
+    );
+    add(
+        &[
+            "CGRectIsEmpty",
+            "CGRectIsInfinite",
+            "CGRectIsNull",
+            "NSIsEmptyRect",
+        ],
+        vec![S(BOOL), rect()],
+    );
+    add(
+        &[
+            "NSContainsRect",
+            "NSIntersectsRect",
+            "CGRectContainsRect",
+            "CGRectEqualToRect",
+            "NSEqualRects",
+        ],
+        vec![S(BOOL), rect(), rect()],
+    );
+    add(&["CGRectContainsPoint"], vec![S(BOOL), rect(), point()]);
+    add(&["NSPointInRect"], vec![S(BOOL), point(), rect()]);
+    add(&["NSMouseInRect"], vec![S(BOOL), point(), rect(), S(BOOL)]);
+    add(
+        &["NSRectFill", "NSFrameRect", "NSEraseRect", "NSRectClip"],
+        vec![S(V), rect()],
+    );
+    add(&["NSFrameRectWithWidth"], vec![S(V), rect(), S(F64)]);
+    add(
+        &[
+            "CGRectUnion",
+            "NSUnionRect",
+            "CGRectIntersection",
+            "NSIntersectionRect",
+        ],
+        vec![rect(), rect(), rect()],
+    );
+    add(
+        &["CGRectInset", "NSInsetRect", "CGRectOffset", "NSOffsetRect"],
+        vec![rect(), rect(), S(F64), S(F64)],
+    );
+    add(&["CGRectIntegral", "NSIntegralRect"], vec![rect(), rect()]);
+    add(&["NSIntersectionRange"], vec![range(), range(), range()]);
+    add(
+        &["CFStringFind"],
+        vec![structure(&[I64; 2]), S(P), S(P), S(U64)],
+    );
+    add(
+        &["CFAbsoluteTimeGetGregorianDate"],
+        vec![date(), S(F64), S(P)],
+    );
+    add(
+        &["CFGregorianDateGetAbsoluteTime"],
+        vec![S(F64), date(), S(P)],
+    );
+    add(
+        &["CTFontCreateForString"],
+        vec![S(P), S(P), S(P), structure(&[I64; 2])],
+    );
+    add(&["CFUUIDGetUUIDBytes"], vec![uuid(), S(P)]);
+    add(&["CFUUIDCreateFromUUIDBytes"], vec![S(P), S(P), uuid()]);
+    add(
+        &["CVDisplayLinkGetNominalOutputVideoRefreshPeriod"],
+        vec![structure(&[I64, I32, I32]), S(P)],
+    );
+    add(&["CMTimeMake"], vec![cm_time(), S(I64), S(I32)]);
+    add(&["CMTimeGetSeconds"], vec![S(F64), cm_time()]);
+    add(
+        &[
+            "CMSampleBufferGetPresentationTimeStamp",
+            "CMSampleBufferGetDecodeTimeStamp",
+            "CMSampleBufferGetDuration",
+        ],
+        vec![cm_time(), S(P)],
+    );
+    add(
+        &["CAFrameRateRangeMake"],
+        vec![structure(&[F32; 3]), S(F32), S(F32), S(F32)],
+    );
+    rows
+}
 
 /// Known signatures, in no particular order - [`index`] builds the lookup. Names must
 /// be unique; `signatures_are_unique` says so.
@@ -1216,9 +1383,6 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CVDisplayLinkCreateWithCGDisplay", I32, U32, P),
     sig!("CVDisplayLinkGetActualOutputVideoRefreshPeriod", F64, P),
     sig!("CVDisplayLinkGetCurrentCGDisplay", U32, P),
-    // `CVTime` by value: sixteen bytes, both eightbytes integer, and the two
-    // ABIs *agree* - `rax`/`rdx` on one side, `x0`/`x1` on the other.
-    sig!("CVDisplayLinkGetNominalOutputVideoRefreshPeriod", V, P),
     sig!("CVDisplayLinkRelease", V, P),
     sig!("CVDisplayLinkRetain", P, P),
     sig!("CVDisplayLinkSetCurrentCGDisplay", I32, P, U32),
@@ -1377,6 +1541,11 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     //
     // Every handle here - `mach_port_t`, `io_object_t`, `io_iterator_t`,
     // `io_registry_entry_t` - is a 32-bit port name, not a pointer.
+    // Private: `IOAVServiceRef IOAVServiceCreateWithService(CFAllocatorRef,
+    // io_service_t)` and `IOReturn IOAVServiceCopyEDID(IOAVServiceRef,
+    // CFDataRef *)`, read from IOKit's own code and its callers'.
+    sig!("IOAVServiceCopyEDID", I32, P, P),
+    sig!("IOAVServiceCreateWithService", P, P, U32),
     sig!("IOBSDNameMatching", P, U32, U32, P),
     // `CFDictionaryRef IODisplayCreateInfoDictionary(io_service_t,
     // IOOptionBits)` - how SDL asks a framebuffer service for its display's
@@ -1387,6 +1556,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("IOHIDDeviceOpen", I32, P, U32),
     sig!("IOHIDDeviceClose", I32, P, U32),
     sig!("IOHIDDeviceGetTypeID", U64),
+    // `Boolean IOHIDDeviceConformsTo(IOHIDDeviceRef, uint32_t, uint32_t)`
+    sig!("IOHIDDeviceConformsTo", U8, P, U32, U32),
     sig!("IOHIDDeviceGetProperty", P, P, P),
     // `IOHIDDeviceGetService` hands back the `io_service_t` behind a device,
     // which is the 32-bit port name the registry calls are asked in terms of -
@@ -4350,9 +4521,6 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGFontGetCapHeight", I32, P),
     sig!("CTFontCopyCharacterSet", P, P),
     sig!("CTFontCopyVariation", P, P),
-    // `CTFontRef CTFontCreateForString(CTFontRef, CFStringRef, CFRange)`, the
-    // range flattened as `CFStringGetBytes` has it.
-    sig!("CTFontCreateForString", P, P, P, I64, I64),
     sig!("CTFontCollectionCreateFromAvailableFonts", P, P),
     sig!("CTFontCollectionCreateMatchingFontDescriptors", P, P),
     sig!("NSColorSpaceFromDepth", P, I32),
@@ -4723,6 +4891,164 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("xpc_connection_get_context", P, P),
     cbsig!([1], "xpc_connection_set_finalizer_f", V, P, P),
     sig!("xpc_connection_copy_entitlement_value", P, P, P),
+    //
+    // What Wine's Unix libraries import, from the SDK's headers.
+    //
+    sig!("CFDataGetBytes", V, P, I64, I64, P),
+    sig!("CFLocaleCopyPreferredLanguages", P),
+    sig!("CFLocaleCreateComponentsFromLocaleIdentifier", P, P, P),
+    sig!("CFStringCreateCopy", P, P, P),
+    sig!("CFUUIDCreateFromString", P, P, P),
+    sig!("CFURLCopyPathExtension", P, P),
+    sig!("CFArrayContainsValue", BOOL, P, I64, I64, P),
+    sig!("CFArrayCreateMutableCopy", P, P, I64, P),
+    sig!("CFDataCreateMutable", P, P, I64),
+    sig!("CFDictionaryGetKeysAndValues", V, P, P, P),
+    sig!("CFDictionaryRemoveValue", V, P, P),
+    sig!("CFMachPortCreateRunLoopSource", P, P, P, I64),
+    sig!("CFStringCreateWithCStringNoCopy", P, P, P, U32, P),
+    sig!("asctime", P, P),
+    sig!("ctime", P, P),
+    sig!("getsegmentdata", P, P, P, P),
+    sig!("os_sync_wait_on_address", I32, P, U64, U64, U32),
+    sig!(
+        "os_sync_wait_on_address_with_timeout",
+        I32,
+        P,
+        U64,
+        U64,
+        U32,
+        U32,
+        U64
+    ),
+    sig!("os_sync_wake_by_address_any", I32, P, U64, U32),
+    sig!("tcdrain", I32, I32),
+    sig!("tcflow", I32, I32, I32),
+    sig!("times", U64, P),
+    sig!("dispatch_retain", V, P),
+    sig!("memset_pattern4", V, P, P, U64),
+    sig!("OSAtomicDecrement32Barrier", I32, P),
+    sig!("OSAtomicIncrement32Barrier", I32, P),
+    sig!("if_nameindex", P),
+    sig!("if_freenameindex", V, P),
+    // `<resolv.h>` renames `res_query` and `res_getservers` to these.
+    sig!("res_9_query", I32, P, I32, I32, P, I32),
+    sig!("res_9_getservers", I32, P, P, I32),
+    sig!("CGEventCreateSourceFromEvent", P, P),
+    sig!("CGEventGetDoubleValueField", F64, P, U32),
+    sig!("CGEventSetDoubleValueField", V, P, U32, F64),
+    sig!("CGEventGetTimestamp", U64, P),
+    // A `CGPoint` written out as its two `double`s.
+    sig!("CGEventSetLocation", V, P, F64, F64),
+    sig!("CGEventSourceGetPixelsPerLine", F64, P),
+    cbsig!([4], "CGEventTapCreate", P, U32, U32, U32, U64, P, P),
+    sig!("CGEventTapEnable", V, P, BOOL),
+    sig!("CGImageCreateWithMask", P, P, P),
+    sig!("CGImageCreateWithPNGDataProvider", P, P, P, BOOL, I32),
+    sig!("CGImageMaskCreate", P, U64, U64, U64, U64, U64, P, P, BOOL),
+    sig!("CGPathCreateMutable", P),
+    sig!("CGPathEqualToPath", BOOL, P, P),
+    sig!("CGPathRelease", V, P),
+    sig!("CGPointCreateDictionaryRepresentation", P, F64, F64),
+    sig!("CGPointMakeWithDictionaryRepresentation", BOOL, P, P),
+    sig!("CGRestorePermanentDisplayConfiguration", V),
+    sig!("CGLCreatePBuffer", I32, I32, I32, U32, U32, I32, P),
+    sig!("CGLReleasePBuffer", V, P),
+    sig!("CGLSetPBuffer", I32, P, P, U32, I32, I32),
+    sig!("CGLTexImagePBuffer", I32, P, P, U32),
+    sig!("CGLIsEnabled", I32, P, U32, P),
+    sig!("CVDisplayLinkIsRunning", BOOL, P),
+    sig!("gluCheckExtension", BOOL, P, P),
+    sig!("GetEventParameter", I32, P, U32, U32, P, U64, P, P),
+    sig!("GetEventTime", F64, P),
+    sig!("IsWindowVisible", BOOL, P),
+    // `EventHotKeyID` is two 32-bit words, one integer register.
+    sig!("RegisterEventHotKey", I32, U32, U32, U64, P, U32, P),
+    sig!("UnregisterEventHotKey", I32, P),
+    sig!("HIThemeGetGrowBoxBounds", I32, P, P, P),
+    sig!("SessionGetInfo", I32, U32, P, P),
+    sig!("IOObjectCopyClass", P, U32),
+    sig!("IOPMAssertionDeclareUserActivity", I32, P, U32, P),
+    sig!("IOPMCopyAssertionsStatus", I32, P),
+    sig!("NSBeep", V),
+    sig!("NSEqualPoints", BOOL, F64, F64, F64, F64),
+    sig!("NSEqualSizes", BOOL, F64, F64, F64, F64),
+    sig!("SecItemExport", I32, P, U32, U32, P, P),
+    cbsig!([2], "DARegisterDiskAppearedCallback", V, P, P, P, P),
+    cbsig!([2], "DARegisterDiskDisappearedCallback", V, P, P, P, P),
+    cbsig!(
+        [3],
+        "DARegisterDiskDescriptionChangedCallback",
+        V,
+        P,
+        P,
+        P,
+        P,
+        P
+    ),
+    sig!("DASessionScheduleWithRunLoop", V, P, P, P),
+    sig!("DASessionUnscheduleFromRunLoop", V, P, P, P),
+    sig!("DHCPInfoGetOptionData", P, P, U8),
+    sig!("MDItemCopyAttribute", P, P, P),
+    sig!("MDQueryCreate", P, P, P, P, P),
+    sig!("MDQueryExecute", BOOL, P, U64),
+    sig!("MDQueryGetResultAtIndex", P, P, I64),
+    sig!("MDQueryGetResultCount", I64, P),
+    sig!("MDQuerySetMaxCount", V, P, I64),
+    sig!("SCDynamicStoreCopyDHCPInfo", P, P, P),
+    sig!("SCNetworkInterfaceGetBSDName", P, P),
+    sig!("SCNetworkServiceGetServiceID", P, P),
+    sig!("SCNetworkSetCopyCurrent", P, P),
+    sig!("SCNetworkSetCopyServices", P, P),
+    sig!(
+        "SecKeychainAddGenericPassword",
+        I32,
+        P,
+        U32,
+        P,
+        U32,
+        P,
+        U32,
+        P,
+        P
+    ),
+    sig!(
+        "SecKeychainFindGenericPassword",
+        I32,
+        P,
+        U32,
+        P,
+        U32,
+        P,
+        P,
+        P,
+        P
+    ),
+    sig!("SecKeychainGetUserInteractionAllowed", I32, P),
+    sig!("SecKeychainSetUserInteractionAllowed", I32, BOOL),
+    sig!(
+        "SecKeychainItemCopyAttributesAndData",
+        I32,
+        P,
+        P,
+        P,
+        P,
+        P,
+        P
+    ),
+    sig!("SecKeychainItemDelete", I32, P),
+    sig!("SecKeychainItemFreeAttributesAndData", I32, P, P),
+    sig!("SecKeychainItemModifyAttributesAndData", I32, P, P, U32, P),
+    sig!("AudioUnitGetParameter", I32, P, U32, U32, U32, P),
+    sig!("MusicDeviceMIDIEvent", I32, P, U32, U32, U32, U32),
+    sig!("MusicDeviceSysEx", I32, P, P, U32),
+    sig!("PMCreatePageFormat", I32, P),
+    sig!("PMCreateSession", I32, P),
+    sig!("PMGetPageFormatPaper", I32, P, P),
+    sig!("PMPaperGetPPDPaperName", I32, P, P),
+    sig!("PMRelease", I32, P),
+    sig!("PMSessionDefaultPageFormat", I32, P, P),
+    vsig!("CFStringCreateWithFormat", P, P, P, P),
 ];
 
 /// The commonest refusal by far, and the least interesting: a symbol that is a
@@ -4734,13 +5060,7 @@ const DATA: &str = "a data import, read through its slot and never called";
 /// Describing the signature would be easy and calling it would be wrong.
 const THROWS: &str = "throws a C++ exception, which cannot be raised across the JIT boundary";
 
-/// A struct by value, in a *C* function.
-///
-/// [`crate::abi::aggregate`] marshals these, and an Objective-C method reaches it -
-/// because a method carries its own type encoding, which describes the struct's members
-/// and their offsets.
-const AGGREGATE: &str =
-    "passes or returns a struct by value, which this table has no way to describe";
+const AGGREGATE: &str = "passes or returns a struct without a supported layout";
 
 /// Takes a `std::string` and is not a string operation.
 ///
@@ -4766,46 +5086,13 @@ const LONG_DOUBLE: &str =
 /// Symbols that are described and deliberately not callable, in no particular
 /// order for the same reason as [`SIGNATURES`].
 pub static REFUSED: &[(&str, &str)] = &[
-    // The CoreFoundation constructors whose *argument* is a table of callbacks
-    // rather than a callback. Refused only against the host's CoreFoundation:
-    // with this tree's own, `shims::corefoundation` copies the structure out and
-    // substitutes the pointers inside it, and a shim is consulted first.
-    (
-        "CFAllocatorCreate",
-        "its context structure holds guest function pointers the host would call as arm64",
-    ),
-    (
-        "CFRunLoopSourceCreate",
-        "its context structure holds guest function pointers the host would call as arm64",
-    ),
-    (
-        "CFRunLoopTimerCreate",
-        "its context structure holds guest function pointers the host would call as arm64",
-    ),
-    // `CFUUIDBytes CFUUIDGetUUIDBytes(CFUUIDRef)` returns sixteen bytes by
-    // value, in two integer registers, and the marshaller has no type wider
-    // than a doubleword to describe that with. Implemented all the same - the
-    // native backend calls it directly, with no marshaller in the way.
-    ("CFUUIDGetUUIDBytes", AGGREGATE),
-    ("CFStringFind", AGGREGATE),
     // Seventeen parameters: an allocator and the sixteen bytes of a UUID.
     (
         "CFUUIDGetConstantUUIDWithBytes",
         "seventeen parameters, more than the marshaller can place",
     ),
-    // `CFGregorianDate` is four narrow integers and a `double`, which travel in
-    // an integer register and a vector one. Implemented all the same - the
-    // native backend calls both directly, with no marshaller in the way.
-    ("CFAbsoluteTimeGetGregorianDate", AGGREGATE),
-    ("CFGregorianDateGetAbsoluteTime", AGGREGATE),
-    ("CGRectContainsPoint", AGGREGATE),
-    ("CGRectInset", AGGREGATE),
-    ("NSMouseInRect", AGGREGATE),
-    ("NSRectFill", AGGREGATE),
     ("CGContextBeginTransparencyLayerWithRect", AGGREGATE),
     ("NSDrawNinePartImage", AGGREGATE),
-    ("CTFontGetBoundingBox", AGGREGATE),
-    ("CTFontGetBoundingRectsForGlyphs", AGGREGATE),
     // `NSApp` is data like the rest of this block, and the least obvious of
     // them.
     ("NSApp", DATA),
@@ -4975,12 +5262,6 @@ pub static REFUSED: &[(&str, &str)] = &[
     // on the caller's stack; AAPCS64 has the caller copy it and pass a pointer.
     // Both are "in memory" and they are still not the same thing.
     ("audit_token_to_pid", AGGREGATE),
-    // `void IODispatchCalloutFromMessage(void *unused, mach_msg_header_t *msg,
-    // void *reference)` - the IOKit notification pump.
-    (
-        "IODispatchCalloutFromMessage",
-        "calls a guest function pointer carried inside a Mach message the host would read",
-    ),
     // `void malloc_zone_register(malloc_zone_t *)` - hands libsystem_malloc a
     // structure of **guest** function pointers and asks it to allocate through
     // them.
@@ -5022,10 +5303,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn aggregate_imports_use_the_table_without_shims() {
+        use crate::abi::{Classification, classify};
+        for abi in aggregate_signatures() {
+            let symbol = format!("_{}", abi.name);
+            assert!(crate::shims::resolve(&symbol).is_none(), "{symbol}");
+            assert_eq!(classify(0, &symbol), Classification::Fast, "{symbol}");
+        }
+    }
+
     /// A name appears once, which is the one thing [`index`] cannot notice.
     #[test]
     fn signatures_are_unique() {
         let mut seen = std::collections::HashSet::new();
+        for abi in aggregate_signatures() {
+            assert!(seen.insert(abi.name), "{} is described twice", abi.name);
+        }
         for abi in SIGNATURES {
             assert!(seen.insert(abi.name), "{} is described twice", abi.name);
         }
@@ -5057,6 +5351,12 @@ mod tests {
             // A `CGPoint` written out as its two `double`s.
             "CGDisplayMoveCursorToPoint",
             "CGWarpMouseCursorPosition",
+            "CGEventSetLocation",
+            "CGPointCreateDictionaryRepresentation",
+            "NSEqualPoints",
+            "NSEqualSizes",
+            "CFDataGetBytes",
+            "CFArrayContainsValue",
         ];
         // Clang treats these names as its three-argument builtins. The runtime
         // table describes compiler-rt's four-argument generic functions.

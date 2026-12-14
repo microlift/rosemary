@@ -25,15 +25,20 @@ pub struct SavedContext {
     pub owner: u64,
     /// Which VM entry was live when this was saved. See [`longjmp_to`].
     pub entry: u64,
+    /// The signal mask to put back, if this was saved with one.
+    pub mask: Option<u32>,
 }
 
-/// The magic word plus ten payload words: well inside what the guest allocated.
-const RECORD: usize = 11 * 8;
+/// Set in the record's mask word when it holds one.
+const HAS_MASK: u64 = 1 << 32;
+
+/// The magic word plus eleven payload words: well inside what the guest allocated.
+const RECORD: usize = 12 * 8;
 const _: () = assert!(RECORD <= GUEST_JMP_BUF);
 
 impl SavedContext {
     /// Everything `setjmp` must record, taken from a live exit context.
-    pub fn capture(ctx: &RegisterContext, owner: u64, entry: u64) -> Self {
+    pub fn capture(ctx: &RegisterContext, owner: u64, entry: u64, mask: Option<u32>) -> Self {
         SavedContext {
             rip: ctx.rip,
             rsp: ctx.rsp,
@@ -45,6 +50,7 @@ impl SavedContext {
             r15: ctx.r15,
             owner,
             entry,
+            mask,
         }
     }
 
@@ -63,9 +69,10 @@ impl SavedContext {
     }
 
     fn to_bytes(self) -> [u8; RECORD] {
+        let mask = self.mask.map_or(0, |mask| HAS_MASK | u64::from(mask));
         let words = [
             MAGIC, self.rip, self.rsp, self.rbx, self.rbp, self.r12, self.r13, self.r14, self.r15,
-            self.owner, self.entry,
+            self.owner, self.entry, mask,
         ];
         let mut out = [0u8; RECORD];
         for (slot, word) in out.chunks_exact_mut(8).zip(words) {
@@ -92,14 +99,36 @@ impl SavedContext {
             r15: words.next()?,
             owner: words.next()?,
             entry: words.next()?,
+            mask: words
+                .next()
+                .map(|word| (word & HAS_MASK != 0).then_some(word as u32))?,
         })
     }
 }
 
-/// `int setjmp(jmp_buf)` and every spelling of it.
+/// `int setjmp(jmp_buf)`, which saves the signal mask.
+pub fn setjmp(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    save(symbol, ctx, mem, true)
+}
+
+/// `int _setjmp(jmp_buf)`, which does not.
+pub fn setjmp_without_mask(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    save(symbol, ctx, mem, false)
+}
+
+/// What every spelling of `setjmp` does.
 ///
 /// Returns zero, as a first return must.
-pub fn setjmp(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+fn save(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    save_mask: bool,
+) -> Result<()> {
     let env = ctx.rdi;
     let Some(state) = crate::thread::current() else {
         return Err(AbiError::Refused {
@@ -107,7 +136,8 @@ pub fn setjmp(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory
             reason: "setjmp outside a running guest thread",
         });
     };
-    let saved = SavedContext::capture(ctx, state as *const _ as u64, state.entry());
+    let mask = save_mask.then(|| darwin::signal::block(0));
+    let saved = SavedContext::capture(ctx, state as *const _ as u64, state.entry(), mask);
     mem.write(env, &saved.to_bytes())
         .map_err(|_| AbiError::Memory {
             symbol: symbol.to_string(),
@@ -177,12 +207,17 @@ fn longjmp_to(
     state.rsp.set(ctx.rsp);
     // `rip` is now the destination, not a return address.
     state.redirect();
+    // Last, since a signal this unblocks is handled over `ctx`.
+    if let Some(mask) = saved.mask {
+        darwin::signal::set_mask(mask);
+    }
     Ok(())
 }
 
 /// `int sigsetjmp(sigjmp_buf, int savemask)`.
 pub fn sigsetjmp(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    setjmp(symbol, ctx, mem)
+    let save_mask = ctx.esi_as_int() != 0;
+    save(symbol, ctx, mem, save_mask)
 }
 
 /// `void siglongjmp(sigjmp_buf, int)` - [`longjmp`], with the same caveat.
@@ -212,7 +247,7 @@ pub type Shim = crate::shims::Shim;
 pub fn shim_for(name: &str) -> Option<Shim> {
     Some(match name {
         "setjmp" => bind!("setjmp" => setjmp),
-        "_setjmp" => bind!("_setjmp" => setjmp),
+        "_setjmp" => bind!("_setjmp" => setjmp_without_mask),
         "sigsetjmp" => bind!("sigsetjmp" => sigsetjmp),
         "longjmp" => bind!("longjmp" => longjmp),
         "_longjmp" => bind!("_longjmp" => longjmp),
@@ -288,7 +323,7 @@ mod tests {
     #[test]
     fn a_record_round_trips_through_the_guests_buffer() {
         let ctx = ctx_with(0x1_0000_1234, 0x7fff_0000);
-        let saved = SavedContext::capture(&ctx, 0x42, 7);
+        let saved = SavedContext::capture(&ctx, 0x42, 7, Some(0x8000_0001));
         let bytes = saved.to_bytes();
         assert_eq!(SavedContext::from_bytes(&bytes), Some(saved));
     }
@@ -298,14 +333,14 @@ mod tests {
         // Uninitialised stack, which is what a guest's `jmp_buf` holds before
         // its first `setjmp`. Restoring from it would be a jump to garbage.
         assert_eq!(SavedContext::from_bytes(&[0u8; RECORD]), None);
-        let mut bytes = SavedContext::capture(&ctx_with(1, 2), 0, 0).to_bytes();
+        let mut bytes = SavedContext::capture(&ctx_with(1, 2), 0, 0, None).to_bytes();
         bytes[0] ^= 1;
         assert_eq!(SavedContext::from_bytes(&bytes), None);
     }
 
     #[test]
     fn restoring_touches_the_callee_saved_set_and_nothing_else() {
-        let saved = SavedContext::capture(&ctx_with(0x1_0000_1234, 0x7fff_0000), 0, 0);
+        let saved = SavedContext::capture(&ctx_with(0x1_0000_1234, 0x7fff_0000), 0, 0, None);
         let mut live = RegisterContext::new();
         live.rax = 0xdead;
         live.rcx = 0xbeef;

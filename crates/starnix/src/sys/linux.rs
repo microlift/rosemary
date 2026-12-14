@@ -643,6 +643,11 @@ const PR_GET_MEM_MODEL: libc::c_int = 0x6d4d_444c;
 const PR_SET_MEM_MODEL: libc::c_int = 0x4d4d_444c;
 const PR_SET_MEM_MODEL_TSO: libc::c_ulong = 1;
 
+/// Pages are the granule here.
+pub fn protection_granule() -> Option<u64> {
+    None
+}
+
 pub fn enter_total_store_order() -> bool {
     const UNUSED: libc::c_ulong = 0;
     // SAFETY: neither option reads or writes memory.

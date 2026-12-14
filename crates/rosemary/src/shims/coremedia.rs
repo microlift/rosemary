@@ -1,13 +1,13 @@
 use std::ffi::c_void;
 use std::sync::LazyLock;
 
+use coremedia::CMTime;
 use microlift::arch::x86_64::context::RegisterContext;
 
-use crate::abi::aggregate::{Aggregate, Leaf, Shape};
+use crate::abi::aggregate::Shape;
 use crate::abi::{ArgType as T, Callbacks, GuestMemory, Result};
 use crate::thunk::ThunkSignature;
 
-use super::coregraphics::CgPoint;
 use super::host::builtin_or_host;
 use crate::shims::bind;
 
@@ -24,51 +24,6 @@ unsafe fn entry<F: Copy>(symbol: &str) -> Result<F> {
     Ok(unsafe { core::mem::transmute_copy::<u64, F>(&address) })
 }
 
-/// `CMTime`, laid out the way both architectures lay it out.
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct CmTime {
-    value: i64,
-    timescale: i32,
-    flags: u32,
-    epoch: i64,
-}
-
-/// Bytes long, and the reason this module exists: over sixteen, so SysV passes
-/// and returns it in memory where AAPCS64 does not.
-const CM_TIME_SIZE: u64 = 24;
-
-impl CmTime {
-    fn from_words([value, middle, epoch]: [u64; 3]) -> Self {
-        CmTime {
-            value: value as i64,
-            timescale: middle as u32 as i32,
-            flags: (middle >> 32) as u32,
-            epoch: epoch as i64,
-        }
-    }
-
-    fn to_words(self) -> [u64; 3] {
-        let middle = u64::from(self.timescale as u32) | (u64::from(self.flags) << 32);
-        [self.value as u64, middle, self.epoch as u64]
-    }
-
-    fn read(mem: &mut dyn GuestMemory, at: u64, symbol: &str) -> Result<Self> {
-        let mut words = [0; 3];
-        for (i, word) in words.iter_mut().enumerate() {
-            *word = mem.read_u64(at + 8 * i as u64, symbol)?;
-        }
-        Ok(Self::from_words(words))
-    }
-
-    fn write(self, mem: &mut dyn GuestMemory, at: u64, symbol: &str) -> Result<()> {
-        for (i, word) in self.to_words().into_iter().enumerate() {
-            mem.write_u64(at + 8 * i as u64, word, symbol)?;
-        }
-        Ok(())
-    }
-}
-
 /// The `n`th `CMTime` in the guest's stack argument area. The call has not
 /// pushed a return address yet, so the area starts at `rsp`.
 fn time_argument(
@@ -76,60 +31,15 @@ fn time_argument(
     ctx: &RegisterContext,
     mem: &mut dyn GuestMemory,
     n: u64,
-) -> Result<CmTime> {
-    CmTime::read(mem, ctx.rsp.wrapping_add(n * CM_TIME_SIZE), symbol)
-}
-
-/// Return a `CMTime` the SysV MEMORY way: into the hidden buffer in `rdi`,
-/// which `rax` hands back. Every real argument is one register along for it.
-fn return_time(
-    symbol: &str,
-    ctx: &mut RegisterContext,
-    mem: &mut dyn GuestMemory,
-    time: CmTime,
-) -> Result<()> {
-    let buffer = ctx.rdi;
-    if buffer == 0 {
-        return Err(super::bad_pointer(symbol, 0));
-    }
-    time.write(mem, buffer, symbol)?;
-    ctx.rax = buffer;
-    Ok(())
-}
-
-/// `CMTime CMTimeMake(int64_t value, int32_t timescale)`
-fn time_make(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    // SAFETY: the declaration from CMTime.h.
-    let f = unsafe { entry::<extern "C" fn(i64, i32) -> CmTime>(symbol)? };
-    let time = f(ctx.rsi as i64, ctx.rdx as i32);
-    return_time(symbol, ctx, mem, time)
-}
-
-/// `Float64 CMTimeGetSeconds(CMTime time)`
-///
-/// Forwarded rather than divided: the flags make it more than a division.
-fn time_get_seconds(
-    symbol: &str,
-    ctx: &mut RegisterContext,
-    mem: &mut dyn GuestMemory,
-) -> Result<()> {
-    // SAFETY: the declaration from CMTime.h.
-    let f = unsafe { entry::<extern "C" fn(CmTime) -> f64>(symbol)? };
-    let time = time_argument(symbol, ctx, mem, 0)?;
-    ctx.xmm[0] = [f(time).to_bits(), 0];
-    Ok(())
-}
-
-/// `CMTime CMSampleBufferGetPresentationTimeStamp(CMSampleBufferRef sbuf)`
-fn presentation_time_stamp(
-    symbol: &str,
-    ctx: &mut RegisterContext,
-    mem: &mut dyn GuestMemory,
-) -> Result<()> {
-    // SAFETY: the declaration from CMSampleBuffer.h.
-    let f = unsafe { entry::<extern "C" fn(u64) -> CmTime>(symbol)? };
-    let time = f(ctx.rsi);
-    return_time(symbol, ctx, mem, time)
+) -> Result<CMTime> {
+    let at = ctx.rsp.wrapping_add(n * size_of::<CMTime>() as u64);
+    let middle = mem.read_u64(at.wrapping_add(8), symbol)?;
+    Ok(CMTime {
+        value: mem.read_u64(at, symbol)? as i64,
+        timescale: middle as i32,
+        flags: (middle >> 32) as u32,
+        epoch: mem.read_u64(at.wrapping_add(16), symbol)? as i64,
+    })
 }
 
 /// `OSStatus VTCompressionSessionCompleteFrames(VTCompressionSessionRef session,
@@ -140,7 +50,7 @@ fn complete_frames(
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     // SAFETY: the declaration from VTCompressionSession.h.
-    let f = unsafe { entry::<extern "C" fn(u64, CmTime) -> i32>(symbol)? };
+    let f = unsafe { entry::<extern "C" fn(u64, CMTime) -> i32>(symbol)? };
     let until = time_argument(symbol, ctx, mem, 0)?;
     super::set_int_return(ctx, f(ctx.rdi, until));
     Ok(())
@@ -154,7 +64,7 @@ fn complete_frames(
 /// The two times go on the stack and take no registers, so the last three
 /// arguments are in `rdx`, `rcx` and `r8`.
 fn encode_frame(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    type EncodeFrame = extern "C" fn(u64, u64, CmTime, CmTime, u64, u64, u64) -> i32;
+    type EncodeFrame = extern "C" fn(u64, u64, CMTime, CMTime, u64, u64, u64) -> i32;
     // SAFETY: the declaration from VTCompressionSession.h. The output callback
     // was substituted when the session was created.
     let f = unsafe { entry::<EncodeFrame>(symbol)? };
@@ -177,45 +87,6 @@ fn encode_frame(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemo
     Ok(())
 }
 
-/// `CGSize CVImageBufferGetEncodedSize(CVImageBufferRef imageBuffer)`, and
-/// `CVImageBufferGetDisplaySize`, which is declared the same way.
-fn image_size(symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
-    // SAFETY: the declaration from CVImageBuffer.h; a `CGSize` is laid out as a
-    // `CGPoint` is.
-    let f = unsafe { entry::<extern "C" fn(u64) -> CgPoint>(symbol)? };
-    let size = f(ctx.rdi);
-    ctx.xmm[0] = [size.x.to_bits(), 0];
-    ctx.xmm[1] = [size.y.to_bits(), 0];
-    Ok(())
-}
-
-/// `CAFrameRateRange`: three `float`s, which SysV returns two in `xmm0` and one
-/// in `xmm1`, and AAPCS64 in `s0`-`s2`.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct CaFrameRateRange {
-    minimum: f32,
-    maximum: f32,
-    preferred: f32,
-}
-
-/// `CAFrameRateRange CAFrameRateRangeMake(float minimum, float maximum, float
-/// preferred)`
-fn frame_rate_range_make(
-    symbol: &str,
-    ctx: &mut RegisterContext,
-    _mem: &mut dyn GuestMemory,
-) -> Result<()> {
-    // SAFETY: the declaration from CAFrameRateRange.h.
-    let f = unsafe { entry::<extern "C" fn(f32, f32, f32) -> CaFrameRateRange>(symbol)? };
-    let arg = |i: usize| f32::from_bits(ctx.xmm[i][0] as u32);
-    let range = f(arg(0), arg(1), arg(2));
-    let bits = |v: f32| u64::from(v.to_bits());
-    ctx.xmm[0] = [bits(range.minimum) | (bits(range.maximum) << 32), 0];
-    ctx.xmm[1] = [bits(range.preferred), 0];
-    Ok(())
-}
-
 /// The callback's two 24-byte times are passed on the guest SysV stack,
 /// but by pointer to a caller-owned copy on AAPCS64 hosts.
 pub(crate) fn decompression_output_signature() -> ThunkSignature {
@@ -224,28 +95,7 @@ pub(crate) fn decompression_output_signature() -> ThunkSignature {
 }
 
 fn decompression_output_shape() -> ThunkSignature {
-    let time = Shape::Struct(Aggregate {
-        size: size_of::<CmTime>(),
-        align: align_of::<CmTime>(),
-        leaves: vec![
-            Leaf {
-                ty: T::SignedDoubleword,
-                offset: 0,
-            },
-            Leaf {
-                ty: T::SignedWord,
-                offset: 8,
-            },
-            Leaf {
-                ty: T::UnsignedWord,
-                offset: 12,
-            },
-            Leaf {
-                ty: T::SignedDoubleword,
-                offset: 16,
-            },
-        ],
-    });
+    let time = crate::abi::table::cm_time();
     ThunkSignature::new(
         vec![
             Shape::Scalar(T::Pointer),
@@ -303,33 +153,14 @@ fn decompression_session_create(
     Ok(())
 }
 
-/// One of this module's implementations that needs no [`Callbacks`].
-pub type Shim = super::coregraphics::Shim;
-
-/// Whether `name` (underscore already stripped) is one of this module's plain
-/// shims.
-pub fn shim_for(name: &str) -> Option<Shim> {
+pub fn shim_for(name: &str) -> Option<super::Shim> {
     Some(match name {
-        "CMTimeMake" => bind!("CMTimeMake" => time_make),
-        "CMTimeGetSeconds" => bind!("CMTimeGetSeconds" => time_get_seconds),
-        "CMSampleBufferGetPresentationTimeStamp" => {
-            bind!("CMSampleBufferGetPresentationTimeStamp" => presentation_time_stamp)
-        }
-        "CMSampleBufferGetDecodeTimeStamp" => {
-            bind!("CMSampleBufferGetDecodeTimeStamp" => presentation_time_stamp)
-        }
-        "CMSampleBufferGetDuration" => {
-            bind!("CMSampleBufferGetDuration" => presentation_time_stamp)
-        }
         "VTCompressionSessionCompleteFrames" => {
             bind!("VTCompressionSessionCompleteFrames" => complete_frames)
         }
         "VTCompressionSessionEncodeFrame" => {
             bind!("VTCompressionSessionEncodeFrame" => encode_frame)
         }
-        "CVImageBufferGetEncodedSize" => bind!("CVImageBufferGetEncodedSize" => image_size),
-        "CVImageBufferGetDisplaySize" => bind!("CVImageBufferGetDisplaySize" => image_size),
-        "CAFrameRateRangeMake" => bind!("CAFrameRateRangeMake" => frame_rate_range_make),
         _ => return None,
     })
 }
@@ -341,44 +172,5 @@ pub fn callback_shim_for(name: &str) -> Option<crate::signal::Shim> {
             Some(bind!(callback "VTDecompressionSessionCreate" => decompression_session_create))
         }
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The layout claim every function here rests on, which a wrong answer would
-    /// violate silently.
-    #[test]
-    fn cm_time_is_the_layout_both_architectures_use() {
-        assert_eq!(size_of::<CmTime>() as u64, CM_TIME_SIZE);
-        let time = CmTime {
-            value: 0x0102_0304_0506_0708,
-            timescale: 600,
-            flags: 1,
-            epoch: -1,
-        };
-        let words = time.to_words();
-        assert_eq!(words, [0x0102_0304_0506_0708, (1 << 32) | 600, u64::MAX]);
-        assert_eq!(CmTime::from_words(words), time);
-    }
-
-    #[test]
-    fn all_sample_time_getters_use_the_guest_struct_return_shim() {
-        for name in [
-            "CMSampleBufferGetPresentationTimeStamp",
-            "CMSampleBufferGetDecodeTimeStamp",
-            "CMSampleBufferGetDuration",
-        ] {
-            assert!(shim_for(name).is_some(), "{name}");
-        }
-    }
-
-    /// Twelve bytes and three members, which is what makes the SysV return
-    /// packing - two members in `xmm0`, one in `xmm1` - the right arrangement.
-    #[test]
-    fn a_frame_rate_range_is_three_floats() {
-        assert_eq!(size_of::<CaFrameRateRange>(), 12);
     }
 }

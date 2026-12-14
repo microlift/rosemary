@@ -24,9 +24,9 @@
 //! before it happens, and refuses from then on.
 //!
 //! Only arenas recorded by [`crate::shims::vmmap`] take part. Image code is not
-//! memory the guest writes, and a write the kernel makes on the guest's behalf
-//! (a `read(2)` into an arena) returns `EFAULT` rather than faulting - acceptable
-//! for code memory, which no guest fills that way.
+//! memory the guest writes. A write the kernel makes on the guest's behalf (a
+//! `read(2)` into an arena) returns `EFAULT` rather than faulting, so
+//! [`crate::shims::fill`] keeps those off the pages [`refuses_kernel`] names.
 //!
 //! FIXME (ACCURACY): only the executable view's pages are guarded. A write
 //! through another mapping of the same shared pages - a W^X JIT's writable
@@ -45,6 +45,8 @@ const QUEUED: u32 = 4;
 /// Not readable on the host: unmapped, or mapped or protected without
 /// `PROT_READ`. A copy of it is refused rather than faulted on.
 const REVOKED: u32 = 8;
+/// A translation was once lifted from it, so it may be guarded at any moment.
+const HELD_CODE: u32 = 16;
 
 /// Host pages tracked. 16 bytes each, allocated zeroed on first use and touched
 /// only where pages hash, so the untouched majority costs no memory.
@@ -207,7 +209,7 @@ fn set_protection(table: &'static [Page], slot: &'static Page, prot: i32) {
     let state = slot
         .state
         .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-            Some((state & QUEUED) | bits)
+            Some((state & (QUEUED | HELD_CODE)) | bits)
         });
     if state.is_ok_and(|state| state & GUARDED != 0) {
         queue(table, slot);
@@ -344,6 +346,7 @@ pub fn guard(ranges: &[std::ops::Range<u64>]) {
 }
 
 fn protect(slot: &Page, at: u64, shift: u32) {
+    slot.state.fetch_or(HELD_CODE, Ordering::AcqRel);
     if slot.state.load(Ordering::Acquire) & WRITABLE == 0 {
         return;
     }
@@ -496,6 +499,29 @@ pub fn tracked(start: u64, len: u64) -> bool {
         return false;
     };
     pages_of(start, start.saturating_add(len)).all(|p| find(table, p).is_some())
+}
+
+/// Whether the guest may write all of `[start, start + len)`, and a guard may still
+/// refuse the kernel a write there on its behalf.
+pub fn refuses_kernel(start: u64, len: u64) -> bool {
+    let Some(table) = table() else {
+        return false;
+    };
+    if len == 0 || tracked_pages(start, len).is_empty() {
+        return false;
+    }
+    let mut held_code = false;
+    for page in pages_of(start, start.saturating_add(len)) {
+        let Some((_, slot)) = find(table, page) else {
+            return false;
+        };
+        let state = slot.state.load(Ordering::Acquire);
+        if state & WRITABLE == 0 {
+            return false;
+        }
+        held_code |= state & HELD_CODE != 0;
+    }
+    held_code
 }
 
 /// A copy out of arena memory in progress: the thread making it, or zero, and
@@ -781,5 +807,26 @@ mod tests {
         track(p, size as u64, libc::PROT_READ | libc::PROT_EXEC);
         assert!(reading(p, 8, |_| revoke(p, size as u64)).is_some());
         unsafe { libc::munmap(p as *mut libc::c_void, size) };
+    }
+
+    #[test]
+    fn the_kernel_is_refused_only_writable_pages_that_held_code() {
+        let _ = init();
+        let size = page_size();
+        let p = map(size as usize * 2) as u64;
+        assert!(!refuses_kernel(p, size * 2), "not an arena");
+
+        track(p, size * 2, libc::PROT_READ | libc::PROT_WRITE);
+        assert!(!refuses_kernel(p, size * 2), "no translation yet");
+
+        guard(std::slice::from_ref(&(p..p + 8)));
+        assert!(refuses_kernel(p + size - 4, 8));
+        assert!(!refuses_kernel(p + size, size), "the page beside it");
+
+        assert!(on_fault(p));
+        assert!(refuses_kernel(p, 8), "a drain may guard it again");
+
+        track(p, size, libc::PROT_READ);
+        assert!(!refuses_kernel(p, 8), "the guest made it read-only");
     }
 }

@@ -1,7 +1,8 @@
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use starnix::signal::{Code, Info, Machine};
+pub use starnix::signal::Code;
+use starnix::signal::{Info, Machine};
 
 use crate::translation::DarwinTranslation;
 
@@ -145,15 +146,22 @@ pub fn unraisable(darwin: i32) -> bool {
     (1..=31).contains(&darwin) && signal_to_host(darwin).is_none()
 }
 
-const SA_SIGINFO: u32 = 0x0040;
+/// Darwin's `sa_flags` the runtime itself looks at.
+pub mod flag {
+    pub const SA_ONSTACK: u32 = 0x0001;
+    pub const SA_RESETHAND: u32 = 0x0004;
+    pub const SA_NODEFER: u32 = 0x0010;
+    pub const SA_SIGINFO: u32 = 0x0040;
+}
+use flag::SA_SIGINFO;
 
 /// Darwin's `SA_*` bits against the host's.
 const FLAGS: [(u32, c_int); 7] = [
-    (0x0001, libc::SA_ONSTACK),
+    (flag::SA_ONSTACK, libc::SA_ONSTACK),
     (0x0002, libc::SA_RESTART),
-    (0x0004, libc::SA_RESETHAND),
+    (flag::SA_RESETHAND, libc::SA_RESETHAND),
     (0x0008, libc::SA_NOCLDSTOP),
-    (0x0010, libc::SA_NODEFER),
+    (flag::SA_NODEFER, libc::SA_NODEFER),
     (0x0020, libc::SA_NOCLDWAIT),
     (SA_SIGINFO, libc::SA_SIGINFO),
 ];
@@ -211,6 +219,30 @@ pub fn mask_from_host(host: &libc::sigset_t) -> u32 {
             signal_to_host(*signum).is_some_and(|h| unsafe { libc::sigismember(host, h) } == 1)
         })
         .fold(0, |out, signum| out | darwin_bit(signum))
+}
+
+/// Block the Darwin signals in `mask` on this thread too, answering with what was
+/// blocked before. Async-signal-safe.
+pub fn block(mask: u32) -> u32 {
+    let wanted = mask_to_host(mask);
+    // SAFETY: filled in below.
+    let mut old: libc::sigset_t = unsafe { core::mem::zeroed() };
+    // SAFETY: two live sets.
+    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &wanted, &mut old) };
+    mask_from_host(&old)
+}
+
+/// Block exactly the Darwin signals in `mask` on this thread, leaving those only
+/// the host has as they are. Async-signal-safe.
+pub fn set_mask(mask: u32) {
+    // SAFETY: filled in below.
+    let mut host: libc::sigset_t = unsafe { core::mem::zeroed() };
+    // SAFETY: live sets, or null for one not wanted.
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_BLOCK, core::ptr::null(), &mut host);
+        mask_into_host(mask, &mut host);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &host, core::ptr::null_mut());
+    }
 }
 
 const SS_ONSTACK: i32 = 0x0001;
@@ -379,6 +411,16 @@ pub struct Siginfo {
 }
 
 impl Siginfo {
+    /// What the kernel reports for a signal the instruction at `addr` raised.
+    pub fn raised(darwin: i32, code: Code, addr: u64) -> Siginfo {
+        let info = Info {
+            code,
+            addr: addr as usize,
+            ..Default::default()
+        };
+        Siginfo::new(darwin, &info)
+    }
+
     pub(crate) fn new(darwin: i32, info: &Info) -> Siginfo {
         let status = match info.code {
             Code::Killed | Code::Dumped | Code::Stopped | Code::Trapped => {
@@ -450,14 +492,26 @@ fn code_to_darwin(code: Code) -> i32 {
     }
 }
 
+/// The context an `SA_SIGINFO` handler is given, in Darwin's layout for this CPU.
 #[repr(C)]
-struct Ucontext {
+pub struct Ucontext {
     onstack: i32,
     sigmask: u32,
     stack: Stack,
     link: u64,
     mcsize: u64,
     mcontext: *mut Mcontext,
+}
+
+impl Ucontext {
+    /// The Darwin signals blocked again once the handler returns.
+    pub fn sigmask(&self) -> u32 {
+        self.sigmask
+    }
+
+    pub fn set_sigmask(&mut self, mask: u32) {
+        self.sigmask = mask;
+    }
 }
 
 /// Darwin's `mcontext64`.

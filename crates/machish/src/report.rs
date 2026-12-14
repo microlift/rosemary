@@ -86,6 +86,8 @@ pub struct ImageReport {
     /// install name is a path on the build machine, which a reader that wants
     /// the file again cannot open.
     pub path: String,
+    /// Install names of the libraries the image links against, in order.
+    pub dependencies: Vec<String>,
     pub base: Word,
     pub slide: Word,
     /// Which fixup encoding the image used, from

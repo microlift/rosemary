@@ -284,6 +284,15 @@ pub fn call_types(
         symbol: symbol.to_string(),
         reason: "no prototype places this signature's overflowing arguments",
     })?;
+    let invoke_integer = || {
+        // SAFETY: the ABI and selected tail describe the native function at host.
+        let call = || unsafe { call_int_tail(host, &ints, &fps, tail) };
+        if super::INTERRUPTIBLE.contains(&symbol.strip_prefix('_').unwrap_or(symbol)) {
+            crate::siginfo::during_host_call(call)
+        } else {
+            call()
+        }
+    };
     match ret {
         // SAFETY: `host` is a host function address a `SymbolProvider` resolved
         // via `dlsym`, i.e. a real native arm64 C function. The prototypes below
@@ -303,10 +312,10 @@ pub fn call_types(
             ctx.xmm[0] = [v.to_bits(), 0];
         }
         ArgType::None => {
-            unsafe { call_int_tail(host, &ints, &fps, tail) };
+            invoke_integer();
         }
         _ => {
-            let v = unsafe { call_int_tail(host, &ints, &fps, tail) };
+            let v = invoke_integer();
             ctx.rax = int_ret(ret, convert.result(v));
         }
     }
@@ -673,117 +682,8 @@ mod tests {
 /// The most bytes an indirectly-returned aggregate may occupy.
 const MAX_INDIRECT: usize = 256;
 
-/// Where the guest left one argument, in SysV AMD64's terms.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Where {
-    /// Index into `rdi, rsi, rdx, rcx, r8, r9`.
-    Int(usize),
-    /// Index into `xmm0`...`xmm7`, of which only the low eight bytes are read.
-    Sse(usize),
-    /// Byte offset from `rsp`, which at an import exit is the pre-`CALL` value.
-    Stack(u64),
-}
-
-/// Where the guest left one whole argument.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Place {
-    Scalar(Where),
-    /// One [`Where`] per eightbyte, in order.
-    Parts(Vec<Where>),
-    /// `size` bytes at `rsp + offset`.
-    Memory {
-        offset: u64,
-        size: usize,
-    },
-}
-
-const SYSV_INT_REGS: usize = 6;
-const SYSV_SSE_REGS: usize = 8;
-
-/// Lay a signature out the way SysV AMD64 does, aggregates included.
-///
-/// Written here rather than taken from microlift's `CallAbi::place_args` because that
-/// one knows only scalars, and an aggregate does not merely occupy a slot - it consumes
-/// *two* registers of possibly different classes, or none at all and a run of stack
-/// instead.
-fn place_shapes(shapes: &[Shape]) -> (Vec<Place>, Option<Where>) {
-    let mut int = 0usize;
-    let mut sse = 0usize;
-    let mut stack = 0u64;
-
-    // A MEMORY-class return takes the first integer register for its hidden
-    // buffer pointer, before any argument gets one.
-    let sret = match shapes.first() {
-        Some(Shape::Struct(agg)) if agg.guest_class() == GuestClass::Memory => {
-            int = 1;
-            Some(Where::Int(0))
-        }
-        _ => None,
-    };
-
-    let mut places = Vec::with_capacity(shapes.len().saturating_sub(1));
-    for shape in shapes.iter().skip(1) {
-        places.push(match shape {
-            Shape::Scalar(ty) if aggregate::is_fp(*ty) => {
-                let w = match sse < SYSV_SSE_REGS {
-                    true => Where::Sse(sse),
-                    false => Where::Stack(take_stack(&mut stack, 8)),
-                };
-                sse += usize::from(sse < SYSV_SSE_REGS);
-                Place::Scalar(w)
-            }
-            Shape::Scalar(_) => {
-                let w = match int < SYSV_INT_REGS {
-                    true => Where::Int(int),
-                    false => Where::Stack(take_stack(&mut stack, 8)),
-                };
-                int += usize::from(int < SYSV_INT_REGS);
-                Place::Scalar(w)
-            }
-            Shape::Struct(agg) => match agg.guest_class() {
-                GuestClass::Memory => Place::Memory {
-                    offset: take_stack(&mut stack, agg.size),
-                    size: agg.size,
-                },
-                GuestClass::Registers(classes) => {
-                    let need_int = classes.iter().filter(|c| **c == Eightbyte::Integer).count();
-                    let need_sse = classes.len() - need_int;
-                    // All or nothing: SysV puts the *whole* aggregate in memory
-                    // when the registers its eightbytes want are not all free.
-                    if int + need_int > SYSV_INT_REGS || sse + need_sse > SYSV_SSE_REGS {
-                        Place::Memory {
-                            offset: take_stack(&mut stack, agg.size),
-                            size: agg.size,
-                        }
-                    } else {
-                        let parts = classes
-                            .iter()
-                            .map(|c| match c {
-                                Eightbyte::Integer => {
-                                    int += 1;
-                                    Where::Int(int - 1)
-                                }
-                                Eightbyte::Sse => {
-                                    sse += 1;
-                                    Where::Sse(sse - 1)
-                                }
-                            })
-                            .collect();
-                        Place::Parts(parts)
-                    }
-                }
-            },
-        });
-    }
-    (places, sret)
-}
-
-/// Reserve `size` bytes of the guest's outgoing stack area, eight-aligned.
-fn take_stack(cursor: &mut u64, size: usize) -> u64 {
-    let at = *cursor;
-    *cursor += (size as u64).next_multiple_of(8);
-    at
-}
+pub use microlift::core::aggregate::Layout;
+use microlift::core::aggregate::{Place, Where};
 
 /// The bytes the guest left for one aggregate argument.
 fn read_aggregate(
@@ -838,25 +738,6 @@ fn leaf_bits(buf: &[u8], offset: usize, width: usize) -> u64 {
         word[..end - offset].copy_from_slice(&buf[offset..end]);
     }
     u64::from_le_bytes(word)
-}
-
-/// Where the guest leaves every argument of one signature, which depends on the
-/// signature alone.
-///
-/// Worked out per call by [`call_shapes`]; a caller that calls through the same
-/// signature repeatedly - an Objective-C message - keeps one beside the shapes
-/// and hands it to [`call_laid_out`] instead.
-#[derive(Clone, Debug)]
-pub struct Layout {
-    places: Vec<Place>,
-    sret: Option<Where>,
-}
-
-impl Layout {
-    pub fn of(shapes: &[Shape]) -> Self {
-        let (places, sret) = place_shapes(shapes);
-        Layout { places, sret }
-    }
 }
 
 /// Call `host` with a signature that may contain aggregates.
@@ -1048,7 +929,7 @@ fn gather_args(
 /// Read each argument out of the guest and place it where SysV puts it.
 ///
 /// The host's convention is the guest's, so every argument's destination is the place
-/// [`place_shapes`] already computed for it. Re-deciding it from the argument's class
+/// [`Layout::of`] already computed for it. Re-deciding it from the argument's class
 /// would get SysV's all-or-nothing rule wrong once the registers run out, and would
 /// leave an argument *after* an aggregate SysV sent to memory with nowhere to go - it
 /// still takes the register that aggregate skipped.

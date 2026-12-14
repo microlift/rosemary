@@ -1210,8 +1210,8 @@ int main(void) {
     sa.sa_sigaction = detailed;
     sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGUSR1, &sa, 0);
-    raise(SIGUSR1);
+    sigaction(SIGFPE, &sa, 0);
+    raise(SIGFPE);
     printf("done\n");
     return 0;
 }
@@ -1222,6 +1222,228 @@ pub fn siginfo_fixture() -> Option<String> {
     static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| build_x86_64("siginfo", SIGINFO_C, &[]))
+        .clone()
+}
+
+/// Handlers for the signals `ud2`, `int3` and a bad divide raise: what they are told, what they can
+/// change, and leaving one with `siglongjmp`.
+pub const TRAP_C: &str = r#"
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/ucontext.h>
+
+extern char ud2_at[], int3_at[], zero_at[], overflow_at[], again_at[];
+static char *at;
+static int skip;
+static char alt[65536];
+static sigjmp_buf out;
+
+static int blocked(int sig) {
+    sigset_t now;
+    sigprocmask(0, 0, &now);
+    return sigismember(&now, sig);
+}
+static void fixup(int sig, siginfo_t *info, void *raw) {
+    ucontext_t *uc = raw;
+    _STRUCT_MCONTEXT64 *mc = uc->uc_mcontext;
+    char here;
+    printf("signal %d %d code %d addr %ld rip %ld trapno %d\n", sig, info->si_signo, info->si_code,
+           (long)((char *)info->si_addr - at), (long)((char *)mc->__ss.__rip - at),
+           mc->__es.__trapno);
+    printf("rbx %llx r12 %llx xmm7 %x carry %d on_alt %d masked %d blocked %d\n", mc->__ss.__rbx,
+           mc->__ss.__r12, *(unsigned *)&mc->__fs.__fpu_xmm7, (int)mc->__ss.__rflags & 1,
+           &here >= alt && &here < alt + sizeof alt, sigismember(&uc->uc_sigmask, sig),
+           blocked(sig));
+    __asm__ volatile("pxor %%xmm7, %%xmm7" ::: "xmm7");
+    mc->__ss.__rbx = 0x77;
+    mc->__ss.__rip += skip;
+}
+static void leave(int sig) { siglongjmp(out, sig); }
+
+#define TRAP(label, insn) ({ \
+    unsigned long long rbx, xmm7; \
+    __asm__ volatile("mov $0x22, %%rbx\n mov $0x44, %%r12\n movd %%ebx, %%xmm7\n" \
+        " movabs $0x8000000000000000, %%rax\n mov $-1, %%rdx\n mov $-1, %%rsi\n" \
+        " xor %%ecx, %%ecx\n stc\n" \
+        " .globl _" label "\n_" label ": " insn "\n mov %%rbx, %0\n movq %%xmm7, %1\n" \
+        : "=r"(rbx), "=r"(xmm7) :: "rax", "rbx", "rcx", "rdx", "rsi", "r12", "xmm7", \
+          "cc", "memory"); \
+    printf("after: rbx %llx xmm7 %llx\n", rbx, xmm7); })
+
+static void trips(const char *name, int save) {
+    for (volatile int i = 0; i < 3; i++)
+        if (!sigsetjmp(out, save)) __asm__ volatile("ud2");
+    printf("%s: left blocked %d\n", name, blocked(SIGILL));
+}
+
+int main(void) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    stack_t ss = { .ss_sp = alt, .ss_size = sizeof alt };
+    sigaltstack(&ss, 0);
+
+    struct sigaction sa = { 0 }, old;
+    sa.sa_sigaction = fixup;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGILL, &sa, 0);
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGTRAP, &sa, 0);
+    for (int i = 0; i < 2; i++) {
+        sigaction(SIGILL, 0, &old);
+        printf("queried is mine %d flags %x\n", old.sa_sigaction == fixup, old.sa_flags);
+    }
+
+    at = ud2_at, skip = 2;
+    TRAP("ud2_at", "ud2");
+    at = int3_at, skip = 0;
+    TRAP("int3_at", "int3");
+
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigaction(SIGFPE, &sa, 0);
+    at = zero_at, skip = 2;
+    TRAP("zero_at", "divl %%ecx");
+    sigaction(SIGFPE, &sa, 0);
+    at = overflow_at, skip = 3;
+    TRAP("overflow_at", "idivq %%rsi");
+    /* Darwin never resets this one. */
+    sigaction(SIGILL, &sa, 0);
+    at = again_at, skip = 2;
+    TRAP("again_at", "ud2");
+    sigaction(SIGILL, 0, &old);
+    printf("reset %d\n", old.sa_handler == SIG_DFL);
+
+    printf("previous is mine %d\n", signal(SIGILL, leave) == (void (*)(int))fixup);
+    trips("saving the mask", 1);
+
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &set, 0);
+    jmp_buf here;
+    if (!setjmp(here)) { sigprocmask(SIG_UNBLOCK, &set, 0); longjmp(here, 1); }
+    printf("setjmp: blocked %d\n", blocked(SIGUSR2));
+    if (!_setjmp(here)) { sigprocmask(SIG_UNBLOCK, &set, 0); _longjmp(here, 1); }
+    printf("_setjmp: blocked %d\n", blocked(SIGUSR2));
+    return 0;
+}
+"#;
+
+/// Build [`TRAP_C`], or `None` if this host cannot.
+pub fn trap_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("trap", TRAP_C, &["-O1"]))
+        .clone()
+}
+
+/// `SA_SIGINFO` handlers on an alternate stack, over a blocked call and a running
+/// loop, and one that edits the registers and the mask it returns to.
+pub const ASYNC_SIGINFO_C: &str = r#"
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
+static volatile int handled, spinning, stop;
+static volatile unsigned long long seen_rsp;
+static char *volatile alt;
+static volatile int on_alt, code, number;
+
+static void note(int sig, siginfo_t *info, void *raw) {
+    ucontext_t *uc = raw;
+    char here;
+    number = sig;
+    code = info->si_signo;
+    seen_rsp = uc->uc_mcontext->__ss.__rsp;
+    on_alt = alt && &here > alt && &here < alt + SIGSTKSZ;
+    handled++;
+}
+static void edit(int sig, siginfo_t *info, void *raw) {
+    ((ucontext_t *)raw)->uc_mcontext->__ss.__rbx = 42;
+    sigaddset(&((ucontext_t *)raw)->uc_sigmask, SIGUSR2);
+}
+static void install(int sig, void (*h)(int, siginfo_t *, void *), int flags) {
+    struct sigaction sa = { 0 };
+    sa.sa_sigaction = h;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART | flags;
+    sigaction(sig, &sa, 0);
+}
+
+static int fds[2];
+static void *reader(void *arg) {
+    stack_t ss = { .ss_sp = malloc(SIGSTKSZ), .ss_size = SIGSTKSZ };
+    char c = 0;
+    sigaltstack(&ss, 0);
+    alt = ss.ss_sp;
+    *(void **)arg = &c;
+    long n = read(fds[0], &c, 1);
+    printf("read %ld %c\n", n, c);
+    return 0;
+}
+static void *spinner(void *arg) {
+    while (!stop) { spinning = 1; sched_yield(); }
+    return 0;
+}
+
+int main(void) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    install(SIGUSR1, note, SA_ONSTACK);
+    struct sigaction old;
+    sigaction(SIGUSR1, 0, &old);
+    printf("oldact %d flags %x\n", old.sa_sigaction == note, old.sa_flags);
+
+    pipe(fds);
+    pthread_t t;
+    void *volatile frame = 0;
+    pthread_create(&t, 0, reader, (void *)&frame);
+    while (!frame || !alt) usleep(1000);
+    usleep(50000);
+    pthread_kill(t, SIGUSR1);
+    for (int i = 0; i < 2000 && !handled; i++) usleep(1000);
+    long apart = (long)((char *)frame - (char *)seen_rsp);
+    printf("blocked: handled %d signal %d %d on_alt %d near %d\n", handled, number, code, on_alt,
+           apart > -4096 && apart < 4096);
+    write(fds[1], "x", 1);
+    pthread_join(t, 0);
+
+    handled = 0;
+    pthread_create(&t, 0, spinner, 0);
+    while (!spinning) usleep(1000);
+    for (int round = 1; round <= 100; round++) {
+        pthread_kill(t, SIGUSR1);
+        for (int i = 0; i < 2000 && handled < round; i++) usleep(1000);
+        if (handled != round) { printf("lost one at %d: %d\n", round, handled); break; }
+    }
+    stop = 1;
+    pthread_join(t, 0);
+    printf("running: handled %d\n", handled);
+
+    install(SIGUSR2, edit, 0);
+    unsigned long long rbx;
+    long pid = getpid(), sig = SIGUSR2;
+    /* `kill`, unlike `raise`, leaves rbx alone between the caller and the system call. */
+    __asm__ volatile("movq $1, %%rbx\n call _kill\n movq %%rbx, %0"
+                     : "=r"(rbx), "+D"(pid), "+S"(sig) :
+                     : "rbx", "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
+    sigset_t now;
+    sigprocmask(0, 0, &now);
+    printf("edited rbx %llu, left blocked %d\n", rbx, sigismember(&now, SIGUSR2));
+
+    void (*saved)(int) = signal(SIGUSR1, SIG_IGN);
+    printf("signal returned guest handler %d\n", saved == (void (*)(int))note);
+    return 0;
+}
+"#;
+
+/// Build [`ASYNC_SIGINFO_C`], or `None` if this host cannot.
+pub fn async_siginfo_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("async_siginfo", ASYNC_SIGINFO_C, &["-O1"]))
         .clone()
 }
 

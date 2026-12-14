@@ -80,3 +80,59 @@ fn code_mapped_by_mach_vm_map_runs_from_its_executable_view() {
     assert_eq!(status, Some(0), "stderr: {err}");
     assert_eq!(out, "aliased 42 7 arena 5\n", "stderr: {err}");
 }
+
+/// Data beside generated code that has run, filled by the kernel.
+const KERNEL_FILL_C: &str = r#"
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+int main(void) {
+    unsigned char code[] = { 0xb8, 42, 0, 0, 0, 0xc3 }; /* mov eax, 42; ret */
+    char *page = mmap(0, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+    char *data = page + 0x100;
+    int s[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s);
+    memcpy(page, code, sizeof code);
+
+    int ran = ((int (*)(void))page)();
+    write(s[0], "read", 4);
+    long n = read(s[1], data, 16);
+    printf("%d %ld %s\n", ran, n, data);
+
+    ran = ((int (*)(void))page)();
+    write(s[0], "received", 8);
+    n = recv(s[1], data, 16, 0);
+    printf("%d %ld %s\n", ran, n, data);
+
+    char head[4];
+    struct iovec parts[2] = { { head, sizeof head }, { data, 16 } };
+    struct msghdr message = { .msg_iov = parts, .msg_iovlen = 2 };
+    ran = ((int (*)(void))page)();
+    write(s[0], "headscattered", 14);
+    n = recvmsg(s[1], &message, 0);
+    printf("%d %ld %.4s %s\n", ran, n, head, data);
+
+    mprotect(page, 0x4000, PROT_READ | PROT_EXEC);
+    write(s[0], "x", 1);
+    printf("read-only %ld\n", read(s[1], data, 1));
+    return 0;
+}
+"#;
+
+#[test]
+fn the_kernel_fills_data_that_shares_a_page_with_code() {
+    let Some(path) = common::build_x86_64("kernel_fill", KERNEL_FILL_C, &["-O1"]) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = run_guest(&path, &[]);
+
+    assert_eq!(status, Some(0), "stderr: {err}");
+    assert_eq!(
+        out, "42 4 read\n42 8 received\n42 14 head scattered\nread-only -1\n",
+        "stderr: {err}"
+    );
+}

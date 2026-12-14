@@ -67,7 +67,11 @@ impl<'a, S: MachSpec> MachObject<'a, S> {
         }
         let cpusubtype = view.i32(8)?;
         let filetype = view.u32(12)?;
-        if !matches!(filetype, c::MH_EXECUTE | c::MH_DYLIB | c::MH_BUNDLE) {
+        // MH_DYLINKER is dyld itself, which a kernel maps as it would a static executable.
+        if !matches!(
+            filetype,
+            c::MH_EXECUTE | c::MH_DYLIB | c::MH_BUNDLE | c::MH_DYLINKER
+        ) {
             return Err(Error::UnsupportedFiletype(filetype));
         }
 
