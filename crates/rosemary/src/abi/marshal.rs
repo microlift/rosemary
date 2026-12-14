@@ -287,15 +287,10 @@ pub fn call_types(
     let invoke_integer = || {
         // SAFETY: the ABI and selected tail describe the native function at host.
         let call = || unsafe { call_int_tail(host, &ints, &fps, tail) };
-        match symbol.strip_prefix('_').unwrap_or(symbol) {
-            // These calls can block or raise a signal before returning. Their
-            // ABI implementations run without the JIT's runtime locks.
-            "kill" | "raise" | "pthread_kill" | "pause" | "sigsuspend" | "accept" | "connect"
-            | "poll" | "select" | "nanosleep" | "usleep" | "sleep" | "write" | "pwrite"
-            | "writev" | "send" | "sendto" | "sendmsg" | "wait" | "waitpid" | "sem_wait" => {
-                crate::siginfo::during_host_call(call)
-            }
-            _ => call(),
+        if super::INTERRUPTIBLE.contains(&symbol.strip_prefix('_').unwrap_or(symbol)) {
+            crate::siginfo::during_host_call(call)
+        } else {
+            call()
         }
     };
     match ret {
