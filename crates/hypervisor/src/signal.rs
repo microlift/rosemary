@@ -384,6 +384,9 @@ pub fn sigaction(k: &mut Kernel, a: &Args) -> SysResult {
         let old = actions[signo];
         if let Some(new) = new {
             actions[signo] = new;
+            if new.handler == SIG_IGN {
+                k.process.pending_signals.lock().unwrap()[signo] = None;
+            }
         }
         old
     };

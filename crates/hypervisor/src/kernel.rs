@@ -149,6 +149,7 @@ pub struct Process {
     /// Guest threads alive, each one `Kernel`.
     pub threads: std::sync::atomic::AtomicUsize,
     pub signals: crate::signal::Actions,
+    pub(crate) pending_signals: crate::suspend::PendingSignals,
     /// Whether the space owes a TLB invalidation; see `GuestSpace::stale_flag`.
     stale_tlb: Arc<AtomicBool>,
     pub fds: Mutex<crate::fd::FdTable>,
@@ -199,6 +200,7 @@ impl Process {
             probes: Default::default(),
             threads: Default::default(),
             signals: Default::default(),
+            pending_signals: Default::default(),
             fds: Mutex::new(fds),
             cwd: Default::default(),
             priority: Default::default(),

@@ -1272,13 +1272,10 @@ fn wake_parents(process: &Process) {
     process.family.child_exited.notify_all();
 }
 
-/// Leave caught signal `signo` for one of `target`'s threads to take.
+/// Post a maskable signal for delivery on return to guest code.
 fn post(k: &Kernel, target: &Arc<Process>, signo: i32) {
-    if let Some(thread) = crate::suspend::for_process_signal(target.pid, &k.control, signo as usize)
-    {
-        thread.post_signal(signo as usize, k.process.pid);
-        wake_parents(target);
-    }
+    crate::suspend::post_process_signal(target, Some(&k.control), signo as usize, k.process.pid);
+    wake_parents(target);
 }
 
 /// Send `signo` to guest process `target` from the calling thread's.
@@ -1302,11 +1299,11 @@ fn signal(k: &mut Kernel, target: &Arc<Process>, signo: i32) -> SysResult {
             );
             Err(libc::ENOTSUP)
         }
-        Disposition::Default => {
+        Disposition::Default if signo == SIGKILL => {
             request_exit(target, signaled(signo));
             Ok((0, 0))
         }
-        Disposition::Catch => {
+        Disposition::Default | Disposition::Catch => {
             k.control.set_blocked(k.signals.mask());
             post(k, target, signo);
             Ok((0, 0))
@@ -1319,13 +1316,10 @@ fn signal_from_host(process: &Arc<Process>, signo: i32) {
     match process.signals.disposition(signo as usize) {
         Disposition::Ignore => {}
         Disposition::Default if ignored_by_default(signo) => {}
-        Disposition::Default => request_exit(process, signaled(signo)),
-        Disposition::Catch => {
-            if let Some(thread) = crate::suspend::any_for_signal(process.pid, signo as usize) {
-                // FIXME (ACCURACY): the host does not say who sent it.
-                thread.post_signal(signo as usize, 0);
-                wake_parents(process);
-            }
+        Disposition::Default | Disposition::Catch => {
+            // FIXME (ACCURACY): the host does not say who sent it.
+            crate::suspend::post_process_signal(process, None, signo as usize, 0);
+            wake_parents(process);
         }
     }
 }

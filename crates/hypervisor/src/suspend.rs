@@ -160,6 +160,9 @@ impl UserState {
     }
 }
 
+/// Sender of each process-directed signal blocked by every thread.
+pub(crate) type PendingSignals = Arc<Mutex<[Option<i32>; NSIG]>>;
+
 /// What the holders of one guest thread share with it.
 pub struct Control {
     seat: Arc<Seat>,
@@ -182,6 +185,7 @@ pub struct Control {
     changed: Condvar,
     /// Signals sent to the thread and not taken yet, as a `sigset_t`.
     signals: AtomicU32,
+    process_signals: PendingSignals,
     /// The signals it blocks, as of entering the kernel.
     blocked: AtomicU32,
     /// Who sent each pending signal, by its number.
@@ -249,7 +253,9 @@ impl Control {
             inner: Mutex::new(Inner::default()),
             changed: Condvar::new(),
             signals: AtomicU32::new(0),
-            blocked: AtomicU32::new(0),
+            process_signals: process.pending_signals.clone(),
+            // The inherited mask is published when the thread starts.
+            blocked: AtomicU32::new(u32::MAX),
             senders: [const { AtomicI32::new(0) }; NSIG],
         });
         THREADS.lock().unwrap().push((own_port(), control.clone()));
@@ -403,7 +409,19 @@ impl Control {
 
     /// Called by the thread itself when its signal mask may have changed.
     pub fn set_blocked(&self, mask: u32) {
-        self.blocked.store(mask, Ordering::SeqCst);
+        let unblocked = self.blocked.swap(mask, Ordering::SeqCst) & !mask;
+        if unblocked == 0 {
+            return;
+        }
+        // Serialize with thread selection so a concurrent post cannot miss us.
+        let mut pending = self.process_signals.lock().unwrap();
+        for (signo, sender) in pending.iter_mut().enumerate().skip(1) {
+            if unblocked & sigmask(signo) != 0
+                && let Some(pid) = sender.take()
+            {
+                self.post_signal(signo, pid);
+            }
+        }
     }
 
     /// Called by the thread itself: the next signal to act on and its sender.
@@ -518,30 +536,35 @@ fn hurry_signalled() {
     }
 }
 
-/// A thread of process `pid` for a signal sent to the process: `own` if it is one
-/// and does not block it, else as [`any_for_signal`].
-pub fn for_process_signal(pid: i32, own: &Arc<Control>, signo: usize) -> Option<Arc<Control>> {
-    match own.pid == pid && own.blocked.load(Ordering::SeqCst) & sigmask(signo) == 0 {
-        true => Some(own.clone()),
-        false => any_for_signal(pid, signo),
-    }
-}
-
-/// A thread of process `pid` that does not block `signo`, else any of its threads.
-pub fn any_for_signal(pid: i32, signo: usize) -> Option<Arc<Control>> {
-    let threads = THREADS.lock().unwrap();
-    let members = || {
-        threads
+/// Prefer the sender for self-signals. If all threads block the signal,
+/// the first one to unblock it takes it in `set_blocked`.
+pub fn post_process_signal(
+    target: &crate::kernel::Process,
+    own: Option<&Arc<Control>>,
+    signo: usize,
+    sender: i32,
+) {
+    let mut pending = target.pending_signals.lock().unwrap();
+    let accepts = |c: &&Arc<Control>| {
+        c.pid == target.pid
+            && !c.is_ending()
+            && c.blocked.load(Ordering::SeqCst) & sigmask(signo) == 0
+    };
+    let thread = own.filter(accepts).cloned().or_else(|| {
+        THREADS
+            .lock()
+            .unwrap()
             .iter()
             .map(|(_, c)| c)
-            .filter(|c| c.pid == pid && !c.is_ending())
-    };
-    members()
-        .find(|c| c.blocked.load(Ordering::SeqCst) & sigmask(signo) == 0)
-        // FIXME (ACCURACY): it waits for that thread to unblock it, where xnu
-        // gives it to the first one that does.
-        .or_else(|| members().next())
-        .cloned()
+            .find(accepts)
+            .cloned()
+    });
+    if let Some(thread) = thread {
+        drop(pending);
+        thread.post_signal(signo, sender);
+    } else {
+        pending[signo].get_or_insert(sender);
+    }
 }
 
 /// `__pthread_kill(thread_port, signo)`: the thread may be another process's.
