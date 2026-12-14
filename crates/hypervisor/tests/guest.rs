@@ -38,3 +38,8 @@ fn a_copied_remap_is_independent_of_the_host_mapping() {
 fn a_copied_remap_can_replace_its_source() {
     run_guest("private_mapping.c", &["overwrite"]);
 }
+
+#[test]
+fn exec_of_a_non_executable_mach_o_returns_enoexec() {
+    run_guest("exec_format.c", &[]);
+}
