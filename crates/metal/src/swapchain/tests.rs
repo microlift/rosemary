@@ -18399,9 +18399,11 @@ fn metadata_only_animation_over_static_metal_recomposition_benchmark() {
 
 /// The window store a test presenter was last handed, and the first one, which
 /// it kept from the GPU so that every view in it was drawn on the CPU.
+#[cfg(not(target_os = "macos"))]
 static TEST_STORES: std::sync::Mutex<(Option<Vec<u8>>, Option<Vec<u8>>)> =
     std::sync::Mutex::new((None, None));
 
+#[cfg(not(target_os = "macos"))]
 fn record_store_then_present(
     window: sdl3::Window,
     store: &appkit::backing::Store,
@@ -18419,6 +18421,7 @@ fn record_store_then_present(
 }
 
 /// How a surface test's layer shows its contents.
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SurfaceLook {
     Plain,
@@ -18439,6 +18442,7 @@ enum SurfaceLook {
 
 /// Whether this host can hand a surface's memory to the GPU, which alone
 /// scales surface contents.
+#[cfg(not(target_os = "macos"))]
 fn host_shares_surface_memory() -> bool {
     cfg!(target_os = "linux")
         && std::fs::File::options()
@@ -18450,6 +18454,7 @@ fn host_shares_surface_memory() -> bool {
 
 /// A window whose layer shows an IOSurface, between a blue view below and a
 /// translucent red view above it, presented through the Vulkan swapchain.
+#[cfg(not(target_os = "macos"))]
 struct SurfaceScene {
     look: SurfaceLook,
     window: objc::object::Id,
@@ -18466,6 +18471,7 @@ struct SurfaceScene {
     _retire_guard: AwaitTestWindowRetirements,
 }
 
+#[cfg(not(target_os = "macos"))]
 fn send<A>(receiver: objc::object::Id, selector: &str, argument: A) {
     // SAFETY: each caller sends a selector whose prototype is `(id, SEL, A)`.
     unsafe {
@@ -18475,6 +18481,7 @@ fn send<A>(receiver: objc::object::Id, selector: &str, argument: A) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 impl SurfaceScene {
     const WINDOW_W: usize = 120;
     const WINDOW_H: usize = 90;
@@ -18837,6 +18844,7 @@ impl SurfaceScene {
 
 /// A layer whose contents are an IOSurface is shown by the GPU scene, under
 /// a translucent view stacked above it, exactly as the CPU composited it.
+#[cfg(not(target_os = "macos"))]
 fn surface_contents_composite_like_the_cpu(with_metal: bool, look: SurfaceLook) {
     let mut scene = SurfaceScene::new(with_metal, look);
     // The surface's corners, which the scene rounds and the CPU does not.
@@ -18880,12 +18888,14 @@ fn surface_contents_composite_like_the_cpu(with_metal: bool, look: SurfaceLook) 
 
 /// Whether this process runs the named surface test itself: not when it ran
 /// it in a child, nor without Vulkan or, if it needs it, shared surface memory.
+#[cfg(not(target_os = "macos"))]
 fn runs_surface_test(name: &str, needs_shared_memory: bool) -> bool {
     std::env::var_os("ROSEMARY_TEST_VULKAN").is_some()
         && (!needs_shared_memory || host_shares_surface_memory())
         && !isolate_vulkan_graphical_test(name)
 }
 
+#[cfg(not(target_os = "macos"))]
 macro_rules! surface_tests {
     ($($name:ident($needs_shared_memory:expr) $body:block)*) => {$(
         #[test]
@@ -18896,6 +18906,7 @@ macro_rules! surface_tests {
     )*};
 }
 
+#[cfg(not(target_os = "macos"))]
 surface_tests! {
     surface_row_change_reaches_the_gpu_alone(false) {
         let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
