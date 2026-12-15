@@ -1,0 +1,130 @@
+name: macos
+
+# Called by release.yml for tagged releases, or run by hand.
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: package (${{ matrix.arch }}-macos)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: macos-15
+          # Built natively rather than cross-compiled, so the smoke test runs
+          # the binary on the architecture it ships for.
+          - arch: x86_64
+            runner: macos-15-intel
+    env:
+      NAME_SUFFIX: ${{ matrix.arch }}-macos
+    steps:
+      - uses: actions/checkout@v7
+
+      # SDL3 for MojoAL's headers only: the binary loads SDL3 at run time.
+      - name: Install dependencies
+        run: brew install sdl3 pkgconf
+
+      # The runner image's Rust can trail the toolchain this tree needs.
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+
+      - name: Version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "name=Rosemary-${version}-${NAME_SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --bin rosemary
+          # The Hypervisor.framework companion only exists for arm64.
+          if [ "${{ matrix.arch }}" = aarch64 ]; then
+            cargo build --locked --release --bin rosemary-hv
+            codesign -f -s - --entitlements crates/hypervisor/hypervisor.entitlements target/release/rosemary-hv
+          fi
+
+      # A Homebrew or other non-system library would tie the download to the
+      # build machine's setup.
+      - name: Check linkage
+        run: |
+          set -euo pipefail
+          for bin in target/release/rosemary target/release/rosemary-hv; do
+            [ -e "$bin" ] || continue
+            lipo -archs "$bin"
+            otool -L "$bin"
+            if otool -L "$bin" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)'; then
+              echo "::error::$bin links a library outside the system"
+              exit 1
+            fi
+          done
+
+      - name: Test
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/home" ROSEMARY_PREFIX_SETUP=none
+          mkdir -p "$HOME"
+          out=$(target/release/rosemary run /nonexistent 2>&1 || true)
+          echo "$out"
+          grep -q "No such file" <<<"$out"
+
+      - name: Package
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage/Rosemary/bin stage/Rosemary/share/doc/rosemary dist
+          install -m755 target/release/rosemary stage/Rosemary/bin/rosemary
+          if [ -e target/release/rosemary-hv ]; then
+            install -m755 target/release/rosemary-hv stage/Rosemary/bin/rosemary-hv
+          fi
+          cp packaging/macos/README.txt stage/Rosemary/README.txt
+          cp LICENSE stage/Rosemary/share/doc/rosemary/LICENSE
+          # Sorted entries, fixed owners and the commit's time, as the other
+          # archives have.
+          stamp=$(date -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S)
+          cd stage
+          find Rosemary -exec touch -h -t "$stamp" {} +
+          find Rosemary | sort \
+            | tar -cf - -n --uid 0 --gid 0 --numeric-owner -T - \
+            | gzip -9n > "../dist/${NAME}.tar.gz"
+          cd ../dist
+          shasum -a 256 -- * | tee "SHA256SUMS.${NAME_SUFFIX}"
+
+      # Provenance for tagged releases, as the other archives have.
+      - name: Attest
+        id: attest
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Copy attestation to the correct directory
+        if: github.event_name == 'push'
+        run: cp '${{ steps.attest.outputs.bundle-path }}' 'dist/${{ steps.version.outputs.name }}.intoto.jsonl'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.version.outputs.name }}
+          path: dist/
+          if-no-files-found: error

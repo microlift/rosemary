@@ -61,3 +61,64 @@ fn the_stubs_are_the_path_the_guest_took() {
     // called.
     assert!(reached >= 2, "the guest entered no stubs: {line:?}");
 }
+
+/// A library that calls `atoi` directly, then patches it in place to jump to a
+/// function of its own, as CrossOver's Wine does `localtime`, then restores it.
+const PATCHING_C: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+static int (*volatile pointer)(const char *) = atoi;
+static int replacement(const char *s) { return -(s[0] - '0'); }
+__attribute__((noinline)) static int direct(const char *s) { return atoi(s) + 0 * puts(""); }
+
+void run(void) {
+    unsigned char original[16];
+    uint64_t patch[2] = { 0xcccc0000000225ffull, (uint64_t)replacement }; /* jmp *2(%rip) */
+    volatile uint64_t *function = (volatile uint64_t *)atoi;
+    void *page = (void *)((uintptr_t)function & ~0xfffull);
+
+    printf("before %d %d\n", direct("7"), pointer("7"));
+    memcpy(original, (void *)function, sizeof original);
+    if (mprotect(page, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC)) { perror("mprotect"); return; }
+    function[0] = patch[0];
+    function[1] = patch[1];
+    printf("patched %d %d\n", direct("7"), pointer("7"));
+    memcpy((void *)function, original, sizeof original);
+    printf("restored %d %d\n", direct("7"), pointer("7"));
+}
+"#;
+
+const LOADER_C: &str = r#"
+#include <dlfcn.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *library = dlopen(argv[1], RTLD_NOW);
+    void (*run)(void) = library ? (void (*)(void))dlsym(library, "run") : 0;
+    if (!run) { puts(dlerror()); return 1; }
+    run();
+    return 0;
+}
+"#;
+
+#[test]
+fn a_function_patched_in_place_is_the_guests_until_restored() {
+    let flags = ["-O1", "-fno-builtin", "-dynamiclib"];
+    let Some(library) = common::build_x86_64("patching.dylib", PATCHING_C, &flags) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let Some(loader) = common::build_x86_64("patching_loader", LOADER_C, &["-O1"]) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = run_guest(&loader, &[&library]);
+    assert_eq!(status, Some(0), "stderr: {err}");
+    let lines: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        lines,
+        ["before 7 7", "patched -7 -7", "restored 7 7"],
+        "stderr: {err}"
+    );
+}

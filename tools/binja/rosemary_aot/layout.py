@@ -46,7 +46,7 @@ class Layout:
     extern_start: int = 0
     end: int = 0
     externs: List[ExternSymbol] = field(default_factory=list)
-    # Extern per shared slot, None for the slide and text entries.
+    # Extern per shared slot, None for guest address and text entries.
     slot_externs: List[Optional[ExternSymbol]] = field(default_factory=list)
     shared_values: bytes = b""
     own_values: bytes = b""
@@ -77,7 +77,7 @@ def _words(values: List[int]) -> bytes:
 def build(image: rmc.Image, base: int = DEFAULT_BASE, guest_slide: int = 0) -> Layout:
     """Lays the image out at `base` and fills every GOT entry.
 
-    `guest_slide` is what `GuestSlide` resolves to. Code and metadata hold lift-time VAs, so 0
+    `guest_slide` is the slide `GuestAddress` entries are relocated by. Code and metadata hold lift-time VAs, so 0
     reproduces the run the image was lifted in and `file_slide` gives file VAs.
     """
     h = image.header
@@ -100,7 +100,7 @@ def build(image: rmc.Image, base: int = DEFAULT_BASE, guest_slide: int = 0) -> L
         elif isinstance(entry, rmc.TextEntry):
             shared.append(out.text + entry.offset)
         else:
-            shared.append(out.guest_slide)
+            shared.append(guest_va(out, entry.va))
         out.slot_externs.append(extern)
     for extern in out.externs:
         if names[extern.symbol.name] > 1:

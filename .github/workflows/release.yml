@@ -231,9 +231,19 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # macOS archives; macos.yml can also be run on its own.
+  build-macos:
+    name: package (macOS)
+    needs: launcher
+    uses: ./.github/workflows/macos.yml
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
   release:
     name: release
-    needs: [build, build-freebsd]
+    needs: [build, build-freebsd, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

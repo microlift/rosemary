@@ -28,6 +28,16 @@ sudo pkg install curl sdl3 vulkan-loader mesa-libs
 
 With an NVIDIA card, `nvidia-driver` provides Vulkan and OpenGL in place of `mesa-libs`. Then extract the archive anywhere and run `Rosemary/bin/rosemary`; the README inside has the details.
 
+## macOS
+
+Releases include `Rosemary-<version>-aarch64-macos.tar.gz` for Apple silicon and `Rosemary-<version>-x86_64-macos.tar.gz` for Intel Macs. The binary links only system libraries and loads SDL3 at run time, so install SDL3 from Homebrew first:
+
+```sh
+brew install sdl3
+```
+
+The archives are signed ad hoc, so clear the quarantine after extracting with `xattr -dr com.apple.quarantine Rosemary`, then run `Rosemary/bin/rosemary`. The README inside has the details.
+
 ## Nix
 
 Rosemary ships a flake for `x86_64-linux`, `aarch64-linux`, `x86_64-darwin`, and `aarch64-darwin`. It exposes `packages.<system>.default` (alias `rosemary`) and a Home Manager module. There is no overlay or NixOS module.

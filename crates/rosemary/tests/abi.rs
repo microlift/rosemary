@@ -1124,3 +1124,257 @@ fn a_blit_with_three_structs_in_memory_is_marshalled() {
     let want: u64 = (1..=17u64).map(|n| n * n).sum();
     assert_eq!(ctx.rax, want);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn emulated_struct_calls_agree_with_the_slow_policy() {
+    use microlift::core::bridge::ImportKind;
+    use rosemary::{ImportPolicy, Program};
+
+    let source = r#"
+        #include <CoreGraphics/CoreGraphics.h>
+        #include <CoreMedia/CMTime.h>
+        int main(void) {
+            CGRect r = CGRectInset(CGRectMake(1, 2, 30, 40), 3, 4);
+            if (!CGRectEqualToRect(r, CGRectMake(28, 38, -24, -32))) return 1;
+            CMTime t = CMTimeMake(3, 2);
+            if (t.value != 3 || t.timescale != 2 || t.epoch != 0) return 2;
+            return CMTimeGetSeconds(t) == 1.5 ? 0 : 3;
+        }
+    "#;
+    if !common::can_build_x86_64() {
+        skip!("no x86_64 Mach-O compiler");
+    }
+    let path = common::build_x86_64(
+        "struct_calls",
+        source,
+        &[
+            "-O1",
+            "-framework",
+            "CoreGraphics",
+            "-framework",
+            "CoreMedia",
+        ],
+    )
+    .expect("compile struct calls");
+    let program = Program::load(&path, &[]).expect("link guest");
+    let fast = program.lifter_config();
+    let slow = program.lifter_config_with(ImportPolicy::AlwaysSlow);
+    let (region, bytes) = program.lift_region(program.entry().unwrap()).unwrap();
+    let code = microlift::core::lift_to_code::<microlift::arch::x86_64::X86_64>(
+        &bytes,
+        region.range.start,
+        fast.clone(),
+    )
+    .unwrap();
+    for name in [
+        "_CGRectInset",
+        "_CGRectEqualToRect",
+        "_CMTimeMake",
+        "_CMTimeGetSeconds",
+    ] {
+        let (&va, site) = program
+            .imports
+            .iter()
+            .find(|(_, site)| site.symbol == name)
+            .expect(name);
+        assert_ne!(site.resolved, 0, "{name}");
+        let Some(ImportKind::Fast(import)) = fast.imports.get(&va) else {
+            panic!("{name} was not promoted");
+        };
+        assert!(import.aggregate_signature().is_some(), "{name}");
+        assert!(
+            code.imports
+                .iter()
+                .any(|i| i.symbol == import.host_symbol()),
+            "no inline call to {name}"
+        );
+        assert!(
+            matches!(slow.imports.get(&va), Some(ImportKind::Slow)),
+            "{name}"
+        );
+    }
+    for flags in [&["--emulated"][..], &["--emulated", "--slow"]] {
+        let (status, _, stderr) = common::run_guest_with(flags, &path, &[]);
+        assert_eq!(status, Some(0), "{flags:?} {stderr}");
+    }
+}
+
+#[test]
+fn calls_with_guest_callbacks_or_custom_behavior_stay_slow() {
+    use rosemary::abi::{Classification, classify};
+    for slow in [
+        "_VTCompressionSessionCompleteFrames",
+        "_VTCompressionSessionEncodeFrame",
+        "_VTDecompressionSessionCreate",
+        "_objc_msgSend_stret",
+        "_ldiv",
+    ] {
+        assert_eq!(classify(0, slow), Classification::Slow, "{slow}");
+    }
+}
+
+fn call_math(symbol: &str, ctx: &mut RegisterContext) {
+    let host = darwin::math::symbol(&symbol[1..]).unwrap();
+    rosemary::call_import(symbol, 0, host, ctx, &mut guest_stack()).unwrap();
+}
+
+#[test]
+fn both_floats_come_back_in_one_register_sine_first() {
+    for x in [0.0f32, 0.5, -1.25, 3.0, 1e6] {
+        let mut ctx = RegisterContext::new();
+        ctx.xmm[0] = [u64::from(x.to_bits()), 0];
+        call_math("___sincosf_stret", &mut ctx);
+
+        let packed = ctx.xmm[0][0];
+        let sin = f32::from_bits(packed as u32);
+        let cos = f32::from_bits((packed >> 32) as u32);
+        assert_eq!(sin, x.sin(), "sine belongs in the low half for {x}");
+        assert_eq!(cos, x.cos(), "cosine belongs in the high half for {x}");
+        assert_eq!(ctx.xmm[0][1], 0, "the high eightbyte is not part of it");
+    }
+}
+
+#[test]
+fn the_double_form_uses_two_registers() {
+    for x in [0.0f64, 0.5, -1.25, 3.0, 1e6] {
+        let mut ctx = RegisterContext::new();
+        ctx.xmm[0] = [x.to_bits(), 0];
+        call_math("___sincos_stret", &mut ctx);
+
+        assert_eq!(f64::from_bits(ctx.xmm[0][0]), x.sin());
+        assert_eq!(f64::from_bits(ctx.xmm[1][0]), x.cos());
+    }
+}
+
+#[test]
+fn complex_multiplication_packs_only_the_result() {
+    let mut ctx = RegisterContext::new();
+    for (slot, value) in [2.0_f32, 3.0, 4.0, -5.0].into_iter().enumerate() {
+        ctx.xmm[slot] = [u64::from(value.to_bits()), 0];
+    }
+    call_math("___mulsc3", &mut ctx);
+    assert_eq!(f32::from_bits(ctx.xmm[0][0] as u32), 23.0);
+    assert_eq!(f32::from_bits((ctx.xmm[0][0] >> 32) as u32), 2.0);
+}
+
+#[test]
+fn complex_division_uses_four_inputs_and_two_outputs() {
+    let mut ctx = RegisterContext::new();
+    for (slot, value) in [2.0_f64, 3.0, 4.0, -5.0].into_iter().enumerate() {
+        ctx.xmm[slot] = [value.to_bits(), 0];
+    }
+    call_math("___divdc3", &mut ctx);
+
+    assert!((f64::from_bits(ctx.xmm[0][0]) + 7.0 / 41.0).abs() < 1e-15);
+    assert!((f64::from_bits(ctx.xmm[1][0]) - 22.0 / 41.0).abs() < 1e-15);
+    assert_eq!(ctx.xmm[0][1], 0);
+    assert_eq!(ctx.xmm[1][1], 0);
+}
+
+#[test]
+fn complex_division_scales_a_large_denominator() {
+    let mut ctx = RegisterContext::new();
+    for (slot, value) in [1.0_f64, 1.0, 1e200, 1e200].into_iter().enumerate() {
+        ctx.xmm[slot] = [value.to_bits(), 0];
+    }
+    call_math("___divdc3", &mut ctx);
+
+    let real = f64::from_bits(ctx.xmm[0][0]);
+    let imag = f64::from_bits(ctx.xmm[1][0]);
+    assert!((real - 1e-200).abs() < 1e-215);
+    assert!(imag.abs() < 1e-215);
+}
+
+#[test]
+fn uuid_bytes_round_trip_through_two_integer_registers() {
+    let mut mem = guest_stack();
+    let words = (0x0011_2233_4455_6677, 0x8899_aabb_ccdd_eeff);
+    let mut ctx = context_for(&[A::I(0), A::I(words.0), A::I(words.1)], &mut mem);
+    rosemary::call_import(
+        "_CFUUIDCreateFromUUIDBytes",
+        0,
+        corefoundation::symbol("CFUUIDCreateFromUUIDBytes").unwrap(),
+        &mut ctx,
+        &mut mem,
+    )
+    .unwrap();
+    let uuid = ctx.rax;
+    assert_ne!(uuid, 0);
+    let mut ctx = context_for(&[A::I(uuid)], &mut mem);
+    rosemary::call_import(
+        "_CFUUIDGetUUIDBytes",
+        0,
+        corefoundation::symbol("CFUUIDGetUUIDBytes").unwrap(),
+        &mut ctx,
+        &mut mem,
+    )
+    .unwrap();
+    // SAFETY: the create call returned an owned builtin UUID.
+    unsafe { corefoundation::api::CFRelease(uuid as *const _) };
+    assert_eq!((ctx.rax, ctx.rdx), words);
+}
+
+fn rect_on_stack() -> BufferSpace {
+    let mut mem = guest_stack();
+    for (i, value) in [10.0_f64, 20.0, 30.0, 40.0].into_iter().enumerate() {
+        AddressSpace::write(&mut mem, STACK_BASE + 8 * i as u64, &value.to_le_bytes()).unwrap();
+    }
+    mem
+}
+
+#[test]
+fn a_point_is_tested_against_the_rect_on_the_stack() {
+    let host = appkit::symbol("CGRectContainsPoint").unwrap();
+    let mut mem = rect_on_stack();
+    let mut contains = |x, y| {
+        let mut ctx = context_for(&[A::F64(x), A::F64(y)], &mut mem);
+        rosemary::call_import("_CGRectContainsPoint", 0, host, &mut ctx, &mut mem).unwrap();
+        ctx.rax
+    };
+    assert_eq!(contains(11.0, 59.0), 1);
+    assert_eq!(contains(59.0, 11.0), 0);
+}
+
+#[test]
+fn inset_rect_returns_the_guest_buffer_and_writes_all_four_doubles() {
+    let host = appkit::symbol("CGRectInset").unwrap();
+    let mut mem = rect_on_stack();
+    let dest = STACK_BASE + 32;
+    let mut ctx = context_for(&[A::I(dest), A::F64(2.0), A::F64(3.0)], &mut mem);
+    rosemary::call_import("_CGRectInset", 0, host, &mut ctx, &mut mem).unwrap();
+    assert_eq!(ctx.rax, dest);
+    let mut bytes = [0; 32];
+    AddressSpace::read(&mem, dest, &mut bytes).unwrap();
+    for (chunk, expected) in bytes.chunks_exact(8).zip([12.0_f64, 23.0, 26.0, 34.0]) {
+        assert_eq!(chunk, expected.to_le_bytes());
+    }
+}
+
+#[test]
+fn cvtime_flags_occupy_the_high_half_of_rdx() {
+    let name = "CVDisplayLinkGetNominalOutputVideoRefreshPeriod";
+    let mut mem = guest_stack();
+    let mut ctx = context_for(&[A::I(0)], &mut mem);
+    rosemary::call_import(
+        &format!("_{name}"),
+        0,
+        corevideo::symbol(name).unwrap(),
+        &mut ctx,
+        &mut mem,
+    )
+    .unwrap();
+    // A null display link returns kCVTimeIsIndefinite with scale zero.
+    assert_eq!((ctx.rax, ctx.rdx), (0, 1 << 32));
+}
+
+#[test]
+fn frame_rate_range_packs_three_floats_into_two_registers() {
+    let host = appkit::symbol("CAFrameRateRangeMake").unwrap();
+    let mut mem = guest_stack();
+    let mut ctx = context_for(&[A::F32(30.0), A::F32(120.0), A::F32(60.0)], &mut mem);
+    rosemary::call_import("_CAFrameRateRangeMake", 0, host, &mut ctx, &mut mem).unwrap();
+    assert_eq!(f32::from_bits(ctx.xmm[0][0] as u32), 30.0);
+    assert_eq!(f32::from_bits((ctx.xmm[0][0] >> 32) as u32), 120.0);
+    assert_eq!(f32::from_bits(ctx.xmm[1][0] as u32), 60.0);
+}

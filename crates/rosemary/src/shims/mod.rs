@@ -2,9 +2,6 @@ use microlift::arch::x86_64::context::RegisterContext;
 
 use crate::abi::{AbiError, FunctionAbi, GuestMemory, Lookup, Result};
 
-/// Not gated, for the reason [`coregraphics`] is not: the tree's own AppKit
-/// takes these structs by value too.
-pub mod appkit;
 pub mod atexit;
 /// Not gated: the callback substitution is this runtime's business on either
 /// host, and which implementation the call lands on is decided inside.
@@ -14,19 +11,14 @@ pub mod block;
 /// same way [`audiounit`]'s is.
 pub mod component;
 pub mod corefoundation;
-/// Not gated: what this family bridges is a *calling convention* - a struct
-/// passed or returned by value, which the signature table cannot name - and
-/// that is true of the tree's own CoreGraphics as much as of Apple's. Every
-/// entry resolves through [`host::host_or_refuse`], so a host with no answer
-/// is refused by name rather than gated out.
-pub mod coregraphics;
 pub mod curl;
 pub mod err;
 pub mod extension;
+pub mod fenv;
+pub(crate) mod fill;
 pub(crate) mod host;
 pub mod intdiv;
 pub mod ioctl;
-pub mod math;
 pub mod openat;
 pub mod opengl;
 pub mod printf;
@@ -40,7 +32,6 @@ pub mod tsd;
 pub mod vmmap;
 pub mod zlib;
 
-pub mod cfuuid;
 pub mod coremedia;
 pub mod iokit;
 #[cfg(target_os = "macos")]
@@ -106,7 +97,7 @@ impl Function {
     /// The inlined call for an import bound to `resolved`.
     pub fn promotion(self, resolved: u64) -> Option<crate::abi::Promotion> {
         ((self.target)().ok() == Some(resolved)).then_some(crate::abi::Promotion {
-            abi: self.abi,
+            abi: crate::abi::PromotedAbi::Scalar(self.abi),
             address: self.address,
         })
     }
@@ -167,10 +158,7 @@ pub(crate) use bind;
 /// an entry rather than a [`Shim`].
 fn platform_shim_for(name: &str) -> Option<Shim> {
     component::shim_for(name)
-        .or_else(|| coregraphics::shim_for(name))
-        .or_else(|| appkit::shim_for(name))
         .or_else(|| coremedia::shim_for(name))
-        .or_else(|| cfuuid::shim_for(name))
         .or_else(|| macos_shim_for(name))
 }
 
@@ -197,13 +185,16 @@ fn macos_callback_shim_for(name: &str) -> Option<CallbackShim> {
     iokit::shim_for(name).or_else(|| coremedia::callback_shim_for(name))
 }
 
-/// The two variadics whose format string is an `NSString`, and so are Foundation's.
+/// The variadics whose format string is an `NSString`, and so are Foundation's.
 fn foundation_variadic(name: &str) -> Option<Shim> {
     match name {
         "NSLog" => Some(bind!("NSLog" => nslog::nslog)),
         // The other `NSString`-format variadic, and the one a Cocoa game reports a
         // fatal error through. See [`nslog::run_alert_panel`].
         "NSRunAlertPanel" => Some(bind!("NSRunAlertPanel" => nslog::run_alert_panel)),
+        "CFStringCreateWithFormat" => {
+            Some(bind!("CFStringCreateWithFormat" => nslog::cfstring_create_with_format))
+        }
         _ => None,
     }
 }
@@ -282,9 +273,9 @@ pub fn resolve(symbol: &str) -> Option<Resolved> {
         // would operate on the *host's* registers and the host's stack.
         _ => {
             if let Some(f) = foundation_variadic(name)
-                .or_else(|| math::shim_for(name))
                 .or_else(|| err::shim_for(name))
                 .or_else(|| extension::shim_for(name))
+                .or_else(|| fenv::shim_for(name))
                 .or_else(|| intdiv::shim_for(name))
                 .or_else(|| process::shim_for(name))
                 .or_else(|| stackprobe::shim_for(name))
@@ -325,9 +316,9 @@ pub fn resolve(symbol: &str) -> Option<Resolved> {
 /// Whether [`resolve`] would handle `symbol`.
 pub fn is_shimmed(symbol: &str) -> bool {
     let name = symbol.strip_prefix('_').unwrap_or(symbol);
-    if math::shim_for(name).is_some()
-        || err::shim_for(name).is_some()
+    if err::shim_for(name).is_some()
         || extension::shim_for(name).is_some()
+        || fenv::shim_for(name).is_some()
         || intdiv::shim_for(name).is_some()
         || process::shim_for(name).is_some()
         || stackprobe::shim_for(name).is_some()

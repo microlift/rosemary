@@ -1120,6 +1120,11 @@ pub fn no_host_frameworks() -> bool {
     *ON
 }
 
+/// Whether `path` names a framework that is part of the system.
+pub fn is_system_framework_path(path: &str) -> bool {
+    path.starts_with("/System/Library/")
+}
+
 /// Whether `path` names a library inside a host framework directory.
 pub fn is_host_framework_path(path: &str) -> bool {
     const DIRS: [&str; 3] = [

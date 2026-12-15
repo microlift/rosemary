@@ -35,6 +35,19 @@ pub struct Swap {
     pub free: u64,
 }
 
+/// The sysctl through which the Rosemary hypervisor companion says what its
+/// kernel maps and protects memory in, an `int`. Any other kernel answers `ENOENT`.
+pub const HV_PAGE_SIZE_SYSCTL: &core::ffi::CStr = c"rosemary.hv.page_size";
+
+#[static_init::dynamic]
+static PROTECTION_GRANULE: u64 = sys::protection_granule().unwrap_or_else(page_size);
+
+/// The smallest range the kernel maps and protects, which may be finer than
+/// the [`page_size`] processes are told to lay themselves out by.
+pub fn protection_granule() -> u64 {
+    *PROTECTION_GRANULE
+}
+
 pub fn page_size() -> u64 {
     // SAFETY: `sysconf` only reads its argument.
     (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u64

@@ -40,7 +40,7 @@ pub fn promotion(name: &str, resolved: u64) -> Option<Promotion> {
         None => return None,
     };
     Some(Promotion {
-        abi: abi_for(i),
+        abi: crate::abi::PromotedAbi::Scalar(abi_for(i)),
         address,
     })
 }

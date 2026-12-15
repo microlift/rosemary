@@ -824,6 +824,7 @@ impl Vm {
         if state.depth.get() >= MAX_DEPTH {
             return Err(VmError::TooDeep { pc: entry });
         }
+        let in_host = state.signals().enter_guest();
         ctx.rsp = rsp;
         ctx.rip = entry;
         // The guest reads thread-specific data off `%gs` without calling
@@ -870,6 +871,7 @@ impl Vm {
         state.leave(outer_entry);
         state.depth.set(state.depth.get() - 1);
         state.rsp.set(saved_rsp);
+        state.signals().resume(state, in_host);
         // Everything but `rax` is read from the context the loop just finished
         // with, which is where the guest left it.
         result.map(|rax| Returned {
@@ -891,6 +893,9 @@ impl Vm {
         let mut from: Option<Transfer> = None;
         let mut ticks: u64 = 0;
         loop {
+            if state.signals().waiting() {
+                state.signals().deliver(state);
+            }
             let pc = ctx.rip;
 
             // `ROSEMARY_TRACE_PC=n` reports where the guest is every `n` region
@@ -1058,17 +1063,11 @@ impl Vm {
             // one `int3` there: the function it called is finished.
             ExitReason::Breakpoint if crate::retstub::is_exit(ctx.rip) => Ok(Some(ctx.rax)),
 
-            // Any other breakpoint is the guest's own `int3` - a debugger trap,
-            // an assertion, a sanitizer's - and what it wants is a `SIGTRAP`
-            // delivered to a handler this runtime has no path to yet.
-            ExitReason::Breakpoint => panic!(
-                "rosemary: guest breakpoint at {:#x}{}, which this runtime cannot deliver",
-                ctx.rip,
-                self.program
-                    .locate(ctx.rip)
-                    .map(|at| format!(" ({at})"))
-                    .unwrap_or_default()
-            ),
+            // A signal handler returned.
+            ExitReason::Breakpoint if crate::retstub::is_sigreturn(ctx.rip) => {
+                crate::siginfo::sigreturn(crate::thread::ensure()?, ctx);
+                Ok(None)
+            }
 
             // Control fell out of the *bottom* of the region.
             ExitReason::None => Ok(None),
@@ -1133,11 +1132,15 @@ impl Vm {
                 Ok(None)
             }
 
-            _ => Err(VmError::Trap {
-                reason: exit,
-                code: ctx.exit_code,
-                pc: ctx.rip,
-            }),
+            // An instruction that raises a signal, or one nothing here services.
+            _ => match crate::siginfo::trap(self, crate::thread::ensure()?, ctx, exit) {
+                true => Ok(None),
+                false => Err(VmError::Trap {
+                    reason: exit,
+                    code: ctx.exit_code,
+                    pc: ctx.rip,
+                }),
+            },
         }
     }
 
@@ -1197,21 +1200,30 @@ impl Vm {
     ) -> Result<(), VmError> {
         // Both flags are set here rather than read here, so each always
         // describes *this* call.
-        if let Some(state) = crate::thread::current() {
+        let state = crate::thread::current();
+        if let Some(state) = state {
             state.took_redirect();
             state.set_entered_by_jump(jumped);
         }
         // A guest that rebound the import goes where its slot now points, as
         // the stub's `jmp [slot]` would.
-        // FIXME (ACCURACY): only a slow import notices: a fast one was baked into
-        // its caller's translation, and a slot rebound to a host address is still
-        // serviced as the import it was linked as.
+        // FIXME (ACCURACY): only a slow import notices a changed slot: a fast one
+        // was baked into its caller's translation, and a slot rebound to a host
+        // address is still serviced as the import it was linked as. A function
+        // patched in place is noticed, but not by the program's own link, whose
+        // fast imports `LifterConfig` fixes.
         if let Some(target) = site.rebound()
             && self.program.is_guest_address(target)
         {
             return self.transfer_to_guest(target, ctx);
         }
         self.call_site(site, ctx)
+    }
+
+    /// Retire every translation, and keep this thread from linking into one.
+    pub(crate) fn retire_translations(&self) {
+        self.cache.retire_all();
+        crate::thread::break_links();
     }
 
     /// Marshal and perform the call `site` describes.
@@ -1735,6 +1747,7 @@ impl crate::exec::Execution for Vm {
         #[cfg(target_os = "macos")]
         {
             crate::profile::start();
+            crate::stats::start_fps_reporter();
             crate::gui::install();
             crate::shims::machthread::warm();
         }

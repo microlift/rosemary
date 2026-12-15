@@ -10,10 +10,22 @@ use microlift::arch::x86_64::context::RegisterContext;
 /// `CFStringGetCString` would be a foreign structure read as a native one. The
 /// frameworks register themselves with `darwin`, which is what makes one lookup
 /// answer for both. See [`crate::frameworks`].
+///
+/// Found addresses are kept: a guest logging every frame formats objects
+/// every frame, and each lookup walks export tries. A miss is asked again,
+/// since the framework may load later.
 fn dlsym(name: &str) -> Option<*mut c_void> {
-    crate::frameworks::symbol(name)
-        .or_else(|| crate::host::symbol(name))
-        .map(|addr| addr as usize as *mut c_void)
+    static FOUND: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    let addr = match found.iter().find(|(n, _)| n == name) {
+        Some(&(_, addr)) => addr,
+        None => {
+            let addr = crate::frameworks::symbol(name).or_else(|| crate::host::symbol(name))?;
+            found.push((name.to_owned(), addr));
+            addr
+        }
+    };
+    Some(addr as usize as *mut c_void)
 }
 use crate::abi::{GuestMemory, Result};
 use crate::objc::send::{Id, class, responds, sel, send0, send1};
@@ -131,6 +143,31 @@ pub fn render_format(
     let describe = |obj: u64| description_bytes(obj).unwrap_or_default();
     let mut args = VarArgs::with_objects(symbol, ctx, mem, fixed_int, &describe);
     render(&fmt, &mut args).map(Some)
+}
+
+/// Service `CFStringCreateWithFormat(allocator, formatOptions, format, ...)`.
+///
+/// FIXME (ACCURACY): the options' locale is not consulted, as `NSLog`'s is not.
+pub fn cfstring_create_with_format(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let allocator = ctx.rdi;
+    let text = render_format(symbol, ctx, &*mem, ctx.rdx, 3)?;
+    ctx.rax = match (text, dlsym("CFStringCreateWithBytes")) {
+        (Some(text), Some(create)) => {
+            // SAFETY: CoreFoundation's own, called with its declared signature;
+            // it copies the bytes.
+            unsafe {
+                let f: unsafe extern "C" fn(u64, *const u8, isize, u32, u8) -> u64 =
+                    core::mem::transmute(create);
+                f(allocator, text.as_ptr(), text.len() as isize, UTF8, 0)
+            }
+        }
+        _ => 0,
+    };
+    Ok(())
 }
 
 /// `bytes` as an autoreleased `NSString`, with every `%` doubled.
