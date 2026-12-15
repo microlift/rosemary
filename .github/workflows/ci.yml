@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            mold: true
+          - os: macos-latest
+            mold: false
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            libcurl4-openssl-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libvulkan1 \
+            libxkbcommon-dev \
+            libsdl3-dev \
+            mesa-vulkan-drivers \
+            pkg-config \
+            gstreamer1.0-plugins-base \
+            zlib1g-dev
+      - name: Install native dependencies
+        if: runner.os == 'macOS'
+        run: brew install gstreamer sdl3 pkgconf
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: nightly
+          components: clippy,rustfmt
+      - uses: rui314/setup-mold@v1
+        if: matrix.mold
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Test
+        run: cargo test --workspace --all-features
+      - name: Clippy
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+
+  freebsd:
+    name: checks (FreeBSD)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          mem: 12288
+          cache-after-prepare: true
+          prepare: |
+            pkg install -y curl git gstreamer1 gstreamer1-plugins pkgconf rust-nightly sdl3
+            cargo fetch --locked
+          run: |
+            set -eu
+            git config --global --add safe.directory "$PWD"
+            cargo fmt --all -- --check
+            cargo test --workspace --all-features
+            cargo clippy --workspace --all-features --all-targets -- -D warnings
