@@ -35,8 +35,8 @@ SETTING_ARCH = "rosemaryAot.architecture"
 SETTING_GUEST_ADDRESSES = "rosemaryAot.guestAddresses"
 SETTING_ANNOTATION_LIMIT = "rosemaryAot.annotationLimit"
 
-# Enough of an entry thunk to reach its call to the body.
-THUNK_READ = 512
+# Enough of an entry thunk to reach its call to the body and the live-vector test after it.
+THUNK_READ = 1024
 
 EXIT_REASON_OFFSET = cx.control_offset("exit_reason")
 EXIT_CODE_OFFSET = cx.control_offset("exit_code")
@@ -77,7 +77,7 @@ def register_settings() -> None:
                 "Guest addresses are the image's file VAs, matching the Mach-O opened on its own.",
                 "Guest addresses are run-time VAs at the slide the image was lifted at."
             ],
-            "description": "What the GuestSlide relocation resolves to, and how guest addresses are named.",
+            "description": "The slide guest address GOT entries are relocated by, and how guest addresses are named.",
             "ignore": ["SettingsProjectScope"]
         }""",
     )
@@ -126,10 +126,14 @@ def _calling_convention(image: rmc.Image) -> Optional[str]:
     return None
 
 
+def _describe_cell(target: int, kind: rmc.LinkSiteKind, guest) -> str:
+    if kind == rmc.LinkSiteKind.SUPERSEDE:
+        return "superseded flag"
+    return f"-> guest {guest(target):#x} ({kind.name.lower()})"
+
+
 def _ranges(ranges, guest) -> str:
     return ", ".join(f"{guest(a):#x}-{guest(b):#x}" for a, b in ranges)
-
-
 
 
 class RosemaryAotView(BinaryView):
@@ -155,6 +159,8 @@ class RosemaryAotView(BinaryView):
         # Entry and body address -> region index.
         self.function_starts: Dict[int, int] = {}
         self.body_types: Dict[cx.PinnedAbi, Optional[Tuple[Type, List[str]]]] = {}
+        # Pinned ABI per region, read off its entry thunk; its parts share it.
+        self.region_abis: Dict[int, cx.PinnedAbi] = {}
 
     def guest(self, lift_va: int) -> int:
         return lay.guest_va(self.layout, lift_va)
@@ -187,8 +193,8 @@ class RosemaryAotView(BinaryView):
                 self._exits_event = self.add_analysis_completion_event(self._annotate_all_exits)
             embedded = self.image.embedded
             log.log_info(
-                f"Rosemary AOT: {self.image.region_count} regions of {embedded.source} "
-                f"({embedded.tier.name.lower()} tier), loaded in {time.perf_counter() - started:.1f}s"
+                f"Rosemary AOT: {self.image.region_count} regions of {embedded.source}, "
+                f"loaded in {time.perf_counter() - started:.1f}s"
             )
             return True
         except Exception:
@@ -266,8 +272,9 @@ class RosemaryAotView(BinaryView):
         for slot, (entry, extern) in enumerate(zip(self.image.shared, self.layout.slot_externs)):
             addr = self.layout.shared_slot(slot)
             if extern is None:
-                if isinstance(entry, rmc.GuestSlide):
-                    self.define_auto_symbol(Symbol(SymbolType.DataSymbol, addr, "__guest_slide"))
+                if isinstance(entry, rmc.GuestAddress):
+                    name = f"__guest_{self.guest(entry.va):x}" if entry.va else "__guest_slide"
+                    self.define_auto_symbol(Symbol(SymbolType.DataSymbol, addr, name))
                     self.define_data_var(addr, word)
                 else:
                     self.define_data_var(addr, Type.pointer(self.arch, Type.void()))
@@ -312,6 +319,8 @@ class RosemaryAotView(BinaryView):
                 if thunks is not None:
                     length = min(THUNK_READ, rec.code_len[index] - rec.entry[index])
                     abi = thunks.decode(image.text(rec.code[index] + rec.entry[index], length))
+                    if abi is not None:
+                        self.region_abis[index] = abi
                 self._add_body(body, f"{name}_body", abi)
             self.function_starts[entry] = self.function_starts[body] = index
             cells = image.cell_counts[index]
@@ -360,7 +369,7 @@ class RosemaryAotView(BinaryView):
         if meta.data_dependencies:
             lines.append(f"data dependencies: {_ranges(meta.data_dependencies, guest)}")
         for i, (target, kind) in enumerate(meta.link_sites):
-            lines.append(f"link cell {i}: {guest(target):#x} ({kind.name.lower()})")
+            lines.append(f"link cell {i}: {_describe_cell(target, kind, guest)}")
         for va, decision in meta.import_decisions:
             lines.append(f"import at {guest(va):#x}: {decision.describe()}")
         return "\n".join(lines)
@@ -374,8 +383,9 @@ class RosemaryAotView(BinaryView):
         if meta.link_sites:
             cells = self.layout.bss + self.image.records.cells[index]
             for i, (target, kind) in enumerate(meta.link_sites):
-                comment = f"-> guest {self.guest(target):#x} ({kind.name.lower()})"
+                comment = _describe_cell(target, kind, self.guest)
                 self.set_comment_at(cells + i * rmc.LINK_ENTRY_SIZE, comment)
+        self._add_parts(index, meta)
         previous = None
         count = 0
         for start, _end, va in sorted(meta.map):
@@ -386,6 +396,19 @@ class RosemaryAotView(BinaryView):
                 self.add_comment(body + start, f"guest {self.guest(va):#x}")
                 count += 1
         return count
+
+    def _add_parts(self, index: int, meta: rmc.RegionMeta) -> None:
+        """Names the part compiled for each resume point that has one. Only link rows reach a part,
+        so analysis does not find them from the entry."""
+        code = self.layout.text + self.image.records.code[index]
+        name = self.region_name(index)
+        abi = self.region_abis.get(index)
+        for pc, offset in zip(meta.resume_points, meta.direct_entries):
+            part = code + offset
+            if part == self.body(index):
+                continue
+            self._add_body(part, f"{name}_at_{self.guest(pc):x}", abi)
+            self.function_starts[part] = index
 
     def add_comment(self, addr: int, line: str) -> None:
         """Adds a line to the comment at `addr`, keeping the other annotations there."""
@@ -502,7 +525,6 @@ class RosemaryAotView(BinaryView):
         self.store_metadata("rosemary_aot.source", embedded.source, isAuto=True)
         self.store_metadata("rosemary_aot.lift_slide", embedded.lift_slide, isAuto=True)
         self.store_metadata("rosemary_aot.guest_slide", self.layout.guest_slide, isAuto=True)
-        self.store_metadata("rosemary_aot.tier", embedded.tier.name.lower(), isAuto=True)
         self.store_metadata("rosemary_aot.profiled", embedded.profiled, isAuto=True)
         fingerprints = f"isa {header.isa_fingerprint:016x} config {header.config_fingerprint:016x}"
         self.store_metadata("rosemary_aot.fingerprints", fingerprints, isAuto=True)

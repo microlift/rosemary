@@ -120,6 +120,7 @@ ENUMS: Dict[str, Enum] = {
             ("TransferRegionTail", 6),
             ("TransferNoResumePoint", 7),
             ("TransferIndirectCall", 8),
+            ("TransferSuperseded", 9),
         ),
     ),
 }
@@ -237,6 +238,9 @@ TYPES: Dict[str, Aggregate] = {
             Field("callret_off", U64),
             Field("host_frame_depth", U32),
             Field("_pad_host_frame", U32),
+            Field("side_stack", U64),
+            Field("matched_returns", U64),
+            Field("missed_returns", U64),
         ),
         # `Align16` on `xmm` raises the whole struct's alignment.
         align=16,
@@ -312,6 +316,14 @@ _LDUR_X = (0xFFE00C00, 0xF8400000)  # ldur Xt, [Xn, #simm9]
 _STR_X_UIMM = (0xFFC00000, 0xF9000000)  # str Xt, [Xn, #imm12 * 8]
 _STUR_X = (0xFFE00C00, 0xF8000000)  # stur Xt, [Xn, #simm9]
 _STORE_PAIR = (0x3A400000, 0x28000000)  # stp, any size, any addressing
+_LDRB_UIMM = (0xFFC00000, 0x39400000)  # ldrb Wt, [Xn, #imm12]
+_UXTB = (0xFFFFFC00, 0x53001C00)  # uxtb Wd, Wn
+_ORR_SHIFTED = (0x7F200000, 0x2A000000)  # orr Rd, Rn, Rm, shift #amount
+_MOVZ = (0x7F800000, 0x52800000)  # movz Rd, #imm16, lsl #hw
+_CBZ_CBNZ = (0x7E000000, 0x34000000)  # cbz/cbnz Rt, label
+_CMP_X = (0xFF20001F, 0xEB00001F)  # cmp Xn, Xm (subs xzr, Xn, Xm)
+_B_COND = (0xFF000010, 0x54000000)  # b.cond label
+_ZR = 31
 _ADD_SUB_X_IMM = (0xBF800000, 0x91000000)  # add/sub Xd, Xn, #imm
 _ADRP = (0x9F000000, 0x90000000)  # adrp Xd, page
 _BLR = (0xFFFFFC1F, 0xD63F0000)
@@ -321,6 +333,15 @@ _LDR_IMM12 = 0x003FFC00
 _SP = 31
 # `extern "C"`: the host passes the context as the first argument.
 _AARCH64_HOST_CTX = 0
+
+# Microlift `x86_64::lazy_flags`: with flags pinned, a thunk entering with the context's flags
+# packs them into the operation form `Op::Explicit`: `kc` holds CF, `a` the other flag bytes,
+# lowest first, and `b` is zero.
+_KC_FLAGS = frozenset(("cf",))
+_A_FLAGS = frozenset(("pf_src", "af_src", "zf", "sf", "of"))
+LAZY_KC, LAZY_A, LAZY_B = "lazy_kc", "lazy_a", "lazy_b"
+# Microlift `core::pin`: with lazy vectors, the last argument says whether v0-v15 hold guest state.
+VECTORS_LIVE = "vectors_live"
 
 
 @dataclass(frozen=True)
@@ -347,31 +368,90 @@ def _simm9(word: int) -> int:
     return value - 0x200 if value & 0x100 else value
 
 
-def _decode_thunk(words: Sequence[int]) -> Optional[Tuple[PinnedAbi, Optional[int], int]]:
-    """The thunk's ABI, the index of its GOT load (`adrp`, then `ldr` through the same register)
-    if it has one, and the index just past its `blr`."""
+def _flag_bytes() -> Dict[int, str]:
+    return {offset_of(REGISTER_CONTEXT, name): name for name in _KC_FLAGS | _A_FLAGS}
+
+
+def _vectors_live_register(words: Sequence[int]) -> Optional[int]:
+    """The register the thunk tests, after the call, to learn whether the body left guest vectors
+    in v0-v15: the body returns its arguments in place, so it is the argument's register too."""
+    for word in words:
+        if word == _RET:
+            return None
+        if _matches(word, _CBZ_CBNZ):
+            return word & 0x1F
+    return None
+
+
+def _lazy_slots(flags: Dict[int, frozenset], zeros: set, after: Sequence[int]) -> Optional[List[PinnedSlot]]:
+    """Names the lazy flag and live-vector arguments, or None when the registers the thunk
+    built do not have the shape Microlift gives them."""
+    if not flags and not zeros:
+        return []
+    kc = [r for r, f in flags.items() if f == _KC_FLAGS]
+    a = [r for r, f in flags.items() if f == _A_FLAGS]
+    live = _vectors_live_register(after)
+    if live is not None and live not in zeros:
+        return None
+    b = sorted(zeros - {live})
+    # Other registers may still hold single flag bytes, left over from packing `a`.
+    if len(kc) != 1 or len(a) != 1 or len(b) != 1:
+        return None
+    named = [(kc[0], LAZY_KC), (a[0], LAZY_A), (b[0], LAZY_B)]
+    if live is not None:
+        named.append((live, VECTORS_LIVE))
+    return [PinnedSlot(f"x{r}", name, False) for r, name in named]
+
+
+def _decode_thunk(words: Sequence[int]) -> Optional[Tuple[PinnedAbi, List[int], int]]:
+    """The thunk's ABI, the index of every GOT load (`adrp`, then `ldr` through the same register)
+    on the way to its `blr`, and the index just past the `blr`."""
     # Registers and stack offsets holding the incoming context.
     context = {_AARCH64_HOST_CTX}
     spills = set()
     slots: Dict[str, PinnedSlot] = {}
-    got = None
+    # Registers holding context flag bytes (or values packed from them), and registers holding zero.
+    flags: Dict[int, frozenset] = {}
+    zeros = set()
+    flag_bytes = _flag_bytes()
+    got_loads: List[int] = []
     reload = None
 
     def write(register: int) -> None:
+        nonlocal reload
+        if register == reload:
+            reload = None
         context.discard(register)
         slots.pop(f"x{register}", None)
+        flags.pop(register, None)
+        zeros.discard(register)
 
-    for index, word in enumerate(words):
+    index = 0
+    while index < len(words):
+        word = words[index]
+        index += 1
         if word == _RET:
             return None
         if _matches(word, _BLR):
-            # The body takes the context in the register reloaded right before the call.
+            # The body takes the context in the register it was last reloaded into.
             if reload is None:
                 return None
-            return PinnedAbi(f"x{reload}", tuple(slots.values())), got, index + 1
+            lazy = _lazy_slots(flags, zeros, words[index:])
+            if lazy is None:
+                return None
+            return PinnedAbi(f"x{reload}", tuple(slots.values()) + tuple(lazy)), got_loads, index
         rn, rt = (word >> 5) & 0x1F, word & 0x1F
-        reload = None
-        if _matches(word, _LDR_X_UIMM) or _matches(word, _LDUR_X):
+        rm, shift = (word >> 16) & 0x1F, (word >> 10) & 0x3F
+        if _matches(word, _B_COND):
+            # A region with one part checks the PC against its own address first; the fallthrough
+            # refuses entry and returns, so the body is called on the taken side.
+            offset = (word >> 5) & 0x7FFFF
+            if offset & 0x40000 or offset == 0:
+                return None
+            index += offset - 1
+        elif _matches(word, _CMP_X):
+            pass
+        elif _matches(word, _LDR_X_UIMM) or _matches(word, _LDUR_X):
             offset = ((word >> 10) & 0xFFF) * 8 if _matches(word, _LDR_X_UIMM) else _simm9(word)
             from_context = rn != _SP and rn in context
             write(rt)
@@ -395,6 +475,38 @@ def _decode_thunk(words: Sequence[int]) -> Optional[Tuple[PinnedAbi, Optional[in
                     spills.add(offset)
                 else:
                     spills.discard(offset)
+        elif _matches(word, _LDRB_UIMM):
+            field = flag_bytes.get((word >> 10) & 0xFFF) if rn != _SP and rn in context else None
+            write(rt)
+            if field is not None:
+                flags[rt] = frozenset((field,))
+        elif _matches(word, _UXTB):
+            source = flags.get(rn)
+            write(rt)
+            if source is not None:
+                flags[rt] = source
+        elif _matches(word, _ORR_SHIFTED):
+            if rn == _ZR and shift == 0 and (word >> 22) & 3 == 0:
+                # mov Rd, Rm, of a value this follows
+                source, zero = flags.get(rm), rm in zeros
+                if source is None and not zero:
+                    return None
+                write(rt)
+                if source is not None:
+                    flags[rt] = source
+                if zero:
+                    zeros.add(rt)
+            else:
+                # Packing flag bytes: each operand must already hold some.
+                if rn not in flags or rm not in flags:
+                    return None
+                packed = flags[rn] | flags[rm]
+                write(rt)
+                flags[rt] = packed
+        elif _matches(word, _MOVZ):
+            write(rt)
+            if (word >> 5) & 0xFFFF == 0:
+                zeros.add(rt)
         elif _matches(word, _STORE_PAIR):
             # Callee-saved registers; a context spilled this way is not followed, so the thunk is rejected.
             pass
@@ -403,9 +515,9 @@ def _decode_thunk(words: Sequence[int]) -> Optional[Tuple[PinnedAbi, Optional[in
                 write(rt)
         elif _matches(word, _ADRP):
             write(rt)
-            following = words[index + 1] if index + 1 < len(words) else 0
-            if got is None and _matches(following, _LDR_X_UIMM) and (following >> 5) & 0x1F == rt:
-                got = index
+            following = words[index] if index < len(words) else 0
+            if _matches(following, _LDR_X_UIMM) and (following >> 5) & 0x1F == rt:
+                got_loads.append(index - 1)
         else:
             return None
     return None
@@ -426,31 +538,48 @@ def decode_aarch64_thunk(text: bytes, entry: int) -> Optional[PinnedAbi]:
 
 
 class ThunkDecoder:
-    """`decode_aarch64_thunk` for many thunks. Thunks of one image differ only in where their GOT
-    load points, so each shape is decoded once and later thunks are matched against it by bytes."""
+    """`decode_aarch64_thunk` for many thunks. Thunks of one image differ only in what their GOT
+    loads point at, so each shape is decoded once and later thunks are matched against it by bytes
+    with the GOT loads' immediates masked."""
 
     MAX_SHAPES = 16
 
     def __init__(self) -> None:
-        # (bytes before the GOT load, its two words with their immediates cleared, bytes after it
-        # through the call, ABI)
-        self._shapes: List[Tuple[bytes, int, int, bytes, PinnedAbi]] = []
+        # (the bytes through the call, the GOT loads' offsets, their words with immediates cleared, ABI)
+        self._shapes: List[Tuple[bytes, Tuple[int, ...], Tuple[int, ...], PinnedAbi]] = []
+
+    @staticmethod
+    def _masked(thunk: bytes, at: int) -> Tuple[int, int]:
+        page, load = struct.unpack_from("<II", thunk, at)
+        return page & ~_ADRP_IMM, load & ~_LDR_IMM12
+
+    def _match(self, thunk: bytes) -> Optional[PinnedAbi]:
+        for shape, holes, masked, abi in self._shapes:
+            if len(thunk) < len(shape):
+                continue
+            previous = 0
+            for at in holes:
+                if thunk[previous:at] != shape[previous:at]:
+                    break
+                previous = at + 8
+            else:
+                if thunk[previous : len(shape)] == shape[previous:] and all(
+                    self._masked(thunk, at) == masked[2 * i : 2 * i + 2] for i, at in enumerate(holes)
+                ):
+                    return abi
+        return None
 
     def decode(self, thunk: bytes) -> Optional[PinnedAbi]:
-        for prefix, adrp, ldr, suffix, abi in self._shapes:
-            at = len(prefix)
-            if len(thunk) >= at + 8 + len(suffix) and thunk.startswith(prefix) and thunk.startswith(suffix, at + 8):
-                got_page, got_load = struct.unpack_from("<II", thunk, at)
-                if got_page & ~_ADRP_IMM == adrp and got_load & ~_LDR_IMM12 == ldr:
-                    return abi
+        abi = self._match(thunk)
+        if abi is not None:
+            return abi
         words = struct.unpack_from(f"<{len(thunk) // 4}I", thunk)
         decoded = _decode_thunk(words)
         if decoded is None:
             return None
-        abi, got, end = decoded
-        if got is not None and len(self._shapes) < self.MAX_SHAPES:
-            at = got * 4
-            self._shapes.append(
-                (thunk[:at], words[got] & ~_ADRP_IMM, words[got + 1] & ~_LDR_IMM12, thunk[at + 8 : end * 4], abi)
-            )
+        abi, got_loads, end = decoded
+        if got_loads and len(self._shapes) < self.MAX_SHAPES:
+            holes = tuple(4 * i for i in got_loads)
+            masked = tuple(w for at in holes for w in self._masked(thunk, at))
+            self._shapes.append((thunk[: 4 * end], holes, masked, abi))
         return abi

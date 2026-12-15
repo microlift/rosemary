@@ -37,8 +37,8 @@ MALLOC = rmc.HostSymbol(rmc.HostSymbolKind.FUNCTION, "/usr/lib/libSystem.B.dylib
 
 
 def shared_entry(entry):
-    if isinstance(entry, rmc.GuestSlide):
-        return b"\x00"
+    if isinstance(entry, rmc.GuestAddress):
+        return b"\x00" + varint(entry.va)
     if isinstance(entry, rmc.TextEntry):
         return b"\x04" + varint(entry.offset)
     out = bytes([entry.kind])
@@ -55,6 +55,7 @@ def region_meta(meta, sites):
     for pc in meta.resume_points:
         out += signed(pc - previous)
         previous = pc
+    out += varint(len(meta.direct_entries)) + b"".join(varint(e) for e in meta.direct_entries)
     for ranges in (meta.covered, meta.data_dependencies):
         out += varint(len(ranges))
         previous = base
@@ -71,9 +72,14 @@ def region_meta(meta, sites):
         out += varint(sites.index(site))
     out += varint(len(meta.map))
     end = 0
+    guest = base
     for start, stop, va in meta.map:
-        out += signed(start - end) + varint(stop - start) + signed(va - base)
-        end = stop
+        gap = start - end
+        out += varint((stop - start) << 1 | (gap != 0))
+        if gap:
+            out += signed(gap)
+        out += signed(va - guest)
+        end, guest = stop, va
     return out
 
 
@@ -83,6 +89,8 @@ def site(va, decision):
         out += string(decision.provider) + string(decision.name) + string(decision.abi)
     elif decision.kind == rmc.DecisionKind.BRIDGE:
         out += string(decision.name)
+    elif decision.kind == rmc.DecisionKind.CONFIGURED_BRIDGE:
+        out += string(decision.name) + string(decision.layout)
     return out
 
 
@@ -122,23 +130,31 @@ def image_file(text, shared, regions, bss_len, embedded):
     return header + text.ljust(text_len, b"\0") + b"".join(tables)
 
 
-def embedded(source=SAMPLE_SOURCE, tier=rmc.Tier.FINAL):
-    return rmc.CACHE_MAGIC + u64(LIFT_SLIDE) + u64(1234) + bytes([tier]) + source.encode()
+def embedded(source=SAMPLE_SOURCE):
+    return rmc.CACHE_MAGIC + u64(LIFT_SLIDE) + u64(1234) + source.encode()
 
 
-SHARED = [rmc.GuestSlide(), MALLOC, rmc.TextEntry(0x40)]
+SHARED = [rmc.GuestAddress(0), MALLOC, rmc.TextEntry(0x40), rmc.GuestAddress(0x1800)]
 FIRST = rmc.RegionMeta(
     lift_base=0x1000,
     shared=[0, 1],
     resume_points=[0x1000, 0x1004],
+    direct_entries=[0x20, 0x30],
     covered=[(0x1000, 0x1008), (0x100C, 0x1010)],
-    link_sites=[(0x2000, rmc.LinkSiteKind.STATIC_EDGE), (0x1010, rmc.LinkSiteKind.CALL_RETURN)],
-    import_decisions=[(0x3000, rmc.ImportDecision(rmc.DecisionKind.SLOW))],
-    map=[(0, 4, 0x1000), (8, 12, 0x1004)],
+    link_sites=[
+        (0x1000, rmc.LinkSiteKind.SUPERSEDE),
+        (0x2000, rmc.LinkSiteKind.STATIC_EDGE),
+        (0x1010, rmc.LinkSiteKind.CALL_RETURN),
+    ],
+    import_decisions=[
+        (0x3000, rmc.ImportDecision(rmc.DecisionKind.SLOW)),
+        (0x3010, rmc.ImportDecision(rmc.DecisionKind.CONFIGURED_BRIDGE, name="objc_msgSend", layout="(ptr, ptr) -> ptr")),
+    ],
+    map=[(0, 4, 0x1000), (4, 6, 0x1002), (8, 12, 0x1004), (12, 14, 0x0FF0)],
 )
 SECOND = rmc.RegionMeta(
     lift_base=0x1800,
-    shared=[2],
+    shared=[2, 3],
     resume_points=[0x1800],
     covered=[(0x1800, 0x1810)],
     import_decisions=[
@@ -151,7 +167,7 @@ SECOND = rmc.RegionMeta(
 
 def sample_file(**kwargs):
     regions = [(0x80, 0x40, 0x20, 0, 0, FIRST), (0xC0, 0x10, 0, 0, None, SECOND)]
-    return image_file(b"\xcc" * 0xD0, SHARED, regions, 2 * rmc.LINK_ENTRY_SIZE, embedded(**kwargs))
+    return image_file(b"\xcc" * 0xD0, SHARED, regions, 3 * rmc.LINK_ENTRY_SIZE, embedded(**kwargs))
 
 
 class ReaderTests(unittest.TestCase):
@@ -159,7 +175,7 @@ class ReaderTests(unittest.TestCase):
         image = rmc.decode(sample_file())
         self.assertEqual(image.lift_slide, LIFT_SLIDE)
         self.assertEqual(image.source, SAMPLE_SOURCE)
-        self.assertEqual(image.embedded.tier, rmc.Tier.FINAL)
+        self.assertEqual(image.embedded.profiled, 1234)
         self.assertEqual(image.shared, SHARED)
         self.assertEqual(image.region_count, 2)
         self.assertEqual(image.records.entry, [0x20, 0])
@@ -171,7 +187,7 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(image.covered(0), FIRST.covered)
 
     def test_counts_cells_from_the_records(self):
-        self.assertEqual(rmc.decode(sample_file()).cell_counts, [2, 0])
+        self.assertEqual(rmc.decode(sample_file()).cell_counts, [3, 0])
 
     def test_finds_regions_by_entry_and_by_coverage(self):
         image = rmc.decode(sample_file())
@@ -206,6 +222,15 @@ class ReaderTests(unittest.TestCase):
             rmc.decode(image_file(b"\xcc" * 16, SHARED, regions, 0, embedded()))
 
 
+    def test_rejects_direct_entries_without_their_resume_points(self):
+        import dataclasses
+
+        lone = dataclasses.replace(SECOND, direct_entries=[0, 4])
+        image = rmc.decode(image_file(b"\xcc" * 16, SHARED, [(0, 0x10, 0, 0, None, lone)], 0, embedded()))
+        with self.assertRaises(rmc.FormatError):
+            image.meta(0)
+
+
 class LayoutTests(unittest.TestCase):
     def test_fills_the_got_as_the_loader_does(self):
         image = rmc.decode(sample_file())
@@ -213,7 +238,7 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(placed.text - placed.got, rmc.GOT_SPAN)
         shared = struct.unpack(f"<{len(SHARED)}Q", placed.shared_values)
         (malloc,) = placed.externs
-        self.assertEqual(shared, (-LIFT_SLIDE & rmc.U64_MASK, malloc.addr, placed.text + 0x40))
+        self.assertEqual(shared, (-LIFT_SLIDE & rmc.U64_MASK, malloc.addr, placed.text + 0x40, 0x1800 - LIFT_SLIDE))
         own = placed.own_values
         word = lambda addr: struct.unpack_from("<Q", own, addr - placed.own_got)[0]
         cells, body = placed.own_slots(0)
@@ -258,7 +283,40 @@ def adrp(rd, pages):
     return 0x90000000 | (pages & 3) << 29 | ((pages >> 2) & 0x7FFFF) << 5 | rd
 
 
+def ldrb(rt, rn, offset):
+    return 0x39400000 | offset << 10 | rn << 5 | rt
+
+
+def uxtb(rd, rn):
+    return 0x53001C00 | rn << 5 | rd
+
+
+def orr_lsl(rd, rn, rm, amount):
+    return 0xAA000000 | rm << 16 | amount << 10 | rn << 5 | rd
+
+
+def mov_x(rd, rm):
+    return 0xAA0003E0 | rm << 16 | rd
+
+
+def movz_zero(rd):
+    return 0xD2800000 | rd
+
+
+def cmp_x(rn, rm):
+    return 0xEB00001F | rm << 16 | rn << 5
+
+
+def b_eq(words):
+    return 0x54000000 | words << 5
+
+
+def cbz_x(rt, words):
+    return 0xB4000000 | words << 5 | rt
+
+
 SP = 31
+CF = 160
 STP_FP_LR = 0xA9BF7BFD
 MOV_FP_SP = 0x910003FD
 SUB_SP_16 = 0xD10043FF
@@ -270,6 +328,53 @@ RET = 0xD65F03C0
 
 def code(*words):
     return struct.pack(f"<{len(words)}I", *words)
+
+
+def lazy_flags_thunk():
+    """Flags packed as Microlift's `Op::Explicit`, and the live-vector argument tested after the call."""
+    return code(
+        STP_FP_LR,
+        ldr_x(3, 0, 32),
+        *(ldrb(rt, 0, CF + i) for i, rt in enumerate((21, 25, 26, 8, 2, 1))),
+        stur_x(0, 0),
+        uxtb(24, 21),
+        uxtb(0, 25),
+        uxtb(21, 26),
+        orr_lsl(0, 0, 21, 8),
+        orr_lsl(0, 0, 8, 16),
+        orr_lsl(0, 0, 2, 24),
+        orr_lsl(25, 0, 1, 32),
+        movz_zero(27),
+        adrp(0, -1),
+        ldr_x(0, 0, 0xFF8),
+        ldur_x(2, 0),
+        mov_x(26, 27),
+        BLR_X0,
+        ldur_x(0, 0),
+        cbz_x(27, 2),
+        RET,
+        RET,
+    )
+
+
+def pc_checked_thunk(guest_offset=0xF00):
+    """A one-part region's thunk: entry is refused unless `rip` is the region's own address."""
+    return code(
+        STP_FP_LR,
+        ldr_x(1, 0, 128),
+        adrp(2, -9),
+        ldr_x(2, 2, guest_offset),
+        cmp_x(1, 2),
+        b_eq(2),
+        RET,
+        ldr_x(3, 0, 32),
+        stur_x(0, 0),
+        adrp(0, -1),
+        ldr_x(0, 0, 0xFF8),
+        ldur_x(2, 0),
+        BLR_X0,
+        RET,
+    )
 
 
 def optimized_thunk(got_page=-1, got_offset=0xFF8):
@@ -299,7 +404,8 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(offset("link_hit"), 616)
         self.assertEqual((offset("cf"), offset("control"), offset("callret_base")), (160, 168, 624))
         whole = context.layout_of(context.REGISTER_CONTEXT)
-        self.assertEqual((whole.size, whole.align), (656, 16))
+        self.assertEqual(offset("side_stack"), 648)
+        self.assertEqual((whole.size, whole.align), (672, 16))
         self.assertEqual(context.layout_of(context.LINK_ENTRY).size, rmc.LINK_ENTRY_SIZE)
 
     def test_control_fields_sit_where_regions_store_them(self):
@@ -360,6 +466,29 @@ class ContextTests(unittest.TestCase):
         self.assertIsNone(context.decode_aarch64_thunk(code(ldr_x(3, 0, 32), BLR_X1), 0))
         # An instruction the decoder does not model may move the context anywhere.
         self.assertIsNone(context.decode_aarch64_thunk(code(MOV_X3_X5, stur_x(0, 0), ldur_x(2, 0), BLR_X1), 0))
+
+    def test_names_lazy_flags_and_the_live_vector_argument(self):
+        abi = context.decode_aarch64_thunk(lazy_flags_thunk(), 0)
+        self.assertEqual(abi.context, "x2")
+        self.assertEqual(
+            [(s.register, s.guest) for s in abi.slots],
+            [("x3", "rsp"), ("x24", context.LAZY_KC), ("x25", context.LAZY_A), ("x26", context.LAZY_B), ("x27", context.VECTORS_LIVE)],
+        )
+
+    def test_types_nothing_for_flags_packed_another_way(self):
+        # `a` missing OF is not the explicit form.
+        thunk = lazy_flags_thunk().replace(struct.pack("<I", orr_lsl(25, 0, 1, 32)), struct.pack("<I", mov_x(25, 0)))
+        self.assertIsNone(context.decode_aarch64_thunk(thunk, 0))
+
+    def test_follows_the_pc_check_to_the_body_call(self):
+        abi = context.decode_aarch64_thunk(pc_checked_thunk(), 0)
+        self.assertEqual((abi.context, [(s.register, s.guest) for s in abi.slots]), ("x2", [("x3", "rsp")]))
+
+    def test_remembers_a_pc_checked_shape_across_regions(self):
+        decoder = context.ThunkDecoder()
+        first = decoder.decode(pc_checked_thunk())
+        self.assertEqual(decoder.decode(pc_checked_thunk(guest_offset=0x18)), first)
+        self.assertEqual(len(decoder._shapes), 1)
 
     def test_remembers_a_thunk_shape_across_got_entries(self):
         decoder = context.ThunkDecoder()
