@@ -15,6 +15,7 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSPanel", Some("NSWindow"), 0),
     ("NSSavePanel", Some("NSPanel"), 0),
     ("NSOpenPanel", Some("NSSavePanel"), 0),
+    ("NSColorPanel", Some("NSPanel"), 0),
     ("NSWindowController", Some("NSResponder"), 0),
     ("NSViewController", Some("NSResponder"), 0),
     ("NSController", None, 0),
@@ -69,6 +70,8 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSButton", Some("NSControl"), 0),
     ("NSPopUpButton", Some("NSButton"), 0),
     ("NSSwitch", Some("NSControl"), 0),
+    // `NSColorPanel`'s content; see `crate::colorpanel`.
+    ("_NSColorPanelPicker", Some("NSView"), 0),
     ("NSTextField", Some("NSControl"), 0),
     ("NSSegmentedControl", Some("NSControl"), 0),
     ("NSMatrix", Some("NSControl"), 0),

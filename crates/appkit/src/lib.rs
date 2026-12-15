@@ -58,6 +58,7 @@ mod view_controller;
 mod visual_effect;
 mod visual_format;
 pub use chrome::fonts;
+mod colorpanel;
 #[cfg(test)]
 mod fixture;
 pub mod geometry;
@@ -125,6 +126,7 @@ pub fn bootstrap() {
         tree_controller::install();
         array_controller::install();
         switch::install();
+        colorpanel::install();
         collection::install();
         visual_effect::install();
         alert::install();

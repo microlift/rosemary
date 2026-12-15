@@ -392,6 +392,16 @@ unsafe extern "C" fn color_type(_receiver: Id, _sel: Sel) -> isize {
     NS_COLOR_TYPE_COMPONENT_BASED
 }
 
+/// `-colorUsingType:`: the receiver for a component-based colour, which every
+/// colour here is, and nil for a catalog or pattern colour, which it cannot be
+/// made into.
+unsafe extern "C" fn color_using_type(receiver: Id, _sel: Sel, kind: isize) -> Id {
+    match kind == NS_COLOR_TYPE_COMPONENT_BASED {
+        true => receiver,
+        false => std::ptr::null_mut(),
+    }
+}
+
 /// `-colorSpaceName`, the deprecated name of the space a colour is in.
 ///
 /// Calibrated RGB, which is what every colour here is: four components in the
@@ -658,6 +668,7 @@ pub(crate) fn install() {
         "getComponents:" => get_component_array, c"v24@0:8^d16";
         "colorSpaceName" => color_space_name, c"@16@0:8";
         "type" => color_type, c"q16@0:8";
+        "colorUsingType:" => color_using_type, c"@24@0:8q16";
         "colorUsingColorSpaceName:" => color_using_color_space_name, c"@24@0:8@16";
         "colorUsingColorSpaceName:device:" => color_using_color_space_name, c"@32@0:8@16@24";
         "colorUsingColorSpace:" => color_using_color_space, c"@24@0:8@16";
