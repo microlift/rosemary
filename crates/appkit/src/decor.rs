@@ -705,6 +705,18 @@ fn place_buttons(standard: BarLayout, window: Id, top: f32) -> BarLayout {
     }
 }
 
+/// A full-screen window's facts as its reveal draws it: as if the window
+/// were not full screen, under a titlebar of AppKit's own, so a standard bar
+/// with buttons the guest's frame view does not move.
+fn reveal_facts(facts: &mut Facts) {
+    facts.fullscreen = false;
+    facts.revealed = true;
+    // AppKit disables minimizing a full-screen window.
+    facts.miniaturizable = false;
+    facts.full_size = false;
+    facts.titlebar_color = None;
+}
+
 /// Paint a full-size content window's buttons onto a transparent popup's
 /// pixels, `bounds` in window points.
 fn paint_buttons(bar: &Bar, bounds: Rect, scale: f32, generation: u64, theme: &Theme) -> Pixels {
@@ -746,10 +758,7 @@ pub(crate) fn pump() {
         // if the window were not full screen, and shown in a popup of its own.
         let revealed = facts.fullscreen && revealing == Some(window);
         if revealed {
-            facts.fullscreen = false;
-            facts.revealed = true;
-            // AppKit disables minimizing a full-screen window.
-            facts.miniaturizable = false;
+            reveal_facts(&mut facts);
         }
         let (titlebar_height, strip_height) = rows(config, &facts);
         let overlaid = overlays_buttons(config, &facts);
@@ -2295,6 +2304,27 @@ mod tests {
         assert_eq!(overlaid_titlebar_height(client, true, false), titlebar);
         let server = Config::parse(Some("server"), Some("titlebar"));
         assert_eq!(overlaid_titlebar_height(server, true, false), 0.0);
+    }
+
+    /// A full-size content window's reveal is a standard titlebar, not the
+    /// guest's buttons overlaid where its frame view moved them.
+    #[test]
+    fn a_full_size_content_windows_reveal_draws_a_standard_titlebar() {
+        let client = Config::parse(None, Some("titlebar"));
+        let mut facts = Facts {
+            titled: true,
+            closable: true,
+            fullscreen: true,
+            shown: true,
+            titlebar_color: Some([0, 0, 0, 0]),
+            full_size: true,
+            ..Facts::default()
+        };
+        reveal_facts(&mut facts);
+        assert!(!overlays_buttons(client, &facts));
+        let (titlebar, _) = rows(client, &facts);
+        assert_eq!(titlebar, theme().titlebar_height);
+        assert_eq!(facts.titlebar_color, None);
     }
 
     /// The reveal slides in and out over `REVEAL_SECONDS`, may turn back
