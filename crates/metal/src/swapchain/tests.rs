@@ -503,6 +503,38 @@ fn mailbox_presentation_is_preferred_when_available() {
     );
 }
 
+#[test]
+fn requested_mailbox_falls_back_to_immediate_before_fifo() {
+    let immediate_and_fifo = [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::FIFO];
+    let mailbox = Some(vk::PresentModeKHR::MAILBOX);
+    // Asked for by name: no wait for vblank where the surface has a way.
+    assert_eq!(
+        pick_present_mode(mailbox, &immediate_and_fifo),
+        vk::PresentModeKHR::IMMEDIATE
+    );
+    assert_eq!(
+        pick_present_mode(mailbox, &[vk::PresentModeKHR::FIFO]),
+        vk::PresentModeKHR::FIFO
+    );
+    assert_eq!(
+        pick_present_mode(
+            mailbox,
+            &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO]
+        ),
+        vk::PresentModeKHR::MAILBOX
+    );
+    // The default MAILBOX keeps falling back to the tear-free FIFO.
+    assert_eq!(
+        pick_present_mode(None, &immediate_and_fifo),
+        vk::PresentModeKHR::FIFO
+    );
+    // Any other missing request still ends in FIFO.
+    assert_eq!(
+        pick_present_mode(Some(vk::PresentModeKHR::FIFO_RELAXED), &immediate_and_fifo),
+        vk::PresentModeKHR::FIFO
+    );
+}
+
 /// A window, a swapchain and a frame that reaches it.
 ///
 /// Everything this module does is a call into a driver and a window

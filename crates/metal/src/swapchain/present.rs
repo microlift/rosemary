@@ -38,18 +38,40 @@ pub(super) fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentMo
         }
     });
 
-    let default_mode = USER_PRESENTATION_MODE.unwrap_or(vk::PresentModeKHR::MAILBOX);
-    if modes.contains(&default_mode) {
-        default_mode
-    } else {
-        if USER_PRESENTATION_MODE.is_some() {
-            eprintln!(
-                "rosemary: tried to use user specified presentation mode {:?} but the compositor didn't support it. falling back to fifo.",
-                USER_PRESENTATION_MODE
-            );
-        }
-        vk::PresentModeKHR::FIFO
+    let mode = pick_present_mode(*USER_PRESENTATION_MODE, modes);
+    if let Some(wanted) = *USER_PRESENTATION_MODE
+        && mode != wanted
+    {
+        eprintln!(
+            "rosemary: tried to use user specified presentation mode {wanted:?} but the compositor didn't support it. falling back to {mode:?}."
+        );
     }
+    mode
+}
+
+/// The mode `requested` names, or `MAILBOX` when nothing is requested, where
+/// the surface offers it.
+///
+/// A `MAILBOX` that was asked for by name and is missing falls back to
+/// `IMMEDIATE` before `FIFO`: the request says "do not wait for vblank", and
+/// `FIFO` is exactly that wait. Some surfaces offer `IMMEDIATE` but no
+/// `MAILBOX` (X11 on the NVIDIA driver, for one), and there the request used
+/// to end up vsynced. Without a request, the default `MAILBOX` still falls
+/// back to the tear-free `FIFO`.
+pub(super) fn pick_present_mode(
+    requested: Option<vk::PresentModeKHR>,
+    modes: &[vk::PresentModeKHR],
+) -> vk::PresentModeKHR {
+    let wanted = requested.unwrap_or(vk::PresentModeKHR::MAILBOX);
+    if modes.contains(&wanted) {
+        return wanted;
+    }
+    if requested == Some(vk::PresentModeKHR::MAILBOX)
+        && modes.contains(&vk::PresentModeKHR::IMMEDIATE)
+    {
+        return vk::PresentModeKHR::IMMEDIATE;
+    }
+    vk::PresentModeKHR::FIFO
 }
 
 /// Match DXVK's Presenter::pickImageCount: IMMEDIATE uses the surface
