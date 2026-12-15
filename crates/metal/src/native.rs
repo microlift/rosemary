@@ -464,12 +464,7 @@ fn wrap_device(host: HostId) -> Id {
             foundation::string::from_str(&name.to_string_lossy())
         }
     };
-    let guest = object::make(c"RosemaryNativeMTLDevice", NativeDevice { host, name });
-    if guest.is_null() {
-        objc::arc::release(name);
-        unsafe { host_release(host) };
-    }
-    guest
+    object::make(c"RosemaryNativeMTLDevice", NativeDevice { host, name })
 }
 
 fn wrap_queue(host: HostId, device: Id) -> Id {
@@ -477,15 +472,10 @@ fn wrap_queue(host: HostId, device: Id) -> Id {
         return std::ptr::null_mut();
     }
     objc::arc::retain(device);
-    let guest = object::make(
+    object::make(
         c"RosemaryNativeMTLCommandQueue",
         NativeQueue { host, device },
-    );
-    if guest.is_null() {
-        objc::arc::release(device);
-        unsafe { host_release(host) };
-    }
-    guest
+    )
 }
 
 fn wrap_buffer(host: HostId, device: Id) -> Id {
@@ -493,12 +483,7 @@ fn wrap_buffer(host: HostId, device: Id) -> Id {
         return std::ptr::null_mut();
     }
     objc::arc::retain(device);
-    let guest = object::make(c"RosemaryNativeMTLBuffer", NativeBuffer { host, device });
-    if guest.is_null() {
-        objc::arc::release(device);
-        unsafe { host_release(host) };
-    }
-    guest
+    object::make(c"RosemaryNativeMTLBuffer", NativeBuffer { host, device })
 }
 
 pub(super) fn devices() -> &'static [usize] {
@@ -845,10 +830,6 @@ fn wrap_command_buffer(receiver: Id, host: HostId) -> Id {
             progress: Arc::new(crate::completion::CallbackProgress::new()),
         },
     );
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(receiver);
-    }
     objc::arc::autorelease(guest)
 }
 unsafe extern "C" fn buffer_device(receiver: Id, _sel: Sel) -> Id {

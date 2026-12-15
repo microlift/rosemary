@@ -28,9 +28,6 @@ pub(super) unsafe extern "C" fn new_parallel_encoder(
         return std::ptr::null_mut();
     }
     let inner = new_encoder(receiver, Kind::Render);
-    if inner.is_null() {
-        return inner;
-    }
     // SAFETY: `MTLRenderPassDescriptor` is this crate's class.
     let described = unsafe { object::body::<RenderPassDescriptor>(descriptor) };
     begin_render_pass(inner, described, true);
@@ -106,10 +103,6 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
         },
     );
     let encoder = new_encoder(child, Kind::Render);
-    if encoder.is_null() {
-        objc::arc::release(child);
-        return encoder;
-    }
     // SAFETY: the encoder just made.
     let sub = unsafe { object::body::<Encoder>(encoder) };
     sub.sub_encoder = true;
@@ -157,6 +150,16 @@ pub(super) unsafe extern "C" fn end_parallel_encoding(receiver: Id, sel: Sel) {
     // SAFETY: the inner encoder is a render encoder of this crate's.
     let inner = unsafe { object::body::<Encoder>(parallel.inner) };
     let parent = inner.command();
+    if !parent.recording {
+        // Committed with this encoder still open, which Metal calls an error.
+        // Nothing can be recorded into the parent any more, so each child is
+        // left recording and its own `dealloc` frees what it holds.
+        for child in std::mem::take(&mut parallel.children) {
+            objc::arc::release(child);
+        }
+        inner.in_render_pass = false;
+        return;
+    }
     let mut executed = Vec::with_capacity(parallel.children.len());
     for child in std::mem::take(&mut parallel.children) {
         // SAFETY: an internal command buffer this encoder made.

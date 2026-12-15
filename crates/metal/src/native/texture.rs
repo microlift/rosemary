@@ -70,12 +70,7 @@ pub(super) fn wrap_host_texture(host: HostId, device: Id) -> Id {
         return std::ptr::null_mut();
     }
     objc::arc::retain(device);
-    let guest = object::make(c"RosemaryNativeMTLTexture", NativeTexture { host, device });
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(device);
-    }
-    guest
+    object::make(c"RosemaryNativeMTLTexture", NativeTexture { host, device })
 }
 
 pub(super) unsafe extern "C" fn new_texture(receiver: Id, _sel: Sel, descriptor: Id) -> Id {

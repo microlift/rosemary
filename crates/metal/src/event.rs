@@ -33,7 +33,7 @@ pub(super) fn new_event(gpu: &'static Gpu, device: Id, class: &std::ffi::CStr) -
     match unsafe { gpu.device.create_semaphore(&info, None) } {
         Ok(semaphore) => {
             let device = objc::arc::retain(device);
-            let event = object::make(
+            object::make(
                 class,
                 Event {
                     gpu,
@@ -42,13 +42,7 @@ pub(super) fn new_event(gpu: &'static Gpu, device: Id, class: &std::ffi::CStr) -
                         .then(|| Arc::new(AtomicU64::new(0))),
                     device,
                 },
-            );
-            if event.is_null() {
-                // SAFETY: allocation failed before the semaphore could be published.
-                unsafe { gpu.device.destroy_semaphore(semaphore, None) };
-                objc::arc::release(device);
-            }
-            event
+            )
         }
         Err(error) => {
             gpu::trace(format!(
@@ -314,13 +308,21 @@ fn watch_events(gpu_address: usize) {
             gpu::trace(format!(
                 "vkWaitSemaphores for MTLSharedEvent notifications failed with {error:?}"
             ));
-            if let Some(watch) = WATCHES
+            // Every error a wait can give leaves the device unable to signal
+            // what is pending, so nothing would ever deliver it.
+            let abandoned = WATCHES
                 .lock()
                 .expect("event notifications")
                 .iter_mut()
                 .find(|watch| watch.gpu as *const Gpu as usize == gpu_address)
-            {
-                watch.worker = false;
+                .map(|watch| {
+                    watch.worker = false;
+                    std::mem::take(&mut watch.pending)
+                })
+                .unwrap_or_default();
+            for notification in abandoned {
+                // SAFETY: the entry's references, taken out of the watch.
+                unsafe { deliver_never(notification) };
             }
             return;
         }

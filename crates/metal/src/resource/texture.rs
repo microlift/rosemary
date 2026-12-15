@@ -226,9 +226,6 @@ pub(crate) fn new_internal_attachment(
             buffer: std::ptr::null_mut(),
         },
     );
-    if texture.is_null() {
-        return Err("could not allocate a Metal object for an internal attachment".to_owned());
-    }
     // SAFETY: the texture this function just made.
     crate::account(unsafe { object::body_ref::<Texture>(texture) }.accounted());
     Ok(texture)
@@ -266,10 +263,8 @@ pub(crate) fn new_texture_in(
             buffer: std::ptr::null_mut(),
         },
     );
-    if !texture.is_null() {
-        // SAFETY: the texture this call just made.
-        crate::account(unsafe { object::body_ref::<Texture>(texture) }.accounted());
-    }
+    // SAFETY: the texture this call just made.
+    crate::account(unsafe { object::body_ref::<Texture>(texture) }.accounted());
     texture
 }
 

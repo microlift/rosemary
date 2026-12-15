@@ -86,6 +86,8 @@ impl Presenter {
 pub(crate) struct Drawable {
     pub gpu: &'static Gpu,
     pub texture: Id,
+    /// Retained by the slot while the drawable is out of its ring, and not
+    /// otherwise, so a ring never keeps a layer the guest let go of alive.
     pub layer: Id,
     /// This use's `-addPresentedHandler:` blocks, copied, and when it was
     /// presented; a recycled drawable starts each use without either.
@@ -187,8 +189,7 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
     }
     // Before the cache is locked, which finishing a copied source needs.
     crate::swapchain::retire_copied();
-    let mut retired = retire_stale(&mut CACHE.0.lock().expect("drawable cache"));
-    release_slots(&mut retired);
+    retire_stale(&mut CACHE.0.lock().expect("drawable cache")).release();
     let mut cache = CACHE.0.lock().expect("drawable cache");
     for entry in cache
         .iter_mut()
@@ -239,10 +240,12 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
     debug_assert!(matches(&cache[at]));
     let deadline = (send_flag(receiver, "allowsNextDrawableTimeout") != 0)
         .then(|| std::time::Instant::now() + NEXT_DRAWABLE_TIMEOUT);
-    let Some((_cache, drawable)) = vend(
+    let mut returned = Retired::default();
+    let Some((cache, drawable)) = vend(
         &CACHE,
         cache,
         matches,
+        &mut returned,
         || {
             // A slot comes back once its frame is presented, and part of that
             // only the video thread may do; waiting on it there would wait
@@ -255,12 +258,17 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
         RECLAIM_POLL,
         deadline,
     ) else {
+        returned.release();
         return std::ptr::null_mut();
     };
     // Under the lock, which keeps the slot from being reclaimed as dropped
     // before it is retained. The cache's own reference is not the caller's
     // to spend.
-    objc::arc::autorelease(objc::arc::retain(drawable as Id))
+    objc::arc::retain(receiver);
+    let drawable = objc::arc::autorelease(objc::arc::retain(drawable as Id));
+    drop(cache);
+    returned.release();
+    drawable
 }
 
 /// How long `nextDrawable` waits on a full ring before answering nil, as Core
@@ -271,11 +279,13 @@ const NEXT_DRAWABLE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// the ring is full, and hand it back with the lock still held. `None` once
 /// the ring has been retired, or once `deadline` passes with the ring still
 /// full. `retire` returns presented drawables whose copies are done, saying
-/// whether there was a copy to retire or wait for.
+/// whether there was a copy to retire or wait for. Layers of drawables taken
+/// back meanwhile go to `returned`, for the caller to release unlocked.
 fn vend<'a>(
     pair: &'a DrawableCache,
     mut cache: std::sync::MutexGuard<'a, Vec<Cached>>,
     matches: impl Fn(&Cached) -> bool,
+    returned: &mut Retired,
     mut retire: impl FnMut() -> bool,
     poll: std::time::Duration,
     deadline: Option<std::time::Instant>,
@@ -288,7 +298,7 @@ fn vend<'a>(
         // Every pass checks the ring under the lock it may then wait with, so
         // a slot returned while the lock was given up is found here rather
         // than waited for.
-        reclaim_dropped(&mut cache);
+        reclaim_dropped(&mut cache, &mut returned.layers);
         // Looked up again each time round: the lock is given up below, and
         // the ring may have been retired meanwhile.
         let entry = cache.iter_mut().find(|entry| matches(entry))?;
@@ -330,12 +340,17 @@ const RECLAIM_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 /// abandons. Holding those as vended starves the ring, and the frame that
 /// would retire the last presented one can never get a drawable to draw into.
 /// The cache's own reference is the one left when nobody else holds it; an
-/// autoreleased one still counts as held until its pool drains.
-fn reclaim_dropped(cache: &mut [Cached]) {
-    for slot in cache.iter_mut().flat_map(|entry| entry.slots.iter_mut()) {
-        if slot.state == SlotState::Vended && objc::arc::retain_count(slot.drawable as Id) <= 1 {
-            slot.state = SlotState::Available;
-            crate::stats::count(crate::stats::Counter::DrawableReclaimed);
+/// autoreleased one still counts as held until its pool drains. Each one's
+/// layer goes to `layers`, for the caller to release unlocked.
+fn reclaim_dropped(cache: &mut [Cached], layers: &mut Vec<usize>) {
+    for entry in cache.iter_mut() {
+        for slot in &mut entry.slots {
+            if slot.state == SlotState::Vended && objc::arc::retain_count(slot.drawable as Id) <= 1
+            {
+                slot.state = SlotState::Available;
+                layers.push(entry.layer);
+                crate::stats::count(crate::stats::Counter::DrawableReclaimed);
+            }
         }
     }
 }
@@ -366,21 +381,15 @@ fn make_drawable(
         .map_err(|reason| gpu::trace(format!("drawable image creation failed: {reason}")))
         .ok()?;
     let texture = crate::resource::drawable_texture(gpu, image, pixel_format);
-    if texture.is_null() {
-        return None;
-    }
     let drawable = object::make(
         c"RosemaryCAMetalDrawable",
         Drawable {
             gpu,
             texture,
-            layer: objc::arc::retain(layer),
+            layer,
             presentation: Mutex::new(Presentation::default()),
         },
     );
-    if drawable.is_null() {
-        return None;
-    }
     objc::arc::retain(texture);
     gpu::milestone("drawable");
     Some(drawable)
@@ -396,35 +405,67 @@ fn release_slots(slots: &mut Vec<CachedSlot>) {
     }
 }
 
-/// Take out the rings nothing can use again, for the caller to release once the
-/// cache is unlocked: the last drawable of an abandoned layer frees the layer,
-/// and its teardown must not run under the lock.
+/// What the cache gave up under its lock, released once it is unlocked: the
+/// last reference to a layer runs its teardown, which locks the cache.
+#[derive(Default)]
 #[must_use]
-fn retire_stale(cache: &mut Vec<Cached>) -> Vec<CachedSlot> {
-    reclaim_dropped(cache);
-    // Every ring's drawables hold their layer, stale rings' included, so a
-    // layer only its own drawables hold is one the guest has let go of.
-    let mut held = std::collections::HashMap::<usize, usize>::new();
-    for entry in cache.iter() {
-        *held.entry(entry.layer).or_default() += entry.slots.len();
+struct Retired {
+    slots: Vec<CachedSlot>,
+    layers: Vec<usize>,
+}
+
+impl Retired {
+    fn release(mut self) {
+        release_slots(&mut self.slots);
+        for layer in self.layers {
+            objc::arc::release(layer as Id);
+        }
     }
-    let mut retired = Vec::new();
+}
+
+/// Take out the stale rings whose drawables have all come back. A layer's
+/// current ring goes when the layer does, in [`forget_layer`].
+fn retire_stale(cache: &mut Vec<Cached>) -> Retired {
+    let mut retired = Retired::default();
+    reclaim_dropped(cache, &mut retired.layers);
     let mut index = 0;
     while index < cache.len() {
         let entry = &cache[index];
-        let abandoned = objc::arc::retain_count(entry.layer as Id) <= held[&entry.layer];
-        if (entry.stale || abandoned)
+        if entry.stale
             && entry
                 .slots
                 .iter()
                 .all(|slot| slot.state == SlotState::Available)
         {
-            retired.append(&mut cache.remove(index).slots);
+            retired.slots.append(&mut cache.remove(index).slots);
         } else {
             index += 1;
         }
     }
     retired
+}
+
+/// A `CAMetalLayer` is going away. Every one of its drawables is back in a
+/// ring, since one out of it holds the layer, so its rings go with it.
+fn forget_layer(layer: Id) {
+    let mut cache = CACHE.0.lock().expect("drawable cache");
+    let mut slots = Vec::new();
+    let mut index = 0;
+    while index < cache.len() {
+        if cache[index].layer == layer as usize {
+            slots.append(&mut cache.remove(index).slots);
+        } else {
+            index += 1;
+        }
+    }
+    drop(cache);
+    for slot in &slots {
+        debug_assert_eq!(slot.state, SlotState::Available);
+        // SAFETY: a drawable of this crate's, which the cache still holds.
+        // One the guest still holds answers nil for its layer from now on.
+        unsafe { object::body::<Drawable>(slot.drawable as Id) }.layer = std::ptr::null_mut();
+    }
+    release_slots(&mut slots);
 }
 
 /// Transfer a vended slot to a command buffer. A duplicate presentation of
@@ -452,16 +493,33 @@ pub(crate) fn drawable_is_submitted_for_test(drawable: Id) -> bool {
         .any(|slot| slot.drawable == drawable as usize && slot.state == SlotState::Submitted)
 }
 
+#[cfg(test)]
+pub(crate) fn layer_has_ring_for_test(layer: usize) -> bool {
+    CACHE
+        .0
+        .lock()
+        .expect("drawable cache")
+        .iter()
+        .any(|entry| entry.layer == layer)
+}
+
 /// Return a vended or submitted slot to its layer's ring.
 pub(crate) fn complete(drawable: Id) {
     let mut cache = CACHE.0.lock().expect("drawable cache");
     let mut presented = None;
-    if let Some(slot) = cache
+    let mut layer = None;
+    if let Some((entry_layer, slot)) = cache
         .iter_mut()
-        .flat_map(|entry| entry.slots.iter_mut())
-        .find(|slot| slot.drawable == drawable as usize)
+        .flat_map(|entry| {
+            let layer = entry.layer;
+            entry.slots.iter_mut().map(move |slot| (layer, slot))
+        })
+        .find(|(_, slot)| slot.drawable == drawable as usize)
     {
         presented = Some(slot.state == SlotState::Submitted);
+        if slot.state != SlotState::Available {
+            layer = Some(entry_layer);
+        }
         slot.complete();
         CACHE.1.notify_all();
     }
@@ -470,7 +528,9 @@ pub(crate) fn complete(drawable: Id) {
     if let Some(presented) = presented {
         run_presented_handlers(drawable, presented);
     }
-    release_slots(&mut retired);
+    // After the handlers, which may ask the drawable for its layer.
+    retired.layers.extend(layer);
+    retired.release();
 }
 
 /// Hand this use's presented handlers the drawable. One never presented
@@ -551,7 +611,6 @@ unsafe extern "C" fn drawable_dealloc(receiver: Id, _sel: Sel) {
         &mut drawable.texture,
         std::ptr::null_mut(),
     ));
-    objc::arc::release(std::mem::replace(&mut drawable.layer, std::ptr::null_mut()));
     let handlers = std::mem::take(
         &mut drawable
             .presentation
@@ -1674,6 +1733,7 @@ pub(crate) fn install() {
     let Some(layer) = objc::class::lookup(c"CAMetalLayer") else {
         return;
     };
+    appkit::layer::add_metal_dealloc_hook(forget_layer);
     methods!(layer, {
         "nextDrawable" => next_drawable, c"@16@0:8";
         "setMaximumDrawableCount:" => crate::no_op, c"v24@0:8Q16";
@@ -3341,6 +3401,7 @@ mod drawable_pool_tests {
             &pair,
             pair.0.lock().unwrap(),
             ring_of_layer_7,
+            &mut Retired::default(),
             || {
                 retirements += 1;
                 finish_copy(&pair);
@@ -3363,6 +3424,7 @@ mod drawable_pool_tests {
             &pair,
             pair.0.lock().unwrap(),
             ring_of_layer_7,
+            &mut Retired::default(),
             || {
                 retirements += 1;
                 if retirements == 2 {
@@ -3386,7 +3448,15 @@ mod drawable_pool_tests {
             let guard = pair.0.lock().unwrap();
             // Blocks on the lock until the vend below waits and gives it up.
             scope.spawn(|| finish_copy(&pair));
-            let vended = vend(&pair, guard, ring_of_layer_7, || false, NEVER, None);
+            let vended = vend(
+                &pair,
+                guard,
+                ring_of_layer_7,
+                &mut Retired::default(),
+                || false,
+                NEVER,
+                None,
+            );
             assert_eq!(vended.map(|(_, drawable)| drawable), Some(1));
         });
         assert!(started.elapsed() < NEVER / 2);
@@ -3400,6 +3470,7 @@ mod drawable_pool_tests {
             &pair,
             pair.0.lock().unwrap(),
             ring_of_layer_7,
+            &mut Retired::default(),
             || false,
             std::time::Duration::from_millis(2),
             Some(deadline),
@@ -3415,6 +3486,7 @@ mod drawable_pool_tests {
             &pair,
             pair.0.lock().unwrap(),
             ring_of_layer_7,
+            &mut Retired::default(),
             || {
                 pair.0.lock().unwrap()[0].stale = true;
                 true

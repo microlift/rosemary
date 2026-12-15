@@ -320,18 +320,13 @@ pub(super) unsafe extern "C" fn new_render_pipeline(
         ));
     }
     objc::arc::retain(receiver);
-    let guest = object::make(
+    object::make(
         c"RosemaryNativeMTLRenderPipelineState",
         NativeRenderPipeline {
             host,
             device: receiver,
         },
-    );
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(receiver);
-    }
-    guest
+    )
 }
 
 unsafe extern "C" fn pipeline_device(receiver: Id, _sel: Sel) -> Id {
@@ -616,10 +611,6 @@ pub(super) unsafe extern "C" fn new_render_encoder(receiver: Id, _sel: Sel, desc
             height: extent.1,
         },
     );
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(receiver);
-    }
     objc::arc::autorelease(guest)
 }
 

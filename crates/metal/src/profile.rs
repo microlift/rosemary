@@ -54,6 +54,17 @@ pub fn label_specialized(
     label_entry(specialized, label);
 }
 
+/// Drop `artifact`'s label as it goes, so a later artifact at its address
+/// is not named after it.
+pub fn forget_entry(artifact: &metal_translate::EntryArtifact) {
+    if !enabled() {
+        return;
+    }
+    if let Some(labels) = ENTRY_LABELS.lock().expect("profile labels").as_mut() {
+        labels.remove(&(artifact as *const _ as usize));
+    }
+}
+
 pub fn entry_label(artifact: &metal_translate::EntryArtifact) -> Arc<str> {
     let labels = ENTRY_LABELS.lock().expect("profile labels");
     labels

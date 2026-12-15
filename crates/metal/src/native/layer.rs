@@ -516,11 +516,6 @@ pub(super) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
             layer: receiver,
         },
     );
-    if guest.is_null() {
-        objc::arc::release(texture);
-        objc::arc::release(receiver);
-        unsafe { host_release(host_drawable) };
-    }
     objc::arc::autorelease(guest)
 }
 

@@ -108,18 +108,13 @@ pub(super) unsafe extern "C" fn new_state(receiver: Id, _sel: Sel, descriptor: I
         return std::ptr::null_mut();
     }
     objc::arc::retain(receiver);
-    let guest = object::make(
+    object::make(
         c"RosemaryNativeMTLDepthStencilState",
         NativeDepthStencilState {
             host,
             device: receiver,
         },
-    );
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(receiver);
-    }
-    guest
+    )
 }
 
 unsafe extern "C" fn device(receiver: Id, _sel: Sel) -> Id {

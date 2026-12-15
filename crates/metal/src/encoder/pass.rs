@@ -1831,11 +1831,8 @@ pub(super) unsafe extern "C" fn new_compute_encoder_with_dispatch_type(
     dispatch_type: u64,
 ) -> Id {
     let encoder = new_encoder(receiver, Kind::Compute);
-    if !encoder.is_null() {
-        // SAFETY: the encoder just made.
-        unsafe { object::body::<Encoder>(encoder) }.concurrent =
-            dispatch_type == DISPATCH_CONCURRENT;
-    }
+    // SAFETY: the encoder just made.
+    unsafe { object::body::<Encoder>(encoder) }.concurrent = dispatch_type == DISPATCH_CONCURRENT;
     encoder
 }
 
@@ -1848,9 +1845,6 @@ pub(super) unsafe extern "C" fn new_render_encoder(receiver: Id, _sel: Sel, desc
         return std::ptr::null_mut();
     }
     let encoder = new_encoder(receiver, Kind::Render);
-    if encoder.is_null() {
-        return encoder;
-    }
     // SAFETY: `MTLRenderPassDescriptor` is this crate's class.
     let described = unsafe { object::body::<RenderPassDescriptor>(descriptor) };
     begin_render_pass(encoder, described, false);

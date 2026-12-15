@@ -87,18 +87,13 @@ pub(super) unsafe extern "C" fn new_sampler(receiver: Id, _sel: Sel, descriptor:
         return std::ptr::null_mut();
     }
     objc::arc::retain(receiver);
-    let guest = object::make(
+    object::make(
         c"RosemaryNativeMTLSamplerState",
         NativeSampler {
             host,
             device: receiver,
         },
-    );
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(receiver);
-    }
-    guest
+    )
 }
 
 unsafe extern "C" fn device(receiver: Id, _sel: Sel) -> Id {

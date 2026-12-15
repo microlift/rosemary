@@ -580,6 +580,71 @@ fn a_translated_library_exposes_its_entry_points() {
     );
 }
 
+#[test]
+fn entry_point_name_getters_hand_back_autoreleased_objects() {
+    isolate_metal_fixture!();
+    let device = device_for_tests();
+    let library = source_library(device, TEST_KERNEL);
+    assert!(!library.is_null());
+    let count = |object: Id| unsafe { corefoundation::api::CFGetRetainCount(object as CFTypeRef) };
+    let pool = objc::arc::pool_push();
+    // SAFETY: a library this test made.
+    let names = objc::arc::retain(unsafe { library_function_names(library, std::ptr::null()) });
+    // SAFETY: the array `functionNames` just returned.
+    let entry = unsafe { corefoundation::api::CFArrayGetValueAtIndex(names as CFTypeRef, 0) as Id };
+    // SAFETY: a library and a name it just reported.
+    let function = unsafe { new_function_with_name(library, std::ptr::null(), entry) };
+    assert!(!function.is_null());
+    // SAFETY: a function this test made.
+    let name = objc::arc::retain(unsafe { function_name(function, std::ptr::null()) });
+    objc::arc::pool_pop(pool);
+    // Only this test's references are left, and the array's own for its entry.
+    assert_eq!(count(names), 1);
+    assert_eq!(count(entry), 1);
+    assert_eq!(count(name), 1);
+    objc::arc::release(name);
+    objc::arc::release(function);
+    objc::arc::release(names);
+}
+
+#[test]
+fn releasing_a_layer_frees_its_drawable_ring() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let class = objc::class::lookup(c"CAMetalLayer").expect("CAMetalLayer");
+    let layer = objc::object::create_instance(class, 0);
+    // SAFETY: `-init`, `-setDevice:` and `-setDrawableSize:` have the
+    // signatures they are called with here.
+    unsafe {
+        let init: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        assert_eq!(init(layer, objc::sel::get("init")), layer);
+        send_with_object(layer, "setDevice:", device);
+        let set_size: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSSize) =
+            std::mem::transmute(objc::msg::entry());
+        set_size(
+            layer,
+            objc::sel::get("setDrawableSize:"),
+            foundation::geometry::NSSize {
+                width: 64.0,
+                height: 64.0,
+            },
+        );
+    }
+    let pool = objc::arc::pool_push();
+    // SAFETY: the call the guest makes on a layer of its own.
+    let drawable = unsafe { crate::present::next_drawable(layer, objc::sel::get("nextDrawable")) };
+    assert!(!drawable.is_null());
+    // As a command buffer which never reached the queue gives it back.
+    crate::present::complete(drawable);
+    objc::arc::pool_pop(pool);
+    assert!(crate::present::layer_has_ring_for_test(layer as usize));
+    let address = layer as usize;
+    objc::arc::release(layer);
+    assert!(!crate::present::layer_has_ring_for_test(address));
+}
+
 fn constant_values() -> Id {
     bootstrap();
     object::make(

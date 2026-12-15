@@ -131,12 +131,7 @@ fn wrap_library(host: HostId, device: Id) -> Id {
         return std::ptr::null_mut();
     }
     objc::arc::retain(device);
-    let guest = object::make(c"RosemaryNativeMTLLibrary", NativeLibrary { host, device });
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(device);
-    }
-    guest
+    object::make(c"RosemaryNativeMTLLibrary", NativeLibrary { host, device })
 }
 
 /// The input is guest-owned `dispatch_data_t`, which is not ABI-compatible
@@ -447,18 +442,13 @@ unsafe extern "C" fn new_function(receiver: Id, _sel: Sel, name: Id) -> Id {
         return std::ptr::null_mut();
     }
     objc::arc::retain(receiver);
-    let guest = object::make(
+    object::make(
         c"RosemaryNativeMTLFunction",
         NativeFunction {
             host,
             library: receiver,
         },
-    );
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(receiver);
-    }
-    guest
+    )
 }
 
 pub(super) unsafe extern "C" fn function_device(receiver: Id, _sel: Sel) -> Id {
@@ -510,18 +500,13 @@ pub(super) unsafe extern "C" fn new_compute_pipeline(
         );
     }
     objc::arc::retain(receiver);
-    let guest = object::make(
+    object::make(
         c"RosemaryNativeMTLComputePipelineState",
         NativeComputePipeline {
             host,
             device: receiver,
         },
-    );
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(receiver);
-    }
-    guest
+    )
 }
 
 unsafe extern "C" fn pipeline_device(receiver: Id, _sel: Sel) -> Id {
@@ -563,10 +548,6 @@ pub(super) unsafe extern "C" fn new_compute_encoder(receiver: Id, _sel: Sel) -> 
             command: receiver,
         },
     );
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(receiver);
-    }
     objc::arc::autorelease(guest)
 }
 

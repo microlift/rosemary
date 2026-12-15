@@ -206,7 +206,7 @@ pub(super) fn retain_library(
         ));
         return std::ptr::null_mut();
     }
-    let library = object::make(
+    object::make(
         c"RosemaryMTLLibrary",
         Library {
             translated,
@@ -214,12 +214,7 @@ pub(super) fn retain_library(
             target,
             device,
         },
-    );
-    if library.is_null() {
-        report_library_error("could not allocate MTL library");
-        return std::ptr::null_mut();
-    }
-    library
+    )
 }
 
 pub(super) unsafe extern "C" fn new_library_with_source(
@@ -310,7 +305,10 @@ pub(super) unsafe fn library_from_source(
         Some(target),
     );
     if library.is_null() {
-        return fail_library(error, "could not allocate MTL source library");
+        return fail_library(
+            error,
+            "an entry point requires a feature the Vulkan device did not enable",
+        );
     }
     if crate::profile::enabled() {
         let hash = fnv1a64(source.as_bytes());
@@ -521,7 +519,7 @@ pub(super) unsafe fn function_with_constants(
             specialized,
         },
     );
-    if crate::profile::enabled() && !function.is_null() {
+    if crate::profile::enabled() {
         // SAFETY: the function just made, whose library is alive.
         let function = unsafe { object::body::<Function>(function) };
         if let (Some(specialized), Some(base)) = (
@@ -569,14 +567,17 @@ pub(super) unsafe extern "C" fn library_function_names(receiver: Id, _sel: Sel) 
             .map(|entry| foundation::string::from_str(&entry.name) as CFTypeRef)
             .collect(),
     };
-    // SAFETY: a fresh array over freshly created strings.
-    unsafe {
-        corefoundation::api::CFAutorelease(corefoundation::collections::new_array(
-            &names,
-            corefoundation::callbacks::Policy::from_type_callbacks(),
-            false,
-        )) as Id
+    let array = corefoundation::collections::new_array(
+        &names,
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    for name in names {
+        // The array holds its own references.
+        objc::arc::release(name as Id);
     }
+    // SAFETY: a fresh array, handed back autoreleased as a getter's is.
+    unsafe { corefoundation::api::CFAutorelease(array) as Id }
 }
 
 pub(super) unsafe extern "C" fn library_device(receiver: Id, _sel: Sel) -> Id {
@@ -587,7 +588,7 @@ pub(super) unsafe extern "C" fn library_device(receiver: Id, _sel: Sel) -> Id {
 pub(super) unsafe extern "C" fn function_name(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an `RosemaryMTLFunction`.
     let function = unsafe { object::body::<Function>(receiver) };
-    foundation::string::from_str(&function.name)
+    objc::arc::autorelease(foundation::string::from_str(&function.name))
 }
 
 /// `-[MTLFunction functionType]`: `MTLFunctionTypeVertex`, `Fragment` or
@@ -737,6 +738,9 @@ pub(super) fn fnv1a64(bytes: &[u8]) -> u64 {
 pub(super) unsafe extern "C" fn library_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a library of this crate's.
     let library = unsafe { object::body::<Library>(receiver) };
+    for entry in &library.translated.entries {
+        crate::profile::forget_entry(entry);
+    }
     // SAFETY: the body was established by `object::make` and is not read again.
     unsafe { std::ptr::drop_in_place(library as *mut Library) };
     objc::arc::finalize(receiver);
@@ -750,6 +754,9 @@ pub(super) unsafe extern "C" fn function_dealloc(receiver: Id, _sel: Sel) {
         &mut function.library,
         std::ptr::null_mut(),
     ));
+    if let Some(specialized) = &function.specialized {
+        crate::profile::forget_entry(specialized);
+    }
     // SAFETY: as above. The specialized artifact is this body's own.
     unsafe { std::ptr::drop_in_place(function as *mut Function) };
     objc::arc::finalize(receiver);
