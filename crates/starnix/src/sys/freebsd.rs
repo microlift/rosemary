@@ -37,7 +37,6 @@ pub mod memory {
 
 use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::io;
-use std::mem::size_of;
 use std::os::{
     fd::RawFd,
     unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -258,7 +257,8 @@ pub fn descriptors() -> io::Result<Vec<Descriptor>> {
     kinfo::descriptors(&bytes)
 }
 
-pub fn mapped_files(bytes: &[u8]) -> Vec<FileId> {
+/// The files `KERN_PROC_VMMAP` shows mapped.
+fn mapped_files(bytes: &[u8]) -> Vec<FileId> {
     vmentries(bytes)
         .filter_map(|ent| {
             (ent.kve_type == libc::KVME_TYPE_VNODE

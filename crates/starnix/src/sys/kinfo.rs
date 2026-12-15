@@ -17,7 +17,17 @@ const KF_ATTR_VALID: u16 = 0x0001;
 const KF_FD_TYPE_CWD: i32 = -1;
 const KF_FD_TYPE_ROOT: i32 = -2;
 
-const HEADER_SIZE: usize = size_of::<i32>() * 3;
+/// Offsets in `struct kinfo_file` from `<sys/user.h>`.
+const KF_TYPE: usize = 4;
+const KF_FD: usize = 8;
+const HEADER_SIZE: usize = KF_FD + size_of::<i32>();
+/// Start of the `kf_un` union.
+const KF_UN: usize = 32;
+/// `kf_file` fields within `kf_un`.
+const KF_FILE_FSID: usize = KF_UN + 256;
+const KF_FILE_FILEID: usize = KF_UN + 272;
+/// `kf_un` is 304 bytes; `kf_status` follows it.
+const KF_STATUS: usize = KF_UN + 304;
 
 macro_rules! num {
     ($ty:ty, $bytes:expr, $start:expr) => {{
@@ -42,8 +52,8 @@ pub fn descriptors(bytes: &[u8]) -> io::Result<Vec<Descriptor>> {
         }
         let (size, kind, fd) = (
             num!(i32, bytes, offset),
-            num!(i32, bytes, offset + 4),
-            num!(i32, bytes, offset + 8),
+            num!(i32, bytes, offset + KF_TYPE),
+            num!(i32, bytes, offset + KF_FD),
         );
         if size < HEADER_SIZE as i32 || size as usize > bytes.len() - offset {
             return Err(invalid());
@@ -69,12 +79,9 @@ pub(crate) struct VNodes {
     pub(crate) open: Vec<FileId>,
 }
 
+/// The vnodes in a `KERN_PROC_FILEDESC` answer: the cwd and root, and what
+/// real descriptors have open.
 pub(crate) fn vnodes(bytes: &[u8]) -> io::Result<VNodes> {
-    // Offsets calculated from struct kinfo_file from `<sys/user.h>`
-    // kf_file is a union variant.
-    const KF_FILE_FSID: usize = 32 + 256;
-    const KF_FILE_FILEID: usize = 32 + 272;
-    const KF_STATUS: usize = 32 + 304;
     const MIN_LEN: usize = KF_STATUS + size_of::<u16>();
 
     let mut offset = 0;
@@ -94,9 +101,9 @@ pub(crate) fn vnodes(bytes: &[u8]) -> io::Result<VNodes> {
         let record = &bytes[offset..offset + size];
         offset += size;
 
-        // Skip if not VNODE or status is invalid
+        // Only vnodes the kernel could stat carry a valid id.
         if size < MIN_LEN
-            || num!(i32, record, 4) != KF_TYPE_VNODE
+            || num!(i32, record, KF_TYPE) != KF_TYPE_VNODE
             || num!(u16, record, KF_STATUS) & KF_ATTR_VALID == 0
         {
             continue;
@@ -106,7 +113,7 @@ pub(crate) fn vnodes(bytes: &[u8]) -> io::Result<VNodes> {
             num!(u64, record, KF_FILE_FSID),
             num!(u64, record, KF_FILE_FILEID),
         );
-        match num!(i32, record, 8) {
+        match num!(i32, record, KF_FD) {
             KF_FD_TYPE_CWD | KF_FD_TYPE_ROOT => vnodes.directories.push(id),
             fd if fd >= 0 => vnodes.open.push(id),
             _ => {}
@@ -151,5 +158,40 @@ mod tests {
         );
         bytes[16..20].copy_from_slice(&100i32.to_ne_bytes());
         assert!(descriptors(&bytes).is_err());
+    }
+
+    fn vnode_record(kind: i32, fd: i32, status: u16, id: FileId, length: usize) -> Vec<u8> {
+        let mut record = vec![0u8; length];
+        record[..4].copy_from_slice(&(length as i32).to_ne_bytes());
+        record[KF_TYPE..KF_TYPE + 4].copy_from_slice(&kind.to_ne_bytes());
+        record[KF_FD..KF_FD + 4].copy_from_slice(&fd.to_ne_bytes());
+        if length >= KF_STATUS + 2 {
+            record[KF_FILE_FSID..KF_FILE_FSID + 8].copy_from_slice(&id.0.to_ne_bytes());
+            record[KF_FILE_FILEID..KF_FILE_FILEID + 8].copy_from_slice(&id.1.to_ne_bytes());
+            record[KF_STATUS..KF_STATUS + 2].copy_from_slice(&status.to_ne_bytes());
+        }
+        record
+    }
+
+    #[test]
+    fn vnode_records_split_directories_from_open_files() {
+        const FULL: usize = KF_STATUS + 8;
+        let mut bytes = Vec::new();
+        for (kind, fd, status, id, length) in [
+            (KF_TYPE_VNODE, KF_FD_TYPE_CWD, KF_ATTR_VALID, (1, 10), FULL),
+            (KF_TYPE_VNODE, KF_FD_TYPE_ROOT, KF_ATTR_VALID, (1, 2), FULL),
+            (KF_TYPE_VNODE, 3, KF_ATTR_VALID, (1, 30), FULL),
+            (KF_TYPE_VNODE, 4, 0, (1, 40), FULL),
+            (KF_TYPE_SOCKET, 5, KF_ATTR_VALID, (1, 50), FULL),
+            (KF_TYPE_VNODE, 6, KF_ATTR_VALID, (1, 60), HEADER_SIZE),
+        ] {
+            bytes.extend(vnode_record(kind, fd, status, id, length));
+        }
+        let VNodes { directories, open } = vnodes(&bytes).unwrap();
+        assert_eq!(directories, [(1, 10), (1, 2)]);
+        assert_eq!(open, [(1, 30)]);
+        let past_end = bytes.len() as i32 + 1;
+        bytes[..4].copy_from_slice(&past_end.to_ne_bytes());
+        assert!(vnodes(&bytes).is_err());
     }
 }

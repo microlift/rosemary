@@ -3352,7 +3352,6 @@ dependencies = [
  "libc",
  "rustix 1.1.5",
  "static_init",
- "tempfile",
 ]
 
 [[package]]
