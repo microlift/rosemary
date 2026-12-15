@@ -1856,9 +1856,10 @@ fn creation_flags(style_mask: usize, transparent: bool, api: Api) -> u64 {
         flags |= sdl3::video::flags::TRANSPARENT;
     }
     // A window that is not opaque shows what is behind it wherever it draws
-    // nothing, as a menu with rounded corners does. The macOS window server
-    // composites alpha whatever the window.
-    if transparent && (alpha || cfg!(target_os = "macos")) {
+    // nothing, as a menu with rounded corners does. The guest asked for its
+    // alpha to show, so X11 is no exception: without a compositing manager
+    // those pixels are black, as they are when flattened.
+    if transparent {
         flags |= sdl3::video::flags::TRANSPARENT;
     }
     flags
@@ -5197,9 +5198,11 @@ mod tests {
             objc::object::create_instance(objc::class::lookup(c"NSWindow").expect("NSWindow"), 0);
         ask_appearance(translucent);
         ask_appearance(plain);
-        assert_ne!(window_of(translucent).translucent, 0);
+        let alpha =
+            |window| flags_for(window_of(window), Api::Undecided) & sdl3::video::flags::TRANSPARENT;
+        assert_ne!(alpha(translucent), 0);
         assert_eq!(background_pixel(translucent), [0, 0, 0, 0]);
-        assert_eq!(window_of(plain).translucent, 0);
+        assert_eq!(alpha(plain), 0);
         assert!(window_of(plain).answered_background.is_null());
         objc::arc::release(translucent);
         objc::arc::release(plain);
