@@ -231,7 +231,7 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # Same archives as macos.yml builds on every push.
+  # macOS archives; macos.yml can also be run on its own.
   build-macos:
     name: package (macOS)
     needs: launcher

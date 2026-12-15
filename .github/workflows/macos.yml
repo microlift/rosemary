@@ -1,20 +1,12 @@
 name: macos
 
-# Runs on its own as CI, and is called by release.yml so a tagged release
-# carries the same archives.
+# Called by release.yml for tagged releases, or run by hand.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
   workflow_call:
 
 permissions:
   contents: read
-
-concurrency:
-  group: macos-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -119,7 +111,7 @@ jobs:
           cd ../dist
           shasum -a 256 -- * | tee "SHA256SUMS.${NAME_SUFFIX}"
 
-      # Pull requests get no OIDC token.
+      # Provenance for tagged releases, as the other archives have.
       - name: Attest
         id: attest
         if: github.event_name == 'push'
