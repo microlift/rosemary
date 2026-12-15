@@ -11,7 +11,9 @@ permissions:
 jobs:
   build:
     name: package (${{ matrix.arch }}-macos)
-    runs-on: ${{ matrix.runner }}
+    # Homebrew no longer supports Intel Macs, so x86-64 is cross-compiled on
+    # Apple silicon and smoke-tested under Rosetta.
+    runs-on: macos-15
     timeout-minutes: 120
     permissions:
       contents: read
@@ -22,13 +24,14 @@ jobs:
       matrix:
         include:
           - arch: aarch64
-            runner: macos-15
-          # Built natively rather than cross-compiled, so the smoke test runs
-          # the binary on the architecture it ships for.
+            target: aarch64-apple-darwin
+            apple-arch: arm64
           - arch: x86_64
-            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            apple-arch: x86_64
     env:
       NAME_SUFFIX: ${{ matrix.arch }}-macos
+      OUT: target/${{ matrix.target }}/release
     steps:
       - uses: actions/checkout@v7
 
@@ -39,7 +42,7 @@ jobs:
       # The runner image's Rust can trail the toolchain this tree needs.
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
           rustup default stable
           rustc --version
 
@@ -57,11 +60,11 @@ jobs:
       - name: Build
         run: |
           set -euo pipefail
-          cargo build --locked --release --bin rosemary
+          cargo build --locked --release --target ${{ matrix.target }} --bin rosemary
           # The Hypervisor.framework companion only exists for arm64.
           if [ "${{ matrix.arch }}" = aarch64 ]; then
-            cargo build --locked --release --bin rosemary-hv
-            codesign -f -s - --entitlements crates/hypervisor/hypervisor.entitlements target/release/rosemary-hv
+            cargo build --locked --release --target ${{ matrix.target }} --bin rosemary-hv
+            codesign -f -s - --entitlements crates/hypervisor/hypervisor.entitlements "$OUT/rosemary-hv"
           fi
 
       # A Homebrew or other non-system library would tie the download to the
@@ -69,9 +72,9 @@ jobs:
       - name: Check linkage
         run: |
           set -euo pipefail
-          for bin in target/release/rosemary target/release/rosemary-hv; do
+          for bin in "$OUT/rosemary" "$OUT/rosemary-hv"; do
             [ -e "$bin" ] || continue
-            lipo -archs "$bin"
+            test "$(lipo -archs "$bin")" = "${{ matrix.apple-arch }}"
             otool -L "$bin"
             if otool -L "$bin" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)'; then
               echo "::error::$bin links a library outside the system"
@@ -84,7 +87,8 @@ jobs:
           set -euo pipefail
           export HOME="$RUNNER_TEMP/home" ROSEMARY_PREFIX_SETUP=none
           mkdir -p "$HOME"
-          out=$(target/release/rosemary run /nonexistent 2>&1 || true)
+          # Without Rosetta the x86-64 binary does not start, and the check fails.
+          out=$(arch -${{ matrix.apple-arch }} "$OUT/rosemary" run /nonexistent 2>&1 || true)
           echo "$out"
           grep -q "No such file" <<<"$out"
 
@@ -94,9 +98,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p stage/Rosemary/bin stage/Rosemary/share/doc/rosemary dist
-          install -m755 target/release/rosemary stage/Rosemary/bin/rosemary
-          if [ -e target/release/rosemary-hv ]; then
-            install -m755 target/release/rosemary-hv stage/Rosemary/bin/rosemary-hv
+          install -m755 "$OUT/rosemary" stage/Rosemary/bin/rosemary
+          if [ -e "$OUT/rosemary-hv" ]; then
+            install -m755 "$OUT/rosemary-hv" stage/Rosemary/bin/rosemary-hv
           fi
           cp packaging/macos/README.txt stage/Rosemary/README.txt
           cp LICENSE stage/Rosemary/share/doc/rosemary/LICENSE
