@@ -130,6 +130,7 @@ macro_rules! wrappers {
         /// Claim these calls for an emulated guest, the only kind whose pages are
         /// guarded.
         pub(crate) fn provide(lib: &mut SyntheticDylib) {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             if crate::trampoline::running_natively() {
                 return;
             }
