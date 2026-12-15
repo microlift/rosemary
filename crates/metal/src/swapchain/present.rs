@@ -42,10 +42,9 @@ pub(super) fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentMo
     if modes.contains(&default_mode) {
         default_mode
     } else {
-        if USER_PRESENTATION_MODE.is_some() {
+        if let Some(requested) = *USER_PRESENTATION_MODE {
             eprintln!(
-                "rosemary: tried to use user specified presentation mode {:?} but the compositor didn't support it. falling back to fifo.",
-                USER_PRESENTATION_MODE
+                "rosemary: tried to use user specified presentation mode {requested:?} but the compositor didn't support it. falling back to fifo."
             );
         }
         vk::PresentModeKHR::FIFO
