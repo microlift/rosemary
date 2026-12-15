@@ -350,6 +350,44 @@ mod tests {
         drop(file);
     }
 
+    /// Hosts that show another process's files find what it has open.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn another_process_shows_the_files_it_has_open() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        /// How long the child gets to open the file before it is looked at.
+        const ATTEMPTS: u32 = 20;
+        const INTERVAL: Duration = Duration::from_millis(100);
+
+        let path = std::env::temp_dir().join(format!("starnix-in-use-ext-{}", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let _cleanup = Cleanup(path.clone());
+        let meta = std::fs::metadata(&path).unwrap();
+        let expected = (meta.dev(), meta.ino());
+
+        let mut child = Command::new("sh")
+            .args(["-c", "exec 3< \"$1\"; IFS= read -r line", "sh"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let found = (0..ATTEMPTS).any(|_| {
+            let open = in_use(pid).is_some_and(|used| used.open.contains(&expected));
+            if !open {
+                std::thread::sleep(INTERVAL);
+            }
+            open
+        });
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(found);
+    }
+
     /// Removes the file even when an assertion fails first.
     struct Cleanup(std::path::PathBuf);
 
