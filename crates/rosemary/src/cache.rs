@@ -645,11 +645,15 @@ impl CodeCache {
     /// region to region, leaves the old code at its next entry to it: the old code is
     /// [superseded](microlift::runtime::Translation::supersede). It stays mapped, so a
     /// thread still inside it finishes there.
+    ///
+    /// An upgrade lifted from bytes the guest has rewritten since is dropped, never
+    /// published: the guest may already have run the new bytes, and nothing waits
+    /// for an upgrade.
     pub fn upgrade<M: Regions>(&self, program: &Program<M>, pc: u64) {
         if !self.is_provisional(pc) {
             return;
         }
-        let _ = self.lift_and_publish(program, pc, true, Tier::Final);
+        let _ = self.lift_and_publish(program, pc, false, Tier::Final);
     }
 
     /// Every lock this cache takes, held by the thread about to fork, in the order the
@@ -973,7 +977,9 @@ impl CodeCache {
             drop(published);
             return self.lift_and_publish(program, pc, last, tier);
         }
-        let replacing = tier == Tier::Final && published.provisional.remove(&pc);
+        // Removed only once this is sure to be published: what a stale upgrade
+        // would have replaced stays provisional.
+        let replacing = tier == Tier::Final && published.provisional.contains(&pc);
         if tier == Tier::Final && !replacing && published.cache.peek(pc).is_some() {
             // Published while this compiled - by an upgrade, or by a region that can
             // also be entered here - and what is published stays.
@@ -999,6 +1005,9 @@ impl CodeCache {
                 Some(snapshot)
             }
         };
+        if replacing {
+            published.provisional.remove(&pc);
+        }
         // The one call that matters: as well as making the translation findable, this
         // fills in every link cell whose target is already compiled, and every cell
         // *elsewhere* that has been waiting for one of these resume points.
