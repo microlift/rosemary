@@ -4,10 +4,70 @@ Status: the benchmark suite (`tools/x86bench`) is implemented. This document say
 records the first baseline, and ranks the gaps it found. How to run the suite is in
 [`tools/x86bench/README.md`](../../tools/x86bench/README.md); this document does not repeat it.
 
+## AArch64 follow-up on 2026-12-15
+
+On an Apple M4 running macOS 27.2.1 (26B131), the geometric mean over 120 kernels completed
+by all three engines fell from **1.64x to 1.31x** Rosetta's time. For the six real workloads
+that completed, including two startup measurements, it fell from **3.32x to 3.12x**.
+The control was `dc5c6e59`. Both builds used Microlift `27e27d2a` and the default memory model,
+with AOT caching disabled by the runner.
+
+The sweep used `run --scale .25 --runs 1 --reps 3 --timeout 15`. The last column comes from
+a separate full-size run with three processes per engine and five timed repetitions per process.
+`real` used three processes per engine. The runner reported elevated system load, and barrier
+cost varied between runs. Read small differences with caution.
+
+| Kernel | Before / Rosetta | Updated / Rosetta | Updated / Rosetta at full size |
+|---|---:|---:|---:|
+| `mem_copy_u64` | 76.73x | 1.99x | 1.98x |
+| `mem_store_bytes` | 77.63x | 1.18x | 1.24x |
+| `mem_sum_stream` | 13.50x | 0.90x | 1.22x |
+| `mem_pointer_chase` | 0.99x | 0.99x | 1.00x |
+| `rep_movsb_1m` | 5.00x | 4.80x | 3.60x |
+| `rep_stosq_64k` | 28.62x | 0.56x | 0.50x |
+| `crypto_aesni` | 63.58x | 11.49x | 11.15x |
+| `crypto_crc32c` | 19.73x | 1.03x | 1.06x |
+| `crypto_pclmul` | skipped | 4.03x | 4.04x |
+| `int_popcnt` | skipped | 0.84x | 0.82x |
+| `sync_spsc_tso` | 8.10x | 8.14x | 7.48x |
+
+Large gaps remain in SSE copies, code churn, callbacks and Objective-C sends. Both Rosemary builds
+timed out on `rt_signal_fault`. Four programs still stopped at the missing imports listed below.
+The two newly advertised instructions are excluded from the paired average.
+
+In the real workload run, `zsh_arith` went from 1.41 to 1.09 s, `bash_arith` from 1.35 to 1.16 s,
+and `bc_pi` from 503 to 442 ms. `awk_loop` barely changed. Startup did not improve. The medians
+for `true` and `x86bench` rose by 1.8 and 1.0 ms respectively, within the observed variation.
+
+A three-process check at quarter scale caught regressions too. Unaligned loads went from 17.0 to
+19.9 ms, 32-byte REP copies from 2.75 to 3.45 ms and xxHash-style mixing from 15.0 to 16.6 ms.
+The last two still beat Rosetta. The slowdown in `x87_convert` in the sweep did not recur in
+this check. Keeping store-to-load forwarding for
+push/pop pairs brought `flags_lahf_pushf` back from 10.4 to 7.0 ms (7.1 ms before the changes).
+The full-size and real workload runs preceded this last adjustment.
+
+### What changed
+
+The JIT and AOT compilers use acquire loads and release stores in small scalar loops.
+A runtime alignment check keeps misaligned accesses on the ordinary load/store path with barriers.
+The compiler skips this optimization for dependent load chains and for a store immediately
+read back from the same address. It leaves explicit guest fences and 16-byte vector moves intact.
+REP MOVS and STOS can
+order stores at the boundaries of one fast-string instruction, as described in the
+[Intel SDM, volume 3](https://cdrdv2-public.intel.com/671200/325462-sdm-vol-1-2abcd-3abcd.pdf#page=3293).
+
+When the host has the instructions, outlined AES rounds, CRC32C and carry-less multiplication
+call native Arm helpers. Calls still cost time, particularly for a chain of AES rounds.
+The guest now reports POPCNT and PCLMULQDQ through CPUID. Host calls with up to six integer
+arguments can bypass general argument placement. Speculative compilation now looks one hop
+ahead by default to leave more CPU time for code the guest reaches during launch.
+
+## Original baseline
+
 Measured 2026-12-15 on an Apple M4, macOS 27.2.1 (26B131), Rosemary `53304e67` (plus this change), Microlift
 `ed9a4552`, FEX `80efa77c` for instruction counts. One machine, AOT cache off unless stated.
 
-## Summary
+### Summary
 
 Over 110 kernels both engines ran, Rosemary's steady state takes **1.48x** Rosetta 2's time (geomean); native
 arm64 code takes 0.70x. On the six real programs it can run, Rosemary takes **3.51x**. The averages hide a few
