@@ -212,6 +212,7 @@ pub enum Resolved {
 
 impl Resolved {
     /// Run the shim. It already knows which symbol it serves.
+    #[inline]
     pub fn call(
         self,
         ctx: &mut RegisterContext,

@@ -705,6 +705,32 @@ mod tests {
     }
 
     #[test]
+    fn word_methods_convert_the_receiver_and_result() {
+        struct Remap;
+        impl Convert for Remap {
+            fn argument(&self, _: &str, index: usize, raw: u64) -> Result<u64> {
+                assert_eq!(index, 0);
+                Ok(raw + 1)
+            }
+
+            fn result(&self, raw: u64) -> u64 {
+                raw + 2
+            }
+        }
+        extern "C" fn method(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+            u64::from([a, b, c, d, e, f] == [2, 3, 4, 5, 0, 0])
+        }
+        let mut ctx = RegisterContext::new();
+        [ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx, ctx.r8, ctx.r9] = [1, 3, 4, 5, 6, 7];
+        let shapes = [ArgType::Pointer; 5].map(Shape::Scalar);
+        WordMethod::new(&shapes)
+            .unwrap()
+            .call("method", method as *const () as u64, &mut ctx, &Remap)
+            .unwrap();
+        assert_eq!(ctx.rax, 3);
+    }
+
+    #[test]
     fn a_float_argument_moves_bits_rather_than_widening_the_value() {
         // The callee reads `s_n`, the low half of the register.
         let bits = 1.5f32.to_bits();
@@ -818,6 +844,19 @@ fn register_call(
         };
         args[index] = int_arg(ty, raw);
     }
+    invoke_registers(host, ctx, args, ret, convert, interruptible);
+    Some(Ok(()))
+}
+
+#[inline]
+fn invoke_registers(
+    host: u64,
+    ctx: &mut RegisterContext,
+    args: [u64; 6],
+    ret: ArgType,
+    convert: &(impl Convert + ?Sized),
+    interruptible: bool,
+) {
     type RegisterFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64;
     // SAFETY: as for call_int, with no overflow or floating-point arguments.
     let f: RegisterFn = unsafe { core::mem::transmute(host as usize as *const ()) };
@@ -831,7 +870,63 @@ fn register_call(
     if ret != ArgType::None {
         ctx.rax = int_ret(ret, convert.result(raw));
     }
-    Some(Ok(()))
+}
+
+/// A fixed method whose explicit parameters are ordinary machine words.
+#[derive(Clone, Copy)]
+pub(crate) struct WordMethod {
+    ret: ArgType,
+    arity: usize,
+}
+
+impl WordMethod {
+    pub(crate) fn new(shapes: &[Shape]) -> Option<Self> {
+        use ArgType::{Pointer, SignedDoubleword, UnsignedDoubleword};
+        let [
+            Shape::Scalar(ret),
+            Shape::Scalar(Pointer),
+            Shape::Scalar(Pointer),
+            tail @ ..,
+        ] = shapes
+        else {
+            return None;
+        };
+        if is_fp(*ret)
+            || *ret == ArgType::VariadicList
+            || tail.len() > 4
+            || !tail.iter().all(|s| {
+                matches!(
+                    s,
+                    Shape::Scalar(Pointer | SignedDoubleword | UnsignedDoubleword)
+                )
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            ret: *ret,
+            arity: shapes.len() - 1,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn call(
+        self,
+        symbol: &str,
+        host: u64,
+        ctx: &mut RegisterContext,
+        convert: &impl Convert,
+    ) -> Result<()> {
+        let receiver = convert.argument(symbol, 0, ctx.rdi)?;
+        let mut args = [receiver, ctx.rsi, 0, 0, 0, 0];
+        for (i, value) in [ctx.rdx, ctx.rcx, ctx.r8, ctx.r9].into_iter().enumerate() {
+            if i + 2 < self.arity {
+                args[i + 2] = value;
+            }
+        }
+        invoke_registers(host, ctx, args, self.ret, convert, false);
+        Ok(())
+    }
 }
 
 /// [`call_shapes`], with `layout` already worked out - by [`Layout::of`], from
