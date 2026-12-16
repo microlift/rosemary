@@ -1,6 +1,4 @@
-use microlift::arch::x86_64::X86_64;
 use microlift::backend::ArtifactBackend;
-use microlift::core::lift_to_code;
 use rosemary::cache::Tier;
 
 fn main() {
@@ -38,7 +36,7 @@ fn main() {
     let level = rosemary::jit::opt_level();
     let config = rosemary::program::lifter_config_base();
 
-    let lifted = lift_to_code::<X86_64>(&bytes, va, config).expect("lift");
+    let lifted = rosemary::jit::lift_region(&bytes, va, config).expect("lift");
     // The JIT's own compiler: the raw object path refuses parts of the default
     // configuration (lazy vector links), and would not show what a run executes.
     let object = rosemary::jit::region_compiler(Tier::Final)

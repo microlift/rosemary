@@ -4,10 +4,9 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use machish::memory::Regions;
 
-use microlift::arch::x86_64::X86_64;
 use microlift::arch::x86_64::context::RegisterContext;
+use microlift::core::LifterConfig;
 use microlift::core::exit::ExitReason;
-use microlift::core::{LifterConfig, lift_to_code};
 
 use crate::program::Program;
 use crate::vm::VmError;
@@ -1218,7 +1217,7 @@ fn compile_region(
     config.live_immediates = generated;
     config.supersedable = tier.supersedable();
 
-    let lifted = lift_to_code::<X86_64>(bytes, region.range.start, config)?;
+    let lifted = crate::jit::lift_region(bytes, region.range.start, config)?;
     let lift_took = clock.map(|c| c.elapsed());
     let compiled = {
         // Compiling runs on a guest thread, whose `errno` is the guest's.

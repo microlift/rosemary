@@ -13,6 +13,16 @@ use microlift::core::sidestack::SideStackConfig;
 use microlift::core::split::SplitConfig;
 use static_init::dynamic;
 
+/// Lift x86 code the same way for the JIT, AOT and liftdump.
+pub fn lift_region(
+    bytes: &[u8],
+    ip: u64,
+    config: microlift::core::LifterConfig,
+) -> microlift::Result<microlift::core::LiftedCode> {
+    use microlift::arch::x86_64::X86_64;
+    microlift::core::lift_to_code::<X86_64>(bytes, ip, config)
+}
+
 /// The environment variables this module reads.
 pub const OPT_ENV: &str = "ROSEMARY_JIT_OPT";
 pub const VERIFY_ENV: &str = "ROSEMARY_JIT_VERIFY";
