@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use crate::hvf::HvIpa;
 use crate::phys::{HostIdentity, HostObjectRef, HostView, host_identity};
+use crate::space::PAGE_ZERO_END;
 
 /// How often the sweeper looks. It bounds how long the guest can still see
 /// memory a driver freed with no call from this process.
@@ -62,10 +63,6 @@ impl HostMapping {
         crate::stats::count(crate::stats::Event::RetirePollRegion);
         host_identity(self.host, self.size) == Some(self.identity)
     }
-
-    fn contains(&self, value: u64) -> bool {
-        self.host <= value && value < self.host + self.size
-    }
 }
 
 struct Watched {
@@ -101,8 +98,7 @@ pub fn take_stale() -> Vec<HvIpa> {
 }
 
 /// Check the watched regions overlapping the host mapping at each 64-bit
-/// value in `bytes` that points into one, as a reply that hands the guest
-/// an address does.
+/// value in `bytes`, as a reply that hands the guest an address does.
 pub fn check_addresses_in(bytes: &[u8]) {
     WATCH.check_addresses_in(bytes);
 }
@@ -189,22 +185,26 @@ impl Watch {
 
     fn check_addresses_in(&self, bytes: &[u8]) {
         let watched = self.snapshot();
-        let Some(lo) = watched.iter().map(|w| w.mapping.host).min() else {
-            return;
-        };
-        let hi = watched
+        let Some(hi) = watched
             .iter()
             .map(|w| w.mapping.host + w.mapping.size)
             .max()
-            .unwrap();
+        else {
+            return;
+        };
+        // Structures pack 64-bit fields at 4-byte alignment. Page zero is
+        // never mapped, so smaller values cannot be addresses.
+        let mut values: Vec<u64> = (0..bytes.len().saturating_sub(7))
+            .step_by(4)
+            .map(|at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()))
+            .filter(|value| (PAGE_ZERO_END..hi).contains(value))
+            .collect();
+        values.sort_unstable();
+        values.dedup();
         let mut candidates: Vec<Arc<Watched>> = Vec::new();
-        // Structures pack 64-bit fields at 4-byte alignment.
-        for at in (0..bytes.len().saturating_sub(7)).step_by(4) {
-            let value = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-            if value < lo || value >= hi || !watched.iter().any(|w| w.mapping.contains(value)) {
-                continue;
-            }
-            // The new mapping can be larger than the region it replaced.
+        for value in values {
+            // A new mapping can start below the region it replaced and cover
+            // only part of it, so the address may be outside every region.
             let (start, end) = crate::phys::host_extent_at(value).unwrap_or((value, value + 1));
             for w in watched
                 .iter()
@@ -461,6 +461,26 @@ mod tests {
         reply.extend_from_slice(&(host + 0x10).to_le_bytes());
         reply.extend_from_slice(&kept.to_le_bytes());
         watch.check_addresses_in(&reply);
+        assert_eq!(watch.take_stale(), [0x1000]);
+    }
+
+    /// A driver that frees a buffer can map a larger one starting below
+    /// it, so the reply names an address no watched region holds.
+    #[test]
+    fn reply_naming_a_mapping_that_starts_below_a_region_retires_it() {
+        let watch = Watch::new();
+        let below = map_shared(0, 2 * HOST_PAGE);
+        let host = below + HOST_PAGE;
+        map_shared(host, HOST_PAGE);
+        let driver = alias(host, HOST_PAGE);
+        watch.add(0x1000, HostMapping::capture(host, HOST_PAGE, true).unwrap());
+        // SAFETY: the test's own second mapping.
+        assert_eq!(
+            unsafe { libc::munmap(driver as *mut _, HOST_PAGE as usize) },
+            0
+        );
+        map_shared(below, 2 * HOST_PAGE);
+        watch.check_addresses_in(&below.to_le_bytes());
         assert_eq!(watch.take_stale(), [0x1000]);
     }
 

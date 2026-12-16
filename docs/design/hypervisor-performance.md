@@ -118,6 +118,13 @@ stacks and faults during teardown. Keep the main thread's exit reporting intact.
   enabled. The experimental GPU passthrough can panic the host. For unsupported
   backing, investigate host-owned buffers with explicit synchronization and verify
   visibility in both directions before allowing the mapping.
+  [`metal_memory.m`](../../crates/hypervisor/tests/fixtures/metal_memory.m) covers
+  the first part. It found that a buffer the driver mapped starting below a freed,
+  still-adopted region was not retired at the IOKit reply. The guest then wrote the
+  overlap into the old pages, which caused flickering UI, missing textures and wrong
+  material reflections in Subnautica Below Zero. With the reply check fixed, x86-64
+  runs through Rosemary under HV went from 7,127 failures in 30 seconds to none, and
+  the game rendered correctly through demanding areas.
 * **Subnautica Below Zero.** Replay a fixed save and camera path with identical graphics
   settings under Rosetta, Rosemary and HV. Separate loading, menus and gameplay. Capture
   `ROSEMARY_FPS=1`, frame-time percentiles, RSS, GPU errors and `Player.log`. Use separate
