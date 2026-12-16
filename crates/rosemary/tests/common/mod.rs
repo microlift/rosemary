@@ -1883,6 +1883,42 @@ pub fn translated_syscall_fixture() -> Option<String> {
         .clone()
 }
 
+pub const RDTSC_C: &str = r#"
+#include <mach/mach_time.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <unistd.h>
+
+static uint64_t rdtsc(int *zero_extended) {
+    uint64_t lo, hi;
+    // All ones going in, so the upper halves have to be written.
+    __asm__ volatile("movq $-1, %%rax\n\tmovq $-1, %%rdx\n\trdtsc" : "=a"(lo), "=d"(hi));
+    *zero_extended = (lo >> 32) == 0 && (hi >> 32) == 0;
+    return hi << 32 | lo;
+}
+
+int main(void) {
+    int z0, z1;
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    uint64_t t0 = rdtsc(&z0), m0 = mach_absolute_time();
+    usleep(50000);
+    uint64_t t1 = rdtsc(&z1), m1 = mach_absolute_time();
+    double nanos = (double)(m1 - m0) * tb.numer / tb.denom;
+    double ratio = (double)(t1 - t0) / nanos;
+    printf("zero-extended %d advances %d nanoseconds %d\n", z0 && z1, t1 > t0, ratio > 0.9 && ratio < 1.1);
+    return 0;
+}
+"#;
+
+/// Build [`RDTSC_C`], or `None` if this host cannot.
+pub fn rdtsc_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("guest_rdtsc", RDTSC_C, &[]))
+        .clone()
+}
+
 /// Build [`FAULT_C`], or `None` if this host cannot.
 pub fn fault_fixture() -> Option<String> {
     static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();

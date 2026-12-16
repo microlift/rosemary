@@ -1132,6 +1132,15 @@ impl Vm {
                 Ok(None)
             }
 
+            // The guest read the time-stamp counter.
+            ExitReason::Rdtsc => {
+                let tsc = darwin::cpu::time_stamp_counter();
+                // `RDTSC` writes `edx:eax`, which zero-extend.
+                ctx.rax = tsc & u64::from(u32::MAX);
+                ctx.rdx = tsc >> u32::BITS;
+                Ok(None)
+            }
+
             // An instruction that raises a signal, or one nothing here services.
             _ => match crate::siginfo::trap(self, crate::thread::ensure()?, ctx, exit) {
                 true => Ok(None),

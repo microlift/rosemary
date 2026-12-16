@@ -43,8 +43,13 @@ fn nanoseconds(clock: libc::clockid_t) -> u64 {
         .wrapping_add(ts.tv_nsec as u64)
 }
 
-unsafe extern "C" fn absolute_time() -> u64 {
+/// The guest's `mach_absolute_time`: nanoseconds, given the 1/1 timebase [`timebase_info`] reports.
+pub fn absolute_time_nanos() -> u64 {
     nanoseconds(libc::CLOCK_MONOTONIC)
+}
+
+unsafe extern "C" fn absolute_time() -> u64 {
+    absolute_time_nanos()
 }
 
 /// `kern_return_t mach_wait_until(uint64_t deadline)`: sleep until
