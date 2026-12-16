@@ -51,12 +51,16 @@ pub struct Exec {
     pub sp: u64,
     pub main_header: u64,
     pub dyld: Option<(String, u64)>,
+    /// Where debuggers and `TASK_DYLD_INFO` find the process's image list.
+    pub all_image_info: crate::kernel::DyldImageInfo,
 }
 
 struct Loaded {
     base: u64,
     entry: Option<machish::image::EntryPoint>,
     entry_address: Option<u64>,
+    /// The image's `__all_image_info` section, slid, if it has one.
+    all_image_info: Option<crate::kernel::DyldImageInfo>,
 }
 
 /// Places an image where the kernel chooses rather than where it prefers: the
@@ -130,6 +134,11 @@ impl Image {
         Ok(image)
     }
 
+    /// What AMFI decides from in the image's code signature, if it has one this reads.
+    fn code_identity(&self) -> Option<crate::amfi::CodeIdentity> {
+        crate::amfi::CodeIdentity::of_executable(&self.file)
+    }
+
     fn parse(&self) -> Result<MachObject<'_, Spec>, ExecError> {
         let spec = NativelyExecutable(Arm64);
         machish::fat::select(&self.file, &spec)
@@ -147,6 +156,11 @@ pub struct Program {
 }
 
 impl Program {
+    /// The code identity the process has once it runs this program.
+    pub fn code_identity(&self) -> Option<crate::amfi::CodeIdentity> {
+        self.main.code_identity()
+    }
+
     /// Read the executable at `path`, or the interpreter it names if it is a script.
     pub fn open(path: &str, argv: &[Vec<u8>]) -> Result<Self, ExecError> {
         let file = read_executable(path)?;
@@ -238,10 +252,18 @@ fn load(space: &mut GuestSpace, image: &Image) -> Result<Loaded, ExecError> {
 
     // Page zero stays unmapped, so low addresses fault: the kernel chooses no
     // address there. FIXME (ACCURACY): xnu also refuses fixed mappings there.
+    let all_image_info = ["__DATA", "__DATA_DIRTY"]
+        .into_iter()
+        .find_map(|segment| obj.section(segment, "__all_image_info"))
+        .map(|s| crate::kernel::DyldImageInfo {
+            addr: s.addr.wrapping_add(mapped.slide),
+            size: s.size,
+        });
     Ok(Loaded {
         base: mapped.base,
         entry: mapped.entry_command,
         entry_address: mapped.entry,
+        all_image_info,
     })
 }
 
@@ -264,9 +286,12 @@ pub fn exec(
     envp: &[Vec<u8>],
 ) -> Result<Exec, ExecError> {
     let main = load(space, &program.main)?;
+    // As xnu, the dynamic linker's image list over the executable's.
+    let mut all_image_info = main.all_image_info;
     let (pc, dyld) = match &program.dylinker {
         Some(image) => {
             let dyld = load(space, image)?;
+            all_image_info = dyld.all_image_info;
             (
                 dyld.entry_address.ok_or(ExecError::NoEntryPoint)?,
                 Some((image.path.clone(), dyld.base)),
@@ -317,6 +342,7 @@ pub fn exec(
         sp,
         main_header: main.base,
         dyld,
+        all_image_info: all_image_info.unwrap_or_default(),
     })
 }
 

@@ -744,12 +744,23 @@ fn vector_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
 /// guest mapping, and release the host's.
 fn receive_region(k: &mut Kernel, host: u64, size: u64) -> Option<u64> {
     let mapped = size.next_multiple_of(crate::arm::USER_PAGE_SIZE);
-    let guest = k.space().find_free(mapped, page_size(), ANYWHERE_MIN)?;
-    k.space().insert(guest, mapped, Prot::RW, Backing::Anon);
     // SAFETY: the host kernel mapped `size` readable bytes at `host` for this message.
     let bytes = unsafe { core::slice::from_raw_parts(host as *const u8, size as usize) };
-    let ok = k.space().copy_out(guest, bytes, Access::Load).is_ok();
+    // One lock from choosing the range to filling it: another thread
+    // receiving at the same time would otherwise be handed the same range.
+    let guest = {
+        let mut space = k.space();
+        let guest = space.find_free(mapped, page_size(), ANYWHERE_MIN);
+        guest.filter(|&guest| {
+            space.insert(guest, mapped, Prot::RW, Backing::Anon);
+            let ok = space.copy_out(guest, bytes, Access::Load).is_ok();
+            if !ok {
+                space.unmap(guest, mapped);
+            }
+            ok
+        })
+    };
     // SAFETY: the region was handed to this process by the message and is ours to free.
     unsafe { mach_vm_deallocate(mach_task_self_, host, size) };
-    ok.then_some(guest)
+    guest
 }

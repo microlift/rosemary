@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::run_guest;
+use common::{run_guest, run_guest_on_vcpus};
 
 #[test]
 fn a_shared_page_first_written_after_fork_is_visible_to_the_parent() {
@@ -47,4 +47,19 @@ fn exec_of_a_non_executable_mach_o_returns_enoexec() {
 #[test]
 fn waitpid_reports_the_signal_of_an_unhandled_memory_fault() {
     run_guest("fault_status.c", &[]);
+}
+
+#[test]
+fn threads_receiving_out_of_line_memory_at_once_get_separate_regions() {
+    run_guest_on_vcpus("ool_receive.c", &[], 5);
+}
+
+#[test]
+fn task_dyld_info_names_the_guests_own_dyld() {
+    run_guest("dyld_state.c", &["images"]);
+}
+
+#[test]
+fn dyld_may_expand_rpath_in_an_unrestricted_program() {
+    run_guest("dyld_state.c", &["policy"]);
 }

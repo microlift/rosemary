@@ -1,7 +1,8 @@
 //! `__mac_syscall`: calls into MAC policy modules. A call is forwarded only
 //! when its answer depends on the file it names, or on a process's sandbox,
 //! which the guest shares with the companion, rather than on the calling
-//! process's code identity, which is the companion's.
+//! process's code identity, which is the companion's. An answer from code
+//! identity is worked out from the guest's own signature instead.
 
 use std::ffi::{c_char, c_int, c_void};
 
@@ -17,6 +18,10 @@ const QTN_GETINFO_FD: u64 = 82;
 /// libquarantine asks with a `QTN_SERIALIZED_DATA_MAX` buffer; anything
 /// larger is not a label it could parse.
 const QTN_INFO_MAX: u64 = 4096;
+
+const AMFI: &[u8] = b"AMFI";
+/// libsystem's `amfi_check_dyld_policy_self`.
+const AMFI_CHECK_DYLD_POLICY_SELF: u64 = 90;
 
 const SANDBOX: &[u8] = b"Sandbox";
 /// libsandbox's check call: may a process perform an operation, here on a
@@ -58,6 +63,7 @@ pub(crate) fn dispatch(k: &mut Kernel, a: &Args) -> SysResult {
     match (policy.as_slice(), a.x[1]) {
         (QUARANTINE, QTN_GETINFO_PATH | QTN_GETINFO_FD) => quarantine_getinfo(k, a.x[1], a.x[2]),
         (SANDBOX, SANDBOX_CHECK) => sandbox_check(k, a.x[2]),
+        (AMFI, AMFI_CHECK_DYLD_POLICY_SELF) => dyld_policy(k, a.x[2]),
         _ => {
             eprintln!(
                 "[hv] unimplemented __mac_syscall({}, {})",
@@ -104,6 +110,18 @@ fn quarantine_getinfo(k: &mut Kernel, call: u64, arg: u64) -> SysResult {
     let n = host_len.min(buf.len() as u64);
     copy_out(k, guest_buf, &buf[..n as usize])?;
     copy_out(k, guest_len, &n.to_le_bytes())?;
+    Ok((0, 0))
+}
+
+/// AMFI would answer for the companion, so the guest's answer comes from
+/// its own signature, or the call fails as on a host without the policy.
+fn dyld_policy(k: &mut Kernel, arg: u64) -> SysResult {
+    let block = copy_in(k, arg, 2 * size_of::<u64>())?;
+    let input = u64::from_le_bytes(block[..8].try_into().unwrap());
+    let output = u64::from_le_bytes(block[8..].try_into().unwrap());
+    let identity = *k.process.code_identity.lock().unwrap();
+    let allowed = crate::amfi::guest_policy(identity.as_ref(), input).ok_or(libc::ENOSYS)?;
+    copy_out(k, output, &allowed.to_le_bytes())?;
     Ok((0, 0))
 }
 
