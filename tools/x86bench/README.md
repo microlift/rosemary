@@ -94,7 +94,7 @@ first-touch faults), not steady state.
 | `calls` | Direct, indirect, virtual, polymorphic, recursive, deep and tail calls; calls with live flags | Rosetta keeps `bl`/`ret` paired with the host return predictor; Rosemary's region exits cost most here |
 | `dispatch` | `switch` and computed-goto interpreters, random branches, quicksort | Indirect-branch lookup, the hot path of every interpreter and JIT |
 | `flags` | `adc` chains, parity, `lahf`/`pushf`, `setcc`/`cmov`, shifts by `cl`, flags across blocks, overflow checks | x86 flags against AArch64 NZCV: FEX and Rosetta map most of them directly |
-| `memory` | Copies (64-bit and SSE), byte stores, streaming reads, pointer chasing, histograms, unaligned and stack traffic | TSO: every guest load and store is ordered, which costs Rosemary a `dmb` per access |
+| `memory` | Copies (64-bit and SSE), byte stores, streaming reads, pointer chasing, histograms, unaligned and stack traffic | Software TSO uses acquire loads and release stores in eligible scalar loops. Vector copies and misaligned accesses still pay for barriers |
 | `sync` | Atomics, `mfence`, contended counters, a TSO litmus test, condvars, mutexes, thread creation | Atomics and the host thread library through the ABI bridge |
 | `strings` | `rep movs`/`stos` of every size and direction, `cmps`, `scas`, `lods`/`stos` loops, libc `memcpy` | FEX lowers `rep movs` to a memcpy; byte-at-a-time loops are the trap |
 | `fp`, `x87` | n-body, Mandelbrot, NaN compares, conversions, denormals, rounding, MXCSR changes; x87 arithmetic, transcendentals, conversion, stack and compare | x86 FP semantics that AArch64 does not share (NaN propagation, out-of-range conversion, 80-bit x87) |

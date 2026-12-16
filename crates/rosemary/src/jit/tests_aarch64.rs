@@ -1,6 +1,7 @@
 use crate::cache::{Translation, enter};
 use microlift::arch::x86_64::{X86_64, context::RegisterContext};
 use microlift::core::{LifterConfig, exit::ExitReason, lift_to_code};
+use microlift::cranelift_codegen::ir::Opcode;
 
 const IP: u64 = 0x1000;
 
@@ -18,6 +19,84 @@ fn run(tr: &Translation, ctx: &mut RegisterContext) {
         darwin::call_as_darwin!(enter(tr, ctx)),
         ExitReason::Breakpoint
     );
+}
+
+#[test]
+fn loop_copies_aligned_and_unaligned_words_across_an_explicit_fence() {
+    let bytes = [
+        0x48, 0x8b, 0x06, // mov rax,[rsi]
+        0x0f, 0xae, 0xf0, // mfence
+        0x48, 0x89, 0x07, // mov [rdi],rax
+        0x48, 0xff, 0xc9, 0x75, 0xf2, 0xcc, // dec rcx; jnz; int3
+    ];
+    let code = super::lift_region(&bytes, IP, config()).unwrap();
+    let f = &code.func;
+    let has = |op, offset| {
+        f.layout.blocks().any(|b| {
+            f.layout.block_insts(b).any(|i| {
+                f.dfg.insts[i].opcode() == op
+                    && code.source_map.decode(f.srcloc(i)) == Some(IP + offset)
+            })
+        })
+    };
+    assert!(has(Opcode::Fence, 3));
+    if super::opt_level().host_specific() {
+        assert!(has(Opcode::AtomicLoad, 0));
+        assert!(has(Opcode::AtomicStore, 6));
+    }
+    let tr = Translation::compile(code, IP).unwrap();
+    let input: [u8; 16] = std::array::from_fn(|n| n as u8);
+    for offset in 0..8 {
+        let mut output = [0xff; 16];
+        let mut expected = output;
+        expected[offset..offset + 8].copy_from_slice(&input[offset..offset + 8]);
+        let mut ctx = RegisterContext::new();
+        ctx.rsi = input[offset..].as_ptr() as u64;
+        ctx.rdi = output[offset..].as_mut_ptr() as u64;
+        ctx.rcx = 2;
+        run(&tr, &mut ctx);
+        assert_eq!(output, expected);
+    }
+}
+
+#[test]
+fn a_vector_move_stays_one_guest_access() {
+    let bytes = [
+        0xf3, 0x0f, 0x6f, 0x06, // movdqu xmm0,[rsi]
+        0xf3, 0x0f, 0x7f, 0x07, // movdqu [rdi],xmm0
+        0x48, 0xff, 0xc9, 0x75, 0xf3, 0xcc, // dec rcx; jnz; int3
+    ];
+    let code = super::lift_region(&bytes, IP, config()).unwrap();
+    let f = &code.func;
+    let mut accesses = Vec::new();
+    for i in f
+        .layout
+        .blocks()
+        .flat_map(|block| f.layout.block_insts(block))
+    {
+        let data = &f.dfg.insts[i];
+        if data.alias_region(&f.dfg).is_some_and(|r| {
+            f.dfg.alias_regions[r].user_id == microlift::core::alias::GUEST_MEMORY_ID
+        }) {
+            accesses.push(data.opcode());
+        }
+    }
+    assert_eq!(accesses, [Opcode::Load, Opcode::Store]);
+}
+
+#[test]
+fn forward_rep_movsb_observes_overlapping_writes() {
+    let code = super::lift_region(&[0xf3, 0xa4, 0xcc], IP, config()).unwrap();
+    let tr = Translation::compile(code, IP).unwrap();
+    let mut data = [0u8; 68];
+    data[0] = 1;
+    let mut ctx = RegisterContext::new();
+    ctx.rsi = data.as_mut_ptr() as u64;
+    ctx.rdi = ctx.rsi + 1;
+    ctx.rcx = (data.len() - 1) as u64;
+    run(&tr, &mut ctx);
+    assert_eq!(data, [1; 68]);
+    assert_eq!(ctx.rcx, 0);
 }
 
 #[test]
@@ -52,4 +131,22 @@ fn native_rounds_and_portable_helpers_match_software() {
     }
     let portable = lift_to_code::<X86_64>(&bytes, IP, config()).unwrap();
     assert_eq!(execute(native), execute(portable));
+}
+
+#[test]
+fn a_push_pop_pair_keeps_ordinary_memory_accesses() {
+    let bytes = [0x50, 0x5a, 0x48, 0xff, 0xc9, 0x75, 0xf9, 0xcc]; // push rax; pop rdx; dec rcx; jnz; int3
+    let code = super::lift_region(&bytes, IP, config()).unwrap();
+    let f = &code.func;
+    assert!(
+        !f.layout
+            .blocks()
+            .flat_map(|b| f.layout.block_insts(b))
+            .any(|i| {
+                matches!(
+                    f.dfg.insts[i].opcode(),
+                    Opcode::AtomicLoad | Opcode::AtomicStore
+                )
+            })
+    );
 }
