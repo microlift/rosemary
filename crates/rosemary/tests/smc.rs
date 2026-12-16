@@ -136,3 +136,44 @@ fn the_kernel_fills_data_that_shares_a_page_with_code() {
         "stderr: {err}"
     );
 }
+
+/// Code patched after it ran, then unmapped before it runs again, as a JIT
+/// that frees a method does; the next mapping often lands at the same address.
+const PATCH_THEN_UNMAP_C: &str = r#"
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+
+typedef int (*fn)(void);
+
+static void emit_ret(unsigned char *at, int value) {
+    unsigned char code[] = { 0xb8, 0, 0, 0, 0, 0xc3 }; /* mov eax, imm32; ret */
+    memcpy(code + 1, &value, 4);
+    memcpy(at, code, sizeof code);
+}
+
+int main(void) {
+    long sum = 0;
+    for (int i = 0; i < 200; i++) {
+        unsigned char *page = mmap(0, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                   MAP_PRIVATE | MAP_ANON, -1, 0);
+        emit_ret(page, i);
+        sum += ((fn)page)();
+        emit_ret(page, i + 1);
+        munmap(page, 0x1000);
+    }
+    printf("%ld\n", sum);
+    return 0;
+}
+"#;
+
+#[test]
+fn generated_code_patched_then_unmapped_is_retired_without_being_read() {
+    let Some(path) = common::build_x86_64("patch_then_unmap", PATCH_THEN_UNMAP_C, &["-O1"]) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = run_guest(&path, &[]);
+
+    assert_eq!(status, Some(0), "stderr: {err}");
+    assert_eq!(out, "19900\n", "stderr: {err}");
+}
