@@ -13,6 +13,11 @@ use microlift::core::sidestack::SideStackConfig;
 use microlift::core::split::SplitConfig;
 use static_init::dynamic;
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) mod crypto;
+#[cfg(all(test, target_arch = "aarch64", target_endian = "little"))]
+mod tests_aarch64;
+
 /// Lift x86 code the same way for the JIT, AOT and liftdump.
 pub fn lift_region(
     bytes: &[u8],
@@ -20,6 +25,12 @@ pub fn lift_region(
     config: microlift::core::LifterConfig,
 ) -> microlift::Result<microlift::core::LiftedCode> {
     use microlift::arch::x86_64::X86_64;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if opt_level().host_specific() {
+        let mut code = microlift::core::lift_to_code::<X86_64>(bytes, ip, config)?;
+        crypto::specialize(&mut code);
+        return Ok(code);
+    }
     microlift::core::lift_to_code::<X86_64>(bytes, ip, config)
 }
 

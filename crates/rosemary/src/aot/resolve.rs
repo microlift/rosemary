@@ -35,6 +35,10 @@ impl Resolver {
                 symbols.insert(bridge.symbol(), address as usize);
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        for import in crate::jit::crypto::imports() {
+            symbols.insert(import.symbol.clone(), import.address);
+        }
         Resolver { symbols, slide }
     }
 

@@ -77,6 +77,11 @@ pub fn config() -> &'static str {
             hasher.str(&format!("{isa:016x}"));
         }
         hasher.str(&crate::jit::knobs());
+        // Runtime CPU detection may enable additional native helpers.
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        for import in crate::jit::crypto::imports() {
+            hasher.str(&import.symbol.name);
+        }
         hasher.str(&crate::region::knobs());
         format!("{:016x}", std::hash::Hasher::finish(&hasher))
     });
