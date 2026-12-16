@@ -11,6 +11,9 @@ Rosemary itself runs under it: `rosemary-hv target/release/rosemary run --emulat
 runs x86-64 C++ programs (libc++ streams, containers, exceptions, `std::thread`) with every guest thread in
 hardware TSO, and Rosemary compiles them without its TSO fences (see "Hardware TSO for Rosemary").
 
+The [performance plan](hypervisor-performance.md) compares this path with Rosetta 2 and ordinary
+Rosemary, and tracks thread, memory and application issues that limit its use.
+
 ## Goal
 
 Run Rosemary itself, and the host's arm64 libraries it bridges to, inside a VM whose address space a thin

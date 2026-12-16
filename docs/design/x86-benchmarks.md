@@ -44,7 +44,8 @@ atomic under LSE2, and `mem_copy_sse` is back at the control's time (787 against
 quarter scale, 21% spread). Two 64-bit `STLR`s ran it in 69 ms but split an aligned
 16-byte store, which x86 makes atomic when it reports AVX. An unaligned destination keeps
 the original vector store. Both paths leave the source load at its full width, and the
-table's `mem_copy_sse` row no longer applies.
+table's `mem_copy_sse` row no longer applies. The [hardware TSO measurements](hypervisor-performance.md)
+cover the same kernel under the experimental hypervisor, including first-call costs.
 
 Passing a translated callback to a host function no longer wakes a compiler worker.
 This matters most to `bsearch`, where the caller passes the comparator once per search.
