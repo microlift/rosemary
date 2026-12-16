@@ -231,6 +231,17 @@ pub fn call_types(
     mem: &dyn GuestMemory,
     convert: &dyn Convert,
 ) -> Result<()> {
+    let interruptible = super::INTERRUPTIBLE.contains(&symbol.strip_prefix('_').unwrap_or(symbol));
+    if let Some(result) = register_call(
+        symbol,
+        types.iter().copied().map(Some),
+        host,
+        ctx,
+        convert,
+        interruptible,
+    ) {
+        return result;
+    }
     let guest = guest_call_abi_ref();
     let placed = guest
         .place_args(types)
@@ -287,7 +298,7 @@ pub fn call_types(
     let invoke_integer = || {
         // SAFETY: the ABI and selected tail describe the native function at host.
         let call = || unsafe { call_int_tail(host, &ints, &fps, tail) };
-        if super::INTERRUPTIBLE.contains(&symbol.strip_prefix('_').unwrap_or(symbol)) {
+        if interruptible {
             crate::siginfo::during_host_call(call)
         } else {
             call()
@@ -668,6 +679,32 @@ mod tests {
     }
 
     #[test]
+    fn register_calls_extend_arguments_and_narrow_the_result() {
+        extern "C" fn combine(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+            if [a, b, c, d, e, f] == [u64::MAX, 2, 3, 4, 5, 6] {
+                0x1ff
+            } else {
+                0
+            }
+        }
+        let mut ctx = RegisterContext::new();
+        [ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx, ctx.r8, ctx.r9] = [255, 258, 3, 4, 5, 6];
+        let mut types = [Some(ArgType::UnsignedByte); 7];
+        types[1] = Some(ArgType::SignedByte);
+        register_call(
+            "combine",
+            types.into_iter(),
+            combine as *const () as u64,
+            &mut ctx,
+            &Verbatim,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ctx.rax, 255);
+    }
+
+    #[test]
     fn a_float_argument_moves_bits_rather_than_widening_the_value() {
         // The callee reads `s_n`, the low half of the register.
         let bits = 1.5f32.to_bits();
@@ -752,6 +789,51 @@ pub fn call_shapes(
     call_laid_out(symbol, shapes, &Layout::of(shapes), host, ctx, mem, convert)
 }
 
+// Both ABIs pass these arguments entirely in integer registers.
+fn register_call(
+    symbol: &str,
+    types: impl ExactSizeIterator<Item = Option<ArgType>> + Clone,
+    host: u64,
+    ctx: &mut RegisterContext,
+    convert: &dyn Convert,
+    interruptible: bool,
+) -> Option<Result<()>> {
+    let mut types = types;
+    let ret = types.next()??;
+    let regs = [ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx, ctx.r8, ctx.r9];
+    let integer = |ty| !is_fp(ty) && !matches!(ty, ArgType::None | ArgType::VariadicList);
+    // Conversion can install callbacks. Validate the full signature first.
+    if (ret != ArgType::None && !integer(ret))
+        || types.len() > regs.len()
+        || !types.clone().all(|ty| ty.is_some_and(integer))
+    {
+        return None;
+    }
+    let mut args = regs;
+    args[types.len()..].fill(0);
+    for (index, ty) in types.flatten().enumerate() {
+        let raw = match convert.argument(symbol, index, args[index]) {
+            Ok(raw) => raw,
+            Err(err) => return Some(Err(err)),
+        };
+        args[index] = int_arg(ty, raw);
+    }
+    type RegisterFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64;
+    // SAFETY: as for call_int, with no overflow or floating-point arguments.
+    let f: RegisterFn = unsafe { core::mem::transmute(host as usize as *const ()) };
+    // SAFETY: the signature was checked before converting the arguments.
+    let call = || unsafe { f(args[0], args[1], args[2], args[3], args[4], args[5]) };
+    let raw = if interruptible {
+        crate::siginfo::during_host_call(call)
+    } else {
+        call()
+    };
+    if ret != ArgType::None {
+        ctx.rax = int_ret(ret, convert.result(raw));
+    }
+    Some(Ok(()))
+}
+
 /// [`call_shapes`], with `layout` already worked out - by [`Layout::of`], from
 /// these same `shapes`.
 pub fn call_laid_out(
@@ -763,6 +845,16 @@ pub fn call_laid_out(
     mem: &mut dyn GuestMemory,
     convert: &dyn Convert,
 ) -> Result<()> {
+    if let Some(result) = register_call(
+        symbol,
+        shapes.iter().map(Shape::scalar),
+        host,
+        ctx,
+        convert,
+        false,
+    ) {
+        return result;
+    }
     static VOID: Shape = Shape::Scalar(ArgType::None);
     let unmarshallable = |reason: &'static str| AbiError::Unmarshallable {
         symbol: symbol.to_string(),
