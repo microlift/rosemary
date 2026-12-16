@@ -721,10 +721,15 @@ fn maybe_device_memory(info: &RegionInfo) -> bool {
     #[static_init::dynamic]
     static GPU_MEMORY: bool = std::env::var_os("ROSEMARY_HV_GPU_MEMORY").is_some_and(|v| v == "1");
     if *GPU_MEMORY && matches!(info.user_tag, VM_MEMORY_IOACCELERATOR | VM_MEMORY_IOKIT) {
-        eprintln!(
-            "[hv] passing driver memory (tag {}) to stage 2 (ROSEMARY_HV_GPU_MEMORY)",
-            info.user_tag
-        );
+        #[static_init::dynamic]
+        static LOG_GPU_MEMORY: bool =
+            std::env::var_os("ROSEMARY_LOG_GPU_MEMORY").is_some_and(|v| v == "1");
+        if *LOG_GPU_MEMORY {
+            eprintln!(
+                "[hv] passing driver memory (tag {}) to stage 2 (ROSEMARY_HV_GPU_MEMORY)",
+                info.user_tag
+            );
+        }
         return false;
     }
     matches!(
