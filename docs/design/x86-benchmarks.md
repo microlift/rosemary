@@ -35,11 +35,16 @@ JIT verification and AOT. The SSE control had 12% spread across processes.
 | `rt_objc_send_host` | 277.41 | 206.95 | 20.39x | 15.21x | 15.20x |
 | `rt_qsort_callback` | 101.73 | 95.17 | 7.37x | 6.89x | 7.08x |
 
-Microlift keeps the ordering fences in a vector copy loop. On macOS AArch64 it uses
-a 128-bit release store for an aligned destination in a direct load/store pair.
-The backend takes an exclusive reservation on the destination and retries the store
-if needed. An unaligned destination keeps the original vector store. Both paths leave
-the source load at its full width.
+Microlift keeps the ordering fences in a vector copy loop. In `22c6dcc`, on macOS AArch64,
+an aligned destination in a direct load/store pair got a 128-bit release store, which the
+backend emits as an `LDXP`/`STLXP` loop. **That store was withdrawn:** Apple silicon faults
+on exclusives to non-cacheable memory, so Roblox died with SIGBUS uploading into a
+write-combined Metal buffer. The aligned path is now a general-register `STP`, single-copy
+atomic under LSE2, and `mem_copy_sse` is back at the control's time (787 against 734 ms at
+quarter scale, 21% spread). Two 64-bit `STLR`s ran it in 69 ms but split an aligned
+16-byte store, which x86 makes atomic when it reports AVX. An unaligned destination keeps
+the original vector store. Both paths leave the source load at its full width, and the
+table's `mem_copy_sse` row no longer applies.
 
 Passing a translated callback to a host function no longer wakes a compiler worker.
 This matters most to `bsearch`, where the caller passes the comparator once per search.
