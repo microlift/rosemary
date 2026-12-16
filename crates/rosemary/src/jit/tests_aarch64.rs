@@ -78,10 +78,41 @@ fn a_vector_move_stays_one_guest_access() {
         if data.alias_region(&f.dfg).is_some_and(|r| {
             f.dfg.alias_regions[r].user_id == microlift::core::alias::GUEST_MEMORY_ID
         }) {
+            let value = match data.opcode() {
+                Opcode::Load => f.dfg.first_result(i),
+                Opcode::Store | Opcode::AtomicStore => f.dfg.inst_args(i)[0],
+                op => panic!("unexpected guest access {op:?}"),
+            };
+            assert_eq!(f.dfg.value_type(value).bytes(), 16);
             accesses.push(data.opcode());
         }
     }
-    assert_eq!(accesses, [Opcode::Load, Opcode::Store]);
+    // An aligned store can have its own branch.
+    assert!(matches!(
+        accesses.as_slice(),
+        [Opcode::Load, Opcode::Store] | [Opcode::Load, Opcode::AtomicStore, Opcode::Store]
+    ));
+    let tr = Translation::compile(code, IP).unwrap();
+    let input = core::array::from_fn::<_, 32, _>(|i| i as u8);
+    for offset in 0..16 {
+        let mut output = [0xffu8; 32];
+        let mut expected = output;
+        let src = &input[15 - offset..31 - offset];
+        expected[offset..offset + 16].copy_from_slice(src);
+        let mut ctx = RegisterContext::new();
+        ctx.rsi = src.as_ptr() as u64;
+        ctx.rdi = output[offset..].as_mut_ptr() as u64;
+        ctx.rcx = 2;
+        run(&tr, &mut ctx);
+        assert_eq!(output, expected);
+        assert_eq!(
+            ctx.xmm[0],
+            [
+                u64::from_le_bytes(src[..8].try_into().unwrap()),
+                u64::from_le_bytes(src[8..].try_into().unwrap())
+            ]
+        );
+    }
 }
 
 #[test]
