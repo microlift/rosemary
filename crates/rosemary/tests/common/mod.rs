@@ -1852,6 +1852,37 @@ pub fn syscall_fixture() -> Option<String> {
         .clone()
 }
 
+pub const TRANSLATED_SYSCALL_C: &str = r#"
+#include <errno.h>
+#include <stdio.h>
+#include <unistd.h>
+
+int main(void) {
+    long pid, err;
+    unsigned char pid_cf, err_cf;
+    errno = 77;
+    // CF set going in, so a success has to clear it.
+    __asm__ volatile("stc\n\tsyscall\n\tsetc %1"
+                     : "=a"(pid), "=r"(pid_cf) : "a"(0x2000014L)
+                     : "rcx", "rdx", "r11", "memory", "cc");
+    // close(-1)
+    __asm__ volatile("syscall\n\tsetc %1"
+                     : "=a"(err), "=r"(err_cf) : "a"(0x2000006L), "D"(-1L)
+                     : "rcx", "rdx", "r11", "memory", "cc");
+    int seen = errno;
+    printf("getpid %d cf %d close %ld cf %d errno %d\n", pid == getpid(), pid_cf, err, err_cf, seen);
+    return 0;
+}
+"#;
+
+/// Build [`TRANSLATED_SYSCALL_C`], or `None` if this host cannot.
+pub fn translated_syscall_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("guest_translated_syscall", TRANSLATED_SYSCALL_C, &[]))
+        .clone()
+}
+
 /// Build [`FAULT_C`], or `None` if this host cannot.
 pub fn fault_fixture() -> Option<String> {
     static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();

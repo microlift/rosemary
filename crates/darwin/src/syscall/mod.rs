@@ -9,7 +9,6 @@
 //! -> Call guest code -> Call reimplementations (PE side) -> Make a host/Unix call
 //! -> Restores host profile -> Trampoline restores guest profile -> Returns to PE side
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 mod generic;
 mod interpose;
 pub mod numbers;
@@ -30,6 +29,16 @@ pub fn split_syscall_number(rax: u64) -> (u32, u32) {
         (rax & SYSCALL_CLASS_MASK) >> SYSCALL_CLASS_SHIFT,
         rax & SYSCALL_NUMBER_MASK,
     )
+}
+
+/// A raw `syscall` guest code made: `rax` as it was, class bits included, and the
+/// six argument registers. Answers the value for `%rax` or a Darwin `errno`,
+/// leaving the guest's `errno` alone; `None` when nothing here translates it.
+pub fn guest_syscall(rax: u64, args: [u64; 6]) -> Option<Result<u64, i32>> {
+    let _errno = crate::errno::Held::now();
+    let _host = ScopedHostSyscallContext::new();
+    let (class, number) = split_syscall_number(rax);
+    generic::generic_syscall_entry(class, number, args)
 }
 
 pub fn setup_syscall_handler() -> io::Result<()> {
