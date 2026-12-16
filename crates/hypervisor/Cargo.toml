@@ -9,7 +9,7 @@ license.workspace = true
 name = "rosemary-hv"
 path = "src/main.rs"
 
-[dependencies]
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 libc.workspace = true
 machish = { workspace = true, features = ["std", "arch-arm64"] }
 starnix.workspace = true
