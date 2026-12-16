@@ -35,15 +35,15 @@ Each is a failed or wrong kernel or program, reproducible with `x86bench.py run 
 
 | Kernel or program | What happens |
 |---|---|
-| `fp_mxcsr_switch` | **Wrong result.** `cvtsd2si` ignores the MXCSR rounding mode written by `ldmxcsr`: the sum is exactly what round-to-nearest gives |
-| `repe_cmpsb`, `repne_scasb` | The interpreter refuses `cmpsb` and `scasb` |
-| `x87_transcendental` | The interpreter refuses `fyl2x` |
-| `rt_rdtsc` | `rdtsc` stops the guest ("guest stopped ... rdtsc (code 0x3)") |
-| `rt_raw_syscall` | A raw `syscall` (`getpid`, 0x2000014) is "not translated" |
 | `rt_signal_fault` | A SIGSEGV handler that leaves with `siglongjmp` hangs |
 | `jit_patch_imm`, `jit_churn` | Rewriting or unmapping code the guest just ran crashes the runtime ("no host frame returns into guest code"; earlier runs faulted in `smc::Snapshot::changed` after the guest unmapped the page) |
 | `sqlite_cte`, `perl_loop`, `tcl_loop`, `ruby_loop` | Missing ABI signatures: `os_unfair_recursive_lock_lock_with_options`, `querylocale`, `Tcl_Main`, `os_variant_has_internal_diagnostics` |
 | CPUID | Rosemary does not report POPCNT or PCLMULQDQ, which Rosetta reports; `popcnt` already lifts inline (8 instructions with dead flags), so `int_popcnt` and `crypto_pclmul` are skipped only for want of the bit |
+
+Since fixed, each now matching Rosetta's checksum: `fp_mxcsr_switch` (conversions and `ROUND*` ignored
+`MXCSR.RC`), `repe_cmpsb` and `repne_scasb` (no `cmps`/`scas` semantics), `x87_transcendental` (no `fyl2x` or
+`f2xm1`), `rt_rdtsc` (the run loop did not service the `rdtsc` exit) and `rt_raw_syscall` (raw syscalls never
+reached darwin's syscall table under emulation).
 
 On this machine Rosetta's CPUID reports neither AVX2, BMI1/2, LZCNT nor SHA, so those kernels are skipped for
 both engines.
@@ -104,7 +104,7 @@ match or beat Rosetta; the ones that do not:
 | `rep_movsb_cld` | 30 | 13 | FEX `MultiInst`: 54 |
 | `pmovmskb` | 24 | 12 | |
 | `div_128` | 88 | 11 | Inline, and 10x faster than Rosetta's helper at run time |
-| x87 arithmetic, crypto, `pcmpistri`, `cmpsb`/`scasb` | calls | 1-16 | Runtime helpers or the interpreter |
+| x87 arithmetic, crypto, `pcmpistri` | calls | 1-16 | Runtime helpers or the interpreter |
 
 Against FEX's `InstructionCountCI` (8292 64-bit tests), Rosemary's inline geomean is 2.25x FEX's count; 4857
 tests compile to a runtime call, nearly all of them AVX, SSE4.2 string, x87 or crypto instructions. Largest inline
