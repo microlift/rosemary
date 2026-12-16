@@ -127,7 +127,7 @@ extern "C" fn import_call(ctx: *mut RegisterContext, import_va: u64) -> u32 {
     let state = crate::thread::current();
     publish_rsp(state, ctx);
     caught(vm, "<bridged import call>", || {
-        match vm.service_bridged_import(import_va, ctx) {
+        match vm.service_import(import_va, ctx, state) {
             Ok(redirect) => answer(redirect, state, ctx),
             Err(err) => {
                 vm.set_pending(err);

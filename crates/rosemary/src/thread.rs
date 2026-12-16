@@ -395,6 +395,23 @@ impl ThreadState {
         self.stack.range()
     }
 
+    /// Switched stacks need the regular guest memory check.
+    #[inline]
+    pub(crate) fn store_return(
+        &self,
+        rsp: u64,
+        resume: u64,
+        mem: &mut dyn crate::abi::GuestMemory,
+    ) -> Result<(), machish::Error> {
+        if self.stack.owns_word(rsp) {
+            // SAFETY: the entire word lies in this thread's identity-mapped stack.
+            unsafe { std::ptr::write_unaligned(rsp as *mut u64, resume.to_le()) };
+            Ok(())
+        } else {
+            mem.write(rsp, &resume.to_le_bytes())
+        }
+    }
+
     /// The guest stack pointer as of the last thing that moved it.
     ///
     /// For [`crate::fault`], which asks on a thread that is about to die and wants the
@@ -729,6 +746,7 @@ unsafe extern "C" fn release(value: *mut c_void) {
 }
 
 /// This thread's state, if it has entered guest code before.
+#[inline]
 pub fn current() -> Option<&'static ThreadState> {
     // SAFETY: reading a thread-specific value, which is null or the pointer
     // `install` stored. Dereferencing is sound because `release` is the only
@@ -943,6 +961,7 @@ extern "C" fn entry(raw: *mut c_void) -> *mut c_void {
 }
 
 /// This thread's state, creating a default one if it has none.
+#[inline]
 pub fn ensure() -> Result<&'static ThreadState, VmError> {
     if let Some(existing) = current() {
         return Ok(existing);
@@ -953,6 +972,25 @@ pub fn ensure() -> Result<&'static ThreadState, VmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_return_address_must_fit_entirely_on_the_owned_stack() {
+        let state = ThreadState::new(GuestStack::bare(THREAD_STACK).unwrap());
+        let stack = state.stack_range();
+        let mut empty = machish::memory::BufferSpace::new(0);
+        let resume = 0x1234_5678_9abc_def0;
+        state
+            .store_return(stack.end - 8, resume, &mut empty)
+            .unwrap();
+        // SAFETY: the last word is inside the mapping retained by state.
+        let word = unsafe { ((stack.end - 8) as *const u64).read_unaligned() };
+        assert_eq!(u64::from_le(word), resume);
+        for rsp in [stack.start - 1, stack.end - 7, u64::MAX] {
+            assert!(state.store_return(rsp, resume, &mut empty).is_err());
+        }
+        let supplied = GuestStack::supplied(stack.end, THREAD_STACK as u64);
+        assert!(!supplied.owns_word(stack.end - 8));
+    }
 
     /// The guard restores, rather than clearing.
     ///

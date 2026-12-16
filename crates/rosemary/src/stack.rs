@@ -227,6 +227,14 @@ impl GuestStack {
         self.range().contains(&va)
     }
 
+    /// A guest-supplied stack still needs the guest memory check.
+    #[inline]
+    pub(crate) fn owns_word(&self, va: u64) -> bool {
+        self.space.is_some()
+            && va >= self.base
+            && self.range().end.saturating_sub(va) >= size_of::<u64>() as u64
+    }
+
     /// The stack's mapped bytes, for [`GuestView`](crate::vm::GuestView).
     pub fn regions(&self) -> Vec<(u64, &[u8])> {
         self.space
