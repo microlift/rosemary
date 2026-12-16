@@ -883,7 +883,7 @@ dependencies = [
 [[package]]
 name = "cranelift"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -893,7 +893,7 @@ dependencies = [
 [[package]]
 name = "cranelift-assembler-x64"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "cranelift-assembler-x64-meta",
 ]
@@ -901,7 +901,7 @@ dependencies = [
 [[package]]
 name = "cranelift-assembler-x64-meta"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "cranelift-srcgen",
 ]
@@ -909,7 +909,7 @@ dependencies = [
 [[package]]
 name = "cranelift-bforest"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "cranelift-entity",
  "wasmtime-internal-core",
@@ -918,7 +918,7 @@ dependencies = [
 [[package]]
 name = "cranelift-bitset"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "wasmtime-internal-core",
 ]
@@ -926,7 +926,7 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "bumpalo",
  "cranelift-assembler-x64",
@@ -952,7 +952,7 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen-meta"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "cranelift-assembler-x64-meta",
  "cranelift-codegen-shared",
@@ -963,12 +963,12 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen-shared"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 
 [[package]]
 name = "cranelift-control"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "arbitrary",
 ]
@@ -976,7 +976,7 @@ dependencies = [
 [[package]]
 name = "cranelift-entity"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "cranelift-bitset",
  "wasmtime-internal-core",
@@ -985,7 +985,7 @@ dependencies = [
 [[package]]
 name = "cranelift-frontend"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.1",
@@ -997,12 +997,12 @@ dependencies = [
 [[package]]
 name = "cranelift-isle"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 
 [[package]]
 name = "cranelift-jit"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "anyhow",
  "cranelift-codegen",
@@ -1022,7 +1022,7 @@ dependencies = [
 [[package]]
 name = "cranelift-module"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "anyhow",
  "cranelift-codegen",
@@ -1033,7 +1033,7 @@ dependencies = [
 [[package]]
 name = "cranelift-native"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "cranelift-codegen",
  "libc",
@@ -1044,7 +1044,7 @@ dependencies = [
 [[package]]
 name = "cranelift-object"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "anyhow",
  "cranelift-codegen",
@@ -1059,7 +1059,7 @@ dependencies = [
 [[package]]
 name = "cranelift-srcgen"
 version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 
 [[package]]
 name = "crc32fast"
@@ -2323,7 +2323,7 @@ dependencies = [
 [[package]]
 name = "microlift"
 version = "0.1.0"
-source = "git+https://github.com/microlift/microlift?rev=27e27d2a9a6473fb263f24b6a0e743c0a67ead87#27e27d2a9a6473fb263f24b6a0e743c0a67ead87"
+source = "git+https://github.com/microlift/microlift?rev=51fbb8c368877b666cd65026b2f9756a29f9e76f#51fbb8c368877b666cd65026b2f9756a29f9e76f"
 dependencies = [
  "capstone",
  "cranelift",
@@ -3916,7 +3916,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-core"
 version = "52.0.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "hashbrown 0.17.1",
  "libm",
@@ -3925,7 +3925,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-jit-icache-coherence"
 version = "52.0.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#dee271797545dff1b56ae20c5955f671c558a415"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#4b51639571f40e180d467ae95b78d41f53d5fc30"
 dependencies = [
  "libc",
  "wasmtime-internal-core",
