@@ -20,6 +20,12 @@ pub fn runs_host_instructions() -> bool {
     RUNS_HOST_INSTRUCTIONS.load(Ordering::Acquire)
 }
 
+/// What `RDTSC` reads: the guest's `mach_absolute_time`, a 1 GHz counter. Rosetta 2 answers the same, so a
+/// guest that calibrates the counter against `mach_absolute_time` finds them in step.
+pub fn time_stamp_counter() -> u64 {
+    crate::mach::absolute_time_nanos()
+}
+
 /// What `CPUID` returns to an x86-64 guest, as `[eax, ebx, ecx, edx]`.
 ///
 /// A guest running natively executes the instruction itself, so this asks the

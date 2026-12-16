@@ -222,3 +222,17 @@ fn a_guest_that_returns_a_value_returns_it() {
         1
     );
 }
+
+#[test]
+fn rdtsc_reads_a_nanosecond_counter_in_step_with_mach_absolute_time() {
+    let Some(path) = common::rdtsc_fixture() else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = common::run_guest(&path, &[]);
+
+    assert_eq!(status, Some(0), "stderr: {err}");
+    assert_eq!(
+        out, "zero-extended 1 advances 1 nanoseconds 1\n",
+        "stderr: {err}"
+    );
+}

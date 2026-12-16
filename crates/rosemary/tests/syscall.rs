@@ -1,7 +1,25 @@
 mod common;
 
-use common::{run_guest, syscall_fixture};
+use common::{run_guest, syscall_fixture, translated_syscall_fixture};
 
+/// `getpid` and `close` are in darwin's raw-syscall table: answered as xnu would, with CF
+/// for the outcome and the guest's `errno` untouched.
+#[test]
+fn a_translated_guest_syscall_answers_like_xnu() {
+    let Some(path) = translated_syscall_fixture() else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = run_guest(&path, &[]);
+
+    assert_eq!(status, Some(0), "stderr: {err}");
+    // EBADF is 9.
+    assert_eq!(
+        out, "getpid 1 cf 0 close 9 cf 1 errno 77\n",
+        "stderr: {err}"
+    );
+}
+
+/// `write` is not in that table, so it is refused rather than answered.
 #[test]
 fn a_guest_syscall_stops_the_run_and_says_which_one() {
     let Some(path) = syscall_fixture() else {
