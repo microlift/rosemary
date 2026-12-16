@@ -1462,10 +1462,20 @@ fn plan_for(symbol: &str, vm: &Vm, class: host::Class, sel: u64) -> Result<&'sta
     // rewrote the guest's `__objc_selrefs` slots from string pointers into the
     // host runtime's own selectors, so the value the guest loaded *is* one.
     let probe = unsafe { host::class_getMethodImplementation(class, sel as host::Sel) } as u64;
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(u64, u64, &'static Plan)>> = const { std::cell::Cell::new(None) };
+    }
     let key = (class as u64, sel);
+    if let Some((cls, selector, plan)) = LAST.get()
+        && (cls, selector) == key
+        && plan.probe == probe
+    {
+        return Ok(plan);
+    }
     if let Some(&plan) = plans().read().unwrap_or_else(|e| e.into_inner()).get(&key)
         && plan.probe == probe
     {
+        LAST.set(Some((key.0, key.1, plan)));
         return Ok(plan);
     }
 
@@ -1490,6 +1500,7 @@ fn plan_for(symbol: &str, vm: &Vm, class: host::Class, sel: u64) -> Result<&'sta
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, plan);
+    LAST.set(Some((key.0, key.1, plan)));
     Ok(plan)
 }
 
