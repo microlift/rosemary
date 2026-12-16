@@ -4,6 +4,49 @@ Status: the benchmark suite (`tools/x86bench`) is implemented. This document say
 records the first baseline, and ranks the gaps it found. How to run the suite is in
 [`tools/x86bench/README.md`](../../tools/x86bench/README.md); this document does not repeat it.
 
+## SSE copies and runtime calls on 2026-12-16
+
+On an Apple M4 running macOS 27.2.1, the control was Rosemary `2d97df9d` with Microlift
+`51fbb8c`. The updated build used a temporary Cargo patch to test the vector store and
+runtime entry changes later committed as Microlift `22c6dcc`. Both builds used the
+default memory model and JIT tiers.
+
+The geometric mean across the 122 kernels that completed went from **1.32x to 1.29x**
+Rosetta's time in a sweep with `run --scale .1 --runs 1 --reps 3 --timeout 12`.
+Six kernels required unavailable CPU features. Both Rosemary builds timed out on
+`rt_signal_fault`. The sweep put `atomic_contended4` 60% behind the control, but five
+processes at the same scale gave 6.81 and 6.98 ms with over 30% spread in each build.
+At quarter scale both medians were 10.4 ms. The apparent slowdowns in `x87_stack` and
+`fp_div_sqrt` also disappeared on repeat.
+
+The first four timing columns use `run --scale .25 --runs 3 --reps 5`. The last column
+is a separate full-size check with one process and three timed repetitions per engine.
+All eight kernels matched Rosetta's checksums in both runs and in a short run with
+JIT verification and AOT. The SSE control had 12% spread across processes.
+
+| Kernel | Control ms | Updated ms | Control / Rosetta | Updated / Rosetta | Updated / Rosetta at full size |
+|---|---:|---:|---:|---:|---:|
+| `mem_copy_sse` | 677.43 | 213.42 | 60.69x | 19.12x | 19.42x |
+| `mem_copy_u64` | 31.34 | 30.85 | 2.03x | 2.00x | 2.07x |
+| `rep_movsb_4k` | 2.47 | 2.46 | 0.19x | 0.19x | 0.19x |
+| `sync_spsc_tso` | 75.99 | 70.38 | 7.53x | 6.97x | 7.99x |
+| `rt_bsearch_callback` | 369.21 | 105.03 | 24.40x | 6.94x | 7.03x |
+| `rt_objc_send_guest` | 233.57 | 175.95 | 18.89x | 14.23x | 13.97x |
+| `rt_objc_send_host` | 277.41 | 206.95 | 20.39x | 15.21x | 15.20x |
+| `rt_qsort_callback` | 101.73 | 95.17 | 7.37x | 6.89x | 7.08x |
+
+Microlift keeps the ordering fences in a vector copy loop. On macOS AArch64 it uses
+a 128-bit release store for an aligned destination in a direct load/store pair.
+The backend takes an exclusive reservation on the destination and retries the store
+if needed. An unaligned destination keeps the original vector store. Both paths leave
+the source load at its full width.
+
+Passing a translated callback to a host function no longer wakes a compiler worker.
+This matters most to `bsearch`, where the caller passes the comparator once per search.
+`qsort` receives it once for the whole sort. Objective-C sends reuse the running thread
+state, and fixed host methods with word-sized arguments can use a cached register layout.
+The runtime still checks the current implementation on each send.
+
 ## AArch64 follow-up on 2026-12-15
 
 On an Apple M4 running macOS 27.2.1 (26B131), the geometric mean over 120 kernels completed
