@@ -340,7 +340,9 @@ impl GuestView {
 
     /// Whether every page of `[va, end)` is mapped in this process.
     fn host_readable(&self, va: u64, end: u64) -> bool {
-        let page = machish::memory::host_page_size();
+        #[dynamic]
+        static PAGE_SIZE: u64 = machish::memory::host_page_size();
+        let page = *PAGE_SIZE;
         let mut at = va & !(page - 1);
         while at < end {
             if !self.mapped.known(at) {
@@ -764,6 +766,7 @@ impl Vm {
 
     /// As [`Vm::call`], with the whole initial register context supplied - the
     /// form a thunk needs, since it has floating-point arguments to place too.
+    #[inline]
     pub fn call_with(&self, entry: u64, ctx: RegisterContext) -> Result<u64, VmError> {
         self.call_with_stack(entry, ctx, &[]).map(|r| r.rax)
     }
@@ -772,10 +775,11 @@ impl Vm {
     ///
     /// Registers alone cannot express every call, and the case that forces this is not
     /// exotic: an aggregate SysV classifies MEMORY travels there.
+    #[inline]
     pub fn call_with_stack(
         &self,
         entry: u64,
-        ctx: RegisterContext,
+        mut ctx: RegisterContext,
         stack: &[u8],
     ) -> Result<Returned, VmError> {
         // A thread the guest spawned reaches here first, through a thunk, with
@@ -798,14 +802,19 @@ impl Vm {
         self.view
             .store(rsp, &crate::retstub::address().to_le_bytes())
             .map_err(|source| VmError::Stack { source })?;
-        self.enter(state, entry, ctx, rsp)
+        self.enter(state, entry, &mut ctx, rsp)
     }
 
     /// Enter guest code at `entry` with `rsp` exactly as given, and **no return
     /// address**.
-    pub fn jump_to(&self, entry: u64, ctx: RegisterContext, rsp: u64) -> Result<Returned, VmError> {
+    pub fn jump_to(
+        &self,
+        entry: u64,
+        mut ctx: RegisterContext,
+        rsp: u64,
+    ) -> Result<Returned, VmError> {
         let state = crate::thread::ensure()?;
-        self.enter(state, entry, ctx, rsp)
+        self.enter(state, entry, &mut ctx, rsp)
     }
 
     /// Run the guest from `entry` with `rsp`, and service its exits until the entry
@@ -818,7 +827,7 @@ impl Vm {
         &self,
         state: &crate::thread::ThreadState,
         entry: u64,
-        mut ctx: RegisterContext,
+        ctx: &mut RegisterContext,
         rsp: u64,
     ) -> Result<Returned, VmError> {
         if state.depth.get() >= MAX_DEPTH {
@@ -844,15 +853,15 @@ impl Vm {
         // thread*, for the same reason and in the same place as `gs_base`, and set
         // through microlift's own `ThreadLinks::attach` so that a field added to the
         // pair is not a store this crate has to remember to add.
-        state.code().attach(&mut ctx);
+        state.code().attach(ctx);
         // Resumed where the entry below this one left off rather than at the top, so a
         // callback's first `call` does not overwrite the frame its caller will return
         // through. Read from that entry's own context, which is still the published
         // one here - `publish_context` below is what displaces it.
-        microlift::runtime::ThreadLinks::resume_call_return(&mut ctx, state.published_context());
+        microlift::runtime::ThreadLinks::resume_call_return(ctx, state.published_context());
         state
             .code()
-            .resume_side_stack(&mut ctx, state.published_context());
+            .resume_side_stack(ctx, state.published_context());
 
         let saved_rsp = state.rsp.get();
         state.rsp.set(rsp);
@@ -862,11 +871,11 @@ impl Vm {
         let outer_entry = state.enter();
         // Publish the register context for the duration, for the same shape of
         // reason and a different reader.
-        let outer_context = state.publish_context(&mut ctx);
+        let outer_context = state.publish_context(ctx);
         // Publish the VM for the duration: a thunk called from inside a host
         // function has no other way to find it. See `crate::thunk`.
-        let result = crate::thunk::with_current(self, || self.run_loop(state, &mut ctx));
-        crate::stats::record_returns(&ctx);
+        let result = crate::thunk::with_current(self, || self.run_loop(state, ctx));
+        crate::stats::record_returns(ctx);
         state.restore_context(outer_context);
         state.leave(outer_entry);
         state.depth.set(state.depth.get() - 1);
