@@ -1056,7 +1056,8 @@ impl CodeCache {
         let mut published = self.write();
         let published = &mut *published;
         let mut retired = Vec::new();
-        for page in crate::smc::take_pending() {
+        let drain = crate::smc::take_pending();
+        for page in drain.pages() {
             let start = page.start();
             let Some(snaps) = published.snapshots.get_mut(&start) else {
                 continue;
@@ -1087,6 +1088,9 @@ impl CodeCache {
             crate::stats::record_retired(retired.len());
             crate::smc::retire(&retired);
         }
+        // Only now: until then a thread that skipped draining because the list
+        // was empty would enter what this is about to retire.
+        drop(drain);
     }
 
     /// Retire every translation, when something they all took for granted changed.
