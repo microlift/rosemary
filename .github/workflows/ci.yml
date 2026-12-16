@@ -24,6 +24,10 @@ jobs:
             mold: true
           - os: macos-latest
             mold: false
+            package_manager: brew
+          - os: macos-15-intel
+            mold: false
+            package_manager: macports
     steps:
       - uses: actions/checkout@v7
       - name: Install native dependencies
@@ -43,8 +47,27 @@ jobs:
             gstreamer1.0-plugins-base \
             zlib1g-dev
       - name: Install native dependencies
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.package_manager == 'brew'
         run: brew install gstreamer sdl3 pkgconf
+      - name: Install native dependencies
+        if: runner.os == 'macOS' && matrix.package_manager == 'macports'
+        env:
+          MACPORTS_VERSION: 2.12.7
+        run: |
+          curl --fail --location --retry 3 \
+            --output /tmp/macports.pkg \
+            "https://github.com/macports/macports-base/releases/download/v${MACPORTS_VERSION}/MacPorts-${MACPORTS_VERSION}-15-Sequoia.pkg"
+          sudo installer -pkg /tmp/macports.pkg -target /
+          sudo /opt/local/bin/port -N install \
+            SDL3 \
+            gstreamer1 \
+            gstreamer1-gst-plugins-base \
+            gstreamer1-gst-libav \
+            pkgconfig
+          echo "/opt/local/bin" >> "$GITHUB_PATH"
+          echo "/opt/local/sbin" >> "$GITHUB_PATH"
+          echo "PKG_CONFIG_PATH=/opt/local/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "GST_PLUGIN_SYSTEM_PATH_1_0=/opt/local/lib/gstreamer-1.0" >> "$GITHUB_ENV"
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: nightly
