@@ -80,7 +80,8 @@ fn a_vector_move_stays_one_guest_access() {
         }) {
             let value = match data.opcode() {
                 Opcode::Load => f.dfg.first_result(i),
-                Opcode::Store | Opcode::AtomicStore => f.dfg.inst_args(i)[0],
+                Opcode::Store => f.dfg.inst_args(i)[0],
+                // Exclusives fault on non-cacheable guest memory.
                 op => panic!("unexpected guest access {op:?}"),
             };
             assert_eq!(f.dfg.value_type(value).bytes(), 16);
@@ -90,7 +91,7 @@ fn a_vector_move_stays_one_guest_access() {
     // An aligned store can have its own branch.
     assert!(matches!(
         accesses.as_slice(),
-        [Opcode::Load, Opcode::Store] | [Opcode::Load, Opcode::AtomicStore, Opcode::Store]
+        [Opcode::Load, Opcode::Store] | [Opcode::Load, Opcode::Store, Opcode::Store]
     ));
     let tr = Translation::compile(code, IP).unwrap();
     let input = core::array::from_fn::<_, 32, _>(|i| i as u8);
