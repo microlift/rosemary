@@ -68,7 +68,7 @@ pub fn set_write_hook(hook: WriteHook) {
 }
 
 fn page() -> u64 {
-    super::info::page_size()
+    starnix::system::page_size()
 }
 
 /// `[address, address + size)` widened to whole pages, as Mach widens every

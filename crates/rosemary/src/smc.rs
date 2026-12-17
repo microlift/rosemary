@@ -94,8 +94,7 @@ fn init() -> &'static [Page] {
     if let Some(t) = table() {
         return t;
     }
-    // SAFETY: `sysconf` has no preconditions.
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let size = starnix::system::page_size();
     PAGE_SHIFT.store(size.trailing_zeros(), Ordering::Relaxed);
     let layout = std::alloc::Layout::array::<Page>(CAPACITY).expect("page table layout");
     // SAFETY: a non-zero layout; zeroed memory is a table of empty slots.

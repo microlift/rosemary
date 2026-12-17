@@ -489,8 +489,7 @@ unsafe fn stats(zone: *mut MallocZone) -> Statistics {
 }
 
 fn page_size() -> usize {
-    // SAFETY: a plain query.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+    starnix::system::page_size() as usize
 }
 
 unsafe fn mmap_anonymous(len: usize) -> *mut c_void {

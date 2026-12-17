@@ -37,11 +37,6 @@ static PAGES: Mutex<Pages> = Mutex::new(Pages {
     free: Vec::new(),
 });
 
-fn page_size() -> usize {
-    // SAFETY: no preconditions.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
-}
-
 /// The stubs for one slot, given how far behind each stub its data word is.
 #[cfg(target_arch = "x86_64")]
 fn stub(page: usize) -> [u8; SLOT] {
@@ -87,7 +82,7 @@ fn stub(_page: usize) -> [u8; SLOT] {
 
 /// Map one more pair of pages and add its slots to the free list.
 fn grow(pages: &mut Pages) {
-    let page = page_size();
+    let page = starnix::system::page_size() as usize;
     // SAFETY: a fresh private anonymous mapping.
     let base = unsafe {
         libc::mmap(
@@ -131,7 +126,7 @@ fn grow(pages: &mut Pages) {
 
 /// The data word behind `imp`, if `imp` is a stub this module made.
 fn data_word(pages: &Pages, imp: usize) -> Option<&'static AtomicUsize> {
-    let page = page_size();
+    let page = starnix::system::page_size() as usize;
     let base = *pages
         .bases
         .iter()
@@ -157,7 +152,7 @@ pub unsafe extern "C" fn imp_implementationWithBlock(block: Id) -> Imp {
         grow(&mut pages);
     }
     let code = pages.free.pop().expect("grow added slots");
-    let page = page_size();
+    let page = starnix::system::page_size() as usize;
     // SAFETY: the data word of a slot nobody else holds.
     unsafe { &*((code - page) as *const AtomicUsize) }.store(block as usize, Ordering::Release);
     #[cfg(target_arch = "x86_64")]
@@ -185,7 +180,7 @@ pub unsafe extern "C" fn imp_removeBlock(imp: Imp) -> bool {
     if block.is_null() {
         return false;
     }
-    let page = page_size();
+    let page = starnix::system::page_size() as usize;
     pages.free.push((word as *const _ as usize) + page);
     drop(pages);
     crate::block::release(block);

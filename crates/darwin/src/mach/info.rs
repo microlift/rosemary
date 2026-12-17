@@ -145,9 +145,7 @@ const _: () = {
     assert!(std::mem::offset_of!(TaskVmInfo, phys_footprint) == 144);
 };
 
-pub(crate) fn page_size() -> u64 {
-    (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u64
-}
+use starnix::system::page_size;
 
 /// `vm_size_t vm_page_size`, `vm_size_t vm_page_mask` and `int vm_page_shift` -
 /// the three data symbols `<mach/vm_param.h>` publishes beside
@@ -503,7 +501,7 @@ fn vm_pages() -> VmStatistics64 {
     let memory = starnix::system::memory();
     // The host counts bytes and Mach counts pages, so a machine whose page
     // size is not 4 KiB converts rather than assuming.
-    let pages = |bytes: u64| (bytes / page_size().max(1)) as u32;
+    let pages = |bytes: u64| (bytes / page_size()) as u32;
     VmStatistics64 {
         free_count: pages(memory.free),
         active_count: pages(memory.active),

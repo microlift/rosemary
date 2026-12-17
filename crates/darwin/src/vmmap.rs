@@ -146,7 +146,7 @@ pub fn map_superpages(
     use crate::mach::kern::*;
     use crate::mach::local::{self, Backing, VM_FLAGS_ANYWHERE, VM_FLAGS_OVERWRITE};
 
-    let page = crate::mach::info::page_size();
+    let page = starnix::system::page_size();
     let fixed = flags & darwin::MAP_FIXED != 0;
     let errno = match (len as u64).checked_next_multiple_of(page) {
         _ if fixed && addr as u64 & (page - 1) != 0 => libc::EINVAL,

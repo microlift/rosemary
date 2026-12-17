@@ -2163,7 +2163,7 @@ mod tests {
     fn a_sender_that_deallocates_out_of_line_memory_gives_its_pages_up() {
         let port = allocate_receive();
         let mut address = 0u64;
-        let page = super::super::info::page_size();
+        let page = starnix::system::page_size();
         // SAFETY: a live local for the out-parameter.
         let rc = unsafe { super::super::vm::vm_allocate(space::TASK_SELF, &mut address, page, 1) };
         assert_eq!(rc, KERN_SUCCESS);
