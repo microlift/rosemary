@@ -59,13 +59,13 @@ At scale 0.1, condition variable ping-pong took 6.35 ms on the host, 21.07 ms un
 and 21.71 ms under HV with `--tso`. Map/unmap took 4.02, 11.74 and 12.09 ms, and thread
 creation took 2.16, 8.33 and 8.61 ms in the same order.
 
-## First improvement and remaining thread lifetime issue
+## Alternate signal stacks
 
 `sync_thread_spawn 1 8` creates and joins 18,000 workers including the cold call.
 With 16 KiB pages the guest ran out of memory zeroing a 512 KiB alternate signal stack
 in [thread entry](../../crates/rosemary/src/thread.rs). The stacks alone could touch
-8.79 GiB against an 8 GiB guest pool. [Reserving uninitialized storage](../../crates/rosemary/src/fault.rs)
-lets signal delivery write the frames on demand. The same workload completed with
+8.79 GiB against an 8 GiB guest pool. Reserving the storage uninitialized
+let signal delivery write the frames on demand. The same workload completed with
 checksum `00000000003d0900`. Anonymous faults per thread fell from about 35 to 5 in
 one-second samples.
 
@@ -79,10 +79,16 @@ the whole process. All runs returned the same checksum.
 | HV, 4 KiB | 51.83 | 22.08 | 581 | 188 |
 | HV, 16 KiB | 33.68 | 20.04 | 606 | 238 |
 
-The runtime still deliberately retains the reservation through thread exit. Track virtual
-size as well as RSS. A follow-up should reclaim storage only once no exit handler or signal
-can use it. Cover detached workers, `pthread_exit`, failed installation, existing alternate
-stacks and faults during teardown. Keep the main thread's exit reporting intact.
+Each stack is now an anonymous mapping owned by a raw pthread key. Its destructor runs when
+a secondary thread ends, including detached workers and `pthread_exit`. It disables the stack
+before unmapping it, so a fault in a later destructor is reported on the thread's own stack.
+macOS does not run key destructors on the main thread inside `exit`, so exit reporting keeps
+its stack. A stack the guest displaced is reinstalled rather than mapped again. One still in
+use by a handler that ended its thread is left mapped.
+
+On `sync_thread_spawn 1 8` without HV, virtual size fell by 9.0 GiB, which matches 18,000 leaked
+stacks. Under HV with 16 KiB pages, peak RSS fell from 1035 to 203 MiB. Five paired runs
+took a median of 185 ms before and 182 ms after. The checksum did not change.
 
 ## Follow-up order
 
