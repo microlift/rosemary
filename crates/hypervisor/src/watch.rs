@@ -12,9 +12,10 @@
 //! watched region check it at once. Until a region is retired, the companion
 //! reaches it through a [`HostView`], which shows what the guest still sees.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::hvf::HvIpa;
 use crate::phys::{HostIdentity, HostObjectRef, HostView, host_identity};
@@ -23,6 +24,13 @@ use crate::space::PAGE_ZERO_END;
 /// How often the sweeper looks. It bounds how long the guest can still see
 /// memory a driver freed with no call from this process.
 const SWEEP_PERIOD: Duration = Duration::from_millis(5);
+/// The sweeper idles at least this many times as long as its last sweep
+/// took, so it never takes more than a twentieth of a core: each region
+/// costs a Mach call, and a game can have a thousand watched.
+///
+/// FIXME (ACCURACY): past ~200 watched regions this stretches the bound
+/// beyond [`SWEEP_PERIOD`].
+const SWEEP_IDLE_RATIO: u32 = 19;
 
 /// What host memory at `[host, host + size)` was when it was captured.
 pub struct HostMapping {
@@ -70,9 +78,44 @@ struct Watched {
     mapping: HostMapping,
 }
 
+/// Watched regions by host address, so a reply's addresses find theirs
+/// without a pass over all of them.
+struct Index {
+    by_host: BTreeMap<(u64, HvIpa), Arc<Watched>>,
+    /// No region is larger, which bounds how far below an address a region
+    /// overlapping it can start.
+    longest: u64,
+}
+
+impl Index {
+    const fn new() -> Self {
+        Index {
+            by_host: BTreeMap::new(),
+            longest: 0,
+        }
+    }
+
+    /// The regions overlapping host `[start, end)`.
+    fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = &Arc<Watched>> {
+        let lowest = start.saturating_sub(self.longest);
+        self.by_host
+            .range((lowest, 0)..(end, 0))
+            .map(|(_, w)| w)
+            .filter(move |w| start < w.mapping.host + w.mapping.size)
+    }
+
+    /// Where the highest watched region ends.
+    fn end(&self) -> Option<u64> {
+        let (&(last, _), _) = self.by_host.last_key_value()?;
+        self.overlapping(last, u64::MAX)
+            .map(|w| w.mapping.host + w.mapping.size)
+            .max()
+    }
+}
+
 /// Regions watched and regions found stale; [`WATCH`] is the process's.
 struct Watch {
-    watched: Mutex<Vec<Arc<Watched>>>,
+    watched: Mutex<Index>,
     /// Regions found stale and not yet retired, by IPA.
     stale: Mutex<Vec<HvIpa>>,
     /// Whether `stale` is nonempty; changed only with it locked.
@@ -111,10 +154,13 @@ fn start_sweeper() {
     std::thread::Builder::new()
         .name("stale host memory sweeper".into())
         .spawn(|| {
+            let mut idle = SWEEP_PERIOD;
             loop {
-                std::thread::sleep(SWEEP_PERIOD);
+                std::thread::sleep(idle);
                 crate::stats::count(crate::stats::Event::RetireSweep);
+                let started = Instant::now();
                 WATCH.sweep();
+                idle = SWEEP_PERIOD.max(started.elapsed() * SWEEP_IDLE_RATIO);
             }
         })
         .expect("spawning the stale host memory sweeper");
@@ -123,17 +169,18 @@ fn start_sweeper() {
 impl Watch {
     const fn new() -> Self {
         Watch {
-            watched: Mutex::new(Vec::new()),
+            watched: Mutex::new(Index::new()),
             stale: Mutex::new(Vec::new()),
             pending: AtomicBool::new(false),
         }
     }
 
     fn add(&self, ipa: HvIpa, mapping: HostMapping) {
-        self.watched
-            .lock()
-            .unwrap()
-            .push(Arc::new(Watched { ipa, mapping }));
+        let mut index = self.watched.lock().unwrap();
+        index.longest = index.longest.max(mapping.size);
+        index
+            .by_host
+            .insert((mapping.host, ipa), Arc::new(Watched { ipa, mapping }));
     }
 
     fn stale_pending(&self) -> bool {
@@ -147,7 +194,13 @@ impl Watch {
     }
 
     fn snapshot(&self) -> Vec<Arc<Watched>> {
-        self.watched.lock().unwrap().clone()
+        self.watched
+            .lock()
+            .unwrap()
+            .by_host
+            .values()
+            .cloned()
+            .collect()
     }
 
     fn sweep(&self) {
@@ -156,10 +209,9 @@ impl Watch {
 
     /// Check `candidates`, stop watching those that changed and queue them.
     fn check(&self, candidates: &[Arc<Watched>]) {
-        let changed: Vec<HvIpa> = candidates
+        let changed: Vec<&Arc<Watched>> = candidates
             .iter()
             .filter(|w| !w.mapping.is_current())
-            .map(|w| w.ipa)
             .collect();
         if changed.is_empty() {
             return;
@@ -167,13 +219,20 @@ impl Watch {
         // Only the check that stops watching a region queues it, so one two
         // checks find at once is queued once.
         let mut queued = Vec::new();
-        self.watched.lock().unwrap().retain(|w| {
-            let gone = changed.contains(&w.ipa);
-            if gone {
-                queued.push(w.ipa);
+        {
+            let mut index = self.watched.lock().unwrap();
+            for w in changed {
+                let key = (w.mapping.host, w.ipa);
+                if index
+                    .by_host
+                    .get(&key)
+                    .is_some_and(|now| Arc::ptr_eq(now, w))
+                {
+                    index.by_host.remove(&key);
+                    queued.push(w.ipa);
+                }
             }
-            !gone
-        });
+        }
         if queued.is_empty() {
             return;
         }
@@ -184,12 +243,7 @@ impl Watch {
     }
 
     fn check_addresses_in(&self, bytes: &[u8]) {
-        let watched = self.snapshot();
-        let Some(hi) = watched
-            .iter()
-            .map(|w| w.mapping.host + w.mapping.size)
-            .max()
-        else {
+        let Some(hi) = self.watched.lock().unwrap().end() else {
             return;
         };
         // Structures pack 64-bit fields at 4-byte alignment. Page zero is
@@ -201,17 +255,24 @@ impl Watch {
             .collect();
         values.sort_unstable();
         values.dedup();
-        let mut candidates: Vec<Arc<Watched>> = Vec::new();
+        // A new mapping can start below the region it replaced and cover
+        // only part of it, so the address may be outside every region.
+        // Values inside an extent already found need no second lookup.
+        let mut extents: Vec<(u64, u64)> = Vec::new();
         for value in values {
-            // A new mapping can start below the region it replaced and cover
-            // only part of it, so the address may be outside every region.
-            let (start, end) = crate::phys::host_extent_at(value).unwrap_or((value, value + 1));
-            for w in watched
-                .iter()
-                .filter(|w| w.mapping.host < end && start < w.mapping.host + w.mapping.size)
-            {
-                if !candidates.iter().any(|c| c.ipa == w.ipa) {
-                    candidates.push(w.clone());
+            if extents.last().is_some_and(|&(_, end)| value < end) {
+                continue;
+            }
+            extents.push(crate::phys::host_extent_at(value).unwrap_or((value, value + 1)));
+        }
+        let mut candidates: Vec<Arc<Watched>> = Vec::new();
+        {
+            let index = self.watched.lock().unwrap();
+            for &(start, end) in &extents {
+                for w in index.overlapping(start, end) {
+                    if !candidates.iter().any(|c| Arc::ptr_eq(c, w)) {
+                        candidates.push(w.clone());
+                    }
                 }
             }
         }
@@ -481,6 +542,17 @@ mod tests {
         );
         map_shared(below, 2 * HOST_PAGE);
         watch.check_addresses_in(&below.to_le_bytes());
+        assert_eq!(watch.take_stale(), [0x1000]);
+    }
+
+    /// The new mapping starts inside the region, above where it begins.
+    #[test]
+    fn reply_naming_a_mapping_that_replaced_a_regions_tail_retires_it() {
+        let watch = Watch::new();
+        let host = watch_new(&watch, 0x1000, 2 * HOST_PAGE);
+        let tail = host + HOST_PAGE;
+        map_shared(tail, HOST_PAGE);
+        watch.check_addresses_in(&tail.to_le_bytes());
         assert_eq!(watch.take_stale(), [0x1000]);
     }
 

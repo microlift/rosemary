@@ -187,6 +187,15 @@ struct HostCopyPage {
     host: u64,
     /// Refreshed in place rather than invalidated.
     hot: bool,
+    /// Messages in a row after which the guest read the page again before the next.
+    streak: u32,
+}
+
+/// A `HostCopy` page the latest `drop_host_copies` invalidated, which the
+/// guest reading before the next one would extend the streak of.
+struct CooledPage {
+    va: u64,
+    streak: u32,
 }
 
 /// Most `HostCopy` pages refreshed in place after each message; each costs
@@ -195,6 +204,10 @@ const MAX_HOT_HOST_COPIES: usize = 8;
 /// How many messages a hot `HostCopy` page stays hot before it is
 /// invalidated again, to be made hot only if the guest reads it again.
 const HOT_HOST_COPY_ROUNDS: u64 = 256;
+/// How many messages in a row the guest must read a `HostCopy` page after
+/// before it is refreshed in place: one read less often costs less as a
+/// fault on each read than as a copy after every message.
+const HOT_HOST_COPY_STREAK: u32 = 4;
 
 /// Past this many pages, invalidating the whole TLB is cheaper.
 const MAX_PAGE_INVALIDATIONS: usize = 64;
@@ -254,6 +267,8 @@ pub struct GuestSpace {
     /// Populated pages of `HostCopy` mappings, which `drop_host_copies`
     /// refreshes or invalidates.
     host_copies: Vec<HostCopyPage>,
+    /// Pages the latest `drop_host_copies` invalidated.
+    cooled_host_copies: Vec<CooledPage>,
     /// Calls to `drop_host_copies`, which demotes every hot page now and then.
     host_copy_rounds: u64,
     /// `MACH_VM_RANGE_FIXED` ranges from `mach_vm_range_create`, which
@@ -329,6 +344,7 @@ impl GuestSpace {
             stale_tlb: StaleTlb::default(),
             stale_pending: Arc::default(),
             host_copies: Vec::new(),
+            cooled_host_copies: Vec::new(),
             host_copy_rounds: 0,
             fixed_ranges: Vec::new(),
             purgeable: BTreeMap::new(),
@@ -1063,6 +1079,11 @@ impl GuestSpace {
                 page.va = dst + (page.va - src);
             }
         }
+        for page in &mut self.cooled_host_copies {
+            if (src..end).contains(&page.va) {
+                page.va = dst + (page.va - src);
+            }
+        }
         let purgeable: Vec<(u64, (u64, u32))> = self
             .purgeable
             .range(src..end)
@@ -1166,6 +1187,8 @@ impl GuestSpace {
     /// pages to the pool if `free` (they are not borrowed host memory).
     fn clear_leaves(&mut self, start: u64, end: u64, free: bool) {
         self.host_copies.retain(|p| p.va < start || p.va >= end);
+        self.cooled_host_copies
+            .retain(|p| p.va < start || p.va >= end);
         // Only the leaves that exist: a mapping can span gigabytes, most of
         // it never touched.
         for (va, entry) in self.leaves(start, end) {
@@ -1196,6 +1219,8 @@ impl GuestSpace {
         // Now and then every page must prove again that the guest reads it.
         self.host_copy_rounds += 1;
         let keep_hot = !self.host_copy_rounds.is_multiple_of(HOT_HOST_COPY_ROUNDS);
+        // Read since the previous message or not, they are too late now.
+        self.cooled_host_copies.clear();
         for page in pages {
             if page.hot && keep_hot {
                 let host = self.phys().host_ptr(page.ipa).unwrap();
@@ -1214,20 +1239,32 @@ impl GuestSpace {
                     // SAFETY: as above.
                     unsafe { slot.write(entry & !pte::VALID) };
                     self.invalidate(page.va);
+                    self.cooled_host_copies.push(CooledPage {
+                        va: page.va,
+                        streak: page.streak,
+                    });
                 }
             }
         }
     }
 
-    /// Note a `HostCopy` page `touch` just filled. One filled before and
-    /// invalidated is one the guest keeps reading: refreshing it in place
-    /// is cheaper than a fault after every message.
-    fn note_host_copy(&mut self, va: u64, ipa: HvIpa, host: u64, refilled: bool) {
+    /// Note a `HostCopy` page `touch` just filled. One the guest reads again
+    /// after every message is cheaper to refresh in place than to fault on.
+    fn note_host_copy(&mut self, va: u64, ipa: HvIpa, host: u64) {
+        let streak = match self.cooled_host_copies.iter().position(|p| p.va == va) {
+            Some(i) => self
+                .cooled_host_copies
+                .swap_remove(i)
+                .streak
+                .saturating_add(1),
+            None => 0,
+        };
         self.host_copies.push(HostCopyPage {
             va,
             ipa,
             host,
-            hot: refilled,
+            hot: streak >= HOT_HOST_COPY_STREAK,
+            streak,
         });
         let hot = self.host_copies.iter().filter(|p| p.hot).count();
         if hot > MAX_HOT_HOST_COPIES
@@ -1375,7 +1412,7 @@ impl GuestSpace {
                     }
                     return Err(Fault::Io(va));
                 }
-                self.note_host_copy(page, ipa, host + (page - start), entry != 0);
+                self.note_host_copy(page, ipa, host + (page - start));
                 ipa
             }
         };

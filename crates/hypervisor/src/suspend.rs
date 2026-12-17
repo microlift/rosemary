@@ -716,6 +716,9 @@ pub fn may_block(number: u64) -> bool {
             | bsd::SYS_getattrlist
             | bsd::SYS_sysctl
             | bsd::SYS_sysctlbyname
+            | bsd::SYS_msync
+            | bsd::SYS_msync_nocancel
+            | bsd::SYS_bsdthread_ctl
     )
 }
 
