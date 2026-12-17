@@ -278,7 +278,7 @@ impl PageCache {
     /// The slot a page-aligned address maps to. Shifted past the page offset
     /// first, which is all zeros and would leave most of the table empty.
     fn slot(page: u64) -> usize {
-        (page >> 12) as usize & (PAGES - 1)
+        (page >> host_page_size().trailing_zeros()) as usize & (PAGES - 1)
     }
 
     /// Whether `page` is known to be mapped.
@@ -340,9 +340,7 @@ impl GuestView {
 
     /// Whether every page of `[va, end)` is mapped in this process.
     fn host_readable(&self, va: u64, end: u64) -> bool {
-        #[dynamic]
-        static PAGE_SIZE: u64 = machish::memory::host_page_size();
-        let page = *PAGE_SIZE;
+        let page = host_page_size();
         let mut at = va & !(page - 1);
         while at < end {
             if !self.mapped.known(at) {
@@ -355,6 +353,12 @@ impl GuestView {
         }
         true
     }
+}
+
+fn host_page_size() -> u64 {
+    #[dynamic]
+    static PAGE_SIZE: u64 = machish::memory::host_page_size();
+    *PAGE_SIZE
 }
 
 /// Whether the host has anything mapped at `[at, at+len)`.
