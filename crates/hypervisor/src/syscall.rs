@@ -1766,6 +1766,24 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
                 KERN_SUCCESS
             }
             mach::iokit_user_client_trap => crate::iokit::user_client_trap(k, &a.x),
+            // (target, *bytes_reclaimed, *next_sample)
+            mach::mach_vm_reclaim_update_kernel_accounting_trap => {
+                if a.x[0] != task_self {
+                    return MACH_SEND_INVALID_DEST;
+                }
+                if a.x[1] == 0 || a.x[2] == 0 {
+                    return KERN_INVALID_ARGUMENT;
+                }
+                match crate::reclaim::update_accounting(k) {
+                    Ok((bytes, next)) => {
+                        // xnu ignores a failed copyout here.
+                        let _ = copy_out(k, a.x[1], &bytes.to_le_bytes());
+                        let _ = copy_out(k, a.x[2], &next.to_le_bytes());
+                        KERN_SUCCESS
+                    }
+                    Err(kr) => u64::from(kr),
+                }
+            }
             _ => {
                 eprintln!("[hv] unimplemented mach trap {}", names::mach(trap));
                 MACH_SEND_INVALID_DEST

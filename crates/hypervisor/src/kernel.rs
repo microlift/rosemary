@@ -175,6 +175,8 @@ pub struct Process {
     pub all_image_info: Mutex<DyldImageInfo>,
     /// The DOF dyld registered with the DTrace helper device.
     pub dtrace: crate::dtrace::Helpers,
+    /// Its deferred reclamation ring, which libmalloc frees into.
+    pub reclaim: crate::reclaim::Buffer,
     /// The host process standing in for this one, for all but the first.
     pub stub: Mutex<Option<crate::stub::Stub>>,
     /// How its stub sends its messages to host services, for a process that has one.
@@ -224,6 +226,7 @@ impl Process {
             code_identity: Mutex::new(None),
             all_image_info: Mutex::default(),
             dtrace: Default::default(),
+            reclaim: Default::default(),
             stub: Mutex::new(None),
             relay: std::sync::OnceLock::new(),
         }
@@ -236,6 +239,7 @@ impl Process {
         *self.code_identity.lock().unwrap() = program.code_identity();
         *self.all_image_info.lock().unwrap() = image.all_image_info;
         self.dtrace.clear();
+        self.reclaim.clear();
     }
 
     pub fn timebase_offset(&self) -> u64 {

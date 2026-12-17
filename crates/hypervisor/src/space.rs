@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use machish::memory::{AddressSpace, Placement, Prot};
@@ -1576,6 +1576,30 @@ impl GuestSpace {
         let mut b = [0u8; 8];
         self.copy_in(va, &mut b)?;
         Ok(u64::from_le_bytes(b))
+    }
+
+    /// The aligned word at `va`, read in one access: guest threads may be
+    /// storing to it as it is read.
+    pub fn load_word(&mut self, va: u64) -> Result<u64, Fault> {
+        Ok(self.word(va, Access::Read)?.load(Ordering::SeqCst))
+    }
+
+    /// Store the aligned word at `va` in one access.
+    pub fn store_word(&mut self, va: u64, value: u64) -> Result<(), Fault> {
+        self.word(va, Access::Write)?.store(value, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn word(&mut self, va: u64, access: Access) -> Result<&AtomicU64, Fault> {
+        assert!(va.is_multiple_of(8), "unaligned guest word at {va:#x}");
+        let ipa = self.touch(va, access)?;
+        let host = self
+            .phys()
+            .host_ptr(ipa + (va & (page_size() - 1)))
+            .ok_or(Fault::Unmapped(va))?;
+        // SAFETY: an aligned word of a guest page, which stays mapped while
+        // the space is borrowed.
+        Ok(unsafe { AtomicU64::from_ptr(host.cast()) })
     }
 }
 

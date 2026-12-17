@@ -103,3 +103,23 @@ fn reallocate_leaves_a_forked_childs_copy_of_moved_pages_alone() {
 fn realloc_of_a_huge_allocation_keeps_its_contents() {
     run_guest("reallocate.c", &["malloc"]);
 }
+
+#[test]
+fn a_reclaim_flush_deallocates_or_frees_entries_and_keeps_cancelled_ones() {
+    run_guest("reclaim_ring.c", &["flush"]);
+}
+
+#[test]
+fn a_reclaim_resize_reclaims_every_entry_within_the_reservation() {
+    run_guest("reclaim_ring.c", &["resize"]);
+}
+
+#[test]
+fn fork_copies_the_reclaim_ring() {
+    run_guest("reclaim_ring.c", &["fork"]);
+}
+
+#[test]
+fn exec_drops_the_reclaim_ring() {
+    run_guest("reclaim_ring.c", &["exec"]);
+}

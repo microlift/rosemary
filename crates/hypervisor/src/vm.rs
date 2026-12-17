@@ -211,7 +211,11 @@ const MACH_VM_REMAP: u32 = 4813;
 const MACH_VM_REGION: u32 = 4816;
 const MACH_MAKE_MEMORY_ENTRY: u32 = 4817;
 const MACH_VM_PURGABLE_CONTROL: u32 = 4818;
+const MACH_VM_DEFERRED_RECLAMATION_BUFFER_ALLOCATE: u32 = 4822;
+const MACH_VM_DEFERRED_RECLAMATION_BUFFER_FLUSH: u32 = 4823;
 const MACH_VM_RANGE_CREATE: u32 = 4825;
+const MACH_VM_DEFERRED_RECLAMATION_BUFFER_RESIZE: u32 = 4826;
+const MACH_VM_DEFERRED_RECLAMATION_BUFFER_QUERY: u32 = 4828;
 const MACH_VM_REALLOCATE: u32 = 4829;
 /// The `mach_vm` (4800) and older `vm_map` (3800) subsystems.
 const MACH_VM_SUBSYSTEM: core::ops::Range<u32> = 4800..4900;
@@ -353,6 +357,21 @@ pub fn routine(k: &mut Kernel, id: u32, req: &[u8]) -> Option<(u32, Vec<u8>)> {
             };
             Some(reallocate(k, &r).map(|at| at.to_le_bytes().to_vec()))
         })(),
+        // (len, max_len) -> address, next sample time
+        MACH_VM_DEFERRED_RECLAMATION_BUFFER_ALLOCATE => (|| {
+            let (len, max_len) = (u32_at(a)?, u32_at(a + 4)?);
+            Some(crate::reclaim::allocate(k, len, max_len).map(words))
+        })(),
+        // (num_entries_to_reclaim) -> bytes_reclaimed, next sample time
+        MACH_VM_DEFERRED_RECLAMATION_BUFFER_FLUSH => {
+            u32_at(a).map(|count| crate::reclaim::flush(k, count).map(words))
+        }
+        // (new_len) -> bytes_reclaimed, next sample time
+        MACH_VM_DEFERRED_RECLAMATION_BUFFER_RESIZE => {
+            u32_at(a).map(|len| crate::reclaim::resize(k, len).map(words))
+        }
+        // () -> address, size
+        MACH_VM_DEFERRED_RECLAMATION_BUFFER_QUERY => Some(Ok(words(crate::reclaim::query(k)))),
         // (flavor, recipes: count, then bytes)
         MACH_VM_RANGE_CREATE => (|| {
             let (flavor, count) = (u32_at(a)?, u32_at(a + 4)? as usize);
@@ -391,6 +410,11 @@ pub fn routine(k: &mut Kernel, id: u32, req: &[u8]) -> Option<(u32, Vec<u8>)> {
         Some(Err(kr)) => (kr, Vec::new()),
         None => (KERN_INVALID_ARGUMENT, Vec::new()),
     })
+}
+
+/// Two words of reply arguments.
+fn words((a, b): (u64, u64)) -> Vec<u8> {
+    [a.to_le_bytes(), b.to_le_bytes()].concat()
 }
 
 /// Answer `_mach_make_memory_entry`, whose reply carries a port and so is a

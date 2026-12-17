@@ -521,6 +521,7 @@ pub mod mach {
     pub const swtch: u32 = 60;
     pub const thread_switch: u32 = 61;
     pub const clock_sleep_trap: u32 = 62;
+    pub const mach_vm_reclaim_update_kernel_accounting_trap: u32 = 63;
     pub const host_create_mach_voucher_trap: u32 = 70;
     pub const mach_voucher_extract_attr_recipe_trap: u32 = 72;
     pub const _kernelrpc_mach_port_type_trap: u32 = 76;
