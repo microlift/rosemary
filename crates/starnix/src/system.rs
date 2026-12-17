@@ -44,6 +44,7 @@ static PROTECTION_GRANULE: u64 = sys::protection_granule().unwrap_or_else(page_s
 
 /// The smallest range the kernel maps and protects, which may be finer than
 /// the [`page_size`] processes are told to lay themselves out by.
+#[inline(always)]
 pub fn protection_granule() -> u64 {
     *PROTECTION_GRANULE
 }
@@ -60,6 +61,7 @@ static PAGE_SIZE: u64 = {
 };
 
 /// The page size processes lay themselves out by.
+#[inline(always)]
 pub fn page_size() -> u64 {
     *PAGE_SIZE
 }
