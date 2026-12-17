@@ -11,6 +11,7 @@
 
 pub mod amfi;
 pub mod arm;
+mod dtrace;
 pub mod exec;
 pub mod fd;
 mod forward;

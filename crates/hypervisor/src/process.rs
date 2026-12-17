@@ -420,6 +420,7 @@ fn new_child(
     *process.pthread.lock().unwrap() = *parent.pthread.lock().unwrap();
     *process.code_identity.get_mut().unwrap() = *parent.code_identity.lock().unwrap();
     *process.all_image_info.get_mut().unwrap() = *parent.all_image_info.lock().unwrap();
+    process.dtrace = parent.dtrace.inherit();
     let process = Arc::new(process);
     let weak = Arc::downgrade(&process);
     // A stub that cannot report signals still holds the pid and status.

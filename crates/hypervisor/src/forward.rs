@@ -299,6 +299,9 @@ pub(crate) fn forward(k: &mut Kernel, number: u32, a: &Args) -> Option<SysResult
 }
 
 fn ioctl(k: &mut Kernel, a: &Args) -> SysResult {
+    if let Some(result) = crate::dtrace::ioctl(k, a) {
+        return result;
+    }
     let command = a.x[1] & u64::from(u32::MAX);
     if command == SIOCGIFCONF {
         let mut ifconf = copy_in(k, a.x[2], IFCONF_SIZE)?;
@@ -362,6 +365,7 @@ fn flat_ioctl(command: u64) -> bool {
             | libc::TIOCSETA
             | libc::TIOCSETAW
             | libc::TIOCSETAF
+            | libc::CTLIOCGINFO
     )
 }
 

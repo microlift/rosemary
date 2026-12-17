@@ -63,3 +63,43 @@ fn task_dyld_info_names_the_guests_own_dyld() {
 fn dyld_may_expand_rpath_in_an_unrestricted_program() {
     run_guest("dyld_state.c", &["policy"]);
 }
+
+#[test]
+fn dof_registrations_get_generations_that_fork_copies_and_exec_drops() {
+    run_guest("dtrace_helper.c", &[]);
+}
+
+#[test]
+fn a_kernel_control_name_resolves_to_its_id() {
+    run_guest("kern_control.c", &[]);
+}
+
+#[test]
+fn reallocate_grows_in_place_with_the_first_mappings_attributes() {
+    run_guest("reallocate.c", &["in-place"]);
+}
+
+#[test]
+fn reallocate_moves_pages_with_their_protection() {
+    run_guest("reallocate.c", &["move"]);
+}
+
+#[test]
+fn reallocate_to_a_fixed_address_obeys_overwrite_and_the_mask() {
+    run_guest("reallocate.c", &["fixed"]);
+}
+
+#[test]
+fn reallocate_refuses_what_xnu_refuses() {
+    run_guest("reallocate.c", &["errors"]);
+}
+
+#[test]
+fn reallocate_leaves_a_forked_childs_copy_of_moved_pages_alone() {
+    run_guest("reallocate.c", &["fork"]);
+}
+
+#[test]
+fn realloc_of_a_huge_allocation_keeps_its_contents() {
+    run_guest("reallocate.c", &["malloc"]);
+}

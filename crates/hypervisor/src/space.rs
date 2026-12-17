@@ -1010,6 +1010,73 @@ impl GuestSpace {
         self.shm_attachments.retain(|&s, _| s < start || s >= end);
     }
 
+    /// Whether [`relocate`](Self::relocate) can move `[start, end)`: pages a
+    /// fork shares are found by their address in every process sharing them.
+    pub fn relocatable(&self, start: u64, end: u64) -> bool {
+        self.vmas
+            .range(..end)
+            .rev()
+            .take_while(|(_, vma)| vma.end > start)
+            .all(|(_, vma)| vma.shared.is_none())
+    }
+
+    /// Move the mappings in `[src, end)` and their pages to `dst`, as xnu
+    /// moves map entries: no page is copied, and copy-on-write stays as it
+    /// was. The range must be [`relocatable`](Self::relocatable) and the
+    /// destination free.
+    pub fn relocate(&mut self, src: u64, end: u64, dst: u64) -> Result<(), Fault> {
+        debug_assert!(self.relocatable(src, end) && self.is_free(dst, end - src));
+        let leaves = self.leaves(src, end);
+        // Every table first, so running out of pool pages changes nothing.
+        for &(va, _) in &leaves {
+            self.walk(dst + (va - src), true)?
+                .ok_or(Fault::OutOfMemory)?;
+        }
+        self.split(src);
+        self.split(end);
+        let moved: Vec<(u64, Vma)> = self
+            .vmas
+            .range(src..end)
+            .map(|(&s, v)| (s, v.clone()))
+            .collect();
+        for (start, mut vma) in moved {
+            self.vmas.remove(&start);
+            vma.end = dst + (vma.end - src);
+            self.vmas.insert(dst + (start - src), vma);
+        }
+        for (va, entry) in leaves {
+            if let (Ok(Some(from)), Ok(Some(to))) =
+                (self.walk(va, false), self.walk(dst + (va - src), false))
+            {
+                // SAFETY: live level-3 slots; the destination's was empty.
+                unsafe {
+                    from.write(0);
+                    to.write(entry);
+                }
+            }
+            if entry & pte::VALID != 0 {
+                self.invalidate(va);
+            }
+        }
+        for page in &mut self.host_copies {
+            if (src..end).contains(&page.va) {
+                page.va = dst + (page.va - src);
+            }
+        }
+        let purgeable: Vec<(u64, (u64, u32))> = self
+            .purgeable
+            .range(src..end)
+            .map(|(&s, &v)| (s, v))
+            .collect();
+        for (start, (record_end, state)) in purgeable {
+            self.purgeable.remove(&start);
+            let record_end = dst + (record_end.min(end) - src);
+            self.purgeable
+                .insert(dst + (start - src), (record_end, state));
+        }
+        Ok(())
+    }
+
     /// Unmap guest mappings of host memory the host has since unmapped or
     /// replaced, so the next touch faults and adopts what is there now.
     /// Returns the retired regions' IPAs, still in stage 2.

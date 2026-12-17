@@ -173,6 +173,8 @@ pub struct Process {
     pub code_identity: Mutex<Option<crate::amfi::CodeIdentity>>,
     /// dyld's image list, once exec or dyld has named it.
     pub all_image_info: Mutex<DyldImageInfo>,
+    /// The DOF dyld registered with the DTrace helper device.
+    pub dtrace: crate::dtrace::Helpers,
     /// The host process standing in for this one, for all but the first.
     pub stub: Mutex<Option<crate::stub::Stub>>,
     /// How its stub sends its messages to host services, for a process that has one.
@@ -221,6 +223,7 @@ impl Process {
             execing: AtomicBool::new(false),
             code_identity: Mutex::new(None),
             all_image_info: Mutex::default(),
+            dtrace: Default::default(),
             stub: Mutex::new(None),
             relay: std::sync::OnceLock::new(),
         }
@@ -232,6 +235,7 @@ impl Process {
     pub fn record_exec(&self, program: &crate::exec::Program, image: &crate::exec::Exec) {
         *self.code_identity.lock().unwrap() = program.code_identity();
         *self.all_image_info.lock().unwrap() = image.all_image_info;
+        self.dtrace.clear();
     }
 
     pub fn timebase_offset(&self) -> u64 {
