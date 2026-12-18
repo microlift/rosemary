@@ -243,16 +243,28 @@ impl Watch {
     }
 
     fn check_addresses_in(&self, bytes: &[u8]) {
-        let Some(hi) = self.watched.lock().unwrap().end() else {
-            return;
+        let mut values: Vec<u64> = {
+            let index = self.watched.lock().unwrap();
+            let Some(hi) = index.end() else {
+                return;
+            };
+            // Structures pack 64-bit fields at 4-byte alignment. Page zero
+            // is never mapped, so smaller values cannot be addresses.
+            // FIXME (ACCURACY): a new mapping is taken to start at most a
+            // region's length below the region it replaced, so each lookup
+            // below costs a Mach call only for values near a region.
+            (0..bytes.len().saturating_sub(7))
+                .step_by(4)
+                .map(|at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()))
+                .filter(|&value| {
+                    (PAGE_ZERO_END..hi).contains(&value)
+                        && index
+                            .overlapping(value, value.saturating_add(index.longest + 1))
+                            .next()
+                            .is_some()
+                })
+                .collect()
         };
-        // Structures pack 64-bit fields at 4-byte alignment. Page zero is
-        // never mapped, so smaller values cannot be addresses.
-        let mut values: Vec<u64> = (0..bytes.len().saturating_sub(7))
-            .step_by(4)
-            .map(|at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()))
-            .filter(|value| (PAGE_ZERO_END..hi).contains(value))
-            .collect();
         values.sort_unstable();
         values.dedup();
         // A new mapping can start below the region it replaced and cover
