@@ -207,6 +207,10 @@ fn device_registers_the_metal_object_graph() {
         ),
         (c"RosemaryMTLCommandBuffer", "GPUStartTime"),
         (c"RosemaryMTLCommandBuffer", "GPUEndTime"),
+        (
+            c"RosemaryMTLCommandBuffer",
+            "presentDrawable:afterMinimumDuration:",
+        ),
         (c"MTLRenderPassDescriptor", "colorAttachments"),
         (c"MTLRenderPipelineDescriptor", "setVertexFunction:"),
         (c"MTLSamplerDescriptor", "setMinFilter:"),
