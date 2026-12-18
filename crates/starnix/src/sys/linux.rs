@@ -508,6 +508,7 @@ pub fn peer(fd: RawFd) -> Option<Peer> {
     Some(Peer {
         pid: Some(cred.pid.as_raw_pid()),
         uid: cred.uid.as_raw(),
+        gid: cred.gid.as_raw(),
     })
 }
 

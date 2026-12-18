@@ -157,6 +157,7 @@ const _: () = assert!(
 /// its control block - and so the block - to a later thread.
 #[cfg(not(target_os = "macos"))]
 fn allocate() -> u64 {
+    crate::pthread::register_current();
     let thread = crate::pthread::handle::current();
     let base = thread + crate::pthread::handle::TSD_OFFSET as u64;
     // SAFETY: `handle` leaked a `SIZE`-byte block for this thread, which the

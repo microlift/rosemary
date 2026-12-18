@@ -27,6 +27,20 @@ const _: () = assert!(8 + BODY <= object::size::ONCE);
 ///
 /// `at` is a guest `pthread_once_t *`.
 pub unsafe fn once<F: FnOnce()>(at: u64, body: F) -> i32 {
+    unsafe {
+        once_with_status(at, || {
+            body();
+            true
+        })
+    }
+}
+
+/// Retry if the callback returns false, as on a pending emulated thread exit.
+///
+/// # Safety
+///
+/// The control must remain a live pthread_once_t for the duration of the call.
+pub unsafe fn once_with_status(at: u64, body: impl FnOnce() -> bool) -> i32 {
     if at == 0 {
         return err::EINVAL;
     }
@@ -44,19 +58,11 @@ pub unsafe fn once<F: FnOnce()>(at: u64, body: F) -> i32 {
     if state.load(Ordering::Acquire) == DONE {
         return 0;
     }
-    let mut body = Some(body);
     loop {
         match state.compare_exchange(NEVER, RUNNING, Ordering::Acquire, Ordering::Acquire) {
             Ok(_) => {
-                // A routine that never returns leaves this `RUNNING` forever, which is
-                // what a real `pthread_once` does too.
-                body.take().expect("the routine runs once")();
-                // Pair with the sleeper registration before deciding whether to wake.
-                state.store(DONE, Ordering::SeqCst);
-                if record.u32(SLEEPERS).load(Ordering::SeqCst) != 0 {
-                    // SAFETY: the state word of a live `pthread_once_t`.
-                    let _ = unsafe { wait_word::wake_u32(state, WakeCount::All, Scope::Private) };
-                }
+                let completed = body();
+                finish(&record, if completed { DONE } else { NEVER });
                 return 0;
             }
             Err(DONE) => return 0,
@@ -69,6 +75,19 @@ pub unsafe fn once<F: FnOnce()>(at: u64, body: F) -> i32 {
             }
         }
     }
+}
+
+fn finish(record: &Record, next: u32) {
+    let state = record.u32(STATE);
+    state.store(next, Ordering::SeqCst);
+    if record.u32(SLEEPERS).load(Ordering::SeqCst) != 0 {
+        let _ = unsafe { wait_word::wake_u32(state, WakeCount::All, Scope::Private) };
+    }
+}
+
+unsafe extern "C" fn abandon(control: *mut libc::c_void) {
+    let record = unsafe { Record::at(control as u64, Kind::Once) };
+    finish(&record, NEVER);
 }
 
 /// `int pthread_once(pthread_once_t *, void (*routine)(void))`
@@ -86,7 +105,11 @@ pub unsafe extern "C" fn once_entry(at: u64, routine: Option<extern "C" fn()>) -
     let Some(routine) = routine else {
         return err::EINVAL;
     };
-    unsafe { once(at, || routine()) }
+    unsafe {
+        once(at, || {
+            crate::call_as_darwin!(super::rosemary_with_cleanup(routine, abandon, at as *mut _))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -154,5 +177,34 @@ mod tests {
         );
         assert_eq!(unsafe { once(control.at(), || unreachable!()) }, 0);
         assert_eq!(ran.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn abandoned_initializer_wakes_an_existing_waiter() {
+        use std::time::{Duration, Instant};
+        let control = Once::zeroed();
+        let record = unsafe { Record::at(control.at(), Kind::Once) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = Arc::clone(&control);
+        let mut waiter = None;
+        let first = || {
+            waiter = Some(std::thread::spawn(move || unsafe {
+                once(other.at(), || tx.send(()).unwrap())
+            }));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while record.u32(SLEEPERS).load(Ordering::Acquire) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "second caller did not start waiting"
+                );
+                std::thread::yield_now();
+            }
+            false
+        };
+        assert_eq!(unsafe { once_with_status(control.at(), first) }, 0);
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("waiter must retry");
+        assert_eq!(waiter.unwrap().join().unwrap(), 0);
+        assert_eq!(unsafe { once(control.at(), || unreachable!()) }, 0);
     }
 }

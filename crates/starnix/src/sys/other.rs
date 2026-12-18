@@ -136,7 +136,11 @@ pub fn peer(fd: RawFd) -> Option<Peer> {
     let (mut uid, mut gid) = (0, 0);
     // SAFETY: two writable ids.
     let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
-    (rc == 0).then_some(Peer { pid: None, uid })
+    (rc == 0).then_some(Peer {
+        pid: None,
+        uid,
+        gid,
+    })
 }
 
 pub fn in_use(_pid: i32) -> Option<crate::process::InUse> {

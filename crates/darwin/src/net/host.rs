@@ -6,6 +6,7 @@ use self::linux as imp;
 use self::macos as imp;
 
 pub use imp::*;
+pub use libc::MSG_NOSIGNAL;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -33,9 +34,6 @@ mod linux {
     /// No `getsockopt` for bytes waiting to be sent; an ioctl answers it.
     pub const QUEUED_WRITE_IOCTL: Option<libc::c_ulong> = Some(libc::TIOCOUTQ as libc::c_ulong);
     pub const EAI_NODATA: Option<i32> = Some(libc::EAI_NODATA);
-    /// `send` takes the flag; there is no per-socket option for it.
-    pub const MSG_NOSIGNAL: i32 = libc::MSG_NOSIGNAL;
-    pub const NOSIGPIPE_SOCKOPT: Option<i32> = None;
     pub const SOCK_CLOEXEC: i32 = libc::SOCK_CLOEXEC;
     pub const SOCK_NONBLOCK: i32 = libc::SOCK_NONBLOCK;
 }
@@ -67,8 +65,6 @@ mod freebsd {
     /// `FIONWRITE`, `_IOR('f', 119, int)`.
     pub const QUEUED_WRITE_IOCTL: Option<libc::c_ulong> = Some(0x4004_6677);
     pub const EAI_NODATA: Option<i32> = None;
-    pub const MSG_NOSIGNAL: i32 = libc::MSG_NOSIGNAL;
-    pub const NOSIGPIPE_SOCKOPT: Option<i32> = None;
     pub const SOCK_CLOEXEC: i32 = libc::SOCK_CLOEXEC;
     pub const SOCK_NONBLOCK: i32 = libc::SOCK_NONBLOCK;
 }
@@ -94,9 +90,6 @@ mod macos {
     /// `SO_NWRITE` is a socket option here, not an ioctl.
     pub const QUEUED_WRITE_IOCTL: Option<libc::c_ulong> = None;
     pub const EAI_NODATA: Option<i32> = Some(7);
-    /// No `MSG_NOSIGNAL`: the option is set on the socket instead.
-    pub const MSG_NOSIGNAL: i32 = 0;
-    pub const NOSIGPIPE_SOCKOPT: Option<i32> = Some(0x1022);
     // Darwin's own, which the `libc` crate does not declare for it.
     pub const SOCK_CLOEXEC: i32 = 0x1000_0000;
     pub const SOCK_NONBLOCK: i32 = 0x2000_0000;

@@ -1,4 +1,10 @@
 unsafe extern "C" {
+    pub fn pthread_attr_setstack(
+        attr: *mut libc::pthread_attr_t,
+        base: *mut libc::c_void,
+        size: usize,
+    ) -> libc::c_int;
+
     /// Not bound for Apple platforms, though libpthread exports it.
     pub fn pthread_attr_getguardsize(
         attr: *const libc::pthread_attr_t,

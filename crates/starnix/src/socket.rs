@@ -10,6 +10,7 @@ pub struct Peer {
     /// `None` where the host cannot say.
     pub pid: Option<i32>,
     pub uid: u32,
+    pub gid: u32,
 }
 
 pub fn peer(socket: &impl AsRawFd) -> Option<Peer> {
@@ -24,8 +25,9 @@ mod tests {
     fn a_socket_pair_is_this_user_at_both_ends() {
         let (one, _other) = std::os::unix::net::UnixStream::pair().unwrap();
         let peer = peer(&one).unwrap();
-        // SAFETY: `getuid` has no preconditions.
-        assert_eq!(peer.uid, unsafe { libc::getuid() });
+        // SAFETY: the identity getters have no preconditions.
+        assert_eq!(peer.uid, unsafe { libc::geteuid() });
+        assert_eq!(peer.gid, unsafe { libc::getegid() });
         assert!(peer.pid.is_none_or(|pid| pid == crate::process::me()));
     }
 }

@@ -258,6 +258,10 @@ pub unsafe fn from_host(host: &HostAddr, addr: *mut c_void, len: *mut u32) {
     // SAFETY: the caller's own slot.
     let capacity = unsafe { *len } as usize;
     let mut real = host.len as usize;
+    if real == 0 {
+        unsafe { *len = 0 };
+        return;
+    }
     // SAFETY: `host` holds `STORAGE` bytes and `len` no more than that.
     let Some((mut darwin, mut copied)) =
         (unsafe { darwin_from_host(host.as_ptr().cast(), host.len) })

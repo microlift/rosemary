@@ -36,8 +36,7 @@ impl Default for Attributes {
 
 /// Slots within a `pthread_attr_t`, past the signature.
 ///
-/// Sixty-four bytes to spend and seven settings to keep, so nothing is packed: a slot
-/// each, which is one load per getter and legible in a dump.
+/// The upper halves of SCOPE and INHERIT hold QoS class and relative priority.
 mod slot {
     pub const DETACH: usize = 1;
     pub const STACK_SIZE: usize = 2;
@@ -46,6 +45,9 @@ mod slot {
     pub const SCOPE: usize = 5;
     pub const INHERIT: usize = 6;
     pub const SCHED: usize = 7;
+    // Darwin policies are nonnegative. Remember even an explicit default priority.
+    pub const POLICY_MASK: u64 = i32::MAX as u64;
+    pub const PRIORITY_SET: u64 = 1 << 31;
 }
 
 /// A sentinel for "the guest did not say", distinct from a real zero.
@@ -94,7 +96,7 @@ impl Attributes {
             guard_size: unset_or(get(&r, slot::GUARD_SIZE)).map(|n| n as usize),
             scope: get(&r, slot::SCOPE) as i32,
             inherit_sched: get(&r, slot::INHERIT) as i32,
-            sched_policy: (get(&r, slot::SCHED) & 0xffff_ffff) as i32,
+            sched_policy: (get(&r, slot::SCHED) & slot::POLICY_MASK) as i32,
             sched_priority: (get(&r, slot::SCHED) >> 32) as i32,
             qos_class: (get(&r, slot::SCOPE) >> 32) as u32,
             qos_relative_priority: (get(&r, slot::INHERIT) >> 32) as i32,
@@ -118,6 +120,8 @@ impl Attributes {
         let (mut size, mut guard) = (0usize, 0usize);
         let mut top: *mut core::ffi::c_void = core::ptr::null_mut();
         let (mut scope, mut inherit, mut policy) = (0, 0, 0);
+        let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+        let mut relative = 0;
         let mut param: libc::sched_param = unsafe { core::mem::zeroed() };
         // SAFETY: an initialised set, just established, and live locals.
         unsafe {
@@ -128,6 +132,7 @@ impl Attributes {
             libc::pthread_attr_getinheritsched(at, &mut inherit);
             libc::pthread_attr_getschedpolicy(at, &mut policy);
             libc::pthread_attr_getschedparam(at, &mut param);
+            libc::pthread_attr_get_qos_class_np(at.cast_mut(), &mut qos, &mut relative);
         }
         Some(Attributes {
             detached: detach == PTHREAD_CREATE_DETACHED,
@@ -138,8 +143,8 @@ impl Attributes {
             inherit_sched: inherit,
             sched_policy: policy,
             sched_priority: param.sched_priority,
-            qos_class: QOS_CLASS_UNSPECIFIED,
-            qos_relative_priority: 0,
+            qos_class: qos as u32,
+            qos_relative_priority: relative,
         })
     }
 
@@ -422,7 +427,9 @@ pub mod imp {
         let Some(r) = (unsafe { record(at) }) else {
             return err::EINVAL;
         };
-        if !super::super::valid_qos(class, relative) {
+        if get(&r, slot::SCHED) & slot::PRIORITY_SET != 0
+            || !super::super::valid_qos(class, relative)
+        {
             return err::EINVAL;
         }
         let scope = get(&r, slot::SCOPE) as u32;
@@ -440,12 +447,13 @@ pub mod imp {
         let Some(r) = (unsafe { record(at) }) else {
             return err::EINVAL;
         };
-        if class == 0 || relative == 0 {
-            return err::EINVAL;
-        }
         unsafe {
-            *(class as usize as *mut u32) = (get(&r, slot::SCOPE) >> 32) as u32;
-            *(relative as usize as *mut i32) = (get(&r, slot::INHERIT) >> 32) as i32;
+            super::super::write_qos(
+                class,
+                relative,
+                (get(&r, slot::SCOPE) >> 32) as u32,
+                (get(&r, slot::INHERIT) >> 32) as i32,
+            );
         }
         0
     }
@@ -562,13 +570,17 @@ pub mod imp {
         if sched_policy_to_host(policy as i32).is_none() {
             return err::EINVAL;
         }
-        let priority = get(&r, slot::SCHED) >> 32;
-        set(&r, slot::SCHED, (priority << 32) | (policy & 0xffff_ffff));
+        let priority = get(&r, slot::SCHED) & !slot::POLICY_MASK;
+        set(&r, slot::SCHED, priority | (policy & slot::POLICY_MASK));
         0
     }
 
-    getter!(attr_getschedpolicy, slot::SCHED, i32, |v| (v & 0xffff_ffff)
-        as i32);
+    getter!(
+        attr_getschedpolicy,
+        slot::SCHED,
+        i32,
+        |v| (v & slot::POLICY_MASK) as i32
+    );
 
     /// `struct sched_param` is one `int` on Darwin, which is what
     /// `__SCHED_PARAM_SIZE__` says.
@@ -587,7 +599,15 @@ pub mod imp {
         // member is `sched_priority`.
         let priority = unsafe { *(param as usize as *const i32) } as u32 as u64;
         let policy = get(&r, slot::SCHED) & 0xffff_ffff;
-        set(&r, slot::SCHED, (priority << 32) | policy);
+        set(
+            &r,
+            slot::SCHED,
+            (priority << 32) | slot::PRIORITY_SET | policy,
+        );
+        // An explicit scheduling priority supersedes the requested QoS.
+        for index in [slot::SCOPE, slot::INHERIT] {
+            set(&r, index, get(&r, index) & u64::from(u32::MAX));
+        }
         0
     }
 

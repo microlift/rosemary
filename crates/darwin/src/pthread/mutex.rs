@@ -219,7 +219,6 @@ pub unsafe extern "C" fn mutex_init(at: u64, attr: u64) -> i32 {
     let record = unsafe { Record::at(at, Kind::Mutex) };
     // Re-initialising a live mutex is undefined in POSIX. Nothing is owned, so there
     // is nothing to reclaim and the previous state is simply overwritten.
-    record.seize();
     record.publish(|record| lay_out(record, kind));
     0
 }

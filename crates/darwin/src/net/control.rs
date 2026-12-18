@@ -64,6 +64,11 @@ const DARWIN_IP_TOS: i32 = 3;
 #[allow(dead_code)]
 const DARWIN_IP_PKTINFO: i32 = 26;
 const DARWIN_IP_RECVTOS: i32 = 27;
+const DARWIN_IP_RECVTTL: i32 = 24;
+#[cfg(target_os = "linux")]
+const TTL_MESSAGE: i32 = libc::IP_TTL;
+#[cfg(not(target_os = "linux"))]
+const TTL_MESSAGE: i32 = libc::IP_RECVTTL;
 /// The arriving interface's `sockaddr_dl`.
 const DARWIN_IP_RECVIF: i32 = 20;
 /// The header's destination address on receive; on send, as
@@ -88,6 +93,12 @@ pub struct Untranslatable {
     pub kind: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlError {
+    Malformed,
+    Unsupported(Untranslatable),
+}
+
 /// One control message, as its header fields and the bytes of its payload.
 struct Message {
     level: i32,
@@ -101,10 +112,13 @@ struct Message {
 /// # Safety
 ///
 /// `control` is `len` readable bytes, or is null with `len` zero.
-pub unsafe fn to_host(control: *const c_void, len: u32) -> Result<Vec<u8>, Untranslatable> {
+pub unsafe fn to_host(control: *const c_void, len: u32) -> Result<Vec<u8>, ControlError> {
     let mut out = Vec::new();
     let mut at = 0usize;
     let len = len as usize;
+    if len != 0 && len < DARWIN_HDR {
+        return Err(ControlError::Malformed);
+    }
     while at + DARWIN_HDR <= len {
         // SAFETY: the caller's bytes, read a header at a time and never past
         // the length they gave. Unaligned because a guest's control buffer is
@@ -114,9 +128,7 @@ pub unsafe fn to_host(control: *const c_void, len: u32) -> Result<Vec<u8>, Untra
         let level = header.level;
         let kind = header.kind;
         if message_len < DARWIN_HDR || message_len > len - at {
-            // A length that does not describe a message ends the walk, which is
-            // what the kernel's own `CMSG_NXTHDR` does with one.
-            break;
+            return Err(ControlError::Malformed);
         }
         let payload_len = message_len - DARWIN_HDR;
         // SAFETY: the header and its payload are within the caller's buffer.
@@ -124,23 +136,27 @@ pub unsafe fn to_host(control: *const c_void, len: u32) -> Result<Vec<u8>, Untra
             core::slice::from_raw_parts(control.cast::<u8>().add(at + DARWIN_HDR), payload_len)
         };
         if (level, kind, payload.len()) == (libc::IPPROTO_IP, DARWIN_IP_RECVDSTADDR, IN_ADDR_LEN) {
-            let (host_kind, host_payload) = source_address(payload)?;
+            let (host_kind, host_payload) =
+                source_address(payload).map_err(ControlError::Unsupported)?;
             push_host(&mut out, level, host_kind, &host_payload);
             at += darwin_align(message_len);
             continue;
         }
         let host_kind = match (level, kind, payload.len()) {
+            (DARWIN_SOL_SOCKET, SCM_RIGHTS, n) if !n.is_multiple_of(size_of::<i32>()) => {
+                return Err(ControlError::Malformed);
+            }
             (DARWIN_SOL_SOCKET, SCM_RIGHTS, _) => SCM_RIGHTS,
             (libc::IPPROTO_IP, DARWIN_IP_TOS, 1 | 4) => libc::IP_TOS,
             // A host with no `IP_PKTINFO` carries nothing in Darwin's `struct
             // in_pktinfo`, so the message is refused rather than rewritten
             // into a different shape.
             (libc::IPPROTO_IP, DARWIN_IP_PKTINFO, IN_PKTINFO_LEN) => {
-                host::IP_PKTINFO.ok_or(Untranslatable { level, kind })?
+                host::IP_PKTINFO.ok_or(ControlError::Unsupported(Untranslatable { level, kind }))?
             }
             (libc::IPPROTO_IPV6, DARWIN_IPV6_TCLASS, 4) => libc::IPV6_TCLASS,
             (libc::IPPROTO_IPV6, DARWIN_IPV6_PKTINFO, IN6_PKTINFO_LEN) => libc::IPV6_PKTINFO,
-            _ => return Err(Untranslatable { level, kind }),
+            _ => return Err(ControlError::Unsupported(Untranslatable { level, kind })),
         };
         let host_level = if level == DARWIN_SOL_SOCKET {
             libc::SOL_SOCKET
@@ -229,6 +245,18 @@ fn message_from_host(level: i32, kind: i32, payload: &[u8]) -> Option<Message> {
                 level: DARWIN_SOL_SOCKET,
                 kind: DARWIN_SCM_TIMESTAMP,
                 payload: darwin,
+            })
+        }
+        (libc::IPPROTO_IP, TTL_MESSAGE) => {
+            // Linux reports an int, Darwin returns a single byte.
+            let ttl = match payload {
+                [ttl] => *ttl,
+                bytes => u8::try_from(i32::from_ne_bytes(bytes.try_into().ok()?)).ok()?,
+            };
+            Some(Message {
+                level,
+                kind: DARWIN_IP_RECVTTL,
+                payload: vec![ttl],
             })
         }
         (libc::IPPROTO_IP, host::IP_TOS_MESSAGE) if payload.len() == 1 => Some(Message {
@@ -625,6 +653,9 @@ mod tests {
             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
             .unwrap();
         let sender = std::net::UdpSocket::bind(address).unwrap();
+        if options.contains(&DARWIN_IP_RECVTTL) {
+            sender.set_ttl(37).unwrap();
+        }
         let fd = receiver.as_raw_fd();
         let on = 1i32;
         for option in options {
@@ -787,10 +818,10 @@ mod tests {
         // SAFETY: sixteen readable bytes, and the length says sixteen.
         assert_eq!(
             unsafe { to_host(guest.as_ptr().cast(), 16) },
-            Err(Untranslatable {
+            Err(ControlError::Unsupported(Untranslatable {
                 level: DARWIN_SOL_SOCKET,
                 kind: 3
-            })
+            }))
         );
     }
 
@@ -816,6 +847,26 @@ mod tests {
         assert_eq!(
             i32::from_ne_bytes(host[data..data + 4].try_into().unwrap()),
             7
+        );
+    }
+
+    #[test]
+    fn recvttl_reports_the_datagrams_ttl_as_one_byte() {
+        assert_eq!(
+            received_over_loopback(false, libc::IPPROTO_IP, &[DARWIN_IP_RECVTTL]),
+            [(DARWIN_IP_RECVTTL, vec![37])]
+        );
+    }
+
+    #[test]
+    fn malformed_control_after_a_valid_entry_rejects_the_whole_message() {
+        let mut data = guest_message(DARWIN_SOL_SOCKET, SCM_RIGHTS, &1i32.to_ne_bytes());
+        data.extend(guest_message(DARWIN_SOL_SOCKET, SCM_RIGHTS, &[]));
+        let end = data.len() - DARWIN_HDR;
+        data[end..end + 4].copy_from_slice(&((DARWIN_HDR + 4) as u32).to_ne_bytes());
+        assert_eq!(
+            unsafe { to_host(data.as_ptr().cast(), data.len() as u32) },
+            Err(ControlError::Malformed)
         );
     }
 }

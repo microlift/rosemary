@@ -282,7 +282,7 @@ impl Record {
         }
     }
 
-    /// Take the lifecycle word for a destroy or a re-initialisation, leaving the
+    /// Take the lifecycle word for destruction, leaving the
     /// record `BUSY` until [`Record::restore`] or [`Record::bury`].
     ///
     /// [`State::Invalid`] claims nothing and needs neither call.

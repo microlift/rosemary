@@ -17,7 +17,8 @@
 mod imp {
     use std::cell::Cell;
     use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
 
     /// `sizeof(struct _opaque_pthread_t)`.
     pub const SIZE: usize = 8192;
@@ -33,10 +34,15 @@ mod imp {
     /// `__cleanup_stack`, the word the cleanup macros write.
     const CLEANUP_STACK: usize = 1;
 
+    struct Block {
+        guest: u64,
+        canceled: Arc<AtomicBool>,
+    }
+
     #[derive(Default)]
     struct Maps {
         /// Host `pthread_t` to the block issued for it.
-        by_host: HashMap<u64, u64>,
+        by_host: HashMap<u64, Block>,
         /// The reverse.
         by_guest: HashMap<u64, u64>,
     }
@@ -56,13 +62,19 @@ mod imp {
     /// number of threads ever alive at once.
     pub fn for_host(host: u64) -> u64 {
         let mut maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&guest) = maps.by_host.get(&host) {
-            return guest;
+        if let Some(block) = maps.by_host.get(&host) {
+            return block.guest;
         }
         let mut block = vec![0u64; WORDS].into_boxed_slice();
         block[0] = SIG;
         let guest = Box::leak(block).as_mut_ptr() as u64;
-        maps.by_host.insert(host, guest);
+        maps.by_host.insert(
+            host,
+            Block {
+                guest,
+                canceled: Arc::default(),
+            },
+        );
         maps.by_guest.insert(guest, host);
         guest
     }
@@ -99,13 +111,52 @@ mod imp {
     /// the last thread's handler chain if that thread exited inside one.
     pub fn begin() {
         let guest = current();
+        let host = super::super::thread_bits(unsafe { libc::pthread_self() });
+        let mut maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let block = maps.by_host.get_mut(&host).unwrap();
+        // A joiner may still hold the previous occupant's result.
+        if let Some(flag) = Arc::get_mut(&mut block.canceled) {
+            *flag.get_mut() = false;
+        } else {
+            block.canceled = Arc::default();
+        }
         // SAFETY: a block `for_host` leaked, `WORDS` long.
         unsafe { (guest as *mut u64).add(CLEANUP_STACK).write(0) };
+    }
+
+    pub fn cancellation(host: u64) -> Option<Arc<AtomicBool>> {
+        let maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+        maps.by_host
+            .get(&host)
+            .map(|block| Arc::clone(&block.canceled))
+    }
+
+    pub unsafe extern "C" fn cancel_cleanup(_: *mut libc::c_void) {
+        let host = super::super::thread_bits(unsafe { libc::pthread_self() });
+        if let Some(flag) = cancellation(host) {
+            flag.store(true, Ordering::Release);
+        }
+        // The Darwin cleanup macros link records in the synthetic pthread_t.
+        #[repr(C)]
+        struct Handler {
+            routine: unsafe extern "C" fn(*mut libc::c_void),
+            arg: *mut libc::c_void,
+            next: *mut Handler,
+        }
+        let head = unsafe { (current() as *mut *mut Handler).add(CLEANUP_STACK) };
+        unsafe {
+            while let Some(handler) = head.read().as_ref() {
+                head.write(handler.next);
+                crate::call_as_darwin!((handler.routine)(handler.arg));
+            }
+        }
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 pub use imp::{SIZE, TSD_OFFSET, for_each_block};
+#[cfg(not(target_os = "macos"))]
+pub(super) use imp::{cancel_cleanup, cancellation};
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -129,6 +180,7 @@ pub use imp::{begin, current, for_host, host_of};
 
 /// `pthread_t pthread_self(void)`.
 pub unsafe extern "C" fn pthread_self() -> u64 {
+    super::register_current();
     current()
 }
 

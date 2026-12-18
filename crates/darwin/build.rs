@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=src/fortify.c");
+    println!("cargo:rerun-if-changed=src/pthread/cleanup.c");
     println!("cargo:rerun-if-changed=src/sprintf.c");
 
     // Hosts where Rosemary puts the Darwin TSD array in the register Darwin code
@@ -17,6 +18,7 @@ fn main() {
 
     cc::Build::new()
         .file("src/fortify.c")
+        .file("src/pthread/cleanup.c")
         .file("src/sprintf.c")
         .compile("libdarwin.a");
 }

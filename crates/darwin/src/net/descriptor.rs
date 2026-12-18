@@ -135,4 +135,24 @@ mod tests {
             libc::close(target_peer);
         }
     }
+
+    #[test]
+    fn changing_nosigpipe_through_either_alias_changes_both() {
+        let (fd, peer) = pair();
+        let copy = unsafe { dup(fd) };
+        assert!(copy >= 0);
+        suppress(fd);
+        assert!(super::super::sockopt::suppresses_sigpipe(copy));
+        let off = 0i32;
+        unsafe {
+            assert_eq!(
+                super::super::sockopt::setsockopt(copy, 0xffff, 0x1022, (&raw const off).cast(), 4),
+                0
+            );
+            assert!(!super::super::sockopt::suppresses_sigpipe(fd));
+            close(copy);
+            close(fd);
+            close(peer);
+        }
+    }
 }

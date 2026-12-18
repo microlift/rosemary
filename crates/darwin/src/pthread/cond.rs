@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use super::consts::*;
 use super::object::{self, Kind, Record, State};
-use crate::wait_word::{self, Scope, WaitError, WakeCount};
+use crate::wait_word::{self, Scope, WakeCount};
 
 const SEQUENCE: u64 = 0;
 const SLEEPERS: u64 = 4;
@@ -89,6 +89,7 @@ unsafe fn wait(at: u64, mutex: u64, until: Option<Until>) -> i32 {
     // Read under the guest mutex, so a signal that beats this thread into the kernel
     // is one this thread's compare will notice.
     let expected = sequence.load(Ordering::Relaxed);
+    super::thread_ids::begin_wait(at);
     // Announced before the mutex is released, and ordered against the signaller's own
     // read of it: one of the two sees the other, so a wake is never skipped for a
     // waiter that was on its way in.
@@ -97,37 +98,15 @@ unsafe fn wait(at: u64, mutex: u64, until: Option<Until>) -> i32 {
     // SAFETY: the caller states it holds this mutex.
     let unlock_rc = unsafe { super::mutex::mutex_unlock(mutex) };
     if unlock_rc != 0 {
+        super::thread_ids::end_wait();
         record.u32(SLEEPERS).fetch_sub(1, Ordering::Relaxed);
         return unlock_rc;
     }
 
-    let mut rc = 0;
-    while sequence.load(Ordering::SeqCst) == expected {
-        let timeout = match until {
-            None => None,
-            Some(until) => match until.remaining() {
-                Some(left) => Some(left),
-                None => {
-                    rc = err::ETIMEDOUT;
-                    break;
-                }
-            },
-        };
-        // A condition wait *is* a cancellation point on Darwin, but this crate does
-        // not implement cancellation; `EINTR` and spurious returns both mean "look
-        // again", which is what the loop does.
-        // SAFETY: the sequence word of a live condition variable.
-        if let Err(WaitError::TimedOut) =
-            unsafe { wait_word::wait_u32(sequence, expected, timeout, Scope::Private) }
-        {
-            // Re-check before believing it: a signal and the timeout can land
-            // together, and a signal consumed but reported as a timeout is lost.
-            if sequence.load(Ordering::SeqCst) == expected {
-                rc = err::ETIMEDOUT;
-                break;
-            }
-        }
-    }
+    let rc = wait_until(sequence, expected, until, |timeout| {
+        let _ = unsafe { wait_word::wait_u32(sequence, expected, timeout, Scope::Private) };
+    });
+    super::thread_ids::end_wait();
     record.u32(SLEEPERS).fetch_sub(1, Ordering::Relaxed);
 
     // SAFETY: the caller's guarantee about `mutex`, which this released above.
@@ -135,7 +114,26 @@ unsafe fn wait(at: u64, mutex: u64, until: Option<Until>) -> i32 {
     if lock_rc != 0 {
         return lock_rc;
     }
+    // Cancellation cleanup must see the guest mutex locked again.
+    unsafe { super::testcancel() };
     rc
+}
+
+fn wait_until(
+    sequence: &std::sync::atomic::AtomicU32,
+    expected: u32,
+    until: Option<Until>,
+    mut park: impl FnMut(Option<u64>),
+) -> i32 {
+    while sequence.load(Ordering::SeqCst) == expected {
+        let remaining = until.and_then(Until::remaining);
+        if until.is_some() && remaining.is_none() {
+            return err::ETIMEDOUT;
+        }
+        // A host timeout can be just one slice of a longer guest deadline.
+        park(remaining);
+    }
+    0
 }
 
 /// # Safety
@@ -154,7 +152,6 @@ pub unsafe extern "C" fn cond_init(at: u64, attr: u64) -> i32 {
         return err::ENOTSUP;
     }
     let record = unsafe { Record::at(at, Kind::Cond) };
-    record.seize();
     record.publish(lay_out);
     0
 }
@@ -526,5 +523,21 @@ mod tests {
             assert_eq!(cond_destroy(cond.at()), 0);
             assert_eq!(mutex_destroy(mutex.at()), 0);
         }
+    }
+
+    #[test]
+    fn a_host_timeout_before_the_guest_deadline_retries() {
+        let seq = AtomicU32::new(0);
+        let deadline =
+            Until::Monotonic(std::time::Instant::now() + std::time::Duration::from_hours(2));
+        let mut calls = 0;
+        let rc = wait_until(&seq, 0, Some(deadline), |timeout| {
+            assert!(timeout.unwrap() > u64::from(u32::MAX) * 1000);
+            calls += 1;
+            if calls == 2 {
+                seq.store(1, Ordering::SeqCst);
+            }
+        });
+        assert_eq!((rc, calls), (0, 2));
     }
 }

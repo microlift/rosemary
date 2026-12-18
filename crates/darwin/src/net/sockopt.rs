@@ -5,6 +5,8 @@ use crate::errno;
 
 /// Darwin's `SOL_SOCKET`.
 const SOL_SOCKET: i32 = 0xffff;
+#[cfg(not(target_os = "macos"))]
+const TICKS_PER_SECOND: u32 = 100;
 /// The `IPPROTO_*` levels, which do agree: they are the IANA protocol numbers.
 const IPPROTO_IP: i32 = 0;
 const IPPROTO_TCP: i32 = 6;
@@ -94,10 +96,7 @@ mod tcp {
 
 /// Darwin's `SO_*` names, paired with the host's.
 ///
-/// `SO_NOSIGPIPE` (`0x1022`) is absent: it has no host counterpart at all. See
-/// [`nosigpipe`]. `SO_NREAD` and `SO_NWRITE` are absent for the opposite reason
-/// - this host answers both, with an ioctl rather than an option; see
-/// [`queued_bytes`].
+/// Linux implements SO_NOSIGPIPE per send.
 const SOCKET_OPTIONS: &[(i32, i32)] = &[
     (so::DEBUG, libc::SO_DEBUG),
     (so::ACCEPTCONN, libc::SO_ACCEPTCONN),
@@ -117,9 +116,12 @@ const SOCKET_OPTIONS: &[(i32, i32)] = &[
     (so::RCVTIMEO, libc::SO_RCVTIMEO),
     (so::ERROR, libc::SO_ERROR),
     (so::TYPE, libc::SO_TYPE),
-    // `SO_LINGER_SEC` is `SO_LINGER` with `l_linger` in seconds, which is the
-    // only unit this host's `SO_LINGER` has.
+    #[cfg(target_os = "macos")]
+    (so::LINGER_SEC, libc::SO_LINGER_SEC),
+    #[cfg(not(target_os = "macos"))]
     (so::LINGER_SEC, libc::SO_LINGER),
+    #[cfg(not(target_os = "linux"))]
+    (so::NOSIGPIPE, libc::SO_NOSIGPIPE),
 ];
 
 /// Darwin's `IP_*`, paired with the host's.
@@ -200,26 +202,6 @@ const TCP_OPTIONS: &[(i32, i32)] = &[
 
 /// As [`IP_OPTIONAL`].
 const TCP_OPTIONAL: &[(i32, Option<i32>)] = &[(tcp::NOTSENT_LOWAT, host::TCP_NOTSENT_LOWAT)];
-
-/// Darwin's `SO_NOSIGPIPE`, which this host has no option for.
-///
-/// Linux asks for the same thing per *call*, with `MSG_NOSIGNAL`. So the switch
-/// is kept here and [`crate::net::socket`] reads it: a `send` on a socket the
-/// guest set the option on is sent with `MSG_NOSIGNAL`, and the guest gets
-/// `EPIPE` instead of a signal, which is what it asked for.
-///
-/// `write` and `writev` take no flags and so had nowhere to put it, which used
-/// to be the gap: a guest that set the option and then wrote to a closed socket
-/// still died of a signal. Both are now this crate's, and a write to a
-/// descriptor in this set goes out as a `send`; see [`crate::net::socket`].
-///
-/// Refusing instead - which this module used to do, `ENOPROTOOPT` being what a
-/// kernel without the option would say - turned out not to be survivable:
-/// Crashpad `CHECK`s the return value and aborts the process, so the honest
-/// failure was a crash before the program had started.
-fn nosigpipe(level: i32, name: i32) -> bool {
-    level == SOL_SOCKET && name == so::NOSIGPIPE
-}
 
 /// Darwin's `IP_DONTFRAG` / `IPV6_DONTFRAG`: set the Don't Fragment (DF) bit on
 /// outgoing packets.
@@ -422,91 +404,132 @@ unsafe fn queued_bytes(fd: i32, name: i32, value: *mut c_void, len: *mut u32) ->
     0
 }
 
-/// The descriptors `SO_NOSIGPIPE` is set on.
-///
-/// `close` clears entries eagerly and descriptor duplication copies or replaces
-/// them. `write` and `writev` still discard an entry when a file-type probe, or
-/// a raced `send`, proves its descriptor is no longer a socket.
-static SUPPRESSED: std::sync::RwLock<Option<std::collections::HashSet<i32>>> =
-    std::sync::RwLock::new(None);
+// Aliases must share even the first change made after dup.
+#[cfg(target_os = "linux")]
+mod aliases {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, RwLock};
 
-/// How many descriptors [`SUPPRESSED`] holds.
-///
-/// Kept beside the set because [`crate::net::socket::write`] asks on every
-/// write a guest makes, and a process that never set the option - which is
-/// most of them - should pay a relaxed load for that rather than a lock.
-static SUPPRESSED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-fn with_suppressed_mut<R>(f: impl FnOnce(&mut std::collections::HashSet<i32>) -> R) -> R {
-    let mut guard = SUPPRESSED.write().unwrap_or_else(|e| e.into_inner());
-    let held = guard.get_or_insert_with(Default::default);
-    let answer = f(held);
-    SUPPRESSED_COUNT.store(held.len(), std::sync::atomic::Ordering::Relaxed);
-    answer
-}
-
-fn suppressed_contains(fd: i32) -> bool {
-    let guard = SUPPRESSED.read().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().is_some_and(|held| held.contains(&fd))
-}
-
-/// Whether any descriptor at all was given `SO_NOSIGPIPE`.
-pub fn any_suppress_sigpipe() -> bool {
-    SUPPRESSED_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
-}
-
-/// Whether `fd` was given `SO_NOSIGPIPE`, still names that socket, and so wants
-/// `MSG_NOSIGNAL`.
-///
-/// Membership alone is insufficient because descriptor replacement can race a
-/// write. The file type reported by `fstat` distinguishes a live socket from a
-/// reused non-socket. This check is only made for a number present in the set.
-pub fn suppresses_sigpipe(fd: i32) -> bool {
-    if !any_suppress_sigpipe() || !suppressed_contains(fd) {
-        return false;
+    #[derive(Default)]
+    pub(super) struct Options {
+        suppressed: AtomicBool,
+        pub interface: Mutex<Option<super::interface::Wanted>>,
     }
 
-    // This probe is invisible to the caller, including when it discovers a
-    // stale entry. The operation that follows is responsible for errno.
-    let _errno_guard = errno::Held::now();
-    // SAFETY: zero is a valid initial representation for the host's `stat`,
-    // and the call receives a writable object of exactly that type.
-    let mut status: libc::stat = unsafe { core::mem::zeroed() };
-    let rc = unsafe { libc::fstat(fd, &raw mut status) };
-    let is_socket = rc == 0 && status.st_mode & libc::S_IFMT == libc::S_IFSOCK;
-    if !is_socket {
+    static SOCKETS: RwLock<BTreeMap<i32, Arc<Options>>> = RwLock::new(BTreeMap::new());
+    // Avoid taking a lock on every write when no socket needs suppression.
+    static SUPPRESSED: AtomicUsize = AtomicUsize::new(0);
+
+    impl Options {
+        pub fn suppress(&self, on: bool) {
+            // Count new users before publishing the flag to concurrent setters.
+            if on {
+                SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.suppressed.swap(on, Ordering::AcqRel) {
+                SUPPRESSED.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    impl Drop for Options {
+        fn drop(&mut self) {
+            self.suppress(false);
+        }
+    }
+
+    pub(super) fn options(fd: i32) -> Arc<Options> {
+        let mut guard = SOCKETS.write().unwrap_or_else(|e| e.into_inner());
+        guard.entry(fd).or_default().clone()
+    }
+
+    pub(super) fn lookup(fd: i32) -> Option<Arc<Options>> {
+        SOCKETS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&fd)
+            .cloned()
+    }
+
+    pub(super) fn suppressed(fd: i32) -> bool {
+        SUPPRESSED.load(Ordering::Relaxed) != 0
+            && lookup(fd).is_some_and(|s| s.suppressed.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn is_socket(fd: i32) -> bool {
+        let mut kind = 0i32;
+        let mut len = size_of::<i32>() as libc::socklen_t;
+        unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&raw mut kind).cast(),
+                &mut len,
+            ) == 0
+        }
+    }
+
+    pub fn inherit(from: i32, to: i32) {
+        if from == to || to < 0 {
+            return;
+        }
+        let _errno = crate::errno::Held::now();
+        let mut sockets = SOCKETS.write().unwrap_or_else(|e| e.into_inner());
+        if is_socket(to) {
+            let shared = sockets.entry(from).or_default().clone();
+            sockets.insert(to, shared);
+        } else {
+            sockets.remove(&to);
+        }
+    }
+
+    pub fn forget(fd: i32) {
+        SOCKETS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&fd);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use aliases::{forget, inherit};
+
+#[cfg(not(target_os = "linux"))]
+pub fn inherit(_: i32, _: i32) {}
+#[cfg(not(target_os = "linux"))]
+pub fn forget(_: i32) {}
+
+// BSD kernels apply the socket option to write and writev themselves.
+pub(super) fn needs_nosignal(fd: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    if aliases::suppressed(fd) {
+        let _errno = errno::Held::now();
+        if aliases::is_socket(fd) {
+            return true;
+        }
         forget(fd);
     }
-    is_socket
+    #[cfg(not(target_os = "linux"))]
+    let _ = fd;
+    false
 }
 
-/// Give a successfully duplicated descriptor the source's recorded options.
-///
-/// Darwin stores `SO_NOSIGPIPE` and `IP_RECVIF` on the socket, so every
-/// descriptor referring to it observes the same value. The host has neither
-/// option to inherit for us.
-pub fn inherit(from: i32, to: i32) {
-    if from == to || to < 0 {
-        return;
+pub fn suppresses_sigpipe(fd: i32) -> bool {
+    let _errno = errno::Held::now();
+    let mut value = 0i32;
+    let mut len = size_of::<i32>() as u32;
+    unsafe {
+        getsockopt(
+            fd,
+            SOL_SOCKET,
+            so::NOSIGPIPE,
+            (&raw mut value).cast(),
+            &mut len,
+        ) == 0
+            && value != 0
     }
-    #[cfg(target_os = "linux")]
-    interface::inherit(from, to);
-    let suppressed = suppresses_sigpipe(from);
-    if suppressed || any_suppress_sigpipe() {
-        with_suppressed_mut(|held| match suppressed {
-            true => held.insert(to),
-            false => held.remove(&to),
-        });
-    }
-}
-
-/// Forget any option set on `fd`, because it no longer names that socket.
-pub fn forget(fd: i32) {
-    if fd >= 0 && any_suppress_sigpipe() {
-        with_suppressed_mut(|held| held.remove(&fd));
-    }
-    #[cfg(target_os = "linux")]
-    interface::forget(fd);
 }
 
 /// Darwin's `IP_PKTINFO`, `IP_RECVIF` and `IP_RECVDSTADDR` on a host that has
@@ -519,11 +542,8 @@ pub fn forget(fd: i32) {
 /// [`super::control`] gives it exactly those.
 #[cfg(target_os = "linux")]
 pub mod interface {
-    use std::collections::HashMap;
+    use super::{IPPROTO_IP, aliases, ip};
     use std::ffi::c_void;
-    use std::sync::Mutex;
-
-    use super::{IPPROTO_IP, ip};
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub struct Wanted {
@@ -541,11 +561,9 @@ pub mod interface {
         dstaddr: false,
     };
 
-    static WANTED: Mutex<Option<HashMap<i32, Wanted>>> = Mutex::new(None);
-
-    fn with<R>(f: impl FnOnce(&mut HashMap<i32, Wanted>) -> R) -> R {
-        let mut held = WANTED.lock().unwrap_or_else(|e| e.into_inner());
-        f(held.get_or_insert_with(HashMap::new))
+    fn recorded(fd: i32) -> Option<Wanted> {
+        let socket = aliases::lookup(fd)?;
+        *socket.interface.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn is_one(level: i32, name: i32) -> bool {
@@ -553,18 +571,7 @@ pub mod interface {
     }
 
     pub fn wanted(fd: i32) -> Wanted {
-        with(|held| held.get(&fd).copied()).unwrap_or(UNRECORDED)
-    }
-
-    pub fn forget(fd: i32) {
-        with(|held| held.remove(&fd));
-    }
-
-    pub fn inherit(from: i32, to: i32) {
-        with(|held| match held.get(&from).copied() {
-            Some(wanted) => held.insert(to, wanted),
-            None => held.remove(&to),
-        });
+        recorded(fd).unwrap_or(UNRECORDED)
     }
 
     /// # Safety
@@ -577,7 +584,12 @@ pub mod interface {
         }
         // SAFETY: at least an `int` of the caller's, just checked.
         let on = unsafe { value.cast::<i32>().read_unaligned() } != 0;
-        let mut now = with(|held| held.get(&fd).copied()).unwrap_or(Wanted {
+        if !aliases::is_socket(fd) {
+            return -1;
+        }
+        let socket = aliases::options(fd);
+        let mut saved = socket.interface.lock().unwrap_or_else(|e| e.into_inner());
+        let mut now = saved.unwrap_or(Wanted {
             pktinfo: false,
             recvif: false,
             dstaddr: false,
@@ -599,7 +611,7 @@ pub mod interface {
             )
         };
         if rc == 0 {
-            with(|held| held.insert(fd, now));
+            *saved = Some(now);
         }
         rc
     }
@@ -617,7 +629,10 @@ pub mod interface {
             crate::errno::set(libc::EINVAL);
             return -1;
         }
-        let held = with(|held| held.get(&fd).copied());
+        if !aliases::is_socket(fd) {
+            return -1;
+        }
+        let held = recorded(fd);
         let on = match (held, name) {
             (Some(w), ip::RECVIF) => w.recvif,
             (Some(w), ip::RECVDSTADDR) => w.dstaddr,
@@ -656,6 +671,7 @@ pub mod interface {
 /// # Safety
 ///
 /// `value` is `len` readable bytes, or is null with `len` zero.
+#[cfg(target_os = "linux")]
 unsafe fn set_nosigpipe(fd: i32, value: *const c_void, len: u32) -> i32 {
     if value.is_null() || (len as usize) < core::mem::size_of::<i32>() {
         crate::errno::set(libc::EINVAL);
@@ -663,26 +679,17 @@ unsafe fn set_nosigpipe(fd: i32, value: *const c_void, len: u32) -> i32 {
     }
     // SAFETY: at least an `int` of the caller's, just checked.
     let wanted = unsafe { value.cast::<i32>().read_unaligned() } != 0;
-    if let Some(option) = host::NOSIGPIPE_SOCKOPT {
-        // A host with no `MSG_NOSIGNAL` is told on the socket itself.
-        let on = wanted as i32;
-        // SAFETY: an `int` this function owns, with its own size.
-        let rc =
-            unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, option, (&raw const on).cast(), 4) };
-        if rc < 0 {
-            return -1;
-        }
+    if !aliases::is_socket(fd) {
+        return -1;
     }
-    with_suppressed_mut(|held| match wanted {
-        true => held.insert(fd),
-        false => held.remove(&fd),
-    });
+    aliases::options(fd).suppress(wanted);
     0
 }
 
 /// # Safety
 ///
 /// `value` is `*len` writable bytes and `len` is a writable `socklen_t`.
+#[cfg(target_os = "linux")]
 unsafe fn get_nosigpipe(fd: i32, value: *mut c_void, len: *mut u32) -> i32 {
     if value.is_null() || len.is_null() {
         crate::errno::set(libc::EFAULT);
@@ -694,10 +701,13 @@ unsafe fn get_nosigpipe(fd: i32, value: *mut c_void, len: *mut u32) -> i32 {
         return -1;
     }
     // SAFETY: at least an `int` of the caller's, just checked.
+    if !aliases::is_socket(fd) {
+        return -1;
+    }
     unsafe {
         value
             .cast::<i32>()
-            .write_unaligned(suppresses_sigpipe(fd) as i32);
+            .write_unaligned(aliases::suppressed(fd) as i32);
         len.write(core::mem::size_of::<i32>() as u32);
     }
     0
@@ -788,7 +798,8 @@ pub(crate) unsafe extern "C" fn setsockopt(
     value: *const c_void,
     len: u32,
 ) -> i32 {
-    if nosigpipe(level, name) {
+    #[cfg(target_os = "linux")]
+    if level == SOL_SOCKET && name == so::NOSIGPIPE {
         // SAFETY: the caller's buffer, with the length they gave for it.
         return unsafe { set_nosigpipe(fd, value, len) };
     }
@@ -804,6 +815,27 @@ pub(crate) unsafe extern "C" fn setsockopt(
     if interface::is_one(level, name) {
         // SAFETY: the caller's buffer, with the length they gave for it.
         return unsafe { interface::set(fd, name, value, len) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    if level == SOL_SOCKET && name == so::LINGER {
+        if value.is_null() || (len as usize) < size_of::<libc::linger>() {
+            errno::set(libc::EINVAL);
+            return -1;
+        }
+        let mut linger = unsafe { value.cast::<libc::linger>().read_unaligned() };
+        // FIXME (ACCURACY): whole-second hosts must round up a fractional timeout.
+        if linger.l_linger > 0 {
+            linger.l_linger = ((linger.l_linger as u32).div_ceil(TICKS_PER_SECOND)) as i32;
+        }
+        return unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const linger).cast(),
+                size_of::<libc::linger>() as _,
+            )
+        };
     }
     let Some((level, name)) = option_to_host(level, name) else {
         crate::errno::set(libc::ENOPROTOOPT);
@@ -944,7 +976,8 @@ unsafe extern "C" fn getsockopt(
     value: *mut c_void,
     len: *mut u32,
 ) -> i32 {
-    if nosigpipe(level, name) {
+    #[cfg(target_os = "linux")]
+    if level == SOL_SOCKET && name == so::NOSIGPIPE {
         // SAFETY: the caller's buffer and length slot.
         return unsafe { get_nosigpipe(fd, value, len) };
     }
@@ -1003,6 +1036,35 @@ unsafe extern "C" fn getsockopt(
         return rc;
     }
     // SAFETY: the caller's buffer and length slot.
+    #[cfg(not(target_os = "macos"))]
+    if level == SOL_SOCKET && name == so::LINGER && !value.is_null() && !len.is_null() {
+        let mut linger = libc::linger {
+            l_onoff: 0,
+            l_linger: 0,
+        };
+        let mut size = size_of::<libc::linger>() as u32;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                host_level,
+                host_name,
+                (&raw mut linger).cast(),
+                &mut size,
+            )
+        };
+        if rc == 0 {
+            linger.l_linger = linger.l_linger.saturating_mul(TICKS_PER_SECOND as i32);
+            unsafe {
+                *len = (*len).min(size);
+                core::ptr::copy_nonoverlapping(
+                    (&raw const linger).cast::<u8>(),
+                    value.cast(),
+                    *len as usize,
+                );
+            }
+        }
+        return rc;
+    }
     let rc = unsafe { libc::getsockopt(fd, host_level, host_name, value, len) };
     if rc == 0 && is_pending_error(level, name, len) {
         // SAFETY: `len` said the buffer holds at least an `int`, checked above.
@@ -1328,10 +1390,8 @@ mod tests {
         };
         assert_eq!((rc, back, len), (0, 1, 4));
 
-        forget(fd);
+        unsafe { crate::net::descriptor::close(fd) };
         assert!(!suppresses_sigpipe(fd));
-        // SAFETY: a descriptor this test opened and no longer uses.
-        unsafe { libc::close(fd) };
     }
 
     /// `IP_DONTFRAG` sets the DF bit on IPv4 sockets (translated to PMTUD on Linux)
@@ -1412,5 +1472,84 @@ mod tests {
 
         // SAFETY: a descriptor this test opened and no longer uses.
         unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn invalid_descriptors_refuse_nosigpipe() {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open("/dev/null").unwrap();
+        for (fd, error) in [(-1, libc::EBADF), (file.as_raw_fd(), libc::ENOTSOCK)] {
+            let mut value = 1i32;
+            let mut len = 4;
+            unsafe {
+                assert_eq!(
+                    setsockopt(fd, SOL_SOCKET, so::NOSIGPIPE, (&raw const value).cast(), 4),
+                    -1
+                );
+                assert_eq!(errno::get(), error);
+                assert_eq!(
+                    getsockopt(
+                        fd,
+                        SOL_SOCKET,
+                        so::NOSIGPIPE,
+                        (&raw mut value).cast(),
+                        &mut len
+                    ),
+                    -1
+                );
+                assert_eq!(errno::get(), error);
+            }
+        }
+    }
+
+    #[test]
+    fn linger_ticks_and_seconds_share_a_timeout() {
+        use std::os::fd::AsRawFd;
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = socket.as_raw_fd();
+        for (set, get, from, to) in [
+            (so::LINGER_SEC, so::LINGER, 3, 300),
+            (so::LINGER, so::LINGER_SEC, 200, 2),
+        ] {
+            let mut value = libc::linger {
+                l_onoff: 1,
+                l_linger: from,
+            };
+            let mut len = size_of_val(&value) as u32;
+            unsafe {
+                assert_eq!(
+                    setsockopt(fd, SOL_SOCKET, set, (&raw const value).cast(), len),
+                    0
+                );
+                assert_eq!(
+                    getsockopt(fd, SOL_SOCKET, get, (&raw mut value).cast(), &mut len),
+                    0
+                );
+            }
+            assert_eq!(value.l_linger, to);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn duplicated_sockets_share_packet_options_after_duplication() {
+        use std::os::fd::AsRawFd;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = socket.as_raw_fd();
+        let copy = unsafe { crate::net::descriptor::dup(fd) };
+        assert!(copy >= 0);
+        let on = 1i32;
+        for (target, option) in [(fd, ip::RECVIF), (copy, ip::RECVDSTADDR)] {
+            assert_eq!(
+                unsafe { setsockopt(target, IPPROTO_IP, option, (&raw const on).cast(), 4) },
+                0
+            );
+        }
+        let wanted = interface::wanted(fd);
+        assert!(wanted.recvif && wanted.dstaddr && !wanted.pktinfo);
+        assert_eq!(interface::wanted(copy), wanted);
+        unsafe { crate::net::descriptor::close(copy) };
+        assert_eq!(interface::wanted(fd), wanted);
+        forget(fd);
     }
 }

@@ -67,6 +67,9 @@ fn read_lock(record: &Record, try_only: bool) -> i32 {
             if try_only {
                 return err::EBUSY;
             }
+            if record.u64(WRITER).load(Ordering::Relaxed) == super::id() as u64 {
+                return err::EDEADLK;
+            }
             sleep_until_changed(record, seen);
             continue;
         }
@@ -151,7 +154,6 @@ pub unsafe extern "C" fn rwlock_init(at: u64, attr: u64) -> i32 {
         return err::ENOTSUP;
     }
     let record = unsafe { Record::at(at, Kind::RwLock) };
-    record.seize();
     record.publish(lay_out);
     0
 }

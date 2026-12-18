@@ -15,6 +15,7 @@ pub(crate) mod testing;
 
 pub use attr::{Attributes, HostAttr};
 pub use consts::*;
+pub use once::once_with_status;
 pub use sync::{MutexAttr, once};
 
 use object::{Kind, Record};
@@ -80,79 +81,145 @@ fn thread_bits(thread: libc::pthread_t) -> u64 {
 }
 
 mod thread_ids {
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    const CAPACITY: usize = 1024;
-    static THREADS: [AtomicU64; CAPACITY] = [const { AtomicU64::new(0) }; CAPACITY];
-    static IDS: [AtomicU32; CAPACITY] = [const { AtomicU32::new(0) }; CAPACITY];
-    static QOS: [AtomicU64; CAPACITY] = [const { AtomicU64::new(0) }; CAPACITY];
+    #[derive(Default)]
+    struct Wait {
+        condition: Option<u64>,
+        check_cancel: bool,
+    }
 
-    pub fn register(thread: u64, id: u32, qos: u64) {
-        let start = thread as usize % CAPACITY;
-        for offset in 0..CAPACITY {
-            let index = (start + offset) % CAPACITY;
-            let seen = THREADS[index].load(Ordering::Acquire);
-            if seen == thread {
-                QOS[index].store(qos, Ordering::Relaxed);
-                IDS[index].store(id, Ordering::Release);
-                return;
-            }
-            if seen == 0
-                && THREADS[index]
-                    .compare_exchange(0, thread, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            {
-                QOS[index].store(qos, Ordering::Relaxed);
-                IDS[index].store(id, Ordering::Release);
-                return;
-            }
+    #[derive(Default)]
+    struct Thread {
+        #[cfg(not(target_os = "macos"))]
+        id: u32,
+        qos: AtomicU64,
+        wait: Mutex<Wait>,
+    }
+
+    static THREADS: Mutex<BTreeMap<u64, Arc<Thread>>> = Mutex::new(BTreeMap::new());
+
+    fn threads() -> std::sync::MutexGuard<'static, BTreeMap<u64, Arc<Thread>>> {
+        THREADS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct Registration {
+        host: u64,
+        thread: Arc<Thread>,
+    }
+
+    impl Registration {
+        fn new(host: u64) -> Self {
+            let thread = Arc::new(Thread {
+                #[cfg(not(target_os = "macos"))]
+                id: super::id(),
+                ..Thread::default()
+            });
+            threads().insert(host, Arc::clone(&thread));
+            Self { host, thread }
         }
     }
 
-    pub fn set_qos(thread: u64, qos: u64) {
-        let start = thread as usize % CAPACITY;
-        for offset in 0..CAPACITY {
-            let index = (start + offset) % CAPACITY;
-            match THREADS[index].load(Ordering::Acquire) {
-                seen if seen == thread => {
-                    QOS[index].store(qos, Ordering::Release);
-                    return;
-                }
-                0 => return,
-                _ => {}
-            }
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            threads().remove(&self.host);
         }
+    }
+
+    thread_local! {
+        static CURRENT: Registration =
+            Registration::new(super::thread_bits(unsafe { libc::pthread_self() }));
+    }
+
+    pub fn register() {
+        // Guest TSD destructors can still call pthread_self during teardown.
+        let _ = CURRENT.try_with(|_| {});
+    }
+
+    pub fn set_qos(qos: u64) {
+        let _ = CURRENT.try_with(|me| me.thread.qos.store(qos, Ordering::Release));
+    }
+
+    pub fn current_qos() -> u64 {
+        CURRENT
+            .try_with(|me| me.thread.qos.load(Ordering::Acquire))
+            .unwrap_or_default()
     }
 
     pub fn qos(thread: u64) -> Option<u64> {
-        let start = thread as usize % CAPACITY;
-        for offset in 0..CAPACITY {
-            let index = (start + offset) % CAPACITY;
-            match THREADS[index].load(Ordering::Acquire) {
-                seen if seen == thread => return Some(QOS[index].load(Ordering::Acquire)),
-                0 => return None,
-                _ => {}
-            }
-        }
-        None
+        threads()
+            .get(&thread)
+            .map(|entry| entry.qos.load(Ordering::Acquire))
     }
 
     #[cfg(not(target_os = "macos"))]
     pub fn get(thread: u64) -> Option<u32> {
-        let start = thread as usize % CAPACITY;
-        for offset in 0..CAPACITY {
-            let index = (start + offset) % CAPACITY;
-            match THREADS[index].load(Ordering::Acquire) {
-                seen if seen == thread => {
-                    let id = IDS[index].load(Ordering::Acquire);
-                    return (id != 0).then_some(id);
+        threads().get(&thread).map(|entry| entry.id)
+    }
+
+    pub fn notify_cancel(host: u64) {
+        let Some(thread) = threads().get(&host).cloned() else {
+            return;
+        };
+        // Keep the condition address live until a racing wake has finished.
+        let mut wait = thread.wait.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cond) = wait.condition {
+            unsafe { super::cond::cond_broadcast(cond) };
+        } else {
+            wait.check_cancel = true;
+        }
+    }
+
+    pub fn begin_wait(cond: u64) {
+        register();
+        loop {
+            // Never enter cancellation cleanup with an internal lock held.
+            unsafe { super::testcancel() };
+            let registered = CURRENT.try_with(|me| {
+                let mut wait = me.thread.wait.lock().unwrap_or_else(|e| e.into_inner());
+                // Cancellation between testcancel and registration needs a recheck.
+                if std::mem::take(&mut wait.check_cancel) {
+                    return false;
                 }
-                0 => return None,
-                _ => {}
+                wait.condition = Some(cond);
+                true
+            });
+            if registered.unwrap_or(true) {
+                return;
             }
         }
-        None
     }
+
+    pub fn end_wait() {
+        let _ = CURRENT.try_with(|me| {
+            me.thread
+                .wait
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .condition = None;
+        });
+    }
+
+    #[test]
+    fn distinct_handles_are_retired_without_losing_live_neighbors() {
+        let handles: Vec<_> = (1..=2048).map(Registration::new).collect();
+        for entry in &handles {
+            assert_eq!(qos(entry.host), Some(0));
+        }
+        let mut iter = handles.into_iter();
+        drop(iter.next());
+        assert_eq!(qos(1), None);
+        assert_eq!(qos(1025), Some(0));
+        drop(iter);
+        assert_eq!(qos(2048), None);
+    }
+}
+
+/// Register a main or adopted thread before exposing its pthread_t to guests.
+pub fn register_current() {
+    thread_ids::register();
 }
 
 /// Publish this thread's Darwin id under its own `pthread_t`.
@@ -166,8 +233,7 @@ mod thread_ids {
 ///
 /// Called from the new thread, before anything guest-visible runs on it.
 pub fn publish_self() {
-    // SAFETY: this thread is live by definition.
-    thread_ids::register(thread_bits(unsafe { libc::pthread_self() }), id(), 0);
+    register_current();
     handle::begin();
 }
 
@@ -469,7 +535,12 @@ pub unsafe extern "C" fn __pthread_kill(thread: crate::mach::space::Name, signal
 /// FIXME (ACCURACY): are we missing cancellation points anywhere?
 /// are host cancellation points accurate to Darwin?
 pub unsafe extern "C" fn cancel(thread: u64) -> i32 {
-    err::from_host(unsafe { libc::pthread_cancel(thread_of(thread)) })
+    let host = thread_of(thread);
+    let rc = unsafe { libc::pthread_cancel(host) };
+    if rc == 0 {
+        thread_ids::notify_cancel(thread_bits(host));
+    }
+    err::from_host(rc)
 }
 
 /// `void *pthread_get_stackaddr_np(pthread_t)` - the **highest** address of the
@@ -809,6 +880,12 @@ pub unsafe extern "C" fn yield_np() -> i32 {
     unsafe { libc::sched_yield() }
 }
 
+pub fn apply_start_qos(class: u32, relative: i32) {
+    if class != QOS_CLASS_UNSPECIFIED || relative != 0 {
+        unsafe { set_qos_class_self_np(class, relative) };
+    }
+}
+
 /// `int pthread_set_qos_class_self_np(qos_class_t, int)`.
 ///
 /// A QoS class is one name for what Linux splits across a nice value, an I/O class and
@@ -865,13 +942,8 @@ pub unsafe extern "C" fn set_qos_class_self_np(class: u32, relative: i32) -> i32
         unsafe { libc::pthread_set_qos_class_self_np(host, relative) };
     }
     let packed = u64::from(class) | ((relative as u32 as u64) << 32);
-    CURRENT_QOS.with(|qos| qos.set(packed));
-    thread_ids::set_qos(thread_bits(unsafe { libc::pthread_self() }), packed);
+    thread_ids::set_qos(packed);
     0
-}
-
-thread_local! {
-    static CURRENT_QOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn valid_qos(class: u32, relative: i32) -> bool {
@@ -887,24 +959,27 @@ fn valid_qos(class: u32, relative: i32) -> bool {
 }
 
 pub unsafe extern "C" fn get_qos_class_np(thread: u64, class: u64, relative: u64) -> i32 {
-    if class == 0 || relative == 0 {
-        return err::EINVAL;
-    }
     let packed = if thread == 0
         || unsafe { libc::pthread_equal(thread_of(thread), libc::pthread_self()) } != 0
     {
-        CURRENT_QOS.with(std::cell::Cell::get)
+        thread_ids::current_qos()
     } else {
         let Some(qos) = thread_ids::qos(handle::host_of(thread)) else {
             return err::ESRCH;
         };
         qos
     };
-    unsafe {
-        *(class as usize as *mut u32) = packed as u32;
-        *(relative as usize as *mut i32) = (packed >> 32) as i32;
-    }
+    unsafe { write_qos(class, relative, packed as u32, (packed >> 32) as i32) };
     0
+}
+
+unsafe fn write_qos(class: u64, relative: u64, qos: u32, priority: i32) {
+    if class != 0 {
+        unsafe { (class as *mut u32).write_unaligned(qos) };
+    }
+    if relative != 0 {
+        unsafe { (relative as *mut i32).write_unaligned(priority) };
+    }
 }
 
 /// `pthread_set_qos_class_self_np`'s failure: the libc convention, not the pthread one.
@@ -1056,7 +1131,19 @@ pub unsafe extern "C" fn key_init_np(
 /// a writable pointer slot or null.
 pub unsafe extern "C" fn join(thread: u64, value: u64) -> i32 {
     super::idle::reached(super::idle::Idle::Wait);
-    err::from_host(unsafe { libc::pthread_join(thread_of(thread), value as usize as *mut _) })
+    let host = thread_of(thread);
+    #[cfg(not(target_os = "macos"))]
+    let canceled = handle::cancellation(thread_bits(host));
+    let rc = unsafe { libc::pthread_join(host, value as usize as *mut _) };
+    // A normal guest may also return the host's cancellation sentinel.
+    #[cfg(not(target_os = "macos"))]
+    if rc == 0
+        && value != 0
+        && canceled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    {
+        unsafe { (value as *mut u64).write_unaligned(PTHREAD_CANCELED) };
+    }
+    err::from_host(rc)
 }
 
 /// The stack a guest thread's frames go on when its attributes ask for nothing.
@@ -1110,30 +1197,27 @@ extern "C" fn run(context: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
     // call `pthread_exit` - which ends the thread from under these frames without
     // unwinding them, leaking anything still boxed. `rosemary::thread::entry` does
     // the same for the same reason.
-    // SAFETY: the same allocation, reclaimed once.
-    let start = *unsafe { Box::from_raw(context as *mut Start) };
-    // SAFETY: this thread is live by definition.
-    let qos = u64::from(start.qos_class) | ((start.qos_relative_priority as u32 as u64) << 32);
-    thread_ids::register(thread_bits(unsafe { libc::pthread_self() }), id(), qos);
-    handle::begin();
+    let Start {
+        entry,
+        arg,
+        qos_class,
+        qos_relative_priority,
+        registered,
+    } = *unsafe { Box::from_raw(context as *mut Start) };
+    publish_self();
+    apply_start_qos(qos_class, qos_relative_priority);
     // Before the guest runs: the server may ask this task for something at
     // any moment, and this thread may be the one the signal lands on.
     crate::mach::service::prepare_thread();
-    start
-        .registered
-        .store(true, std::sync::atomic::Ordering::Release);
-    let _darwin = crate::tls::DarwinThread::enter();
-    if start.qos_class != QOS_CLASS_UNSPECIFIED || start.qos_relative_priority != 0 {
-        // SAFETY: values were validated by the attribute setter.
-        unsafe { set_qos_class_self_np(start.qos_class, start.qos_relative_priority) };
-    }
+    registered.store(true, std::sync::atomic::Ordering::Release);
+    drop(registered);
     // SAFETY: `create` refused a null, and a start routine is `void *(void *)` -
     // one pointer in, one out, which is what this signature is in the guest's
     // integer registers.
     let f: unsafe extern "C" fn(u64) -> u64 =
-        unsafe { core::mem::transmute(start.entry as usize as *const ()) };
+        unsafe { core::mem::transmute(entry as usize as *const ()) };
     // SAFETY: as above; `arg` is the guest's own and only guest code reads it.
-    unsafe { f(start.arg) as usize as *mut core::ffi::c_void }
+    crate::call_as_darwin!(unsafe { f(arg) as usize as *mut core::ffi::c_void })
 }
 
 /// `int pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *)`
@@ -1153,7 +1237,8 @@ extern "C" fn run(context: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
 /// # Safety
 ///
 /// `out` is a writable `pthread_t`, `attr` is null or a guest `pthread_attr_t`, and
-/// `start` is guest code of this host's architecture.
+/// `start` is guest code of this host's architecture. A supplied stack stays
+/// writable and exclusively available until the thread exits.
 pub unsafe extern "C" fn create(out: u64, attr: u64, start: u64, arg: u64) -> i32 {
     if out == 0 || start == 0 {
         return err::EINVAL;
@@ -1165,6 +1250,17 @@ pub unsafe extern "C" fn create(out: u64, attr: u64, start: u64, arg: u64) -> i3
         Ok(host) => host,
         Err(rc) => return rc,
     };
+    // Native guest frames run on the host stack. Never enlarge a supplied range.
+    if let Some(top) = attributes.stack_top {
+        let size = attributes.stack_size.unwrap_or(attr::DEFAULT_STACK_SIZE);
+        let Some(base) = top.checked_sub(size as u64).filter(|base| *base != 0) else {
+            return err::EINVAL;
+        };
+        let rc = unsafe { raw::pthread_attr_setstack(host.as_mut_ptr(), base as *mut _, size) };
+        if rc != 0 {
+            return err::from_host(rc);
+        }
+    }
     let registered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let context = Box::into_raw(Box::new(Start {
         entry: start,
@@ -1263,7 +1359,27 @@ pub unsafe extern "C" fn setspecific(key: u64, value: u64) -> i32 {
     }
 }
 
+unsafe extern "C" fn testcancel() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        pthread_testcancel()
+    };
+    #[cfg(not(target_os = "macos"))]
+    unsafe {
+        rosemary_with_cleanup(
+            pthread_testcancel,
+            handle::cancel_cleanup,
+            core::ptr::null_mut(),
+        )
+    };
+}
+
 unsafe extern "C" {
+    fn rosemary_with_cleanup(
+        body: unsafe extern "C" fn(),
+        cleanup: unsafe extern "C" fn(*mut libc::c_void),
+        arg: *mut libc::c_void,
+    );
     fn pthread_testcancel();
     fn pthread_getconcurrency() -> libc::c_int;
     fn pthread_setconcurrency(new_level: libc::c_int) -> libc::c_int;
@@ -1366,7 +1482,7 @@ exports::exports! {
         "pthread_self" => handle::pthread_self,
         "pthread_equal" => handle::pthread_equal,
         "pthread_exit" => libc::pthread_exit,
-        "pthread_testcancel" => pthread_testcancel,
+        "pthread_testcancel" => testcancel,
         "pthread_getconcurrency" => pthread_getconcurrency,
         "pthread_setconcurrency" => pthread_setconcurrency,
     }
@@ -2022,5 +2138,78 @@ mod tests {
             0,
             "the new thread ran with no Darwin thread pointer at all"
         );
+    }
+
+    #[test]
+    fn qos_outputs_are_independently_optional() {
+        let attr = Attr::zeroed();
+        let (mut class, mut relative) = (0u32, 0i32);
+        unsafe {
+            assert_eq!(attr::imp::attr_init(attr.at()), 0);
+            assert_eq!(
+                attr::imp::attr_set_qos_class_np(attr.at(), QOS_CLASS_UTILITY, -3),
+                0
+            );
+            assert_eq!(
+                attr::imp::attr_get_qos_class_np(attr.at(), (&raw mut class) as u64, 0),
+                0
+            );
+            assert_eq!(
+                attr::imp::attr_get_qos_class_np(attr.at(), 0, (&raw mut relative) as u64),
+                0
+            );
+            assert_eq!((class, relative), (QOS_CLASS_UTILITY, -3));
+            assert_eq!(get_qos_class_np(0, (&raw mut class) as u64, 0), 0);
+            assert_eq!(get_qos_class_np(0, 0, (&raw mut relative) as u64), 0);
+        }
+    }
+
+    #[test]
+    fn scheduling_priority_clears_only_the_qos_fields() {
+        let attr = Attr::zeroed();
+        let at = attr.at();
+        let priority = DARWIN_PRIORITY_DEFAULT;
+        let (mut class, mut relative, mut inherit, mut scope) = (1u32, -1i32, 0i32, 0i32);
+        unsafe {
+            use attr::imp::*;
+            assert_eq!(attr_init(at), 0);
+            assert_eq!(attr_setinheritsched(at, PTHREAD_EXPLICIT_SCHED as u64), 0);
+            assert_eq!(attr_set_qos_class_np(at, QOS_CLASS_UTILITY, -3), 0);
+            assert_eq!(attr_setschedparam(at, (&raw const priority) as u64), 0);
+            assert_eq!(
+                attr_get_qos_class_np(at, (&raw mut class) as u64, (&raw mut relative) as u64),
+                0
+            );
+            assert_eq!((class, relative), (QOS_CLASS_UNSPECIFIED, 0));
+            assert_eq!(
+                attr_set_qos_class_np(at, QOS_CLASS_UTILITY, -3),
+                err::EINVAL
+            );
+            let mut policy = -1i32;
+            assert_eq!(attr_getschedpolicy(at, (&raw mut policy) as u64), 0);
+            assert_eq!(policy, SCHED_OTHER);
+            assert_eq!(attr_getinheritsched(at, (&raw mut inherit) as u64), 0);
+            assert_eq!(attr_getscope(at, (&raw mut scope) as u64), 0);
+            assert_eq!(
+                (inherit, scope),
+                (PTHREAD_EXPLICIT_SCHED, PTHREAD_SCOPE_SYSTEM)
+            );
+        }
+    }
+
+    #[test]
+    fn a_normal_minus_one_return_survives_join() {
+        extern "C" fn worker(_: u64) -> u64 {
+            u64::MAX
+        }
+        let (mut thread, mut result) = (0u64, 0u64);
+        unsafe {
+            assert_eq!(
+                create((&raw mut thread) as u64, 0, worker as *const () as u64, 0),
+                0
+            );
+            assert_eq!(join(thread, (&raw mut result) as u64), 0);
+        }
+        assert_eq!(result, u64::MAX);
     }
 }
