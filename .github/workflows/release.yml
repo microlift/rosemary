@@ -231,15 +231,15 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # macOS archives; macos.yml can also be run on its own.
-  build-macos:
-    name: package (macOS)
-    needs: launcher
-    uses: ./.github/workflows/macos.yml
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
+  ## macOS archives; macos.yml can also be run on its own.
+  #build-macos:
+  #  name: package (macOS)
+  #  needs: launcher
+  #  uses: ./.github/workflows/macos.yml
+  #  permissions:
+  #    contents: read
+  #    id-token: write
+  #    attestations: write
 
   release:
     name: release
