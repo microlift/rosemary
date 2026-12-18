@@ -191,6 +191,10 @@ fn run(wake_read: c_int, owner: u32) {
                     continue;
                 }
                 match item {
+                    // A guest that closes every descriptor, as a daemon does
+                    // on startup, closes this pipe too: nothing can wake the
+                    // thread again, and polling it would only spin.
+                    What::Wake if poll.revents & libc::POLLNVAL != 0 => return,
                     What::Wake => {
                         let mut drain = [0u8; 64];
                         // SAFETY: a live buffer of the length given.
@@ -206,6 +210,11 @@ fn run(wake_read: c_int, owner: u32) {
                         else {
                             continue;
                         };
+                        if poll.revents & libc::POLLNVAL != 0 {
+                            // Closed under us; `poll` skips a negative descriptor.
+                            entry.listener = -1;
+                            continue;
+                        }
                         loop {
                             // SAFETY: the registry's own listener; no peer
                             // address is wanted.
@@ -341,5 +350,56 @@ fn closed(fd: c_int) -> bool {
         }
         let error = std::io::Error::last_os_error().raw_os_error();
         return !matches!(error, Some(libc::EAGAIN) | Some(libc::EINTR));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// CPU time the `mach-senders` thread has used, in clock ticks.
+    fn senders_ticks() -> u64 {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .filter(|task| {
+                std::fs::read_to_string(task.path().join("comm"))
+                    .is_ok_and(|comm| comm.trim() == "mach-senders")
+            })
+            .filter_map(|task| std::fs::read_to_string(task.path().join("stat")).ok())
+            .map(|stat| {
+                // utime and stime, counted after the parenthesised name.
+                let fields: Vec<&str> = stat
+                    .rsplit_once(')')
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .collect();
+                fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_listener_closed_under_the_thread_does_not_spin_it() {
+        // Any descriptor stands in for the listener: only its closing matters.
+        let mut pipe = [0 as c_int; 2];
+        // SAFETY: a two-element array, as `pipe` requires.
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        let address = 0x5eed_0000_0000_0001;
+        track(address, pipe[0], true, Vec::new());
+        // SAFETY: descriptors this test opened.
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+        // The thread sees the closed listener on its next poll.
+        assert!(request(address, None, 0));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let before = senders_ticks();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let spent = senders_ticks() - before;
+        untrack(address);
+        assert!(spent < 10, "mach-senders used {spent} ticks in 500 ms");
     }
 }
