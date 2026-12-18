@@ -16,6 +16,8 @@ pub mod tray;
 pub mod wayland;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod wayland_mask;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod wayland_overlay;
 pub mod x11_mask;
 
 pub mod init {

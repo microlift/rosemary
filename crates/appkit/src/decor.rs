@@ -1077,6 +1077,40 @@ pub(crate) fn is_chrome_popup(id: u32) -> bool {
     tracking_popup(id) || chrome_of_popup(id).is_some()
 }
 
+/// Present a chrome popup's pixels again once the host has shown or moved
+/// it. A Wayland popup shows nothing presented before its first configure,
+/// and moves only with the commit after one, and these popups are otherwise
+/// presented only when their pixels change. The reveal presents every step.
+pub(crate) fn present_popup_again(id: u32) {
+    TRACKING.with(|tracking| {
+        if let Some(tracking) = tracking.borrow().as_ref() {
+            for level in tracking.levels.iter().filter(|l| l.popup_id == id) {
+                paint_level(level);
+            }
+        }
+    });
+    let Some(window) = OVERLAYS.with(|overlays| {
+        overlays
+            .borrow()
+            .iter()
+            .find(|(_, overlay)| overlay.popup.is_some_and(|(_, popup)| popup == id))
+            .map(|(window, _)| *window)
+    }) else {
+        return;
+    };
+    let Some(buttons) = with_chromes(|chromes| chromes.get(&window)?.overlay.clone()) else {
+        return;
+    };
+    OVERLAYS.with(|overlays| {
+        if let Some(overlay) = overlays.borrow_mut().get_mut(&window)
+            && let Some((popup, _)) = overlay.popup
+        {
+            overlay.generation = buttons.generation;
+            paint_overlay(popup, &buttons);
+        }
+    });
+}
+
 /// The window a popup showing its chrome belongs to, and where the popup's
 /// top-left is in the window's chrome, in points.
 fn chrome_of_popup(id: u32) -> Option<(Id, Point)> {
@@ -1464,14 +1498,16 @@ fn paint_reveal(popup: sdl3::Window, chrome: &Pixels) {
 
 // A full-size content window's buttons sit over the guest's content, which
 // the presenters composite opaque under the chrome's rows. They are shown in
-// a transparent popup of their own instead, as the reveal is.
+// a transparent child of the window instead: on Wayland a subsurface, which
+// takes no input, so the window hit-tests the buttons as its own chrome;
+// elsewhere a popup, as the reveal is.
 
 struct Overlay {
-    /// The SDL window the popup hangs from.
+    /// The SDL window the buttons are shown over.
     parent: usize,
-    popup: sdl3::Window,
-    id: u32,
-    /// Where the popup is, in the parent's points.
+    /// The popup showing them and its id, or none for a subsurface.
+    popup: Option<(sdl3::Window, u32)>,
+    /// Where the buttons are, in the parent's points.
     rect: Rect,
     /// The parent's size when the popup was placed: a macOS host keeps a
     /// child window's offset from its parent's bottom left, so resizing the
@@ -1491,7 +1527,7 @@ fn overlay_of_popup(id: u32) -> Option<(Id, Point)> {
         overlays
             .borrow()
             .iter()
-            .find(|(_, overlay)| overlay.id == id)
+            .find(|(_, overlay)| overlay.popup.is_some_and(|(_, popup)| popup == id))
             .map(|(window, overlay)| (*window as Id, Point::new(overlay.rect.x, overlay.rect.y)))
     })
 }
@@ -1502,20 +1538,74 @@ pub(crate) fn buttons_popup() -> Option<sdl3::Window> {
         overlays
             .borrow()
             .values()
-            .next()
-            .map(|overlay| overlay.popup)
+            .find_map(|overlay| overlay.popup.map(|(popup, _)| popup))
     })
+}
+
+/// Show `bar`'s buttons at `rect` in a subsurface of `sdl`, painted at the
+/// whole scale a Wayland buffer has; false where there is none to show
+/// them in.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn show_in_subsurface(sdl: sdl3::Window, rect: Rect, bar: &Bar) -> bool {
+    let scale = match (
+        sdl3::video::window_size(sdl),
+        sdl3::video::window_size_in_pixels(sdl),
+    ) {
+        (Some((width, _)), Some((pixels, _))) if width > 0 => {
+            (pixels as f32 / width as f32).ceil().max(1.0)
+        }
+        _ => 1.0,
+    };
+    let buttons = paint_buttons(bar, rect, scale, 0, theme());
+    sdl3::wayland_overlay::show(
+        sdl,
+        &sdl3::wayland_overlay::Picture {
+            x: rect.x.round() as i32,
+            y: rect.y.round() as i32,
+            scale: scale as i32,
+            width: buttons.width as usize,
+            height: buttons.height as usize,
+            pixels: &buttons.pixels,
+        },
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn show_in_subsurface(_sdl: sdl3::Window, _rect: Rect, _bar: &Bar) -> bool {
+    false
+}
+
+fn forget_subsurface(sdl: sdl3::Window) {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    sdl3::wayland_overlay::forget(sdl);
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let _ = sdl;
+}
+
+/// Hide a window's buttons.
+fn remove_overlay(overlay: &Overlay) {
+    match overlay.popup {
+        Some((popup, _)) => sdl3::video::destroy_window(popup),
+        None => forget_subsurface(overlay.parent as sdl3::Window),
+    }
 }
 
 /// Show each full-size content window's buttons as last painted, once per
 /// pump after the chrome is.
 fn step_overlays() {
-    let wanted: Vec<(usize, usize, Rect, Arc<Pixels>)> = with_chromes(|chromes| {
+    let wanted: Vec<(usize, usize, Rect, Arc<Pixels>, Bar)> = with_chromes(|chromes| {
         chromes
             .iter()
             .filter_map(|(window, chrome)| {
                 let pixels = chrome.overlay.clone()?;
-                Some((*window, chrome.sdl, chrome.titlebar_layout.bounds, pixels))
+                let bar = chrome.titlebar.clone()?;
+                Some((
+                    *window,
+                    chrome.sdl,
+                    chrome.titlebar_layout.bounds,
+                    pixels,
+                    bar,
+                ))
             })
             .collect()
     });
@@ -1526,62 +1616,81 @@ fn step_overlays() {
                 .iter()
                 .any(|(w, sdl, ..)| w == window && *sdl == overlay.parent);
             if !keep {
-                sdl3::video::destroy_window(overlay.popup);
+                remove_overlay(overlay);
             }
             keep
         });
-        for (window, sdl, rect, pixels) in wanted {
+        for (window, sdl, rect, pixels, bar) in wanted {
             let (x, y) = (rect.x.round() as i32, rect.y.round() as i32);
             let (width, height) = (rect.width.ceil() as i32, rect.height.ceil() as i32);
             let overlay = match overlays.entry(window) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    // Not focusable: clicking a button leaves the keyboard
-                    // with the window.
-                    let flags = sdl3::video::flags::POPUP_MENU
-                        | sdl3::video::flags::NOT_FOCUSABLE
-                        | sdl3::video::flags::TRANSPARENT
-                        | sdl3::video::flags::HIGH_PIXEL_DENSITY;
                     let parent = sdl as sdl3::Window;
-                    let Some(popup) =
-                        sdl3::video::create_popup_window(parent, x, y, width, height, flags)
-                    else {
-                        crate::window::trace(format_args!(
-                            "the window buttons' popup could not be made: {}",
-                            sdl3::error()
-                        ));
-                        continue;
+                    let popup = match show_in_subsurface(parent, rect, &bar) {
+                        true => None,
+                        false => {
+                            // Not focusable: clicking a button leaves the
+                            // keyboard with the window.
+                            let flags = sdl3::video::flags::POPUP_MENU
+                                | sdl3::video::flags::NOT_FOCUSABLE
+                                | sdl3::video::flags::TRANSPARENT
+                                | sdl3::video::flags::HIGH_PIXEL_DENSITY;
+                            let Some(popup) = sdl3::video::create_popup_window(
+                                parent, x, y, width, height, flags,
+                            ) else {
+                                crate::window::trace(format_args!(
+                                    "the window buttons' popup could not be made: {}",
+                                    sdl3::error()
+                                ));
+                                continue;
+                            };
+                            Some((popup, sdl3::video::window_id(popup)))
+                        }
                     };
                     entry.insert(Overlay {
                         parent: sdl,
                         popup,
-                        id: sdl3::video::window_id(popup),
                         rect,
                         parent_size: sdl3::video::window_size(parent),
-                        generation: 0,
+                        generation: match popup {
+                            Some(_) => 0,
+                            None => pixels.generation,
+                        },
                     })
                 }
             };
-            let parent_size = sdl3::video::window_size(sdl as sdl3::Window);
             let moved = overlay.rect != rect;
+            overlay.rect = rect;
+            let Some((popup, _)) = overlay.popup else {
+                if moved || overlay.generation != pixels.generation {
+                    overlay.generation = pixels.generation;
+                    if !show_in_subsurface(sdl as sdl3::Window, rect, &bar) {
+                        crate::window::trace(format_args!(
+                            "the window buttons' subsurface could not be updated"
+                        ));
+                    }
+                }
+                continue;
+            };
+            let parent_size = sdl3::video::window_size(sdl as sdl3::Window);
             if moved {
-                overlay.rect = rect;
-                sdl3::video::set_window_size(overlay.popup, width, height);
+                sdl3::video::set_window_size(popup, width, height);
             }
             if moved || overlay.parent_size != parent_size {
                 overlay.parent_size = parent_size;
-                sdl3::video::set_window_position(overlay.popup, x, y);
+                sdl3::video::set_window_position(popup, x, y);
             }
             if overlay.generation != pixels.generation {
                 overlay.generation = pixels.generation;
-                paint_overlay(overlay, &pixels);
+                paint_overlay(popup, &pixels);
             }
         }
     });
 }
 
-fn paint_overlay(overlay: &Overlay, buttons: &Pixels) {
-    sdl3::video::present_window(overlay.popup, |surface| {
+fn paint_overlay(popup: sdl3::Window, buttons: &Pixels) {
+    sdl3::video::present_window(popup, |surface| {
         let rows = (surface.height.max(0) as usize).min(buttons.height as usize);
         let columns = (surface.width.max(0) as usize).min(buttons.width as usize);
         let length = surface.pitch as usize * surface.height.max(0) as usize;
@@ -1594,7 +1703,7 @@ fn paint_overlay(overlay: &Overlay, buttons: &Pixels) {
             let to = row * surface.pitch as usize;
             pixels[to..to + columns * 4].copy_from_slice(&buttons.pixels[from..from + columns * 4]);
         }
-        dump_popup("buttons", overlay.id, surface, pixels);
+        dump_popup("buttons", sdl3::video::window_id(popup), surface, pixels);
         rows > 0 && columns > 0
     });
 }
@@ -1602,10 +1711,11 @@ fn paint_overlay(overlay: &Overlay, buttons: &Pixels) {
 /// Forget the popups an SDL window going away takes with it, as its parent
 /// or as the popup itself; SDL destroys them.
 fn forget_overlays_of(sdl: sdl3::Window) {
+    forget_subsurface(sdl);
     OVERLAYS.with(|overlays| {
-        overlays
-            .borrow_mut()
-            .retain(|_, overlay| overlay.parent != sdl as usize && overlay.popup != sdl)
+        overlays.borrow_mut().retain(|_, overlay| {
+            overlay.parent != sdl as usize && overlay.popup.is_none_or(|(popup, _)| popup != sdl)
+        })
     });
 }
 

@@ -14,11 +14,12 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
-type Proxy = *mut c_void;
+pub(crate) type Proxy = *mut c_void;
 
 #[derive(Default)]
 struct RegistryIds {
     compositor: u32,
+    compositor_version: u32,
     shm: u32,
     subcompositor: u32,
 }
@@ -34,7 +35,7 @@ unsafe extern "C" fn global(
     _: Proxy,
     name: u32,
     interface: *const c_char,
-    _: u32,
+    version: u32,
 ) {
     if data.is_null() || interface.is_null() {
         return;
@@ -45,6 +46,7 @@ unsafe extern "C" fn global(
     let interface = unsafe { CStr::from_ptr(interface) };
     if interface == c"wl_compositor" {
         found.compositor = name;
+        found.compositor_version = version;
     } else if interface == c"wl_shm" {
         found.shm = name;
     } else if interface == c"wl_subcompositor" {
@@ -57,12 +59,12 @@ static REGISTRY_LISTENER: RegistryListener = RegistryListener {
     global_remove,
 };
 
-struct Client {
-    marshal: unsafe extern "C" fn(Proxy, u32, *const c_void, u32, u32, ...) -> Proxy,
+pub(crate) struct Client {
+    pub(crate) marshal: unsafe extern "C" fn(Proxy, u32, *const c_void, u32, u32, ...) -> Proxy,
     add_listener: unsafe extern "C" fn(Proxy, *const c_void, *mut c_void) -> c_int,
     #[cfg(test)]
     roundtrip: unsafe extern "C" fn(Proxy) -> c_int,
-    flush: unsafe extern "C" fn(Proxy) -> c_int,
+    pub(crate) flush: unsafe extern "C" fn(Proxy) -> c_int,
     proxy_destroy: unsafe extern "C" fn(Proxy),
     create_queue: unsafe extern "C" fn(Proxy) -> *mut c_void,
     queue_destroy: unsafe extern "C" fn(*mut c_void),
@@ -70,23 +72,23 @@ struct Client {
     wrapper_destroy: unsafe extern "C" fn(Proxy),
     set_queue: unsafe extern "C" fn(Proxy, *mut c_void),
     roundtrip_queue: unsafe extern "C" fn(Proxy, *mut c_void) -> c_int,
-    dispatch_queue_pending: unsafe extern "C" fn(Proxy, *mut c_void) -> c_int,
+    pub(crate) dispatch_queue_pending: unsafe extern "C" fn(Proxy, *mut c_void) -> c_int,
     registry: usize,
     compositor: usize,
-    surface: usize,
-    region: usize,
+    pub(crate) surface: usize,
+    pub(crate) region: usize,
     shm: usize,
     pool: usize,
     buffer: usize,
     subcompositor: usize,
-    subsurface: usize,
+    pub(crate) subsurface: usize,
 }
 // SAFETY: immutable dynamically loaded function pointers and protocol
 // interface descriptors; the native Wayland display is owned by SDL.
 unsafe impl Send for Client {}
 unsafe impl Sync for Client {}
 
-fn client() -> Option<&'static Client> {
+pub(crate) fn client() -> Option<&'static Client> {
     static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
     CLIENT
         .get_or_init(|| unsafe {
@@ -134,19 +136,24 @@ fn client() -> Option<&'static Client> {
         .as_ref()
 }
 
-const DESTROY: u32 = 1;
+pub(crate) const DESTROY: u32 = 1;
 
-// This protocol binding is deliberately restricted to version 1 for the
-// globals and surface version 1: attach, damage and commit suffice. No
-// extension or version-specific interface layout is required.
-struct Runtime {
+/// The `wl_compositor` version bound: 3 adds `wl_surface.set_buffer_scale`,
+/// which a picture drawn at the output's scale needs.
+const COMPOSITOR_VERSION: u32 = 3;
+
+// Version 1 suffices for the other globals: attach, damage and commit are
+// all these surfaces need.
+pub(crate) struct Runtime {
     display: usize,
     // Every proxy here is on this queue, never SDL's default one: dispatching
     // that would run SDL's listeners outside SDL's pump, on any thread.
-    queue: usize,
-    compositor: usize,
+    pub(crate) queue: usize,
+    pub(crate) compositor: usize,
+    /// The version surfaces made from `compositor` have.
+    pub(crate) compositor_version: u32,
     shm: usize,
-    subcompositor: usize,
+    pub(crate) subcompositor: usize,
 }
 impl Runtime {
     unsafe fn initialize(c: &Client, display: Proxy) -> Option<Self> {
@@ -191,7 +198,13 @@ impl Runtime {
             unsafe { (c.queue_destroy)(queue) };
             return None;
         }
-        unsafe fn bind(c: &Client, registry: Proxy, name: u32, interface: usize) -> Proxy {
+        unsafe fn bind(
+            c: &Client,
+            registry: Proxy,
+            name: u32,
+            interface: usize,
+            version: u32,
+        ) -> Proxy {
             // wl_registry.bind(name, interface_name, version, new_id).
             let interface_name = unsafe { *(interface as *const *const c_char) };
             unsafe {
@@ -199,18 +212,27 @@ impl Runtime {
                     registry,
                     0,
                     interface as *const c_void,
-                    1,
+                    version,
                     0,
                     name,
                     interface_name,
-                    1u32,
+                    version,
                     std::ptr::null_mut::<c_void>(),
                 )
             }
         }
-        let compositor = unsafe { bind(c, registry, ids.compositor, c.compositor) };
-        let shm = unsafe { bind(c, registry, ids.shm, c.shm) };
-        let subcompositor = unsafe { bind(c, registry, ids.subcompositor, c.subcompositor) };
+        let compositor_version = ids.compositor_version.min(COMPOSITOR_VERSION);
+        let compositor = unsafe {
+            bind(
+                c,
+                registry,
+                ids.compositor,
+                c.compositor,
+                compositor_version,
+            )
+        };
+        let shm = unsafe { bind(c, registry, ids.shm, c.shm, 1) };
+        let subcompositor = unsafe { bind(c, registry, ids.subcompositor, c.subcompositor, 1) };
         unsafe { (c.proxy_destroy)(registry) };
         if compositor.is_null() || shm.is_null() || subcompositor.is_null() {
             return None;
@@ -219,10 +241,24 @@ impl Runtime {
             display: display as usize,
             queue: queue as usize,
             compositor: compositor as usize,
+            compositor_version,
             shm: shm as usize,
             subcompositor: subcompositor as usize,
         })
     }
+}
+
+/// Run `f` with the globals bound on `display`, binding them on first use.
+/// None when the host is not Wayland or lacks a global they need.
+pub(crate) fn with_runtime<T>(display: Proxy, f: impl FnOnce(&Client, &Runtime) -> T) -> Option<T> {
+    let c = client()?;
+    let mut locked = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = locked.get_or_insert_with(State::default);
+    if state.runtime.is_none() {
+        state.runtime = unsafe { Runtime::initialize(c, display) };
+    }
+    let rt = state.runtime.as_ref()?;
+    (rt.display == display as usize).then(|| f(c, rt))
 }
 
 struct Mask {
@@ -249,6 +285,30 @@ unsafe fn black_buffer(
     width: i32,
     height: i32,
     clip: Rect,
+) -> Option<Proxy> {
+    // Premultiplied ARGB8888: zero is fully transparent, and 0xff000000
+    // is opaque black. Paint the complement, not a moved/scaled subsurface.
+    unsafe {
+        shm_buffer(c, rt, width, height, |pixels| {
+            for band in clip.complements((width, height)) {
+                let (x, w) = (band.x as usize, band.w as usize);
+                for row in band.y as usize..(band.y + band.h) as usize {
+                    let start = row * width as usize + x;
+                    pixels[start..start + w].fill(0xff00_0000);
+                }
+            }
+        })
+    }
+}
+
+/// A `width` by `height` premultiplied ARGB8888 `wl_buffer`, zeroed - fully
+/// transparent - and then filled by `fill`, a row of `width` pixels at a time.
+pub(crate) unsafe fn shm_buffer(
+    c: &Client,
+    rt: &Runtime,
+    width: i32,
+    height: i32,
+    fill: impl FnOnce(&mut [u32]),
 ) -> Option<Proxy> {
     let bytes = usize::try_from(width)
         .ok()?
@@ -279,17 +339,10 @@ unsafe fn black_buffer(
         unsafe { libc::close(fd) };
         return None;
     }
-    // Premultiplied ARGB8888: zero is fully transparent, and 0xff000000
-    // is opaque black. Paint the complement, not a moved/scaled subsurface.
+    // SAFETY: a fresh shared mapping of `bytes` bytes, page aligned.
     let pixels = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u32>(), bytes / 4) };
     pixels.fill(0);
-    for band in clip.complements((width, height)) {
-        let (x, w) = (band.x as usize, band.w as usize);
-        for row in band.y as usize..(band.y + band.h) as usize {
-            let start = row * width as usize + x;
-            pixels[start..start + w].fill(0xff00_0000);
-        }
-    }
+    fill(pixels);
     unsafe { libc::munmap(ptr, bytes) };
     let pool = unsafe {
         (c.marshal)(
