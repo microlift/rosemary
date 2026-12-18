@@ -191,6 +191,35 @@ unsafe extern "C" {
     fn IOObjectConformsTo(object: u32, class: *const core::ffi::c_char) -> u32;
 }
 
+/// `IOSurfaceClientSignalEvent`'s value register.
+const SIGNAL_EVENT_VALUE: usize = 5;
+
+/// Whether an argument register of `x`, other than those `unchecked`, holds
+/// an address in the guest's memory.
+fn names_guest_memory(k: &Kernel, x: &[u64; 8], unchecked: &[usize]) -> bool {
+    let space = k.space();
+    (2..x.len()).any(|i| !unchecked.contains(&i) && space.is_guest_pointer(x[i]))
+}
+
+unsafe extern "C" {
+    static mach_task_self_: u32;
+    fn mach_port_type(task: u32, name: u32, ty: *mut u32) -> i32;
+}
+
+/// Forget `name` as a connection once the caller holds no right under it,
+/// so that the name, handed out again, is not taken for one.
+pub fn forget_if_gone(name: u32) {
+    let mut connections = CONNECTIONS.lock().unwrap();
+    if !connections.iter().any(|&(c, _)| c == name) {
+        return;
+    }
+    let mut ty = 0;
+    // SAFETY: a valid out-pointer.
+    if unsafe { mach_port_type(mach_task_self_, name, &mut ty) } != 0 {
+        connections.retain(|&(c, _)| c != name);
+    }
+}
+
 /// An `io_service_open_extended` on a known driver's service, whose reply
 /// names a connection to note.
 pub struct DriverOpen(Driver);
@@ -248,11 +277,20 @@ pub fn user_client_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
     let (connect, index) = (x[0] as u32, x[1]);
     let driver = driver(connect);
     let iogpu = driver == Some(Driver::Iogpu);
-    // Scalars only: what else the registers hold, the driver ignores.
+    // Scalars only, but still refused if one names guest memory: a
+    // connection is known only by its name, which may since mean another.
     if (iogpu && index == IOGPU_RESOURCE_FINALIZE_TRAP)
         || (driver == Some(Driver::Surface) && index == IOSURFACE_SIGNAL_EVENT_TRAP)
     {
-        // SAFETY: the trap takes no addresses.
+        // The event's value is a 64-bit counter, which may look like anything.
+        let unchecked: &[usize] = match index {
+            IOSURFACE_SIGNAL_EVENT_TRAP => &[SIGNAL_EVENT_VALUE],
+            _ => &[],
+        };
+        if names_guest_memory(k, x, unchecked) {
+            return KIO_RETURN_BAD_ARGUMENT;
+        }
+        // SAFETY: no argument names guest memory.
         return unsafe {
             crate::sync::host_mach_trap(crate::numbers::mach::iokit_user_client_trap, x)
         };
@@ -322,6 +360,7 @@ fn group_update(k: &mut Kernel, x: &[u64; 8]) -> u64 {
     };
     let mut args = *x;
     let mut buffers = Vec::new();
+    let mut bounced = Vec::new();
     for &(count, list, size) in lists {
         let count = x[count];
         if count > MAX_GROUP_UPDATE {
@@ -334,7 +373,11 @@ fn group_update(k: &mut Kernel, x: &[u64; 8]) -> u64 {
             }
             args[list] = buffer.as_ptr() as u64;
             buffers.push(buffer);
+            bounced.push(list);
         }
+    }
+    if names_guest_memory(k, x, &bounced) {
+        return KIO_RETURN_BAD_ARGUMENT;
     }
     // SAFETY: every list address names a live host copy of the guest's list.
     unsafe { crate::sync::host_mach_trap(crate::numbers::mach::iokit_user_client_trap, &args) }

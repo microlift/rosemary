@@ -1673,14 +1673,16 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
                 KERN_SUCCESS
             }
             mach::_kernelrpc_mach_port_deallocate_trap => {
-                u64::from(mach_port_deallocate(a.x[0] as u32, a.x[1] as u32) as u32)
+                let kr = mach_port_deallocate(a.x[0] as u32, a.x[1] as u32);
+                crate::iokit::forget_if_gone(a.x[1] as u32);
+                u64::from(kr as u32)
             }
-            mach::_kernelrpc_mach_port_mod_refs_trap => u64::from(mach_port_mod_refs(
-                a.x[0] as u32,
-                a.x[1] as u32,
-                a.x[2] as u32,
-                a.x[3] as i32,
-            ) as u32),
+            mach::_kernelrpc_mach_port_mod_refs_trap => {
+                let kr =
+                    mach_port_mod_refs(a.x[0] as u32, a.x[1] as u32, a.x[2] as u32, a.x[3] as i32);
+                crate::iokit::forget_if_gone(a.x[1] as u32);
+                u64::from(kr as u32)
+            }
             // (target, *address, size, mask, flags, cur_protection)
             mach::_kernelrpc_mach_vm_map_trap => {
                 if a.x[0] != task_self {
@@ -1717,9 +1719,9 @@ fn mach_trap(k: &mut Kernel, trap: u32, a: &Args) -> u64 {
             mach::_kernelrpc_mach_port_construct_trap => port_construct(k, a),
             mach::mach_msg2_trap => crate::workq::blocking(k, |k| crate::mach_msg::trap(k, &a.x)),
             mach::_kernelrpc_mach_port_destruct_trap => {
-                u64::from(
-                    mach_port_destruct(a.x[0] as u32, a.x[1] as u32, a.x[2] as i32, a.x[3]) as u32,
-                )
+                let kr = mach_port_destruct(a.x[0] as u32, a.x[1] as u32, a.x[2] as i32, a.x[3]);
+                crate::iokit::forget_if_gone(a.x[1] as u32);
+                u64::from(kr as u32)
             }
             mach::_kernelrpc_mach_port_allocate_trap => {
                 let mut name = 0u32;
