@@ -128,6 +128,7 @@ api! {
     webkit_settings_set_user_agent: fn(Ptr, *const c_char);
     webkit_settings_set_enable_developer_extras: fn(Ptr, c_int);
     webkit_settings_set_enable_tabs_to_links: fn(Ptr, c_int);
+    webkit_settings_set_media_playback_requires_user_gesture: fn(Ptr, c_int);
     webkit_settings_set_allow_file_access_from_file_urls: fn(Ptr, c_int);
     webkit_settings_set_allow_universal_access_from_file_urls: fn(Ptr, c_int);
     webkit_settings_set_enable_write_console_messages_to_stdout: fn(Ptr, c_int);

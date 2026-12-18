@@ -1022,12 +1022,21 @@ unsafe fn make_gtk_view(engine: &Engine, configuration: Id, id: usize) -> Ptr {
         unsafe { configuration::preferences(configuration::preferences_of(configuration)) };
     let developer = preferences.as_ref().is_some_and(|p| p.developer_extras);
     let tabs_to_links = preferences.as_ref().is_some_and(|p| p.tab_focuses_links);
+    // FIXME (ACCURACY): WebKitGTK has one switch for all media, so asking for
+    // a gesture before audio alone also holds back silent video.
+    // SAFETY: a configuration.
+    let gesture = unsafe { configuration::media_requiring_user_action_of(configuration) }
+        != configuration::AUDIOVISUAL_MEDIA_TYPE_NONE;
     // SAFETY: the view's own settings, and a string they copy.
     unsafe {
         let settings = (api.webkit_web_view_get_settings)(gtk);
         (api.webkit_settings_set_user_agent)(settings, agent.as_ptr());
         (api.webkit_settings_set_enable_developer_extras)(settings, c_int::from(developer));
         (api.webkit_settings_set_enable_tabs_to_links)(settings, c_int::from(tabs_to_links));
+        (api.webkit_settings_set_media_playback_requires_user_gesture)(
+            settings,
+            c_int::from(gesture),
+        );
         (api.webkit_settings_set_enable_write_console_messages_to_stdout)(
             settings,
             c_int::from(engine::tracing()),
