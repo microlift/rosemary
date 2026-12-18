@@ -243,7 +243,9 @@ jobs:
 
   release:
     name: release
-    needs: [build, build-freebsd, build-macos]
+    # build-macos is temporarily disabled because github is having reliability issues with macos runners
+    # TODO: move to a linux runner that cross compiles to macos via our current nix system
+    needs: [build, build-freebsd]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
