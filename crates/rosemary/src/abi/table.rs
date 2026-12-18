@@ -349,6 +349,10 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
         vec![structure(&[I64; 2]), S(P), S(P), S(U64)],
     );
     add(
+        &["CFStringGetRangeOfComposedCharactersAtIndex"],
+        vec![structure(&[I64; 2]), S(P), S(I64)],
+    );
+    add(
         &["CFAbsoluteTimeGetGregorianDate"],
         vec![date(), S(F64), S(P)],
     );

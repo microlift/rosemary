@@ -1546,6 +1546,55 @@ pub unsafe extern "C" fn CFStringFind(
     found
 }
 
+/// `CFRange CFStringGetRangeOfComposedCharactersAtIndex(CFStringRef, CFIndex)`:
+/// the composed character sequence holding the unit, `{kCFNotFound, 0}` past
+/// the end. As on macOS, a negative index is not rejected.
+///
+/// FIXME (ACCURACY): a UAX #29 grapheme cluster, which CF's composed sequence
+/// is not quite: CF splits CR LF, joins a Prepend only within an emoji
+/// sequence, conjoins letters after any virama, attaches its private-use
+/// variant tags and transcoding hints, and bounds Hangul jamo more narrowly.
+pub unsafe extern "C" fn CFStringGetRangeOfComposedCharactersAtIndex(
+    string: CFTypeRef,
+    index: CFIndex,
+) -> CFRange {
+    let not_found = CFRange {
+        location: NOT_FOUND,
+        length: 0,
+    };
+    // SAFETY: a live string or null.
+    let Some(text) = (unsafe { string::as_string(string) }) else {
+        return not_found;
+    };
+    if index >= text.length() {
+        return not_found;
+    }
+    let characters = text.characters_ptr();
+    // CF's eight-bit fast path: nothing an 8-bit string holds composes.
+    if index < 0 || characters.is_null() {
+        return CFRange {
+            location: index,
+            length: 1,
+        };
+    }
+    // SAFETY: a wide string's `str` holds `length` code units.
+    let units = unsafe { std::slice::from_raw_parts(characters, text.length() as usize) };
+    let mut start = 0;
+    for end in icu_segmenter::GraphemeClusterSegmenter::new()
+        .segment_utf16(units)
+        .skip(1)
+    {
+        if end as CFIndex > index {
+            return CFRange {
+                location: start as CFIndex,
+                length: (end - start) as CFIndex,
+            };
+        }
+        start = end;
+    }
+    not_found
+}
+
 /// `CFArrayRef CFStringCreateArrayBySeparatingStrings(CFAllocatorRef,
 /// CFStringRef, CFStringRef separator)`: the pieces between non-overlapping
 /// occurrences, or the string alone when the separator never occurs.
@@ -4437,6 +4486,47 @@ mod tests {
             let missing = CFStringFind(text(c"hello"), text(c"z"), 0);
             assert_eq!((missing.location, missing.length), (NOT_FOUND, 0));
         }
+    }
+
+    #[test]
+    fn composed_characters_span_marks_pairs_conjuncts_and_emoji_sequences() {
+        crate::bootstrap();
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        let cases = [
+            ("ae\u{301}b", 2, (1, 2)),
+            // A surrogate pair, from either half.
+            ("a\u{1F600}", 2, (1, 2)),
+            // Two flags are two characters, not one run of four indicators.
+            ("\u{1F1FA}\u{1F1F8}\u{1F1EB}\u{1F1F7}", 4, (4, 4)),
+            ("\u{1F468}\u{200D}\u{1F469}x", 3, (0, 5)),
+            ("\u{2764}\u{FE0F}\u{2764}\u{FE0F}", 2, (2, 2)),
+            ("\u{1F44D}\u{1F3FD}", 2, (0, 4)),
+            (england, 6, (0, 14)),
+            // Ka, virama, ssa, with or without a ZWJ; ka and a spacing vowel sign.
+            ("\u{915}\u{94D}\u{937}", 0, (0, 3)),
+            ("\u{915}\u{94D}\u{937}", 2, (0, 3)),
+            ("\u{915}\u{94D}\u{200D}\u{937}", 3, (0, 4)),
+            ("\u{915}\u{93E}", 1, (0, 2)),
+            // A jamo syllable, and an LV syllable with a trailing jongseong.
+            ("\u{1100}\u{1161}\u{11A8}a", 2, (0, 3)),
+            ("\u{AC00}\u{11A8}", 0, (0, 2)),
+            ("ab", 2, (NOT_FOUND, 0)),
+            // A negative index is not rejected.
+            ("ab", -1, (-1, 1)),
+        ];
+        let composed_at = |units: &[u16], index| {
+            // SAFETY: a string this test made.
+            let range = unsafe {
+                CFStringGetRangeOfComposedCharactersAtIndex(string::from_utf16(units), index)
+            };
+            (range.location, range.length)
+        };
+        for (value, index, expected) in cases {
+            let units: Vec<u16> = value.encode_utf16().collect();
+            assert_eq!(composed_at(&units, index), expected, "{value:?} at {index}");
+        }
+        // A mark attaches even to a lone surrogate.
+        assert_eq!(composed_at(&[0xD800, 0x301], 1), (0, 2));
     }
 
     #[test]
