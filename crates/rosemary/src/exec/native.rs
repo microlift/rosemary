@@ -334,6 +334,7 @@ impl Execution for Native {
     }
 
     fn prepare(&self) -> Result<(), VmError> {
+        darwin::pthread::register_current();
         #[cfg(target_os = "macos")]
         crate::gui::install();
         if crate::frameworks::using_builtin() {

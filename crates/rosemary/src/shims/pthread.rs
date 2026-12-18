@@ -61,9 +61,15 @@ pub fn pthread_create(
 
     // SAFETY: `host_attr` is initialised and outlives the call, which is all
     // `pthread_create` needs - it copies what it wants out of an attribute set.
-    let result = crate::thread::spawn(GuestStart::new(entry, arg, stack), unsafe {
-        &*host_attr.as_mut_ptr()
-    });
+    let result = crate::thread::spawn(
+        GuestStart::new(
+            entry,
+            arg,
+            stack,
+            (attributes.qos_class, attributes.qos_relative_priority),
+        ),
+        unsafe { &*host_attr.as_mut_ptr() },
+    );
 
     match result {
         Ok(thread) => {
@@ -120,7 +126,12 @@ fn pthread_once(
     let call: extern "C" fn() = unsafe { core::mem::transmute(entry as usize as *const ()) };
     // SAFETY: `control` is the guest's own `pthread_once_t`, identity-mapped and so
     // directly addressable, and eight-byte aligned as its leading `long` makes it.
-    let rc = unsafe { darwin::pthread::once(control, || call()) };
+    let rc = unsafe {
+        darwin::pthread::once_with_status(control, || {
+            call();
+            crate::thread::current().is_none_or(|thread| thread.pending.borrow().is_none())
+        })
+    };
     set_int_return(ctx, rc);
     Ok(())
 }

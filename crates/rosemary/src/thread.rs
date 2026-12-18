@@ -757,6 +757,7 @@ pub fn current() -> Option<&'static ThreadState> {
 
 /// Give this thread `state`, replacing and freeing whatever it had.
 pub fn install(state: ThreadState) -> &'static ThreadState {
+    darwin::pthread::register_current();
     // Replacing rather than adding: a thread runs one guest at a time, and a
     // second `Vm` built on this thread is a new program, not a second stack for
     // the old one.
@@ -862,16 +863,18 @@ pub struct GuestStart {
     pub arg: u64,
     /// Where the guest's frames go.
     pub stack: StackRequest,
+    qos: (u32, i32),
     /// Set by the new thread once its Darwin id is published. See [`spawn`].
     published: Arc<AtomicBool>,
 }
 
 impl GuestStart {
-    pub fn new(entry: u64, arg: u64, stack: StackRequest) -> Self {
+    pub fn new(entry: u64, arg: u64, stack: StackRequest, qos: (u32, i32)) -> Self {
         Self {
             entry,
             arg,
             stack,
+            qos,
             published: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -929,6 +932,7 @@ extern "C" fn entry(raw: *mut c_void) -> *mut c_void {
         entry,
         arg,
         stack,
+        qos,
         published,
     } = *unsafe { Box::from_raw(raw as *mut GuestStart) };
 
@@ -936,7 +940,9 @@ extern "C" fn entry(raw: *mut c_void) -> *mut c_void {
     // handle the parent is about to be handed has to name a thread whose id the
     // registry already knows.
     darwin::pthread::publish_self();
+    darwin::pthread::apply_start_qos(qos.0, qos.1);
     published.store(true, Ordering::Release);
+    drop(published);
 
     // `sigaltstack` is per thread. Without one here, a fault whose cause has
     // already made this thread's stack unusable takes the report with it.
