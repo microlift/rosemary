@@ -891,6 +891,10 @@ fn reallocate(k: &mut Kernel, r: &Reallocation) -> Result<u64, u32> {
         } else if r.dst < end && r.src < dst_end {
             return Err(KERN_INVALID_ADDRESS);
         } else {
+            // Before the unmap, so a shortage leaves the destination as it was.
+            space
+                .prepare_relocation(r.src, end, r.dst)
+                .map_err(|_| KERN_RESOURCE_SHORTAGE)?;
             space.unmap(r.dst, r.dst_size);
         }
         r.dst

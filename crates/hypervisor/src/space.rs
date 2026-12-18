@@ -1042,12 +1042,9 @@ impl GuestSpace {
     /// destination free.
     pub fn relocate(&mut self, src: u64, end: u64, dst: u64) -> Result<(), Fault> {
         debug_assert!(self.relocatable(src, end) && self.is_free(dst, end - src));
-        let leaves = self.leaves(src, end);
         // Every table first, so running out of pool pages changes nothing.
-        for &(va, _) in &leaves {
-            self.walk(dst + (va - src), true)?
-                .ok_or(Fault::OutOfMemory)?;
-        }
+        self.prepare_relocation(src, end, dst)?;
+        let leaves = self.leaves(src, end);
         self.split(src);
         self.split(end);
         let moved: Vec<(u64, Vma)> = self
@@ -1084,16 +1081,45 @@ impl GuestSpace {
                 page.va = dst + (page.va - src);
             }
         }
+        // Records are split where the range is, as the mappings were: the
+        // parts outside it stay where they are.
         let purgeable: Vec<(u64, (u64, u32))> = self
             .purgeable
-            .range(src..end)
+            .range(..end)
+            .filter(|&(_, &(record_end, _))| record_end > src)
             .map(|(&s, &v)| (s, v))
             .collect();
         for (start, (record_end, state)) in purgeable {
             self.purgeable.remove(&start);
-            let record_end = dst + (record_end.min(end) - src);
+            if start < src {
+                self.purgeable.insert(start, (src, state));
+            }
+            if record_end > end {
+                self.purgeable.insert(end, (record_end, state));
+            }
+            let (from, to) = (start.max(src), record_end.min(end));
             self.purgeable
-                .insert(dst + (start - src), (record_end, state));
+                .insert(dst + (from - src), (dst + (to - src), state));
+        }
+        let attached: Vec<(u64, u64)> = self
+            .shm_attachments
+            .range(src..end)
+            .map(|(&s, &len)| (s, len))
+            .collect();
+        for (at, len) in attached {
+            self.shm_attachments.remove(&at);
+            self.shm_attachments.insert(dst + (at - src), len);
+        }
+        Ok(())
+    }
+
+    /// Make the page tables [`relocate`](Self::relocate) needs to move
+    /// `[src, end)` to `dst`, so that it cannot then run out of pool pages.
+    /// Unmapping keeps tables, so they survive clearing the destination.
+    pub fn prepare_relocation(&mut self, src: u64, end: u64, dst: u64) -> Result<(), Fault> {
+        for (va, _) in self.leaves(src, end) {
+            self.walk(dst + (va - src), true)?
+                .ok_or(Fault::OutOfMemory)?;
         }
         Ok(())
     }
