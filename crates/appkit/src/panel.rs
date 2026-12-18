@@ -16,7 +16,11 @@ struct Panel {
     many: bool,
     files: bool,
     directories: bool,
+    /// `allowedContentTypes`, as type identifiers.
     types: Vec<String>,
+    /// What `-setAllowedFileTypes:` was given, which `-allowedFileTypes`
+    /// answers until content types replace it.
+    file_types: Option<Vec<String>>,
     directory: Option<String>,
     name: Option<String>,
     chosen: Vec<String>,
@@ -44,6 +48,7 @@ impl Panel {
             files: true,
             directories: false,
             types: Vec::new(),
+            file_types: None,
             directory: None,
             name: None,
             chosen: Vec::new(),
@@ -82,6 +87,62 @@ fn text(string: Id) -> Option<String> {
     String::from_utf8(unsafe { foundation::string::bytes(string) }).ok()
 }
 
+/// The chooser's filter for `types`, or `None` to show every file.
+// FIXME (ACCURACY): a type with no extension of its own, such as
+// `public.image`, cannot be matched by name, so it shows every file.
+fn extensions(types: &[String]) -> Option<Vec<String>> {
+    let mut all = Vec::new();
+    for kind in types {
+        for extension in coreservices::uttype::filename_extensions(kind)? {
+            if !all.contains(&extension) {
+                all.push(extension);
+            }
+        }
+    }
+    (!all.is_empty()).then_some(all)
+}
+
+/// An `allowedFileTypes` entry's type identifier: entries are identifiers or
+/// filename extensions.
+fn content_type(entry: &str) -> Option<String> {
+    let declared = coreservices::uttype::with_identifier(entry);
+    if !declared.is_null() {
+        return Some(entry.to_string());
+    }
+    corefoundation::uti::identifier_for(
+        corefoundation::uti::FILENAME_EXTENSION,
+        entry.trim_start_matches('.'),
+    )
+}
+
+/// The `NSString` items of an `NSArray`, or none for nil.
+fn strings(array: Id) -> Vec<Option<String>> {
+    if array.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: an `NSArray`.
+    let count = unsafe { corefoundation::api::CFArrayGetCount(array as _) };
+    (0..count)
+        .map(|index| {
+            // SAFETY: an index inside the array.
+            let item = unsafe { corefoundation::api::CFArrayGetValueAtIndex(array as _, index) };
+            text(item as Id)
+        })
+        .collect()
+}
+
+/// An autoreleased `NSArray` holding `items`, each retained by it.
+fn array(items: &[Id]) -> Id {
+    let values: Vec<_> = items.iter().map(|item| *item as _).collect();
+    let array = corefoundation::collections::new_array(
+        &values,
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    // SAFETY: a fresh array this call made.
+    unsafe { corefoundation::api::CFAutorelease(array) as Id }
+}
+
 /// `+openPanel` / `+savePanel`: an autoreleased panel of the receiving class.
 ///
 /// The receiver is the class the message was sent to, so one function serves
@@ -115,9 +176,9 @@ unsafe extern "C" fn run_modal(receiver: Id, _sel: Sel) -> i64 {
             (false, true) => sdl3::dialog::Kind::Folder { many: panel.many },
             (false, false) => sdl3::dialog::Kind::Open { many: panel.many },
         };
-        let filters = match panel.types.is_empty() {
-            true => Vec::new(),
-            false => vec![("Allowed files".to_string(), panel.types.join(";"))],
+        let filters = match extensions(&panel.types) {
+            Some(extensions) => vec![("Allowed files".to_string(), extensions.join(";"))],
+            None => Vec::new(),
         };
         let mut start = panel.directory.as_deref().map(|guest| {
             prefix::ns::host_path(guest)
@@ -264,18 +325,39 @@ unsafe extern "C" fn name_field(receiver: Id, _sel: Sel) -> Id {
 }
 
 unsafe extern "C" fn set_allowed_file_types(receiver: Id, _sel: Sel, types: Id) {
-    let mut found = Vec::new();
+    let entries: Vec<String> = strings(types).into_iter().flatten().collect();
+    let kinds = entries.iter().filter_map(|e| content_type(e)).collect();
+    with(receiver, |panel| {
+        panel.file_types = (!types.is_null()).then_some(entries);
+        panel.types = kinds;
+    });
+}
+
+unsafe extern "C" fn set_allowed_content_types(receiver: Id, _sel: Sel, types: Id) {
+    let mut kinds = Vec::new();
     if !types.is_null() {
-        // SAFETY: an `NSArray` of `NSString`s.
+        // SAFETY: an `NSArray` of `UTType`s.
         let count = unsafe { corefoundation::api::CFArrayGetCount(types as _) };
         for index in 0..count {
+            // SAFETY: an index inside the array.
             let item = unsafe { corefoundation::api::CFArrayGetValueAtIndex(types as _, index) };
-            if let Some(kind) = text(item as Id) {
-                found.push(kind.trim_start_matches('.').to_string());
-            }
+            kinds.extend(text(send(item as Id, "identifier")));
         }
     }
-    with(receiver, |panel| panel.types = found);
+    with(receiver, |panel| {
+        panel.file_types = None;
+        panel.types = kinds;
+    });
+}
+
+unsafe extern "C" fn allowed_content_types(receiver: Id, _sel: Sel) -> Id {
+    let kinds = with(receiver, |panel| panel.types.clone());
+    let items: Vec<Id> = kinds
+        .iter()
+        .map(|kind| coreservices::uttype::with_identifier(kind))
+        .filter(|item| !item.is_null())
+        .collect();
+    array(&items)
 }
 
 unsafe extern "C" fn set_many(receiver: Id, _sel: Sel, flag: u8) {
@@ -347,26 +429,27 @@ unsafe extern "C" fn directories(receiver: Id, _sel: Sel) -> u8 {
     u8::from(with(receiver, |panel| panel.directories))
 }
 
+/// `-allowedFileTypes`: what `-setAllowedFileTypes:` was given, or else the
+/// content types' identifiers; nil when nothing is allowed by type.
 unsafe extern "C" fn allowed_file_types(receiver: Id, _sel: Sel) -> Id {
-    let types = with(receiver, |panel| panel.types.clone());
-    if types.is_empty() {
+    let types = with(receiver, |panel| {
+        panel
+            .file_types
+            .clone()
+            .or_else(|| (!panel.types.is_empty()).then(|| panel.types.clone()))
+    });
+    let Some(types) = types else {
         return std::ptr::null_mut();
-    }
+    };
     let items: Vec<Id> = types
         .iter()
         .map(|t| foundation::string::from_str(t))
         .collect();
-    let values: Vec<_> = items.iter().map(|item| *item as _).collect();
-    let array = corefoundation::collections::new_array(
-        &values,
-        corefoundation::callbacks::Policy::from_type_callbacks(),
-        false,
-    );
+    let array = array(&items);
     for item in items {
         objc::arc::release(item);
     }
-    // SAFETY: a fresh array this call made.
-    unsafe { corefoundation::api::CFAutorelease(array) as Id }
+    array
 }
 
 unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
@@ -396,6 +479,8 @@ pub(crate) fn install() {
             "directoryURL" => directory_url, c"@16@0:8";
             "setDirectoryURL:" => set_directory_url, c"v24@0:8@16";
             "setAllowedFileTypes:" => set_allowed_file_types, c"v24@0:8@16";
+            "setAllowedContentTypes:" => set_allowed_content_types, c"v24@0:8@16";
+            "allowedContentTypes" => allowed_content_types, c"@16@0:8";
             "setNameFieldStringValue:" => set_name, c"v24@0:8@16";
             "nameFieldStringValue" => name_field, c"@16@0:8";
             "setAccessoryView:" => set_accessory, c"v24@0:8@16";
@@ -485,6 +570,84 @@ mod tests {
             unsafe { corefoundation::api::CFArrayGetCount(names as _) },
             1
         );
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn content_types_filter_the_chooser_and_answer_file_types() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSOpenPanel").expect("NSOpenPanel") as *const _ as Id;
+        let pool = objc::arc::pool_push();
+        // SAFETY: `+openPanel` is `id (id, SEL)`.
+        let panel = unsafe { panel(class, objc::sel::get("openPanel")) };
+        let kinds = [
+            coreservices::uttype::with_identifier("public.png"),
+            coreservices::uttype::with_identifier("dyn.rosemary.public.filename-extension.fbx"),
+        ];
+        // SAFETY: an `NSArray` of `UTType`s.
+        unsafe {
+            set_allowed_content_types(
+                panel,
+                objc::sel::get("setAllowedContentTypes:"),
+                array(&kinds),
+            )
+        };
+        with(panel, |p| {
+            assert_eq!(
+                extensions(&p.types),
+                Some(vec!["png".to_string(), "fbx".to_string()])
+            );
+        });
+        // SAFETY: `-allowedContentTypes` and `-allowedFileTypes` are `id (id, SEL)`.
+        let answered =
+            unsafe { allowed_content_types(panel, objc::sel::get("allowedContentTypes")) };
+        assert_eq!(
+            unsafe { corefoundation::api::CFArrayGetCount(answered as _) },
+            2
+        );
+        let names = unsafe { allowed_file_types(panel, objc::sel::get("allowedFileTypes")) };
+        assert_eq!(
+            strings(names),
+            vec![
+                Some("public.png".to_string()),
+                Some("dyn.rosemary.public.filename-extension.fbx".to_string())
+            ]
+        );
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn file_types_become_content_types() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSOpenPanel").expect("NSOpenPanel") as *const _ as Id;
+        let pool = objc::arc::pool_push();
+        // SAFETY: `+openPanel` is `id (id, SEL)`.
+        let panel = unsafe { panel(class, objc::sel::get("openPanel")) };
+        let entries = [
+            objc::arc::autorelease(foundation::string::from_str("png")),
+            objc::arc::autorelease(foundation::string::from_str("public.jpeg")),
+        ];
+        // SAFETY: an `NSArray` of `NSString`s.
+        unsafe {
+            set_allowed_file_types(
+                panel,
+                objc::sel::get("setAllowedFileTypes:"),
+                array(&entries),
+            )
+        };
+        // SAFETY: `-allowedContentTypes` is `id (id, SEL)`.
+        let kinds = unsafe { allowed_content_types(panel, objc::sel::get("allowedContentTypes")) };
+        assert_eq!(
+            unsafe { corefoundation::api::CFArrayGetCount(kinds as _) },
+            2
+        );
+        with(panel, |p| {
+            assert_eq!(p.types, ["public.png", "public.jpeg"]);
+            assert_eq!(
+                p.file_types.as_deref(),
+                Some(&["png".to_string(), "public.jpeg".to_string()][..])
+            );
+        });
         objc::arc::pool_pop(pool);
     }
 }

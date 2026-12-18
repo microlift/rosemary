@@ -10,6 +10,7 @@ exports.workspace = true
 darwin.workspace = true
 objc.workspace = true
 corefoundation.workspace = true
+coreservices.workspace = true
 coretext.workspace = true
 prefix.workspace = true
 server.workspace = true
