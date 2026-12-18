@@ -61,10 +61,10 @@ fn handle_unix_syscall(number: u32, args: [u64; 6]) -> Option<Result<u64, i32>> 
             unix_call!(unsafe crate::vmmap::munmap(args[0], args[1]))
         }
         numbers::bsd::SYS_mprotect => {
-            unix_call!(unsafe crate::vmmap::mprotect(args[1], args[2], args[3]))
+            unix_call!(unsafe crate::vmmap::mprotect(args[0], args[1], args[2]))
         }
         numbers::bsd::SYS_madvise => {
-            unix_call!(unsafe crate::vmmap::madvise(args[1], args[2], args[3]))
+            unix_call!(unsafe crate::vmmap::madvise(args[0], args[1], args[2]))
         }
         numbers::bsd::SYS_fcntl => {
             unix_call!(unsafe crate::fcntl::entry::fcntl(args[0], args[1], args[2]))
