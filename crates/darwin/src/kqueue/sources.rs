@@ -148,15 +148,15 @@ fn schedule(change: &Kevent) -> Result<Schedule, c_int> {
         NOTE_SECONDS => NANOS_PER_SEC,
         NOTE_USECONDS => NANOS_PER_MICRO,
         NOTE_NSECONDS => 1,
-        // `mach_absolute_time` counts nanoseconds of `CLOCK_MONOTONIC` here.
+        // `mach_absolute_time` counts nanoseconds here.
         NOTE_MACHTIME => 1,
         0 => NANOS_PER_MILLI,
         _ => return Err(libc::EINVAL),
     };
     // `mach_continuous_time` and `mach_absolute_time`, as `mach` answers them.
     let clock = match fflags & NOTE_MACH_CONTINUOUS_TIME {
-        0 => libc::CLOCK_MONOTONIC,
-        _ => crate::mach::CONTINUOUS_CLOCK,
+        0 => crate::clock::ABSOLUTE_TIME,
+        _ => crate::clock::CONTINUOUS_TIME,
     };
     let absolute = fflags & NOTE_ABSOLUTE != 0;
     let scaled = || (change.data as u64).checked_mul(unit).ok_or(libc::ERANGE);

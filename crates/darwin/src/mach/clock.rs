@@ -21,7 +21,7 @@ pub struct MachTimespec {
 /// sleep; the calendar clock is the wall clock.
 fn host_clock(name: Name) -> Option<libc::clockid_t> {
     match name {
-        space::SYSTEM_CLOCK => Some(libc::CLOCK_MONOTONIC),
+        space::SYSTEM_CLOCK => Some(crate::clock::ABSOLUTE_TIME),
         space::CALENDAR_CLOCK => Some(libc::CLOCK_REALTIME),
         _ => None,
     }

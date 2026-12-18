@@ -45,7 +45,7 @@ fn nanoseconds(clock: libc::clockid_t) -> u64 {
 
 /// The guest's `mach_absolute_time`: nanoseconds, given the 1/1 timebase [`timebase_info`] reports.
 pub fn absolute_time_nanos() -> u64 {
-    nanoseconds(libc::CLOCK_MONOTONIC)
+    nanoseconds(crate::clock::ABSOLUTE_TIME)
 }
 
 unsafe extern "C" fn absolute_time() -> u64 {
@@ -62,24 +62,16 @@ pub unsafe extern "C" fn wait_until(deadline: u64) -> i32 {
         tv_sec: (deadline / NANOS_PER_SEC).min(libc::time_t::MAX as u64) as libc::time_t,
         tv_nsec: (deadline % NANOS_PER_SEC) as _,
     };
-    match clock::sleep_until(libc::CLOCK_MONOTONIC, &deadline) {
+    match clock::sleep_until(crate::clock::ABSOLUTE_TIME, &deadline) {
         Ok(()) => kern::KERN_SUCCESS,
         Err(clock::Woken::Interrupted) => kern::KERN_ABORTED,
         Err(clock::Woken::Failed) => kern::KERN_FAILURE,
     }
 }
 
-/// The host clock `mach_continuous_time` reads: `CLOCK_BOOTTIME` where there
-/// is one; `CLOCK_MONOTONIC` otherwise, which differs only across a suspend
-/// and is the closer of the two answers available.
-#[cfg(target_os = "linux")]
-pub(crate) const CONTINUOUS_CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
-#[cfg(not(target_os = "linux"))]
-pub(crate) const CONTINUOUS_CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
-
 /// Ticks including time the machine spent asleep.
 unsafe extern "C" fn continuous_time() -> u64 {
-    nanoseconds(CONTINUOUS_CLOCK)
+    nanoseconds(crate::clock::CONTINUOUS_TIME)
 }
 
 /// `kern_return_t mach_timebase_info(mach_timebase_info_t)`.
@@ -98,7 +90,7 @@ unsafe extern "C" fn timebase_info(info: *mut c_void) -> i32 {
 
 /// Host time in seconds on the same timeline as guest `mach_absolute_time`.
 pub fn media_time() -> f64 {
-    nanoseconds(libc::CLOCK_MONOTONIC) as f64 / 1e9
+    absolute_time_nanos() as f64 / 1e9
 }
 
 /// `CACurrentMediaTime`, which is `mach_absolute_time` in seconds.
@@ -299,5 +291,47 @@ mod tests {
             assert_eq!((info.numer, info.denom), (1, 1));
             assert_eq!(timebase_info(std::ptr::null_mut()), 4);
         }
+    }
+
+    /// The host's frameworks, and a guest its libSystem answers, read the
+    /// host's own Mach clocks, so these must be the same timelines.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mach_times_are_the_host_s_on_a_darwin_host() {
+        unsafe extern "C" {
+            fn mach_absolute_time() -> u64;
+            fn mach_continuous_time() -> u64;
+            fn mach_timebase_info(info: *mut TimebaseInfo) -> i32;
+        }
+        type Clock = unsafe extern "C" fn() -> u64;
+        let mut host = TimebaseInfo { numer: 0, denom: 0 };
+        // SAFETY: a real `mach_timebase_info_data_t`.
+        assert_eq!(unsafe { mach_timebase_info(&mut host) }, 0);
+        let nanos = |ticks: u64| {
+            (u128::from(ticks) * u128::from(host.numer) / u128::from(host.denom)) as u64
+        };
+        for (name, host_clock, ours) in [
+            (
+                "absolute",
+                mach_absolute_time as Clock,
+                absolute_time as Clock,
+            ),
+            ("continuous", mach_continuous_time, continuous_time),
+        ] {
+            // SAFETY: none of these takes an argument.
+            let (before, read, after) =
+                unsafe { (nanos(host_clock()), ours(), nanos(host_clock())) };
+            assert!(
+                before <= read && read <= after,
+                "{name}: {before} <= {read} <= {after}"
+            );
+        }
+        let before = nanos(unsafe { mach_absolute_time() }) as f64 / 1e9;
+        let media = media_time();
+        let after = nanos(unsafe { mach_absolute_time() }) as f64 / 1e9;
+        assert!(
+            before <= media && media <= after,
+            "{before} <= {media} <= {after}"
+        );
     }
 }

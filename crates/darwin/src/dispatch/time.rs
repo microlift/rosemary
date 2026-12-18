@@ -3,14 +3,14 @@ pub const NOW: u64 = 0;
 /// `DISPATCH_TIME_FOREVER`: a deadline that never arrives.
 pub const FOREVER: u64 = u64::MAX;
 
-/// The clock `dispatch_time_t` counts on, in nanoseconds.
+/// The clock `dispatch_time_t` counts on, `mach_absolute_time`'s, in nanoseconds.
 pub fn now() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `clock_gettime` writes the `timespec` it is given and nothing else.
-    if unsafe { crate::syscall::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+    if unsafe { crate::syscall::clock_gettime(crate::clock::ABSOLUTE_TIME, &mut ts) } != 0 {
         return 0;
     }
     (ts.tv_sec as u64)

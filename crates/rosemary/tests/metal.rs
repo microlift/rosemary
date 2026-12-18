@@ -152,6 +152,7 @@ int main(int argc, char **argv) {
         [[command renderCommandEncoderWithDescriptor:pass] endEncoding];
         requested[frame] = shown[0] + frame * INTERVAL;
         BOOL last = frame == FRAMES - 1;
+        CFTimeInterval before = CACurrentMediaTime();
         if (frame == 0) {
             [command presentDrawable:drawable];
         } else if (!last && atTime) {
@@ -162,6 +163,8 @@ int main(int argc, char **argv) {
         [command commit];
         if (frame == 0) {
             CHECK(await_presented(queue, 1));
+            // presentedTime is on the guest's own media clock.
+            CHECK(before <= shown[0] && shown[0] <= CACurrentMediaTime());
         } else if (last) {
             [command waitUntilScheduled];
             if (atTime) {

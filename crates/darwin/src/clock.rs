@@ -271,9 +271,24 @@ mod host {
     }
 }
 
-/// As above, for a host with no clock that counts a sleep and none that is coarse.
-/// Both fall back to plain monotonic, which differs only across a suspend.
-#[cfg(not(target_os = "linux"))]
+/// A Darwin host has the very clocks a guest names; Mach's two are these.
+#[cfg(target_os = "macos")]
+mod host {
+    use libc::clockid_t;
+
+    /// `mach_continuous_time`'s.
+    pub const WITH_SLEEP: clockid_t = libc::CLOCK_MONOTONIC_RAW;
+    /// `mach_absolute_time`'s.
+    pub const WITHOUT_SLEEP: clockid_t = libc::CLOCK_UPTIME_RAW;
+
+    unsafe extern "C" {
+        pub fn clock() -> libc::clock_t;
+    }
+}
+
+/// As for Linux, for a host with no clock that counts a sleep and none that is
+/// coarse. Both fall back to plain monotonic, which differs only across a suspend.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod host {
     use libc::clockid_t;
 
@@ -289,10 +304,36 @@ mod host {
     }
 }
 
+/// The host clock `mach_absolute_time` reads, which stops across a sleep.
+pub const ABSOLUTE_TIME: libc::clockid_t = host::WITHOUT_SLEEP;
+/// The host clock `mach_continuous_time` reads, which counts a sleep.
+pub const CONTINUOUS_TIME: libc::clockid_t = host::WITH_SLEEP;
+
+/// The host clock a guest's `clockid_t` names, or `None` if it names none.
+///
+/// A Darwin host numbers the same clocks the same way, and each differs from the
+/// others there, so none is substituted. An unrecognised id is still refused.
+#[cfg(target_os = "macos")]
+fn translate(guest: id::clockid_t) -> Option<libc::clockid_t> {
+    matches!(
+        guest,
+        id::REALTIME
+            | id::MONOTONIC
+            | id::MONOTONIC_RAW
+            | id::MONOTONIC_RAW_APPROX
+            | id::UPTIME_RAW
+            | id::UPTIME_RAW_APPROX
+            | id::PROCESS_CPUTIME_ID
+            | id::THREAD_CPUTIME_ID
+    )
+    .then_some(guest as libc::clockid_t)
+}
+
 /// The host clock a guest's `clockid_t` names, or `None` if it names none.
 ///
 /// An unrecognised id is refused rather than passed through: the host's own numbering
 /// starts at zero too, so a wrong id is a *working* clock rather than an error.
+#[cfg(not(target_os = "macos"))]
 fn translate(guest: id::clockid_t) -> Option<libc::clockid_t> {
     Some(match guest {
         id::REALTIME => host::REALTIME,
@@ -762,6 +803,24 @@ mod tests {
         assert_eq!(unsafe { settime(id::MONOTONIC, core::ptr::null()) }, -1);
         assert_eq!(crate::errno::get(), libc::EINVAL);
         crate::errno::set(0);
+    }
+
+    /// Its own clocks differ from one another, so none may stand in for another.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_darwin_host_answers_each_clock_itself() {
+        for clock in [
+            id::REALTIME,
+            id::MONOTONIC,
+            id::MONOTONIC_RAW,
+            id::MONOTONIC_RAW_APPROX,
+            id::UPTIME_RAW,
+            id::UPTIME_RAW_APPROX,
+            id::PROCESS_CPUTIME_ID,
+            id::THREAD_CPUTIME_ID,
+        ] {
+            assert_eq!(translate(clock), Some(clock as libc::clockid_t));
+        }
     }
 
     #[test]
