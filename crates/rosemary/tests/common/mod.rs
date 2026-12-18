@@ -1883,6 +1883,37 @@ pub fn translated_syscall_fixture() -> Option<String> {
         .clone()
 }
 
+pub const SET_LDT_C: &str = r#"
+#include <architecture/i386/table.h>
+#include <errno.h>
+#include <i386/user_ldt.h>
+#include <stdio.h>
+
+int main(void) {
+    union ldt_entry entry = {0};
+    errno = 0;
+    int ret = i386_set_ldt(LDT_AUTO_ALLOC, &entry, 1);
+    int seen = errno;
+    long raw;
+    unsigned char raw_cf;
+    // i386_set_ldt64, the machdep trap libsystem_kernel's wrapper issues.
+    __asm__ volatile("syscall\n\tsetc %1"
+                     : "=a"(raw), "=r"(raw_cf)
+                     : "a"(0x3000005L), "D"((long)LDT_AUTO_ALLOC), "S"(&entry), "d"(1L)
+                     : "rcx", "r11", "memory", "cc");
+    printf("call %d errno %d raw %ld cf %d\n", ret, seen, raw, raw_cf);
+    return 0;
+}
+"#;
+
+/// Build [`SET_LDT_C`], or `None` if this host cannot.
+pub fn set_ldt_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("guest_set_ldt", SET_LDT_C, &[]))
+        .clone()
+}
+
 pub const RDTSC_C: &str = r#"
 #include <mach/mach_time.h>
 #include <stdio.h>

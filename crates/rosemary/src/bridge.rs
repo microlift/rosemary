@@ -211,6 +211,12 @@ unsafe extern "C" fn syscall(ctx: *mut RegisterContext) {
         ctx.rax = 0;
         return;
     }
+    if (class, number) == (SYSCALL_CLASS_MDEP, mdep::i386_set_ldt64) {
+        // A BSD-style machdep call, so it fails as a BSD syscall does.
+        ctx.rax = crate::shims::ldt::SET_LDT_ERRNO as u64;
+        ctx.cf = 1;
+        return;
+    }
     let args = [ctx.rdi, ctx.rsi, ctx.rdx, ctx.r10, ctx.r8, ctx.r9];
     // A BSD syscall reports failure by setting CF, with the positive `errno` in
     // `%rax`; a Mach trap answers a `kern_return_t` and leaves the flags alone.

@@ -648,6 +648,8 @@ pub(crate) struct HostProviders {
     /// OpenAL, as MojoAL over SDL3. See [`crate::openal`].
     openal: machish::resolve::LazyDylib,
     eager: machish::resolve::SyntheticDylib,
+    /// What only lifted code is given. See [`crate::shims::ldt`].
+    emulation: machish::resolve::SyntheticDylib,
     native: NativeDylibProvider,
 }
 
@@ -693,6 +695,7 @@ impl HostProviders {
             openal: crate::openal::provider(),
             opengl: crate::gl::provider(),
             eager: eager_binding_shims(),
+            emulation: crate::shims::ldt::emulation_provider(),
             native,
         }
     }
@@ -718,6 +721,7 @@ impl HostProviders {
         providers.push(&self.opengl);
         providers.push(&self.openal);
         providers.push(&self.eager);
+        providers.push(&self.emulation);
         // Last, and only when the host's own libraries are allowed to answer at
         // all: under `darwin::strict` an import this tree does not implement goes
         // unbound and is named by `announce_unbound_imports` instead.

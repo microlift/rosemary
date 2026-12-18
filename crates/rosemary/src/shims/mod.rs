@@ -19,6 +19,7 @@ pub(crate) mod fill;
 pub(crate) mod host;
 pub mod intdiv;
 pub mod ioctl;
+pub mod ldt;
 pub mod openat;
 pub mod opengl;
 pub mod printf;
