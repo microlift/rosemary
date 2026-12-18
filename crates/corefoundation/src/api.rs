@@ -1450,13 +1450,43 @@ pub struct CFRange {
     length: CFIndex,
 }
 
-/// Find a string inside a caller-selected UTF-16 range.
+/// `Boolean CFStringFindWithOptions(CFStringRef, CFStringRef, CFRange,
+/// CFStringCompareFlags, CFRange *)`: Apple's is the locale search without a
+/// locale.
 pub unsafe extern "C" fn CFStringFindWithOptions(
     searched: CFTypeRef,
     needle: CFTypeRef,
     range_location: CFIndex,
     range_length: CFIndex,
     options: u64,
+    result: *mut CFRange,
+) -> Boolean {
+    // SAFETY: the caller's own arguments, passed on unchanged.
+    unsafe {
+        CFStringFindWithOptionsAndLocale(
+            searched,
+            needle,
+            range_location,
+            range_length,
+            options,
+            std::ptr::null(),
+            result,
+        )
+    }
+}
+
+/// `Boolean CFStringFindWithOptionsAndLocale(CFStringRef, CFStringRef, CFRange,
+/// CFStringCompareFlags, CFLocaleRef, CFRange *)`, with the range flattened.
+///
+/// The locale only decides how case folds; Apple's search does no collation,
+/// and ignores `kCFCompareNumerically` and `kCFCompareForcedOrdering`.
+pub unsafe extern "C" fn CFStringFindWithOptionsAndLocale(
+    searched: CFTypeRef,
+    needle: CFTypeRef,
+    range_location: CFIndex,
+    range_length: CFIndex,
+    options: u64,
+    locale: CFTypeRef,
     result: *mut CFRange,
 ) -> Boolean {
     let (Ok(start), Ok(length)) = (
@@ -1471,53 +1501,26 @@ pub unsafe extern "C" fn CFStringFindWithOptions(
     }) else {
         return 0;
     };
-    let mut haystack = searched.utf16();
-    let mut needle = needle.utf16();
-    let Some(end) = start
-        .checked_add(length)
-        .filter(|end| *end <= haystack.len())
-    else {
+    let units = searched.utf16();
+    let Some(end) = start.checked_add(length).filter(|end| *end <= units.len()) else {
         return 0;
     };
-    const CASE_INSENSITIVE: u64 = 1;
-    const BACKWARDS: u64 = 4;
-    const ANCHORED: u64 = 8;
-    if options & CASE_INSENSITIVE != 0 {
-        // ASCII case folding preserves UTF-16 indices, unlike a full Unicode
-        // case mapping whose expansions would make the returned range wrong.
-        for unit in haystack.iter_mut().chain(needle.iter_mut()) {
-            if let Ok(byte) = u8::try_from(*unit) {
-                *unit = u16::from(byte.to_ascii_lowercase());
-            }
-        }
-    }
-    if needle.len() > length {
+    // SAFETY: the caller's locale, or null.
+    let comparison = unsafe { comparison(locale, options) };
+    let needle = needle.utf16();
+    if needle.is_empty() {
         return 0;
     }
-    let mut candidates = start..=end - needle.len();
-    let found = if options & ANCHORED != 0 {
-        let index = if options & BACKWARDS != 0 {
-            end - needle.len()
-        } else {
-            start
-        };
-        (haystack[index..index + needle.len()] == needle).then_some(index)
-    } else if options & BACKWARDS != 0 {
-        candidates
-            .rev()
-            .find(|index| haystack[*index..*index + needle.len()] == needle)
-    } else {
-        candidates.find(|index| haystack[*index..*index + needle.len()] == needle)
-    };
-    let Some(location) = found else {
+    let needle = folded(&needle, comparison);
+    let Some(found) = search(&units, start..end, &needle, comparison) else {
         return 0;
     };
     if !result.is_null() {
         // SAFETY: the caller supplied writable storage for one `CFRange`.
         unsafe {
             *result = CFRange {
-                location: location as CFIndex,
-                length: needle.len() as CFIndex,
+                location: found.start as CFIndex,
+                length: found.len() as CFIndex,
             }
         };
     }
@@ -1544,6 +1547,219 @@ pub unsafe extern "C" fn CFStringFind(
         CFStringFindWithOptions(searched, needle, 0, length, options, &raw mut found);
     }
     found
+}
+
+/// `CFStringCompareFlags`.
+const COMPARE_CASE_INSENSITIVE: u64 = 1;
+const COMPARE_BACKWARDS: u64 = 4;
+const COMPARE_ANCHORED: u64 = 8;
+const COMPARE_NONLITERAL: u64 = 16;
+const COMPARE_LOCALIZED: u64 = 32;
+const COMPARE_DIACRITIC_INSENSITIVE: u64 = 128;
+const COMPARE_WIDTH_INSENSITIVE: u64 = 256;
+/// `kCFCompareIgnoreNonAlphanumeric`, CoreFoundation's private flag.
+const COMPARE_IGNORE_NON_ALPHANUMERIC: u64 = 1 << 16;
+const FOLD_FLAGS: u64 = COMPARE_CASE_INSENSITIVE | COMPARE_NONLITERAL | COMPARE_WIDTH_INSENSITIVE;
+
+const HALFWIDTH_AND_FULLWIDTH_FORMS: std::ops::RangeInclusive<char> = '\u{FF00}'..='\u{FFEF}';
+const COMBINING_DOT_ABOVE: char = '\u{0307}';
+const COMBINING_GRAPHEME_JOINER: u16 = 0x034F;
+const ZERO_WIDTH_JOINER: u16 = 0x200D;
+const HANGUL_JAMO: std::ops::RangeInclusive<u16> = 0x1100..=0x11F9;
+
+/// How a search compares: its `CFStringCompareFlags`, and whether its locale
+/// folds case the Turkish and Azeri way (`I` with dotless i U+0131, dotted I
+/// U+0130 with `i`).
+#[derive(Clone, Copy)]
+struct Comparison {
+    options: u64,
+    turkic: bool,
+}
+
+impl Comparison {
+    fn any(self, flags: u64) -> bool {
+        self.options & flags != 0
+    }
+}
+
+/// The character at `at` as `__CFStringFoldCharacterClusterAtIndex` folds it,
+/// pushed onto `out`: narrowed, decomposed, its first character case folded,
+/// then the marks after it in canonical order. Answers the index past it.
+fn fold_cluster(out: &mut Vec<u32>, units: &[u16], at: usize, comparison: Comparison) -> usize {
+    let mut chars = char::decode_utf16(units[at..].iter().copied()).peekable();
+    // A literal search compares units, and a lone surrogate is only itself.
+    let Some(Ok(mut c)) = chars.next().filter(|_| comparison.any(FOLD_FLAGS)) else {
+        out.push(u32::from(units[at]));
+        return at + 1;
+    };
+    let mut end = at + c.len_utf16();
+    let mut next_if = |wanted: &dyn Fn(char) -> bool| {
+        let next = chars
+            .next_if(|c| c.as_ref().is_ok_and(|c| wanted(*c)))?
+            .ok()?;
+        end += next.len_utf16();
+        Some(next)
+    };
+    if comparison.any(COMPARE_WIDTH_INSENSITIVE) && HALFWIDTH_AND_FULLWIDTH_FORMS.contains(&c) {
+        // Only a one-character compatibility form replaces the original.
+        let narrow = nfkd(c.encode_utf8(&mut [0; 4]));
+        let mut narrow = narrow.chars();
+        if let (Some(one), None) = (narrow.next(), narrow.next()) {
+            c = one;
+        }
+    }
+    let nonliteral = comparison.any(COMPARE_NONLITERAL);
+    let decomposed = match nonliteral {
+        true => nfd(c.encode_utf8(&mut [0; 4])),
+        false => c.to_string(),
+    };
+    let mut rest = decomposed.chars().peekable();
+    let first = rest.next().unwrap_or(c);
+    let mut folded = String::new();
+    if !comparison.any(COMPARE_CASE_INSENSITIVE) {
+        folded.push(first);
+    } else if comparison.turkic
+        && first == 'I'
+        && (rest.next_if_eq(&COMBINING_DOT_ABOVE).is_some()
+            || rest.peek().is_none() && next_if(&|c| c == COMBINING_DOT_ABOVE).is_some())
+    {
+        folded.push('i');
+    } else {
+        let mapper = icu_casemap::CaseMapperBorrowed::new();
+        let mut buffer = [0; 4];
+        let first = first.encode_utf8(&mut buffer);
+        folded.push_str(&match comparison.turkic {
+            true => mapper.fold_turkic_string(first),
+            false => mapper.fold_string(first),
+        });
+    }
+    folded.extend(rest);
+    if nonliteral {
+        let extend =
+            icu_properties::CodePointSetData::new::<icu_properties::props::GraphemeExtend>();
+        while let Some(mark) = next_if(&|c| extend.contains(c)) {
+            folded.push(mark);
+        }
+        folded = nfd(&folded);
+    }
+    out.extend(folded.chars().map(u32::from));
+    end
+}
+
+/// Every character of a needle, folded.
+fn folded(units: &[u16], comparison: Comparison) -> Vec<u32> {
+    let mut out = Vec::with_capacity(units.len());
+    let mut at = 0;
+    while at < units.len() {
+        at = fold_cluster(&mut out, units, at, comparison);
+    }
+    out
+}
+
+/// Whether CF lets a non-literal match end before `at`: no joiner, virama or
+/// Hangul jamo holds the unit there in the cluster of the one before it.
+///
+/// FIXME (ACCURACY): the cluster is UAX #29's, not CF's own.
+fn ends_cluster(units: &[u16], at: usize) -> bool {
+    use icu_properties::props::CanonicalCombiningClass;
+    let previous = units[at - 1];
+    let classes = icu_properties::CodePointMapData::<CanonicalCombiningClass>::new();
+    let joined = units[at] == COMBINING_GRAPHEME_JOINER
+        || [COMBINING_GRAPHEME_JOINER, ZERO_WIDTH_JOINER].contains(&previous)
+        || HANGUL_JAMO.contains(&previous)
+        || char::from_u32(previous.into())
+            .is_some_and(|c| classes.get(c) == CanonicalCombiningClass::Virama);
+    !joined
+        || icu_segmenter::GraphemeClusterSegmenter::new()
+            .segment_utf16(units)
+            .any(|boundary| boundary == at)
+}
+
+/// The first match of the folded `needle` in the search's direction inside
+/// `range`, as `CFStringFindWithOptionsAndLocale` looks: from every unit, to
+/// where a folded character ends.
+///
+/// FIXME (ACCURACY): CF folds only where the units differ, so there a lone
+/// surrogate matches half of a pair in a folding search too.
+fn search(
+    units: &[u16],
+    range: std::ops::Range<usize>,
+    needle: &[u32],
+    comparison: Comparison,
+) -> Option<std::ops::Range<usize>> {
+    let mut character = Vec::new();
+    let mut at = |from: usize| {
+        let (mut to, mut matched) = (from, 0);
+        while matched < needle.len() {
+            if to == range.end {
+                return None;
+            }
+            character.clear();
+            to = fold_cluster(&mut character, &units[..range.end], to, comparison);
+            if !needle[matched..].starts_with(&character) {
+                return None;
+            }
+            matched += character.len();
+        }
+        let whole =
+            !comparison.any(COMPARE_NONLITERAL) || to == range.end || ends_cluster(units, to);
+        whole.then_some(from..to)
+    };
+    let starts = range.clone();
+    match (
+        comparison.any(COMPARE_BACKWARDS),
+        comparison.any(COMPARE_ANCHORED),
+    ) {
+        (false, false) => starts.into_iter().find_map(at),
+        (false, true) => at(range.start),
+        (true, false) => starts.rev().find_map(at),
+        // CF stops at the last match, whether or not it ends the range.
+        (true, true) => starts.rev().find_map(at).filter(|m| m.end == range.end),
+    }
+}
+
+/// The comparison `_CFStrGetLanguageIdentifierForLocale` makes of the options:
+/// Turkic by the first two bytes of the locale's collator identifier, and of
+/// the user's locale only for `kCFCompareLocalized`. Of its languages only
+/// Turkish and Azeri fold case differently, and only case folding reads it.
+///
+/// # Safety
+///
+/// `locale` is null or a live `CFLocale`.
+unsafe fn comparison(locale: CFTypeRef, options: u64) -> Comparison {
+    let unsupported = options & (COMPARE_DIACRITIC_INSENSITIVE | COMPARE_IGNORE_NON_ALPHANUMERIC);
+    if unsupported != 0 {
+        objc::fail!(
+            "CFString search: comparison flags {unsupported:#x} (diacritic insensitive, \
+             ignore non-alphanumeric) are not implemented"
+        );
+    }
+    let mut comparison = Comparison {
+        options,
+        turkic: false,
+    };
+    let send = |receiver: Id, name| {
+        // SAFETY: a live object, and a method that takes nothing and answers one.
+        unsafe { crate::send::send0_usize(receiver, objc::sel::get(name)) as Id }
+    };
+    let locale = match (locale.is_null(), objc::class::lookup(c"NSLocale")) {
+        _ if !comparison.any(COMPARE_CASE_INSENSITIVE) => return comparison,
+        (false, _) => locale as Id,
+        (true, Some(class)) if comparison.any(COMPARE_LOCALIZED) => {
+            send(objc::class::ptr(class) as Id, "currentLocale")
+        }
+        _ => return comparison,
+    };
+    // The collator identifier is the locale's own while no collation order is
+    // set, and this tree has no setting for one.
+    let identifier = send(locale, "localeIdentifier");
+    // SAFETY: a string or nil.
+    let language = unsafe { string::as_string(identifier as CFTypeRef) }.map(|s| s.utf8());
+    comparison.turkic = language
+        .as_deref()
+        .and_then(|l| l.get(..2))
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"tr") || p.eq_ignore_ascii_case(b"az"));
+    comparison
 }
 
 /// `CFRange CFStringGetRangeOfComposedCharactersAtIndex(CFStringRef, CFIndex)`:
@@ -3931,10 +4147,8 @@ pub unsafe extern "C" fn CFStringReplaceAll(target: CFTypeRef, replacement: CFTy
 /// the range flattened.
 ///
 /// Answers how many replacements were made, which is what the caller branches
-/// on. Only the literal, case-sensitive search is performed: the comparison
-/// flags describe a Unicode collation this tree does not implement, and a
-/// case-insensitive search done case-sensitively would silently replace
-/// nothing rather than say so.
+/// on. Each match is the next [`CFStringFindWithOptions`] finds past the last,
+/// or before it when searching backwards.
 pub unsafe extern "C" fn CFStringFindAndReplace(
     target: CFTypeRef,
     find: CFTypeRef,
@@ -3943,18 +4157,8 @@ pub unsafe extern "C" fn CFStringFindAndReplace(
     range_length: CFIndex,
     options: u32,
 ) -> CFIndex {
-    // `kCFCompareCaseInsensitive` is the one flag this does honour. The rest -
-    // backwards, anchored, non-literal, localized, numeric - each describe a
-    // different search, and one done literally instead would replace the wrong
-    // text rather than fail.
-    const CASE_INSENSITIVE: u32 = 1;
-    if options & !CASE_INSENSITIVE != 0 {
-        objc::fail!(
-            "CFStringFindAndReplace: comparison flags {options:#x} describe a search this \
-             runtime does not implement"
-        );
-    }
-    let fold = options & CASE_INSENSITIVE != 0;
+    // SAFETY: no locale.
+    let comparison = unsafe { comparison(std::ptr::null(), u64::from(options)) };
     // SAFETY: live strings or null.
     let (Some(haystack), Some(needle)) = (unsafe { string::as_string(target) }, unsafe {
         string::as_string(find)
@@ -3968,12 +4172,6 @@ pub unsafe extern "C" fn CFStringFindAndReplace(
         return 0;
     }
     let units = haystack.utf16();
-    // Compared against folded copies and spliced out of the originals, so that
-    // a case-insensitive search keeps the text it did not replace exactly as it
-    // was. Simple case folding, one unit at a time, which keeps the two the
-    // same length and so keeps the indices the same in both.
-    let folded_units = folded(&units, fold);
-    let folded_needle = folded(&needle, fold);
     let (Ok(start), Ok(length)) = (
         usize::try_from(range_location),
         usize::try_from(range_length),
@@ -3983,51 +4181,33 @@ pub unsafe extern "C" fn CFStringFindAndReplace(
     let Some(end) = start.checked_add(length).filter(|end| *end <= units.len()) else {
         return 0;
     };
-    // Built rather than spliced in place, so that a replacement containing the
-    // text being searched for is not searched again.
-    let mut out: Vec<u16> = units[..start].to_vec();
-    let mut at = start;
-    let mut replaced = 0;
-    while at < end {
-        if at + needle.len() <= end && folded_units[at..at + needle.len()] == folded_needle[..] {
-            out.extend_from_slice(&with);
-            at += needle.len();
-            replaced += 1;
-            continue;
-        }
-        out.push(units[at]);
-        at += 1;
+    // Every match is found in the original text before any is replaced, as
+    // Apple collects them for `__CFStringReplaceMultiple`.
+    let needle = folded(&needle, comparison);
+    let mut matches = Vec::new();
+    let mut within = start..end;
+    while let Some(found) = search(&units, within.clone(), &needle, comparison) {
+        within = match comparison.any(COMPARE_BACKWARDS) {
+            true => within.start..found.start,
+            false => found.end..within.end,
+        };
+        matches.push(found);
     }
-    out.extend_from_slice(&units[end..]);
-    if replaced != 0 {
-        // SAFETY: the caller's target is a mutable string.
-        unsafe { string::set_utf16(target, &out) };
+    if matches.is_empty() {
+        return 0;
     }
-    replaced
-}
-
-/// Every unit lowercased, when `fold` asks for it.
-///
-/// Per unit rather than per character, which is what keeps the result the same
-/// length as its input: a full Unicode lowercasing can add units, and the match
-/// offsets here are offsets into the original.
-fn folded(units: &[u16], fold: bool) -> Vec<u16> {
-    if !fold {
-        return units.to_vec();
+    matches.sort_unstable_by_key(|found| found.start);
+    let mut out: Vec<u16> = Vec::with_capacity(units.len());
+    let mut at = 0;
+    for found in &matches {
+        out.extend_from_slice(&units[at..found.start]);
+        out.extend_from_slice(&with);
+        at = found.end;
     }
-    units
-        .iter()
-        .map(|unit| {
-            let Some(c) = char::from_u32(u32::from(*unit)) else {
-                return *unit;
-            };
-            let mut lower = c.to_lowercase();
-            match (lower.next(), lower.next()) {
-                (Some(one), None) => u16::try_from(u32::from(one)).unwrap_or(*unit),
-                _ => *unit,
-            }
-        })
-        .collect()
+    out.extend_from_slice(&units[at..]);
+    // SAFETY: the caller's target is a mutable string.
+    unsafe { string::set_utf16(target, &out) };
+    matches.len() as CFIndex
 }
 
 /// `CFIndex CFStringGetMaximumSizeOfFileSystemRepresentation(CFStringRef)`
@@ -4485,6 +4665,204 @@ mod tests {
             assert_eq!((found.location, found.length), (6, 5));
             let missing = CFStringFind(text(c"hello"), text(c"z"), 0);
             assert_eq!((missing.location, missing.length), (NOT_FOUND, 0));
+        }
+    }
+
+    /// Where `needle` is found in `haystack`, folded as `options` and a Turkic
+    /// locale or not ask.
+    fn find_folded(
+        haystack: &str,
+        needle: &str,
+        options: u64,
+        turkic: bool,
+    ) -> Option<(usize, usize)> {
+        let comparison = Comparison { options, turkic };
+        let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let (haystack, needle) = (units(haystack), folded(&units(needle), comparison));
+        let found = search(&haystack, 0..haystack.len(), &needle, comparison)?;
+        Some((found.start, found.len()))
+    }
+
+    #[test]
+    fn find_folds_case_width_and_composition_as_asked() {
+        const CASE: u64 = COMPARE_CASE_INSENSITIVE;
+        const BACKWARDS_ANCHORED: u64 = COMPARE_BACKWARDS | COMPARE_ANCHORED;
+        let cases = [
+            // Turkic folding pairs `I` with dotless i (U+0131), and dotted I
+            // (U+0130) or `I` and a dot above with `i`.
+            ("I", "ı", CASE, true, Some((0, 1))),
+            ("I", "i", CASE, true, None),
+            ("İ", "i", CASE, true, Some((0, 1))),
+            ("I\u{307}x", "i", CASE, true, Some((0, 2))),
+            // Elsewhere `I` is `i`, and dotted I (U+0130) folds to `i` and a dot above.
+            ("I", "i", CASE, false, Some((0, 1))),
+            ("I", "ı", CASE, false, None),
+            ("İ", "i", CASE, false, None),
+            ("İ", "i\u{307}", CASE, false, Some((0, 1))),
+            // Cherokee capitals and small letters fold to match each other.
+            ("\u{13A0}", "\u{AB70}", CASE, false, Some((0, 1))),
+            // An expanding fold matches whole, measured in the original's units.
+            ("straße", "SS", CASE, false, Some((4, 1))),
+            ("STRASSE", "ß", CASE, false, Some((4, 2))),
+            ("ß", "s", CASE, false, None),
+            ("ßa", "ssa", CASE | COMPARE_ANCHORED, false, Some((0, 2))),
+            // Backwards and anchored, a match ends at the range's end.
+            ("abab", "AB", CASE | BACKWARDS_ANCHORED, false, Some((2, 2))),
+            ("abba", "AB", CASE | BACKWARDS_ANCHORED, false, None),
+            ("abab", "ab", COMPARE_BACKWARDS, false, Some((2, 2))),
+            // Non-literal: composed and decomposed match, marks in canonical
+            // order, and never part of a cluster.
+            ("café", "e\u{301}", COMPARE_NONLITERAL, false, Some((3, 1))),
+            ("cafe\u{301}", "é", COMPARE_NONLITERAL, false, Some((3, 2))),
+            ("cafe\u{301}", "e", COMPARE_NONLITERAL, false, None),
+            ("cafe\u{301}", "é", 0, false, None),
+            // A match starts at any unit, a mark or half a CR LF included, but
+            // not inside what a virama joins.
+            (
+                "e\u{301}",
+                "\u{301}",
+                COMPARE_NONLITERAL,
+                false,
+                Some((1, 1)),
+            ),
+            ("a\r\nb", "\n", COMPARE_NONLITERAL, false, Some((2, 1))),
+            (
+                "\u{915}\u{94D}\u{937}",
+                "\u{915}\u{94D}",
+                COMPARE_NONLITERAL,
+                false,
+                None,
+            ),
+            // Non-literal, a base is decomposed before its first character
+            // folds, and its marks do not fold.
+            ("ᾳ", "αι", CASE, false, Some((0, 1))),
+            ("ᾳ", "αι", CASE | COMPARE_NONLITERAL, false, None),
+            (
+                "Ì",
+                "ı\u{300}",
+                CASE | COMPARE_NONLITERAL,
+                true,
+                Some((0, 1)),
+            ),
+            (
+                "a\u{301}\u{323}",
+                "a\u{323}\u{301}",
+                COMPARE_NONLITERAL,
+                false,
+                Some((0, 3)),
+            ),
+            // Width-insensitive: fullwidth forms are their ASCII.
+            (
+                "ＡＢＣ",
+                "abc",
+                COMPARE_WIDTH_INSENSITIVE | CASE,
+                false,
+                Some((0, 3)),
+            ),
+            (
+                "ＡＢＣ",
+                "ABC",
+                COMPARE_WIDTH_INSENSITIVE,
+                false,
+                Some((0, 3)),
+            ),
+            ("ＡＢＣ", "abc", COMPARE_WIDTH_INSENSITIVE, false, None),
+        ];
+        for (haystack, needle, options, turkic, expected) in cases {
+            let found = find_folded(haystack, needle, options, turkic);
+            assert_eq!(
+                found, expected,
+                "{haystack:?} {needle:?} {options:#x} {turkic}"
+            );
+        }
+        // A literal search compares units, so a lone surrogate matches
+        // inside a surrogate pair.
+        let literal = Comparison {
+            options: 0,
+            turkic: false,
+        };
+        let found = search(&[0xD83D, 0xDE00], 0..2, &[0xD83D], literal);
+        assert_eq!(found, Some(0..1));
+    }
+
+    /// What `CFStringFindWithOptionsAndLocale` finds with no locale.
+    fn found(haystack: &str, needle: &str, options: u64) -> Option<(CFIndex, CFIndex)> {
+        crate::bootstrap();
+        let new = |s: &str| string::from_utf16(&s.encode_utf16().collect::<Vec<_>>());
+        let length = haystack.encode_utf16().count() as CFIndex;
+        let mut range = CFRange {
+            location: NOT_FOUND,
+            length: 0,
+        };
+        // SAFETY: live strings and storage for one range.
+        let matched = unsafe {
+            let none = std::ptr::null();
+            let (haystack, needle) = (new(haystack), new(needle));
+            CFStringFindWithOptionsAndLocale(haystack, needle, 0, length, options, none, &mut range)
+        };
+        (matched != 0).then_some((range.location, range.length))
+    }
+
+    #[test]
+    fn find_without_a_locale_folds_case_width_and_composition() {
+        assert_eq!(found("Iİ", "ı", COMPARE_CASE_INSENSITIVE), None);
+        assert_eq!(found("Iİ", "i", COMPARE_CASE_INSENSITIVE), Some((0, 1)));
+        let options = COMPARE_WIDTH_INSENSITIVE | COMPARE_LOCALIZED | COMPARE_NONLITERAL;
+        let haystack = "Hello Wo\u{308}rld";
+        assert_eq!(found(haystack, "Wöｒld", options), Some((6, 6)));
+        assert_eq!(found(haystack, "WÖＲLD", options), None);
+        let folding = options | COMPARE_CASE_INSENSITIVE;
+        assert_eq!(found(haystack, "WÖＲLD", folding), Some((6, 6)));
+    }
+
+    #[test]
+    fn replace_takes_every_match_the_search_finds_in_its_direction() {
+        let cases: [(&core::ffi::CStr, &core::ffi::CStr, u64, CFIndex, &[u8]); 6] = [
+            // An expanding fold is replaced whole.
+            (
+                c"stra\xc3\x9fe",
+                c"SS",
+                COMPARE_CASE_INSENSITIVE,
+                1,
+                b"stra-e",
+            ),
+            (
+                c"CAF\xc3\x89 caf\xc3\xa9",
+                c"caf\xc3\xa9",
+                COMPARE_CASE_INSENSITIVE,
+                2,
+                b"- -",
+            ),
+            // From the end, "aaa" is matched as "a" + "aa".
+            (c"aaa", c"aa", COMPARE_BACKWARDS, 1, b"a-"),
+            (c"aaa", c"aa", 0, 1, b"-a"),
+            // Anchored, only the run at the anchor.
+            (c"aaba", c"a", COMPARE_ANCHORED, 2, b"--ba"),
+            (
+                c"abaa",
+                c"a",
+                COMPARE_ANCHORED | COMPARE_BACKWARDS,
+                2,
+                b"ab--",
+            ),
+        ];
+        crate::bootstrap();
+        for (original, find, options, count, expected) in cases {
+            // SAFETY: live strings; the target is a mutable copy.
+            unsafe {
+                let target = CFStringCreateMutableCopy(core::ptr::null(), 0, text(original));
+                let length = CFStringGetLength(target);
+                let replaced = CFStringFindAndReplace(
+                    target,
+                    text(find),
+                    text(c"-"),
+                    0,
+                    length,
+                    options as u32,
+                );
+                let result = string::as_string(target).unwrap().utf8();
+                assert_eq!((replaced, &result[..]), (count, expected), "{original:?}");
+            }
         }
     }
 

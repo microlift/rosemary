@@ -938,6 +938,17 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `Boolean CFStringFindWithOptions(CFStringRef, CFStringRef, CFRange,
     // CFStringCompareFlags, CFRange *)`, with the range flattened.
     sig!("CFStringFindWithOptions", BOOL, P, P, I64, I64, U64, P),
+    sig!(
+        "CFStringFindWithOptionsAndLocale",
+        BOOL,
+        P,
+        P,
+        I64,
+        I64,
+        U64,
+        P,
+        P
+    ),
     sig!("CFStringCreateArrayBySeparatingStrings", P, P, P, P),
     // `void CFArrayGetValues(CFArrayRef, CFRange, const void **)`, flattened.
     sig!("CFArrayGetValues", V, P, I64, I64, P),
@@ -5347,6 +5358,7 @@ mod tests {
             "CFStringGetBytes",
             "CFStringCompareWithOptions",
             "CFStringFindWithOptions",
+            "CFStringFindWithOptionsAndLocale",
             "CFArrayGetValues",
             "CFStringCreateWithSubstring",
             "CFStringGetCharacters",

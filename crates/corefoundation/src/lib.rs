@@ -93,6 +93,7 @@ exports::exports! {
         "CFStringCompareWithOptions" => api::CFStringCompareWithOptions,
         "CFStringFindWithOptions" => api::CFStringFindWithOptions,
         "CFStringFind" => api::CFStringFind,
+        "CFStringFindWithOptionsAndLocale" => api::CFStringFindWithOptionsAndLocale,
         "CFStringGetRangeOfComposedCharactersAtIndex"
             => api::CFStringGetRangeOfComposedCharactersAtIndex,
         "CFStringCreateArrayBySeparatingStrings" => api::CFStringCreateArrayBySeparatingStrings,
