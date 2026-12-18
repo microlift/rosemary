@@ -126,7 +126,12 @@ pub(super) fn specialize(code: &mut LiftedCode) {
     if code.imports.len() == base {
         return;
     }
-    for func in std::iter::once(&mut code.func).chain(&mut code.parts) {
+    // Kept helpers too: their own references are numbered the same way.
+    let helpers = code.helpers.iter_mut().map(|helper| &mut helper.func);
+    for func in std::iter::once(&mut code.func)
+        .chain(&mut code.parts)
+        .chain(helpers)
+    {
         let mut names = Vec::new();
         for (id, data) in &func.dfg.ext_funcs {
             let ExternalName::User(key) = data.name else {
