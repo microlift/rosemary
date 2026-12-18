@@ -15,7 +15,13 @@ pub struct Configuration {
     data_store: usize,
     preferences: usize,
     pub application_name: Option<String>,
+    /// `WKAudiovisualMediaTypes`; macOS's default is
+    /// `WKAudiovisualMediaTypeNone`, so media may play unprompted.
+    pub media_requiring_user_action: usize,
 }
+
+/// `WKAudiovisualMediaTypeNone`.
+pub const AUDIOVISUAL_MEDIA_TYPE_NONE: usize = 0;
 
 #[derive(Clone)]
 pub struct Script {
@@ -299,6 +305,31 @@ unsafe extern "C" fn application_name(receiver: Id, _sel: Sel) -> Id {
         Some(name) => engine::string(&name),
         None => std::ptr::null_mut(),
     }
+}
+
+unsafe extern "C" fn set_media_requiring_user_action(receiver: Id, _sel: Sel, types: usize) {
+    // SAFETY: a configuration.
+    if let Some(c) = unsafe { configuration(receiver) } {
+        c.media_requiring_user_action = types;
+    }
+}
+
+unsafe extern "C" fn media_requiring_user_action(receiver: Id, _sel: Sel) -> usize {
+    // SAFETY: a configuration.
+    unsafe { configuration(receiver) }.map_or(AUDIOVISUAL_MEDIA_TYPE_NONE, |c| {
+        c.media_requiring_user_action
+    })
+}
+
+/// The media types the guest asked to need a user action to play.
+///
+/// # Safety
+///
+/// `object` must be null or an object this runtime allocated.
+pub unsafe fn media_requiring_user_action_of(object: Id) -> usize {
+    unsafe { configuration(object) }.map_or(AUDIOVISUAL_MEDIA_TYPE_NONE, |c| {
+        c.media_requiring_user_action
+    })
 }
 
 /// The configuration's content controller, for a view being made with it.
@@ -651,6 +682,8 @@ pub fn install() {
         "setPreferences:" => set_preferences, c"v24@0:8@16";
         "applicationNameForUserAgent" => application_name, c"@16@0:8";
         "setApplicationNameForUserAgent:" => set_application_name, c"v24@0:8@16";
+        "mediaTypesRequiringUserActionForPlayback" => media_requiring_user_action, c"Q16@0:8";
+        "setMediaTypesRequiringUserActionForPlayback:" => set_media_requiring_user_action, c"v24@0:8Q16";
     });
 
     let controller = controller_class();
