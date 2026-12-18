@@ -1653,7 +1653,14 @@ pub fn inserted_libraries<S: machish::spec::MachSpec + 'static>(
     spec: S,
 ) -> Vec<String> {
     let host = std::env::var("ROSEMARY_DYLD_INSERT_LIBRARIES").ok();
-    let guest = darwin::guest_env_var("DYLD_INSERT_LIBRARIES");
+    // Under the native libc the guest's environment is this process's, whose
+    // DYLD_INSERT_LIBRARIES the host's dyld has already loaded into Rosemary:
+    // it stops a process whose inserted library has no slice for it. Inserting
+    // the guest's slice too would load a universal library twice, as with
+    // Steam's overlay.
+    let guest = darwin::libc_backend::using_builtin()
+        .then(|| darwin::guest_env_var("DYLD_INSERT_LIBRARIES"))
+        .flatten();
     let requested: Vec<String> = host
         .iter()
         .chain(guest.iter())
