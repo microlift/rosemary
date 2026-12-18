@@ -17,6 +17,10 @@
  * a new one at the same descriptor, with the bundle bound into the sandbox
  * and nixpkgs' bind of /nix/store made optional.
  *
+ * Inside Flatpak, WebKit runs its helpers as `flatpak-spawn OPTIONS COMMAND`
+ * instead; the command is rewritten the same way, and a `--sandbox` gets the
+ * bundle exposed to it.
+ *
  * A program from the bundle runs under the bundle's loader when the launcher
  * chose the bundled glibc (ROSEMARY_GLIBC_SELECTED); a program from the host
  * gets the host's LD_LIBRARY_PATH, since the bundle's would hand it the
@@ -375,12 +379,60 @@ static int names_bwrap(const char *program)
     return strcmp(program, BAKED_BWRAP) == 0;
 }
 
+/* WebKit runs it by name, from the Flatpak runtime (FlatpakLauncher.cpp). */
+static const char FLATPAK_SPAWN[] = "flatpak-spawn";
+static const char EXPOSE_RO[] = "--sandbox-expose-path-ro=";
+
+static int names_flatpak_spawn(const char *program)
+{
+    return strcmp(program, FLATPAK_SPAWN) == 0;
+}
+
+static int has_prefix_dir(const char *path, const char *dir)
+{
+    size_t n = strlen(dir);
+    return strncmp(path, dir, n) == 0 && (path[n] == 0 || path[n] == '/');
+}
+
+/*
+ * flatpak-spawn --OPTION=VALUE... COMMAND ARGS...: WebKit joins every option
+ * to its value, so the command is the first argument that is not one.
+ */
+static int push_flatpak_spawn(struct args *a, const char *const *argv, size_t *next)
+{
+    size_t i = 1;
+    int sandboxed = 0;
+    if (push(a, argv[0], 0))
+        return -1;
+    for (; argv[i] && argv[i][0] == '-'; i++) {
+        sandboxed |= strcmp(argv[i], "--sandbox") == 0;
+        if (push_rewritten(a, argv[i]))
+            return -1;
+    }
+    /* A sub-sandbox sees only the runtime's /usr and the app's /app of what
+     * this sandbox has, and the portal refuses to expose either. */
+    if (sandboxed && !has_prefix_dir(self.root, "/app") && !has_prefix_dir(self.root, "/usr")) {
+        char *expose = malloc(sizeof EXPOSE_RO + strlen(self.root));
+        if (!expose)
+            return -1;
+        strcat(strcpy(expose, EXPOSE_RO), self.root);
+        if (push(a, expose, 1)) {
+            free(expose);
+            return -1;
+        }
+    }
+    if (argv[i] && push_program(a, argv[i++]))
+        return -1;
+    *next = i;
+    return 0;
+}
+
 GSubprocess *g_subprocess_launcher_spawnv(GSubprocessLauncher *launcher, const char *const *argv, GError **error)
 {
     static spawnv_fn next;
     if (!next)
         next = (spawnv_fn)dlsym(RTLD_NEXT, "g_subprocess_launcher_spawnv");
-    if (!argv || !argv[0] || baked(argv[0]) < 0 || !located())
+    if (!argv || !argv[0] || (baked(argv[0]) < 0 && !names_flatpak_spawn(argv[0])) || !located())
         return next(launcher, argv, error);
 
     struct args out = {0};
@@ -419,6 +471,9 @@ GSubprocess *g_subprocess_launcher_spawnv(GSubprocessLauncher *launcher, const c
             if (push_rewritten(&out, argv[i]))
                 goto fail;
         }
+    } else if (names_flatpak_spawn(program)) {
+        if (push_flatpak_spawn(&out, argv, &i))
+            goto fail;
     } else if (push_program(&out, program)) {
         goto fail;
     }
@@ -426,7 +481,7 @@ GSubprocess *g_subprocess_launcher_spawnv(GSubprocessLauncher *launcher, const c
         if (push_rewritten(&out, argv[i]))
             goto fail;
 
-    /* bwrap itself, when it is the host's. */
+    /* bwrap itself when it is the host's, and flatpak-spawn. */
     if (!from_bundle(out.v[0])) {
         static setenv_fn set;
         static unsetenv_fn unset;
