@@ -13837,6 +13837,9 @@ fn a_layer_on_a_guests_own_window_is_presented_through_a_swapchain() {
             crate::present::PresentAttempt::Readback => {
                 panic!("the converted window incorrectly selected CPU fallback")
             }
+            crate::present::PresentAttempt::Scheduled(_) => {
+                panic!("a drawable with no minimum duration was held back")
+            }
         }
     }
     flush_if_composed(sdl);

@@ -896,8 +896,7 @@ pub(crate) fn install() {
         "enqueue" => enqueue, c"v16@0:8";
         "presentDrawable:" => present_drawable, c"v24@0:8@16";
         "presentDrawable:atTime:" => present_drawable_at_time, c"v32@0:8@16d24";
-        // FIXME (ACCURACY): Minimum frame duration is ignored.
-        "presentDrawable:afterMinimumDuration:" => present_drawable_at_time, c"v32@0:8@16d24";
+        "presentDrawable:afterMinimumDuration:" => present_drawable_after_minimum_duration, c"v32@0:8@16d24";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
         "pushDebugGroup:" => crate::no_op, c"v24@0:8@16";
         "popDebugGroup" => crate::no_op, c"v16@0:8";
