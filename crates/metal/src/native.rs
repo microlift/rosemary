@@ -132,6 +132,7 @@ native_send!(
     host_send_void_f32_f32_f32_f32(first: f32, second: f32, third: f32, fourth: f32) -> ()
 );
 native_send!(host_send_void_id_u64(argument: HostId, index: u64) -> ());
+native_send!(host_send_void_id_f64(argument: HostId, value: f64) -> ());
 native_send!(host_send_void_u64_u64_u64(first: u64, second: u64, third: u64) -> ());
 native_send!(host_send_void_u64_u64(first: u64, second: u64) -> ());
 native_send!(
@@ -402,6 +403,8 @@ fn bootstrap() {
             "addScheduledHandler:" => add_command_handler, c"v24@0:8@?16";
             "status" => command_status, c"Q16@0:8";
             "presentDrawable:" => layer::present_drawable, c"v24@0:8@16";
+            "presentDrawable:atTime:" => layer::present_drawable_at_time, c"v32@0:8@16d24";
+            "presentDrawable:afterMinimumDuration:" => layer::present_drawable_after_minimum_duration, c"v32@0:8@16d24";
             "blitCommandEncoder" => blit::new_blit_encoder, c"@16@0:8";
             "computeCommandEncoder" => compute::new_compute_encoder, c"@16@0:8";
             "renderCommandEncoderWithDescriptor:" => render::new_render_encoder, c"@24@0:8@16";
@@ -4173,6 +4176,15 @@ mod tests {
         if !require_native_opt_in() {
             return;
         }
+        verify_native_presentation("presentDrawable:", None);
+        verify_native_presentation(
+            "presentDrawable:atTime:",
+            Some(darwin::mach::media_time() + 0.1),
+        );
+        verify_native_presentation("presentDrawable:afterMinimumDuration:", Some(0.02));
+    }
+
+    fn verify_native_presentation(selector: &str, timing: Option<f64>) {
         crate::bootstrap();
         let device = default_device();
         assert!(!device.is_null());
@@ -4184,6 +4196,8 @@ mod tests {
         let send_void: unsafe extern "C" fn(Id, Sel) =
             unsafe { std::mem::transmute(objc::msg::entry()) };
         let send_void_id: unsafe extern "C" fn(Id, Sel, Id) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let send_void_id_f64: unsafe extern "C" fn(Id, Sel, Id, f64) =
             unsafe { std::mem::transmute(objc::msg::entry()) };
         let send_void_size: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSSize) =
             unsafe { std::mem::transmute(objc::msg::entry()) };
@@ -4241,11 +4255,20 @@ mod tests {
         assert!(!render.is_null());
         unsafe {
             send_void(render, objc::sel::get("endEncoding"));
-            send_void_id(command, objc::sel::get("presentDrawable:"), drawable);
+            let method = objc::sel::get(selector);
+            if let Some(timing) = timing {
+                send_void_id_f64(command, method, drawable, timing);
+            } else {
+                send_void_id(command, method, drawable);
+            }
             send_void(command, objc::sel::get("commit"));
             send_void(command, objc::sel::get("waitUntilCompleted"));
         }
-        assert_eq!(unsafe { command_status(command, std::ptr::null()) }, 4);
+        assert_eq!(
+            unsafe { command_status(command, std::ptr::null()) },
+            4,
+            "{selector}"
+        );
         objc::arc::pool_pop(pool);
         objc::arc::release(pass);
         objc::arc::release(queue);

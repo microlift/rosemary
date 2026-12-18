@@ -548,20 +548,54 @@ unsafe extern "C" fn drawable_dealloc(receiver: Id, _sel: Sel) {
 }
 
 pub(super) unsafe extern "C" fn present_drawable(receiver: Id, _sel: Sel, guest: Id) {
+    with_present_drawable(receiver, guest, |command, drawable| unsafe {
+        host_send_void_id(command, sel(c"presentDrawable:"), drawable)
+    });
+}
+
+pub(super) unsafe extern "C" fn present_drawable_at_time(
+    receiver: Id,
+    _sel: Sel,
+    guest: Id,
+    time: f64,
+) {
+    with_present_drawable(receiver, guest, |command, drawable| unsafe {
+        // Guest media time on macOS is already in Mach uptime seconds.
+        host_send_void_id_f64(command, sel(c"presentDrawable:atTime:"), drawable, time)
+    });
+}
+
+pub(super) unsafe extern "C" fn present_drawable_after_minimum_duration(
+    receiver: Id,
+    _sel: Sel,
+    guest: Id,
+    duration: f64,
+) {
+    with_present_drawable(receiver, guest, |command, drawable| unsafe {
+        host_send_void_id_f64(
+            command,
+            sel(c"presentDrawable:afterMinimumDuration:"),
+            drawable,
+            duration,
+        )
+    });
+}
+
+fn with_present_drawable(receiver: Id, guest: Id, present: impl FnOnce(HostId, HostId)) {
     if !object::is_kind(guest, c"RosemaryNativeCAMetalDrawable") {
         gpu::trace("native Metal presentDrawable requires a native drawable".to_string());
         return;
     }
     let command_device = unsafe { command_device(receiver, std::ptr::null()) };
-    let texture = unsafe { object::body::<NativeDrawable>(guest) }.texture;
-    if unsafe { object::body::<texture::NativeTexture>(texture) }.device != command_device {
+    let drawable = unsafe { object::body_ref::<NativeDrawable>(guest) };
+    let texture = unsafe { object::body_ref::<texture::NativeTexture>(drawable.texture) };
+    if texture.device != command_device {
         gpu::trace("native Metal drawable belongs to another device".to_string());
         return;
     }
-    let host_drawable = unsafe { object::body::<NativeDrawable>(guest) }.host;
-    let host_command = unsafe { object::body::<NativeCommandBuffer>(receiver) }.host;
+    let host_command = unsafe { object::body_ref::<NativeCommandBuffer>(receiver) }.host;
     let _pool = HostPool::new();
-    unsafe { host_send_void_id(host_command, sel(c"presentDrawable:"), host_drawable) };
+    present(host_command, drawable.host);
 }
 
 #[cfg(test)]
