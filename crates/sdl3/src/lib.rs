@@ -247,8 +247,9 @@ struct Api {
     SDL_GetGamepads: Option<unsafe extern "C" fn(*mut c_int) -> *mut JoystickId>,
     SDL_OpenGamepad: Option<unsafe extern "C" fn(JoystickId) -> Gamepad>,
     SDL_CloseGamepad: Option<unsafe extern "C" fn(Gamepad)>,
-    SDL_GetGamepadName: Option<unsafe extern "C" fn(Gamepad) -> *const c_char>,
-    SDL_GetGamepadVendor: Option<unsafe extern "C" fn(Gamepad) -> u16>,
+    SDL_GetGamepadNameForID: Option<unsafe extern "C" fn(JoystickId) -> *const c_char>,
+    SDL_GetGamepadVendorForID: Option<unsafe extern "C" fn(JoystickId) -> u16>,
+    SDL_GetRealGamepadTypeForID: Option<unsafe extern "C" fn(JoystickId) -> c_int>,
     SDL_GetGamepadProperties: Option<unsafe extern "C" fn(Gamepad) -> PropertiesId>,
     SDL_GetBooleanProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, bool) -> bool>,
     SDL_GetGamepadAxis: Option<unsafe extern "C" fn(Gamepad, c_int) -> i16>,
@@ -512,8 +513,9 @@ fn api() -> Option<&'static Api> {
             SDL_GetGamepads,
             SDL_OpenGamepad,
             SDL_CloseGamepad,
-            SDL_GetGamepadName,
-            SDL_GetGamepadVendor,
+            SDL_GetGamepadNameForID,
+            SDL_GetGamepadVendorForID,
+            SDL_GetRealGamepadTypeForID,
             SDL_GetGamepadProperties,
             SDL_GetBooleanProperty,
             SDL_GetGamepadAxis,
@@ -1165,35 +1167,56 @@ pub unsafe fn close_gamepad(gamepad: Gamepad) {
     }
 }
 
-/// A gamepad's display name, or empty.
-///
-/// # Safety
-///
-/// As [`close_gamepad`].
-pub unsafe fn gamepad_name(gamepad: Gamepad) -> String {
-    let Some(get) = api().and_then(|a| a.SDL_GetGamepadName) else {
-        return String::new();
-    };
-    // SAFETY: the caller's obligation; SDL owns the NUL-terminated string.
-    let text = unsafe { get(gamepad) };
-    if text.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(text) }
-            .to_string_lossy()
-            .into_owned()
-    }
+/// SDL's `SDL_GamepadType`: the hardware family a gamepad belongs to.
+pub mod gamepad_type {
+    pub const UNKNOWN: i32 = 0;
+    pub const STANDARD: i32 = 1;
+    pub const XBOX360: i32 = 2;
+    pub const XBOXONE: i32 = 3;
+    pub const PS3: i32 = 4;
+    pub const PS4: i32 = 5;
+    pub const PS5: i32 = 6;
+    pub const NINTENDO_SWITCH_PRO: i32 = 7;
+    pub const NINTENDO_SWITCH_JOYCON_LEFT: i32 = 8;
+    pub const NINTENDO_SWITCH_JOYCON_RIGHT: i32 = 9;
+    pub const NINTENDO_SWITCH_JOYCON_PAIR: i32 = 10;
+    pub const GAMECUBE: i32 = 11;
 }
 
-/// A gamepad's USB vendor id, or zero when SDL does not know it.
-///
-/// # Safety
-///
-/// As [`close_gamepad`].
-pub unsafe fn gamepad_vendor(gamepad: Gamepad) -> u16 {
-    match api().and_then(|a| a.SDL_GetGamepadVendor) {
-        Some(get) => unsafe { get(gamepad) },
-        None => 0,
+/// What SDL knows about an attached gamepad without opening it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GamepadIdentity {
+    pub name: String,
+    pub vendor: u16,
+    /// The [`gamepad_type`] of the hardware, ignoring any mapping override.
+    pub real_type: i32,
+}
+
+/// Identify `id`, one of [`gamepads`], without opening it.
+pub fn gamepad_identity(id: JoystickId) -> GamepadIdentity {
+    let api = api();
+    let name = api
+        .and_then(|a| a.SDL_GetGamepadNameForID)
+        // SAFETY: SDL accepts any instance id and owns the returned string.
+        .map(|get| unsafe { get(id) })
+        .filter(|text| !text.is_null())
+        .map(|text| {
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_default();
+    // SAFETY: both accept any instance id and answer zero for an unknown one.
+    let vendor = api
+        .and_then(|a| a.SDL_GetGamepadVendorForID)
+        .map_or(0, |get| unsafe { get(id) });
+    let real_type = api
+        .and_then(|a| a.SDL_GetRealGamepadTypeForID)
+        .map_or(gamepad_type::UNKNOWN, |get| unsafe { get(id) });
+    GamepadIdentity {
+        name,
+        vendor,
+        real_type,
     }
 }
 

@@ -379,22 +379,77 @@ fn make_extended(controller: *mut Controller, class: &'static Class) -> Id {
     profile as Id
 }
 
-fn make_controller(id: sdl3::JoystickId, gamepad: sdl3::Gamepad) -> Id {
+/// GameController.framework's `productCategory` for each family it supports.
+mod category {
+    pub const XBOX_ONE: &str = "Xbox One";
+    pub const DUALSHOCK_4: &str = "DualShock 4";
+    pub const DUALSENSE: &str = "DualSense";
+    pub const SWITCH_PRO: &str = "Switch Pro Controller";
+    pub const JOYCON_LEFT: &str = "Nintendo Switch Joy-Con (L)";
+    pub const JOYCON_RIGHT: &str = "Nintendo Switch Joy-Con (R)";
+    pub const JOYCON_PAIR: &str = "Nintendo Switch Joy-Con (L/R)";
+}
+
+fn is_xbox(identity: &sdl3::GamepadIdentity) -> bool {
+    identity.vendor == sdl3::usb_vendor::MICROSOFT
+        || identity.name.to_ascii_lowercase().contains("xbox")
+}
+
+/// The `productCategory` macOS gives this hardware, or `None` when
+/// GameController.framework does not support it.
+fn apple_category(identity: &sdl3::GamepadIdentity) -> Option<&'static str> {
+    use sdl3::gamepad_type as kind;
+    if is_xbox(identity) {
+        return Some(category::XBOX_ONE);
+    }
+    match identity.real_type {
+        kind::XBOXONE => Some(category::XBOX_ONE),
+        kind::PS4 => Some(category::DUALSHOCK_4),
+        kind::PS5 => Some(category::DUALSENSE),
+        kind::NINTENDO_SWITCH_PRO => Some(category::SWITCH_PRO),
+        kind::NINTENDO_SWITCH_JOYCON_LEFT => Some(category::JOYCON_LEFT),
+        kind::NINTENDO_SWITCH_JOYCON_RIGHT => Some(category::JOYCON_RIGHT),
+        kind::NINTENDO_SWITCH_JOYCON_PAIR => Some(category::JOYCON_PAIR),
+        _ => None,
+    }
+}
+
+/// Whether a gamepad is offered as a GCController.
+///
+/// A guest that also reads the raw HID device (SDL's HIDAPI driver) recognizes
+/// the matching GCController by its `productCategory` and ignores it. A raw
+/// device macOS has no GCController for must not get one, or the guest drives
+/// the same pad twice.
+fn presented(identity: &sdl3::GamepadIdentity, raw_hid: bool) -> bool {
+    // FIXME (ACCURACY): macOS offers no GCController for hardware outside
+    // `apple_category`. Pads without raw HID get one anyway so guests that
+    // only use GameController can play with them.
+    apple_category(identity).is_some() || !raw_hid
+}
+
+fn has_raw_hid(id: sdl3::JoystickId) -> bool {
+    iokit::hid::Device::open(id).is_some_and(|device| device.has_raw_reports())
+}
+
+fn make_controller(
+    id: sdl3::JoystickId,
+    gamepad: sdl3::Gamepad,
+    identity: &sdl3::GamepadIdentity,
+) -> Id {
     // SAFETY: `Controller` is the registered layout.
     let controller = unsafe { allocate::<Controller>(controller_class()) };
     if controller.is_null() {
         return std::ptr::null_mut();
     }
+    let name = &identity.name;
     // SAFETY: `gamepad` was just opened and remains live in the controller.
-    let name = unsafe { sdl3::gamepad_name(gamepad) };
     let properties = unsafe { sdl3::gamepad_properties(gamepad) };
-    let vendor_name = foundation::string::from_str(&name);
-    // SAFETY: the same live gamepad handle used for its name and properties.
-    let vendor = unsafe { sdl3::gamepad_vendor(gamepad) };
-    let is_xbox =
-        vendor == sdl3::usb_vendor::MICROSOFT || name.to_ascii_lowercase().contains("xbox");
+    let vendor_name = foundation::string::from_str(name);
+    let is_xbox = is_xbox(identity);
+    let category = apple_category(identity);
     trace_controller(format_args!(
-        "connected id={id} name={name:?} vendor={vendor:04x} xbox={is_xbox}"
+        "connected id={id} name={name:?} vendor={:04x} category={category:?}",
+        identity.vendor
     ));
     let profile_class = if is_xbox {
         objc::class::lookup(c"GCXboxGamepad").expect("GameController is bootstrapped")
@@ -408,8 +463,7 @@ fn make_controller(id: sdl3::JoystickId, gamepad: sdl3::Gamepad) -> Id {
         (*controller).player_index = -1;
         (*controller).extended = make_extended(controller, profile_class);
         (*controller).vendor_name = vendor_name;
-        (*controller).product_category =
-            foundation::string::from_str(if is_xbox { "Xbox One" } else { &name });
+        (*controller).product_category = foundation::string::from_str(category.unwrap_or(name));
         (*controller).motion = std::ptr::null_mut();
         (*controller).light = if properties.mono_led || properties.rgb_led || properties.player_led
         {
@@ -535,8 +589,10 @@ unsafe extern "C" fn supports_hid_device(
         return false;
     }
     sdl3::update_joysticks();
-    let id = unsafe { (*(device as *const iokit::hid::Device)).id };
-    let supported = sdl3::gamepads().contains(&id);
+    let device = unsafe { &*(device as *const iokit::hid::Device) };
+    let id = device.id;
+    let supported = sdl3::gamepads().contains(&id)
+        && presented(&sdl3::gamepad_identity(id), device.has_raw_reports());
     trace_controller(format_args!(
         "GCController.supportsHIDDevice id={id} -> {supported}"
     ));
@@ -890,14 +946,18 @@ fn sync_devices(post_notifications: bool) {
         return;
     }
     sdl3::update_joysticks();
-    let attached = sdl3::gamepads();
+    let attached: Vec<_> = sdl3::gamepads()
+        .into_iter()
+        .map(|id| (id, sdl3::gamepad_identity(id)))
+        .filter(|(id, identity)| presented(identity, has_raw_hid(*id)))
+        .collect();
     let mut connected = Vec::new();
     let mut disconnected = Vec::new();
     {
         let mut current = CONTROLLERS.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
         while i < current.len() {
-            if attached.contains(&current[i].id) {
+            if attached.iter().any(|(id, _)| *id == current[i].id) {
                 i += 1;
                 continue;
             }
@@ -913,14 +973,15 @@ fn sync_devices(post_notifications: bool) {
             }
             disconnected.push(object);
         }
-        for id in attached {
+        for (id, identity) in &attached {
+            let id = *id;
             if current.iter().any(|r| r.id == id) {
                 continue;
             }
             let Some(gamepad) = sdl3::open_gamepad(id) else {
                 continue;
             };
-            let object = make_controller(id, gamepad);
+            let object = make_controller(id, gamepad, identity);
             if object.is_null() {
                 // SAFETY: ownership was not transferred.
                 unsafe { sdl3::close_gamepad(gamepad) };
@@ -1274,6 +1335,61 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn identity(name: &str, vendor: u16, real_type: i32) -> sdl3::GamepadIdentity {
+        sdl3::GamepadIdentity {
+            name: name.to_string(),
+            vendor,
+            real_type,
+        }
+    }
+
+    /// SDL's GameController driver pairs a GCController with the raw HID
+    /// device by these exact strings, so a host-side name would not match.
+    #[test]
+    fn product_category_is_apples_name_for_the_family() {
+        use sdl3::gamepad_type as kind;
+        let sony = 0x054c;
+        let nintendo = 0x057e;
+        assert_eq!(
+            apple_category(&identity("DualSense Wireless Controller", sony, kind::PS5)),
+            Some("DualSense")
+        );
+        assert_eq!(
+            apple_category(&identity("PS4 Controller", sony, kind::PS4)),
+            Some("DualShock 4")
+        );
+        assert_eq!(
+            apple_category(&identity(
+                "Nintendo Switch Pro Controller",
+                nintendo,
+                kind::NINTENDO_SWITCH_PRO
+            )),
+            Some("Switch Pro Controller")
+        );
+        assert_eq!(
+            apple_category(&identity(
+                "Xbox One Controller",
+                sdl3::usb_vendor::MICROSOFT,
+                kind::XBOXONE
+            )),
+            Some("Xbox One")
+        );
+        assert_eq!(
+            apple_category(&identity("Steam Deck", 0x28de, kind::STANDARD)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_raw_hid_pad_macos_does_not_support_gets_no_gccontroller() {
+        use sdl3::gamepad_type as kind;
+        let deck = identity("Steam Deck", 0x28de, kind::STANDARD);
+        assert!(!presented(&deck, true));
+        assert!(presented(&deck, false));
+        let dualsense = identity("DualSense Wireless Controller", 0x054c, kind::PS5);
+        assert!(presented(&dualsense, true));
+    }
 
     #[test]
     fn classes_and_selectors_exist() {
