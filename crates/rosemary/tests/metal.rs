@@ -74,7 +74,8 @@ int main(void) {
 // by both the command buffer's and the drawable's own form, and checks
 // `presentedTime` against it: "at-time" shows each frame no sooner than the
 // time it asked for, counted from the first frame's `presentedTime`, and
-// "minimum-duration" each after the last has been shown for INTERVAL.
+// "minimum-duration" each after the last has been shown for DURATION, but not
+// long after. The layer covers its window, which lets it be presented directly.
 const TIMED_SOURCE: &str = r#"
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
@@ -88,6 +89,10 @@ const TIMED_SOURCE: &str = r#"
 
 #define FRAMES 5
 #define INTERVAL 0.1
+// Shorter than a window takes to give back a directly presented drawable it
+// keeps showing, which the minimum duration must not wait for.
+#define DURATION 0.02
+#define MAX_LATENESS 0.05
 // presentedTime is host time in seconds, where a sum rounds.
 #define ROUNDING 1e-9
 #define PRESENT_TIMEOUT_POLLS 2000
@@ -127,11 +132,12 @@ int main(int argc, char **argv) {
     id<MTLCommandQueue> queue = [device newCommandQueue];
     NSRect rect = NSMakeRect(0, 0, 320, 240);
     NSWindow *window = [[NSWindow alloc] initWithContentRect:rect
-        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
-    NSView *view = [[NSView alloc] initWithFrame:rect];
-    [window setContentView:view];
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
+        backing:NSBackingStoreBuffered defer:NO];
+    NSView *view = window.contentView;
     CAMetalLayer *layer = [CAMetalLayer layer];
     layer.device = device;
+    layer.opaque = YES;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.drawableSize = CGSizeMake(320, 240);
     [view setLayer:layer];
@@ -158,7 +164,7 @@ int main(int argc, char **argv) {
         } else if (!last && atTime) {
             [command presentDrawable:drawable atTime:requested[frame]];
         } else if (!last) {
-            [command presentDrawable:drawable afterMinimumDuration:INTERVAL];
+            [command presentDrawable:drawable afterMinimumDuration:DURATION];
         }
         [command commit];
         if (frame == 0) {
@@ -170,7 +176,7 @@ int main(int argc, char **argv) {
             if (atTime) {
                 [drawable presentAtTime:requested[frame]];
             } else {
-                [drawable presentAfterMinimumDuration:INTERVAL];
+                [drawable presentAfterMinimumDuration:DURATION];
             }
         }
     }
@@ -180,7 +186,9 @@ int main(int argc, char **argv) {
         if (atTime) {
             CHECK(shown[frame] >= requested[frame]);
         } else {
-            CHECK(shown[frame] - shown[frame - 1] >= INTERVAL - ROUNDING);
+            CHECK(shown[frame] - shown[frame - 1] >= DURATION - ROUNDING);
+            // The first timed frame follows one the fixture waited out.
+            CHECK(frame == 1 || shown[frame] - shown[frame - 1] < DURATION + MAX_LATENESS);
         }
     }
     [window close];
@@ -241,6 +249,8 @@ fn run(engine: &str, path: &str, args: &[&str]) -> (String, String) {
         .env("ROSEMARY_BUNDLED", "1")
         .env("ROSEMARY_PREFIX", "off")
         .env("ROSEMARY_TRACE_METAL", "1")
+        // No menu strip above the content, which a window-covering layer needs.
+        .env("ROSEMARY_MENU", "none")
         .output()
         .expect("run the Metal fixture");
     let out = String::from_utf8_lossy(&output.stdout).into_owned();

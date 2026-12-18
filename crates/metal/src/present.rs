@@ -100,6 +100,9 @@ struct Presentation {
     presented_time: f64,
     /// When this use may reach the screen, where the guest said.
     timing: Option<Timing>,
+    /// When this use was handed to its window, which its `presentedTime`
+    /// reports once the window is done with it.
+    shown: Option<f64>,
 }
 
 /// When a drawable may reach the screen.
@@ -121,8 +124,6 @@ enum SlotState {
     Available,
     Vended,
     Submitted,
-    /// Handed to the screen, which has not finished with it yet.
-    Presenting,
 }
 
 struct CachedSlot {
@@ -159,9 +160,9 @@ type DrawableCache = (std::sync::Mutex<Vec<Cached>>, std::sync::Condvar);
 
 static CACHE: DrawableCache = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
-/// When each layer's latest frame reached the screen, which a minimum
-/// duration counts from. Written and read under the cache lock, so a frame
-/// seen leaving `Presenting` has its time here.
+/// When each layer's latest frame was handed to its window, which a minimum
+/// duration counts from. Only the presentation worker, which hands a layer's
+/// frames over in order, writes it.
 static SHOWN: Mutex<Vec<(usize, f64)>> = Mutex::new(Vec::new());
 
 /// `-[CAMetalLayer nextDrawable]`.
@@ -525,21 +526,7 @@ pub(crate) fn submit_timed(drawable: Id, timing: Timing) -> bool {
     true
 }
 
-/// Move a submitted drawable's slot from `from` to `to`.
-fn transition(drawable: Id, from: SlotState, to: SlotState) {
-    let mut cache = CACHE.0.lock().expect("drawable cache");
-    if let Some(slot) = cache
-        .iter_mut()
-        .flat_map(|entry| entry.slots.iter_mut())
-        .find(|slot| slot.drawable == drawable as usize && slot.state == from)
-    {
-        slot.state = to;
-    }
-}
-
-/// How much longer a timed drawable stays off the screen. One after a
-/// minimum duration waits for its layer's previous frame to reach the screen,
-/// and then for that frame to have been there for the duration.
+/// How much longer a timed drawable stays off the screen.
 fn held_back(described: &Drawable) -> Option<PresentAttempt> {
     let timing = described
         .presentation
@@ -548,22 +535,11 @@ fn held_back(described: &Drawable) -> Option<PresentAttempt> {
         .timing?;
     let due = match timing {
         Timing::At(time) => time,
+        // From the previous frame's hand-over, not from the window letting it
+        // go: a direct presentation keeps its drawable until a newer one
+        // replaces it, which would hold every frame until an idle snapshot.
         Timing::AfterMinimumDuration(duration) => {
-            // A finished copy is only noticed when later work completes, which
-            // a guest waiting on this frame may never submit. Unlocked: it
-            // completes the drawables it retires.
-            crate::swapchain::retire_copied_on(described.gpu);
             let layer = described.layer as usize;
-            let cache = CACHE.0.lock().expect("drawable cache");
-            if cache
-                .iter()
-                .filter(|entry| entry.layer == layer)
-                .flat_map(|entry| &entry.slots)
-                .any(|slot| slot.state == SlotState::Presenting)
-            {
-                // Its completion wakes the presentation worker.
-                return Some(PresentAttempt::DeferredBusy);
-            }
             // A layer which has never shown a frame has nothing to wait for.
             let shown = SHOWN
                 .lock()
@@ -571,7 +547,6 @@ fn held_back(described: &Drawable) -> Option<PresentAttempt> {
                 .iter()
                 .find(|&&(shown, _)| shown == layer)
                 .map(|&(_, time)| time)?;
-            drop(cache);
             shown + duration
         }
     };
@@ -593,10 +568,7 @@ pub(crate) fn drawable_is_submitted_for_test(drawable: Id) -> bool {
         .expect("drawable cache")
         .iter()
         .flat_map(|cache| &cache.slots)
-        .any(|slot| {
-            slot.drawable == drawable as usize
-                && matches!(slot.state, SlotState::Submitted | SlotState::Presenting)
-        })
+        .any(|slot| slot.drawable == drawable as usize && slot.state == SlotState::Submitted)
 }
 
 #[cfg(test)]
@@ -612,7 +584,7 @@ pub(crate) fn layer_has_ring_for_test(layer: usize) -> bool {
 /// Return a vended or submitted slot to its layer's ring.
 pub(crate) fn complete(drawable: Id) {
     let mut cache = CACHE.0.lock().expect("drawable cache");
-    let mut presented_time = None;
+    let mut presented = None;
     let mut layer = None;
     if let Some((entry_layer, slot)) = cache
         .iter_mut()
@@ -622,14 +594,7 @@ pub(crate) fn complete(drawable: Id) {
         })
         .find(|(_, slot)| slot.drawable == drawable as usize)
     {
-        let now = darwin::mach::media_time();
-        presented_time = Some(match slot.state {
-            SlotState::Submitted | SlotState::Presenting => now,
-            SlotState::Available | SlotState::Vended => 0.0,
-        });
-        if slot.state == SlotState::Presenting {
-            record_shown(entry_layer, now);
-        }
+        presented = Some(slot.state == SlotState::Submitted);
         if slot.state != SlotState::Available {
             layer = Some(entry_layer);
         }
@@ -638,32 +603,44 @@ pub(crate) fn complete(drawable: Id) {
     }
     let mut retired = retire_stale(&mut cache);
     drop(cache);
-    if let Some(presented_time) = presented_time {
-        run_presented_handlers(drawable, presented_time);
+    if let Some(presented) = presented {
+        run_presented_handlers(drawable, presented);
     }
     // After the handlers, which may ask the drawable for its layer.
     retired.layers.extend(layer);
     retired.release();
 }
 
-/// Called under the cache lock, which [`held_back`] reads it under.
 fn record_shown(layer: usize, time: f64) {
     let mut shown = SHOWN.lock().expect("shown frames");
     match shown.iter_mut().find(|(shown, _)| *shown == layer) {
-        // Completions of one layer's frames may race on different threads.
-        Some((_, last)) => *last = last.max(time),
+        Some((_, last)) => *last = time,
         None => shown.push((layer, time)),
     }
 }
 
+/// Note when this use was handed to its window, or `None` when the window
+/// turned it away.
+fn set_shown(described: &Drawable, time: Option<f64>) {
+    described
+        .presentation
+        .lock()
+        .expect("drawable presentation")
+        .shown = time;
+}
+
 /// End this use of the drawable, handing its presented handlers the drawable.
 /// One never presented reports a `presentedTime` of zero, as Metal's does.
-fn run_presented_handlers(drawable: Id, presented_time: f64) {
+fn run_presented_handlers(drawable: Id, presented: bool) {
     // SAFETY: a drawable of this crate's; the cache still holds it.
     let presentation = &unsafe { object::body::<Drawable>(drawable) }.presentation;
     let handlers = {
         let mut presentation = presentation.lock().expect("drawable presentation");
-        presentation.presented_time = presented_time;
+        let shown = presentation.shown.take();
+        presentation.presented_time = match presented {
+            true => shown.unwrap_or_else(darwin::mach::media_time),
+            false => 0.0,
+        };
         presentation.timing = None;
         std::mem::take(&mut presentation.handlers)
     };
@@ -1348,15 +1325,19 @@ pub(crate) fn enqueue_swapchain(drawable: Id) -> PresentAttempt {
     if let Some(held) = held_back(described) {
         return held;
     }
-    // Before the hand-over: the screen may finish with it on another thread
+    // FIXME (ACCURACY): a frame counts as shown when it is handed to its
+    // window, not at the refresh which shows it; Vulkan does not report that.
+    let handed_over = darwin::mach::media_time();
+    // Before the hand-over: the window may finish with it on another thread
     // before `show` returns.
-    transition(drawable, SlotState::Submitted, SlotState::Presenting);
+    set_shown(described, Some(handed_over));
     let result = show(drawable, described);
-    if matches!(
-        result,
-        PresentAttempt::Deferred | PresentAttempt::DeferredBusy
-    ) {
-        transition(drawable, SlotState::Presenting, SlotState::Submitted);
+    match result {
+        PresentAttempt::Deferred | PresentAttempt::DeferredBusy => set_shown(described, None),
+        PresentAttempt::Handled | PresentAttempt::Readback => {
+            record_shown(described.layer as usize, handed_over)
+        }
+        PresentAttempt::Scheduled(_) => unreachable!("only timing schedules a drawable"),
     }
     result
 }
