@@ -156,6 +156,7 @@ pub fn shim_for(name: &str) -> Option<super::Shim> {
     match name {
         "mmap" => Some(bind!("mmap" => mmap)),
         "mprotect" => Some(bind!("mprotect" => mprotect)),
+        "munmap" => Some(bind!("munmap" => munmap)),
         _ => None,
     }
 }
@@ -290,6 +291,26 @@ fn mprotect(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory
             "rosemary: mprotect({addr:#x}, {len:#x}, {}) as {} -> {}",
             prot_name(prot),
             prot_name(want_prot),
+            outcome(rc as isize)
+        );
+    }
+    set_int_return(ctx, rc);
+    Ok(())
+}
+
+/// `int munmap(void *addr, size_t len)`
+///
+/// Through [`darwin::vmmap::munmap`] on every host, never the host's own: the
+/// code cache may be copying from an arena on another thread, and only that
+/// route waits for the copy and stops the next one. See [`crate::smc`].
+fn munmap(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+    let (addr, len) = (ctx.rdi as usize, ctx.rsi as usize);
+    // SAFETY: the guest's own range.
+    let rc = unsafe { darwin::vmmap::munmap(addr as *mut libc::c_void, len) };
+
+    if tracing() {
+        eprintln!(
+            "rosemary: munmap({addr:#x}, {len:#x}) -> {}",
             outcome(rc as isize)
         );
     }

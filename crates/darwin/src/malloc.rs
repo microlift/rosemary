@@ -360,10 +360,7 @@ const PURGEABLE_ZONE_NAME: &std::ffi::CStr = c"DefaultPurgeableMallocZone";
 
 /// The page size a guest is told (`vm_page_size`), which `valloc` aligns to.
 fn page_size() -> usize {
-    // Cached: `malloc` checks every request against a bound derived from it.
-    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
-    // SAFETY: a plain query.
-    *PAGE_SIZE.get_or_init(|| (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize)
+    starnix::system::page_size() as usize
 }
 
 /// `malloc_absolute_max_size`: the largest request worth passing on.

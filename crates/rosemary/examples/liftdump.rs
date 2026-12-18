@@ -1,6 +1,5 @@
-use microlift::arch::x86_64::X86_64;
 use microlift::backend::ArtifactBackend;
-use microlift::core::lift_to_code;
+use rosemary::cache::Tier;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -37,10 +36,28 @@ fn main() {
     let level = rosemary::jit::opt_level();
     let config = rosemary::program::lifter_config_base();
 
-    let lifted = lift_to_code::<X86_64>(&bytes, va, config).expect("lift");
-    let (code, map) =
-        ArtifactBackend::compile_lifted_to_raw_with_map(lifted, None, Some(level.flags()))
-            .expect("compile");
+    let lifted = rosemary::jit::lift_region(&bytes, va, config).expect("lift");
+    // The JIT's own compiler: the raw object path refuses parts of the default
+    // configuration (lazy vector links), and would not show what a run executes.
+    let object = rosemary::jit::region_compiler(Tier::Final)
+        .and_then(|jit| jit.compiler().compile(lifted))
+        .expect("compile");
+    let code = &object.code.text;
+    // The map counts from the body's link target, not from the start of the text.
+    let map = microlift::core::srcloc::GuestCodeMap::from_ranges(
+        object
+            .meta
+            .map
+            .ranges()
+            .iter()
+            .map(|r| {
+                let mut r = *r;
+                r.start += object.link_target;
+                r.end += object.link_target;
+                r
+            })
+            .collect(),
+    );
 
     println!(
         "; {} guest byte(s) at {va:#x} -> {} host byte(s), opt {}",
@@ -50,7 +67,7 @@ fn main() {
     );
     print!(
         "{}",
-        ArtifactBackend::disassemble_annotated(&code, None, &map).expect("disassemble")
+        ArtifactBackend::disassemble_annotated(code, None, &map).expect("disassemble")
     );
 }
 

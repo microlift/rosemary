@@ -1102,6 +1102,7 @@ impl Classes<'_> {
 }
 
 impl Convert for Classes<'_> {
+    #[inline]
     fn argument(&self, symbol: &str, index: usize, raw: u64) -> Result<u64> {
         if self.callbacks.contains(&(index as u8)) {
             return crate::abi::Callbacks::substitute(self.vm, symbol, raw);
@@ -1226,8 +1227,11 @@ fn send(
     }
 
     let plan = plan_for(symbol, vm, class, sel)?;
-    // Read before the send, which leaves the argument registers the callee's.
-    let lookup = imp_lookup(sel, host_receiver, arg_reg(ctx, base + 2));
+    // Only a host implementation can hand an IMP back across the bridge.
+    let lookup = match plan.to {
+        Target::Host { .. } => imp_lookup(sel, host_receiver, arg_reg(ctx, base + 2)),
+        _ => None,
+    };
     deliver(
         symbol,
         vm,
@@ -1241,7 +1245,7 @@ fn send(
         ctx,
         mem,
     )?;
-    if let (Some((class, wanted)), Target::Host { .. }) = (lookup, &plan.to) {
+    if let Some((class, wanted)) = lookup {
         // SAFETY: `class` is a class the runtime owns and `wanted` the selector the
         // guest asked about, which is what `class_getInstanceMethod` takes.
         let method = unsafe { host::class_getInstanceMethod(class, wanted as host::Sel) };
@@ -1284,7 +1288,7 @@ fn deliver(
         );
     }
 
-    let (imp, signature, layout, variadic, stret) = match to {
+    let (imp, signature, layout, variadic, stret, words) = match to {
         // Guest -> guest: the trampoline's whole job is the jump, and the
         // guest's registers are already the callee's. A `super` send arrived
         // with the `objc_super` structure in `rdi`, and the method is called
@@ -1313,7 +1317,8 @@ fn deliver(
             layout,
             variadic,
             stret,
-        } => (*imp, signature, layout, *variadic, *stret),
+            words,
+        } => (*imp, signature, layout, *variadic, *stret, *words),
     };
 
     // Guest -> host, with the arguments the method's own encoding does not
@@ -1365,14 +1370,17 @@ fn deliver(
         receiver_is_block: (!searched).then(|| crate::shims::block::is_block_class(class as u64)),
     };
     // Named by the *message* when it fails.
-    let result = marshal::call_laid_out(symbol, &signature.shapes, layout, imp, ctx, mem, &convert)
-        .map_err(|e| {
-            // `object_getClass` and `class_getName` are runtime calls rather
-            // than messages, which matters here.
-            let class = class_of(host_receiver);
-            let sel = selector_name(sel).unwrap_or_else(|| format!("<sel {sel:#x}>"));
-            e.renaming(format!("{symbol} -[{class} {sel}]"))
-        });
+    let result = match words {
+        Some(method) => method.call(symbol, imp, ctx, &convert),
+        None => marshal::call_laid_out(symbol, &signature.shapes, layout, imp, ctx, mem, &convert),
+    }
+    .map_err(|e| {
+        // `object_getClass` and `class_getName` are runtime calls rather
+        // than messages, which matters here.
+        let class = class_of(host_receiver);
+        let sel = selector_name(sel).unwrap_or_else(|| format!("<sel {sel:#x}>"));
+        e.renaming(format!("{symbol} -[{class} {sel}]"))
+    });
     if let Some(name) = &watching
         && result.is_ok()
     {
@@ -1424,6 +1432,7 @@ enum Target {
         signature: Signature,
         /// Where the guest leaves each of `signature`'s arguments.
         layout: marshal::Layout,
+        words: Option<marshal::WordMethod>,
         variadic: Variadic,
         /// Whether the method's own encoding returns MEMORY-class, i.e. `_stret`.
         stret: bool,
@@ -1438,6 +1447,22 @@ enum Variadic {
     Format,
     /// A nil-terminated object list, and the counted selector to send instead.
     List(&'static ObjectList),
+}
+
+// Only self may need conversion on the register-only path.
+fn word_method(signature: &Signature, variadic: Variadic) -> Option<marshal::WordMethod> {
+    if matches!(variadic, Variadic::No)
+        && signature.blocks.is_empty()
+        && signature
+            .classes
+            .iter()
+            .chain(&signature.objects)
+            .all(|&index| index == 0)
+    {
+        marshal::WordMethod::new(&signature.shapes)
+    } else {
+        None
+    }
 }
 
 /// The resolutions made so far, keyed by `(class, selector)`.
@@ -1462,10 +1487,20 @@ fn plan_for(symbol: &str, vm: &Vm, class: host::Class, sel: u64) -> Result<&'sta
     // rewrote the guest's `__objc_selrefs` slots from string pointers into the
     // host runtime's own selectors, so the value the guest loaded *is* one.
     let probe = unsafe { host::class_getMethodImplementation(class, sel as host::Sel) } as u64;
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(u64, u64, &'static Plan)>> = const { std::cell::Cell::new(None) };
+    }
     let key = (class as u64, sel);
+    if let Some((cls, selector, plan)) = LAST.get()
+        && (cls, selector) == key
+        && plan.probe == probe
+    {
+        return Ok(plan);
+    }
     if let Some(&plan) = plans().read().unwrap_or_else(|e| e.into_inner()).get(&key)
         && plan.probe == probe
     {
+        LAST.set(Some((key.0, key.1, plan)));
         return Ok(plan);
     }
 
@@ -1490,6 +1525,7 @@ fn plan_for(symbol: &str, vm: &Vm, class: host::Class, sel: u64) -> Result<&'sta
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, plan);
+    LAST.set(Some((key.0, key.1, plan)));
     Ok(plan)
 }
 
@@ -1506,17 +1542,20 @@ fn plan_method(symbol: &str, vm: &Vm, sel: u64, method: host::Method) -> Result<
 /// How a send reaches `imp`, a host function implementing `method`.
 fn host_target(symbol: &str, sel: u64, method: host::Method, imp: u64) -> Result<Target> {
     let signature = signature_of(symbol, method)?;
+    let variadic = match (is_variadic(sel), object_list(sel)) {
+        (true, Some(list)) => Variadic::List(list),
+        (true, None) => Variadic::Format,
+        (false, _) => Variadic::No,
+    };
+    let words = word_method(&signature, variadic);
     Ok(Target::Host {
         imp,
+        words,
         stret: matches!(
             signature.shapes.first(),
             Some(Shape::Struct(agg)) if agg.guest_class() == GuestClass::Memory
         ),
-        variadic: match (is_variadic(sel), object_list(sel)) {
-            (true, Some(list)) => Variadic::List(list),
-            (true, None) => Variadic::Format,
-            (false, _) => Variadic::No,
-        },
+        variadic,
         layout: marshal::Layout::of(&signature.shapes),
         signature,
     })
@@ -1770,7 +1809,8 @@ fn transfer(
         // An intercepted `call`: microlift exits before the push, so the return
         // address is this runtime's to write.
         let rsp = ctx.rsp.wrapping_sub(8);
-        mem.write(rsp, &ctx.rip.to_le_bytes())
+        state
+            .store_return(rsp, ctx.rip, mem)
             .map_err(|_| AbiError::Memory {
                 symbol: symbol.to_string(),
                 addr: rsp,
@@ -2116,6 +2156,18 @@ fn current_vm(symbol: &str) -> Result<&'static Vm> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_methods_preserve_argument_conversion_boundaries() {
+        let eligible =
+            |types| word_method(&encoding::signature(types).unwrap(), Variadic::No).is_some();
+        assert!(eligible("@16@0:8"));
+        assert!(eligible("v@:qQ^v:"));
+        for types in ["v@:@", "v@:#", "v@:@?", "v@:i", "v@:d", "d@:", "v@:QQQQQ"] {
+            assert!(!eligible(types), "{types}");
+        }
+        assert!(word_method(&encoding::signature("v@:").unwrap(), Variadic::Format).is_none());
+    }
 
     #[test]
     fn runtime_entries_are_sorted_and_unique() {

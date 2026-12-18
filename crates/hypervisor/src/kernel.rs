@@ -125,6 +125,13 @@ pub struct SharedRegion {
     pub end: u64,
 }
 
+/// The image list dyld keeps for debuggers, as `task_set_dyld_info` records it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DyldImageInfo {
+    pub addr: u64,
+    pub size: u64,
+}
+
 /// One guest process: what all its threads share. Every guest process of
 /// the VM is one of these, in the companion's one host process.
 pub struct Process {
@@ -161,6 +168,15 @@ pub struct Process {
     pub exiting: Arc<AtomicBool>,
     /// Set while a thread replaces the image, and so ends all others.
     pub execing: AtomicBool,
+    /// What its executable's code signature says, for policies the
+    /// companion answers in the host kernel's place.
+    pub code_identity: Mutex<Option<crate::amfi::CodeIdentity>>,
+    /// dyld's image list, once exec or dyld has named it.
+    pub all_image_info: Mutex<DyldImageInfo>,
+    /// The DOF dyld registered with the DTrace helper device.
+    pub dtrace: crate::dtrace::Helpers,
+    /// Its deferred reclamation ring, which libmalloc frees into.
+    pub reclaim: crate::reclaim::Buffer,
     /// The host process standing in for this one, for all but the first.
     pub stub: Mutex<Option<crate::stub::Stub>>,
     /// How its stub sends its messages to host services, for a process that has one.
@@ -207,6 +223,10 @@ impl Process {
             family,
             exiting: Arc::default(),
             execing: AtomicBool::new(false),
+            code_identity: Mutex::new(None),
+            all_image_info: Mutex::default(),
+            dtrace: Default::default(),
+            reclaim: Default::default(),
             stub: Mutex::new(None),
             relay: std::sync::OnceLock::new(),
         }
@@ -214,6 +234,14 @@ impl Process {
 
     /// What a new process's threads start their vCPUs from, as this one's
     /// do but over `space`.
+    /// Record what the process now runs, after `program` was loaded as `image`.
+    pub fn record_exec(&self, program: &crate::exec::Program, image: &crate::exec::Exec) {
+        *self.code_identity.lock().unwrap() = program.code_identity();
+        *self.all_image_info.lock().unwrap() = image.all_image_info;
+        self.dtrace.clear();
+        self.reclaim.clear();
+    }
+
     pub fn timebase_offset(&self) -> u64 {
         self.vcpu_setup.timebase_offset
     }

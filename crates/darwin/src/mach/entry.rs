@@ -485,7 +485,7 @@ mod tests {
     const COPY: u32 = 1;
 
     fn page() -> u64 {
-        crate::mach::info::page_size()
+        starnix::system::page_size()
     }
 
     fn named(size: u64, permission: i32) -> Name {

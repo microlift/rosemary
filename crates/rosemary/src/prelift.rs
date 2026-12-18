@@ -39,7 +39,8 @@ const MAX_UPGRADERS: usize = 2;
 
 /// How many hops past code that ran a lift ahead may go, unless
 /// `ROSEMARY_LIFT_AHEAD` says otherwise. `0` turns lifting ahead off.
-const DEFAULT_AHEAD_DEPTH: usize = 4;
+/// Deeper speculation competes with demand lifts during startup.
+const DEFAULT_AHEAD_DEPTH: usize = 1;
 
 /// Queued addresses past this many at one depth push out the oldest: an address
 /// queued long ago belongs to code the guest has most likely left behind.

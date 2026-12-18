@@ -207,7 +207,10 @@ extern "C" fn handle_sigsys(signum: c_int, info: *mut libc::siginfo_t, context: 
     }
     let (darwin_class, darwin_number) = split_syscall_number(number);
     // Darwin reports failure with the carry flag and a positive `errno`.
-    let (value, flags) = match generic_syscall_entry(darwin_class, darwin_number, args) {
+    let answer = generic_syscall_entry(darwin_class, darwin_number, args);
+    // FIXME (ACCURACY): an untranslated syscall answers `ENOSYS`, which xnu gives
+    // (with `SIGSYS`) only for one it does not have.
+    let (value, flags) = match answer.unwrap_or(Err(errno::DARWIN_ENOSYS)) {
         Ok(value) => (value as i64, regs[libc::REG_EFL as usize] & !EFLAGS_CF),
         Err(errno) => (errno as i64, regs[libc::REG_EFL as usize] | EFLAGS_CF),
     };

@@ -105,7 +105,7 @@ static STACKS: [StackSlot; STACK_SLOTS] = [const {
 }; STACK_SLOTS];
 
 fn guard_size() -> usize {
-    super::info::page_size() as usize
+    starnix::system::page_size() as usize
 }
 
 /// The top of `tid`'s service stack, mapping one if it has none. A slot whose

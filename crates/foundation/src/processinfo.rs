@@ -96,11 +96,9 @@ unsafe extern "C" fn processor_count(_receiver: Id, _sel: Sel) -> usize {
 /// cannot be asked, the answer is the smallest one a Mac has ever shipped with.
 unsafe extern "C" fn physical_memory(_receiver: Id, _sel: Sel) -> u64 {
     const FALLBACK: u64 = 4 << 30;
-    // SAFETY: two `sysconf` names, and the multiplication is checked below.
-    let bytes = unsafe {
-        (libc::sysconf(libc::_SC_PHYS_PAGES) as u64)
-            .saturating_mul(libc::sysconf(libc::_SC_PAGESIZE) as u64)
-    };
+    // SAFETY: a `sysconf` name, and the multiplication is checked below.
+    let bytes = (unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) } as u64)
+        .saturating_mul(starnix::system::page_size());
     match bytes == 0 {
         true => FALLBACK,
         false => bytes,

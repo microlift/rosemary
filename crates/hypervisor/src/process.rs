@@ -352,6 +352,7 @@ fn exec_in_place(
             return Err(EJUSTRETURN);
         }
     };
+    k.process.record_exec(program, &image);
     if k.options().trace_syscalls {
         eprintln!("[hv] exec {path}: pc {:#x}, sp {:#x}", image.pc, image.sp);
     }
@@ -417,6 +418,10 @@ fn new_child(
     process.priority = parent.priority.inherit();
     process.signals = signals;
     *process.pthread.lock().unwrap() = *parent.pthread.lock().unwrap();
+    *process.code_identity.get_mut().unwrap() = *parent.code_identity.lock().unwrap();
+    *process.all_image_info.get_mut().unwrap() = *parent.all_image_info.lock().unwrap();
+    process.dtrace = parent.dtrace.inherit();
+    process.reclaim = parent.reclaim.inherit();
     let process = Arc::new(process);
     let weak = Arc::downgrade(&process);
     // A stub that cannot report signals still holds the pid and status.
@@ -864,6 +869,7 @@ pub(crate) fn posix_spawn(k: &mut Kernel, a: &Args) -> SysResult {
             }
             exec_errno(&e)
         })?;
+        thread.process.record_exec(&program, &image);
         if trace {
             eprintln!(
                 "[hv] posix_spawn {path}: pid {pid}, pc {:#x}, sp {:#x}",
@@ -1619,6 +1625,10 @@ pub(crate) fn call(k: &mut Kernel, number: u32, a: &Args) -> Option<SysResult> {
         bsd::SYS_wait4 | bsd::SYS_wait4_nocancel => crate::workq::blocking(k, |k| wait4(k, a)),
         bsd::SYS_waitid | bsd::SYS_waitid_nocancel => crate::workq::blocking(k, |k| waitid(k, a)),
         bsd::SYS_kill => kill(k, a),
+        bsd::SYS_proc_info if a.x[0] == PROC_INFO_CALL_SET_DYLD_IMAGES => set_dyld_images(k, a),
+        bsd::SYS_proc_info if a.x[0] == crate::forward::PROC_INFO_CALL_SETCONTROL => {
+            set_control(k, a)
+        }
         bsd::SYS_setpriority => setpriority(k, a),
         bsd::SYS_getpriority => getpriority(k, a),
         bsd::SYS_getpid => Ok((k.process.pid as u64, 0)),
@@ -1645,6 +1655,14 @@ const TASK_INFO: u32 = 3405;
 const TASK_INFO_FLAVOR: usize = 32;
 const TASK_INFO_COUNT: usize = 36;
 const TASK_AUDIT_TOKEN: u32 = 15;
+const TASK_DYLD_INFO: u32 = 17;
+const PROC_INFO_CALL_SET_DYLD_IMAGES: u64 = 15;
+/// The `PROC_INFO_CALL_SETCONTROL` flavor that names the calling thread.
+const PROC_SELFSET_THREADNAME: u64 = 2;
+/// `task_dyld_info` in `natural_t`s, and without its format, which older callers omit.
+const TASK_DYLD_INFO_COUNT: u32 = 5;
+const TASK_LEGACY_DYLD_INFO_COUNT: u32 = 4;
+const TASK_DYLD_ALL_IMAGE_INFO_64: u32 = 1;
 const KERN_INVALID_ARGUMENT: u32 = 4;
 const KERN_SUCCESS: u32 = 0;
 
@@ -1663,16 +1681,76 @@ pub(crate) fn task_routine(k: &Kernel, id: u32, req: &[u8]) -> Option<(u32, Vec<
         req.get(at..at + 4)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     };
-    if id != TASK_INFO || u32_at(TASK_INFO_FLAVOR)? != TASK_AUDIT_TOKEN {
+    if id != TASK_INFO {
         return None;
     }
-    let token = child_audit_token(k)?;
-    if (u32_at(TASK_INFO_COUNT)? as usize) < token.len() {
-        return Some((KERN_INVALID_ARGUMENT, Vec::new()));
-    }
-    let mut args = (token.len() as u32).to_le_bytes().to_vec();
-    args.extend(token.iter().flat_map(|w| w.to_le_bytes()));
+    let count = u32_at(TASK_INFO_COUNT)?;
+    let words: Vec<u32> = match u32_at(TASK_INFO_FLAVOR)? {
+        TASK_AUDIT_TOKEN => {
+            let token = child_audit_token(k)?;
+            if (count as usize) < token.len() {
+                return Some((KERN_INVALID_ARGUMENT, Vec::new()));
+            }
+            token.to_vec()
+        }
+        TASK_DYLD_INFO => {
+            if count < TASK_LEGACY_DYLD_INFO_COUNT {
+                return Some((KERN_INVALID_ARGUMENT, Vec::new()));
+            }
+            let info = *k.process.all_image_info.lock().unwrap();
+            let halves = |v: u64| [v as u32, (v >> 32) as u32];
+            let mut words = [halves(info.addr), halves(info.size)].concat();
+            if count >= TASK_DYLD_INFO_COUNT {
+                words.push(TASK_DYLD_ALL_IMAGE_INFO_64);
+            }
+            words
+        }
+        _ => return None,
+    };
+    let mut args = (words.len() as u32).to_le_bytes().to_vec();
+    args.extend(words.iter().flat_map(|w| w.to_le_bytes()));
     Some((KERN_SUCCESS, args))
+}
+
+/// `proc_info(PROC_INFO_CALL_SET_DYLD_IMAGES, pid, 0, 0, buffer, size)`:
+/// dyld naming its image list. xnu takes it only from the process itself,
+/// and only while none is recorded: exec records the dynamic linker's.
+pub(crate) fn set_dyld_images(k: &Kernel, a: &Args) -> SysResult {
+    let (pid, addr, size) = (a.int(1), a.x[4], a.x[5] as u32);
+    let mut info = k.process.all_image_info.lock().unwrap();
+    if pid != k.process.pid || addr == 0 || size == 0 || info.addr != 0 {
+        return Err(libc::EINVAL);
+    }
+    *info = crate::kernel::DyldImageInfo {
+        addr,
+        size: u64::from(size),
+    };
+    Ok((0, 0))
+}
+
+/// `proc_info(PROC_INFO_CALL_SETCONTROL, pid, flavor, arg, buffer, size)`:
+/// xnu takes it only for the caller's own pid, and on the host the caller
+/// is the companion, whose pid only the first guest process shares.
+pub(crate) fn set_control(k: &mut Kernel, a: &Args) -> SysResult {
+    let flavor = a.x[2];
+    if a.int(1) != k.process.pid {
+        return Err(libc::EINVAL);
+    }
+    // A thread's name is its own, and a guest thread runs on its host thread.
+    if flavor != PROC_SELFSET_THREADNAME && !is_initial(&k.process) {
+        // FIXME (ACCURACY): process-wide controls of a guest other than the
+        // first would be the companion's.
+        eprintln!(
+            "[hv] refusing proc_info set control {flavor} on guest process {}",
+            k.process.pid
+        );
+        return Err(libc::ENOTSUP);
+    }
+    let mut host = *a;
+    // SAFETY: no arguments.
+    host.x[1] = unsafe { libc::getpid() } as u64;
+    crate::forward::forward(k, crate::numbers::bsd::SYS_proc_info, &host)
+        .expect("proc_info is a forwarded call")
 }
 
 /// `chdir(path)`.

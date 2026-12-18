@@ -283,6 +283,7 @@ pub fn plan(symbol: &str, tag: u64, host: u64) -> Plan {
 
 /// Service one call to `symbol` as `plan`, which [`plan`] made for the same
 /// `symbol` and `host`.
+#[inline]
 pub fn call_planned(
     plan: Plan,
     symbol: &str,
@@ -301,6 +302,7 @@ pub fn call_planned(
 }
 
 /// [`call_planned`], without the trace around it.
+#[inline]
 fn call_route(
     route: Route,
     symbol: &str,

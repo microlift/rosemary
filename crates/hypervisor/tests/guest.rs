@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::run_guest;
+use common::{run_guest, run_guest_on_vcpus};
 
 #[test]
 fn a_shared_page_first_written_after_fork_is_visible_to_the_parent() {
@@ -47,4 +47,84 @@ fn exec_of_a_non_executable_mach_o_returns_enoexec() {
 #[test]
 fn waitpid_reports_the_signal_of_an_unhandled_memory_fault() {
     run_guest("fault_status.c", &[]);
+}
+
+#[test]
+fn threads_receiving_out_of_line_memory_at_once_get_separate_regions() {
+    run_guest_on_vcpus("ool_receive.c", &[], 5);
+}
+
+#[test]
+fn task_dyld_info_names_the_guests_own_dyld() {
+    run_guest("dyld_state.c", &["images"]);
+}
+
+#[test]
+fn dyld_may_expand_rpath_in_an_unrestricted_program() {
+    run_guest("dyld_state.c", &["policy"]);
+}
+
+#[test]
+fn dof_registrations_get_generations_that_fork_copies_and_exec_drops() {
+    run_guest("dtrace_helper.c", &[]);
+}
+
+#[test]
+fn a_kernel_control_name_resolves_to_its_id() {
+    run_guest("kern_control.c", &[]);
+}
+
+#[test]
+fn reallocate_grows_in_place_with_the_first_mappings_attributes() {
+    run_guest("reallocate.c", &["in-place"]);
+}
+
+#[test]
+fn reallocate_moves_pages_with_their_protection() {
+    run_guest("reallocate.c", &["move"]);
+}
+
+#[test]
+fn reallocate_to_a_fixed_address_obeys_overwrite_and_the_mask() {
+    run_guest("reallocate.c", &["fixed"]);
+}
+
+#[test]
+fn reallocate_refuses_what_xnu_refuses() {
+    run_guest("reallocate.c", &["errors"]);
+}
+
+#[test]
+fn reallocate_leaves_a_forked_childs_copy_of_moved_pages_alone() {
+    run_guest("reallocate.c", &["fork"]);
+}
+
+#[test]
+fn realloc_of_a_huge_allocation_keeps_its_contents() {
+    run_guest("reallocate.c", &["malloc"]);
+}
+
+#[test]
+fn a_reclaim_flush_deallocates_or_frees_entries_and_keeps_cancelled_ones() {
+    run_guest("reclaim_ring.c", &["flush"]);
+}
+
+#[test]
+fn a_reclaim_resize_reclaims_every_entry_within_the_reservation() {
+    run_guest("reclaim_ring.c", &["resize"]);
+}
+
+#[test]
+fn fork_copies_the_reclaim_ring() {
+    run_guest("reclaim_ring.c", &["fork"]);
+}
+
+#[test]
+fn exec_drops_the_reclaim_ring() {
+    run_guest("reclaim_ring.c", &["exec"]);
+}
+
+#[test]
+fn a_forked_child_can_name_its_threads() {
+    run_guest("thread_name.c", &[]);
 }

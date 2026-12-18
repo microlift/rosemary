@@ -22,8 +22,7 @@ use std::time::Instant;
 
 use machish::memory::MmapSpace;
 use machish::report::ImageReport;
-use microlift::arch::x86_64::X86_64;
-use microlift::core::{LiftedCode, LifterConfig, lift_to_code};
+use microlift::core::{LiftedCode, LifterConfig};
 use microlift::image::RegionObject;
 
 use super::entries::{self, Entries, Source};
@@ -796,7 +795,7 @@ fn lift(config: &LifterConfig, report: &ImageReport, planned: &Planned) -> Optio
     region_config.block_ranges = planned.region.blocks.clone();
     region_config.supersedable = Tier::Final.supersedable();
     let lifted =
-        lift_to_code::<X86_64>(&planned.bytes, planned.region.range.start, region_config).ok()?;
+        crate::jit::lift_region(&planned.bytes, planned.region.range.start, region_config).ok()?;
     let in_image = |va: u64| {
         report
             .segments

@@ -30,7 +30,7 @@ const MTYPE_SIZE: u64 = 8;
 const GUARDID_SIZE: u64 = 8;
 
 /// The `proc_info` call that sets the thread's name, among others.
-const PROC_INFO_CALL_SETCONTROL: u64 = 5;
+pub(crate) const PROC_INFO_CALL_SETCONTROL: u64 = 5;
 
 /// `_IOC` encoding of an ioctl command: parameter length and direction.
 const IOCPARM_SHIFT: u64 = 16;
@@ -299,6 +299,9 @@ pub(crate) fn forward(k: &mut Kernel, number: u32, a: &Args) -> Option<SysResult
 }
 
 fn ioctl(k: &mut Kernel, a: &Args) -> SysResult {
+    if let Some(result) = crate::dtrace::ioctl(k, a) {
+        return result;
+    }
     let command = a.x[1] & u64::from(u32::MAX);
     if command == SIOCGIFCONF {
         let mut ifconf = copy_in(k, a.x[2], IFCONF_SIZE)?;
@@ -362,6 +365,7 @@ fn flat_ioctl(command: u64) -> bool {
             | libc::TIOCSETA
             | libc::TIOCSETAW
             | libc::TIOCSETAF
+            | libc::CTLIOCGINFO
     )
 }
 

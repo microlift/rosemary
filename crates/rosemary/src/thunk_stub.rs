@@ -30,11 +30,6 @@ pub const ARGUMENT_REGISTERS: usize = 0;
 static FREE: Mutex<[Vec<usize>; ARGUMENT_REGISTERS]> =
     Mutex::new([const { Vec::new() }; ARGUMENT_REGISTERS]);
 
-fn page_size() -> usize {
-    // SAFETY: no preconditions.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
-}
-
 /// A stub handed out; returned to its page's free list when dropped.
 pub struct Stub {
     code: usize,
@@ -78,12 +73,12 @@ pub fn allocate(register: usize, guest: u64, template: u64) -> Option<Stub> {
 /// The pair one page behind the stub at `code`.
 fn data_words(code: usize) -> &'static [AtomicU64; 2] {
     // SAFETY: stub pages are never unmapped, and the data page precedes the code page.
-    unsafe { &*((code - page_size()) as *const [AtomicU64; 2]) }
+    unsafe { &*((code - starnix::system::page_size() as usize) as *const [AtomicU64; 2]) }
 }
 
 /// Map one more pair of pages of stubs loading `register` onto `free`.
 fn grow(register: usize, free: &mut Vec<usize>) -> Option<()> {
-    let page = page_size();
+    let page = starnix::system::page_size() as usize;
     // SAFETY: a fresh private anonymous mapping.
     let base = unsafe {
         libc::mmap(

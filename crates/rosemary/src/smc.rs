@@ -68,10 +68,15 @@ static TABLE: AtomicPtr<Page> = AtomicPtr::new(std::ptr::null_mut());
 /// Log2 of the host page size, set with the table.
 static PAGE_SHIFT: AtomicU32 = AtomicU32::new(0);
 
-/// Head of the pending list, as an index plus one. Pushed with a CAS from the
-/// handler, taken whole with a swap by a drain - which is what keeps it free of
+/// Head of the pending list, as an index plus one, in the low half; drains that
+/// took pages and have not yet retired what was lifted from them in the high
+/// half, so [`dirty`] stays true until they have. Pushed with a CAS from the
+/// handler, the list taken whole by a drain - which is what keeps it free of
 /// ABA: nothing ever pops a single node.
-static PENDING: AtomicU32 = AtomicU32::new(0);
+static PENDING: AtomicU64 = AtomicU64::new(0);
+
+const HEAD: u64 = u32::MAX as u64;
+const ONE_DRAIN: u64 = HEAD + 1;
 
 /// The lowest and highest page ever tracked, so an unmap far from any arena
 /// costs two loads.
@@ -89,8 +94,7 @@ fn init() -> &'static [Page] {
     if let Some(t) = table() {
         return t;
     }
-    // SAFETY: `sysconf` has no preconditions.
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let size = starnix::system::page_size();
     PAGE_SHIFT.store(size.trailing_zeros(), Ordering::Relaxed);
     let layout = std::alloc::Layout::array::<Page>(CAPACITY).expect("page table layout");
     // SAFETY: a non-zero layout; zeroed memory is a table of empty slots.
@@ -230,13 +234,14 @@ fn queue(table: &'static [Page], slot: &'static Page) {
         return;
     }
     // SAFETY: `slot` is an element of `table`.
-    let index = unsafe { (slot as *const Page).offset_from(table.as_ptr()) } as u32 + 1;
-    let mut head = PENDING.load(Ordering::Acquire);
+    let index = unsafe { (slot as *const Page).offset_from(table.as_ptr()) } as u64 + 1;
+    let mut seen = PENDING.load(Ordering::Acquire);
     loop {
-        slot.next.store(head, Ordering::Relaxed);
-        match PENDING.compare_exchange_weak(head, index, Ordering::AcqRel, Ordering::Acquire) {
+        slot.next.store((seen & HEAD) as u32, Ordering::Relaxed);
+        let pushed = (seen & !HEAD) | index;
+        match PENDING.compare_exchange_weak(seen, pushed, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return,
-            Err(seen) => head = seen,
+            Err(now) => seen = now,
         }
     }
 }
@@ -277,10 +282,12 @@ pub fn before_write(address: u64, len: u64) {
     }
 }
 
-/// Whether any page is waiting for a drain. One relaxed load, for the run loop.
+/// Whether any page is waiting for a drain, or a drain has yet to retire what
+/// it took. One load, for the run loop: a thread that sees neither has already
+/// seen everything retired, and may trust its own tables after catching up.
 #[inline(always)]
 pub fn dirty() -> bool {
-    PENDING.load(Ordering::Relaxed) != 0
+    PENDING.load(Ordering::Acquire) != 0
 }
 
 /// A fault at `addr`: whether it was a store to a guarded arena page, now
@@ -381,16 +388,35 @@ impl Pending {
     }
 }
 
+/// The pages one drain took off the list. [`dirty`] answers true until it is
+/// dropped, which must be after what was lifted from them is [retired](retire).
+pub struct Drain(Vec<Pending>);
+
+impl Drain {
+    pub fn pages(&self) -> &[Pending] {
+        &self.0
+    }
+}
+
+impl Drop for Drain {
+    fn drop(&mut self) {
+        PENDING.fetch_sub(ONE_DRAIN, Ordering::Release);
+    }
+}
+
 /// Every queued page, off the list. Called with the cache's write lock held.
 ///
 /// A page is left as it is - writable - unless the caller guards it, so a page
 /// no translation lives on any more is not faulted on again as a JIT fills it.
-pub fn take_pending() -> Vec<Pending> {
-    let Some(table) = table() else {
-        return Vec::new();
-    };
+pub fn take_pending() -> Drain {
+    let taken = PENDING.update(Ordering::AcqRel, Ordering::Acquire, |word| {
+        (word & !HEAD) + ONE_DRAIN
+    });
     let mut out = Vec::new();
-    let mut at = PENDING.swap(0, Ordering::AcqRel);
+    let Some(table) = table() else {
+        return Drain(out);
+    };
+    let mut at = (taken & HEAD) as u32;
     while at != 0 {
         let slot = &table[at as usize - 1];
         // Read before the flag is cleared: once it is, a handler may push the
@@ -399,7 +425,7 @@ pub fn take_pending() -> Vec<Pending> {
         slot.state.fetch_and(!QUEUED, Ordering::AcqRel);
         out.push(Pending(slot));
     }
-    out
+    Drain(out)
 }
 
 /// Every address retired so far, in order. Threads replay it from their own
@@ -702,12 +728,28 @@ mod tests {
         // Other tests may have queued pages of their own.
         let pending = take_pending();
         let mine = pending
+            .pages()
             .iter()
             .find(|q| q.start() == p as u64)
             .expect("the faulted page is queued");
         mine.guard();
         // Re-guarded by the drain.
         assert!(on_fault(p as u64));
+    }
+
+    #[test]
+    fn a_drain_is_dirty_until_it_has_retired_what_it_took() {
+        let _ = init();
+        let size = page_size() as usize;
+        let p = map(size);
+        track(p as u64, size as u64, libc::PROT_READ | libc::PROT_WRITE);
+        requeue(std::slice::from_ref(&(p as u64..p as u64 + 8)));
+        let drain = take_pending();
+        assert!(drain.pages().iter().any(|q| q.start() == p as u64));
+        // The list is empty now, and a thread that skipped draining on that
+        // would run what this drain has yet to retire.
+        assert!(dirty());
+        drop(drain);
     }
 
     #[test]

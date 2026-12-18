@@ -20,6 +20,12 @@ pub fn runs_host_instructions() -> bool {
     RUNS_HOST_INSTRUCTIONS.load(Ordering::Acquire)
 }
 
+/// What `RDTSC` reads: the guest's `mach_absolute_time`, a 1 GHz counter. Rosetta 2 answers the same, so a
+/// guest that calibrates the counter against `mach_absolute_time` finds them in step.
+pub fn time_stamp_counter() -> u64 {
+    crate::mach::absolute_time_nanos()
+}
+
 /// What `CPUID` returns to an x86-64 guest, as `[eax, ebx, ecx, edx]`.
 ///
 /// A guest running natively executes the instruction itself, so this asks the
@@ -63,10 +69,12 @@ pub enum Feature {
     Sse,
     Sse2,
     Sse3,
+    Pclmulqdq,
     Ssse3,
     Fma,
     Sse4_1,
     Sse4_2,
+    Popcnt,
     Aes,
     Avx,
     F16c,
@@ -104,10 +112,12 @@ impl Feature {
             Sse => (VERSION_LEAF, EDX, 25),
             Sse2 => (VERSION_LEAF, EDX, 26),
             Sse3 => (VERSION_LEAF, ECX, 0),
+            Pclmulqdq => (VERSION_LEAF, ECX, 1),
             Ssse3 => (VERSION_LEAF, ECX, 9),
             Fma => (VERSION_LEAF, ECX, 12),
             Sse4_1 => (VERSION_LEAF, ECX, 19),
             Sse4_2 => (VERSION_LEAF, ECX, 20),
+            Popcnt => (VERSION_LEAF, ECX, 23),
             Aes => (VERSION_LEAF, ECX, 25),
             Avx => (VERSION_LEAF, ECX, 28),
             F16c => (VERSION_LEAF, ECX, 29),
@@ -292,9 +302,13 @@ pub mod emulated {
                 // FPU | TSC | CX8 | CMOV | SSE | SSE2
                 let edx = (1 << 0) | (1 << 4) | (1 << 8) | (1 << 15) | (1 << 25) | (1 << 26);
 
-                // SSE3 (bit 0) | SSSE3 (bit 9) | SSE4.1 (bit 19) | SSE4.2 (bit 20) | AES-NI (bit 25) | AVX (bit 28) | Hypervisor (bit 31)
-                let ecx =
-                    (1 << 0) | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 25) | (1 << 28) | (1 << 31);
+                use super::Feature::*;
+                const HYPERVISOR: u32 = 1 << 31;
+                let ecx = [Sse3, Pclmulqdq, Ssse3, Sse4_1, Sse4_2, Popcnt, Aes, Avx]
+                    .into_iter()
+                    .fold(HYPERVISOR, |bits, feature| {
+                        bits | (1 << feature.location().2)
+                    });
 
                 [version, misc, ecx, edx]
             }
@@ -402,14 +416,11 @@ mod tests {
         for (bit, name) in [(23, "mmx"), (24, "fxsr")] {
             assert_eq!(edx & (1 << bit), 0, "{name} should not be advertised");
         }
-        for (bit, name) in [
-            (13, "cmpxchg16b"),
-            (23, "popcnt"),
-            (26, "xsave"),
-            (27, "osxsave"),
-        ] {
+        for (bit, name) in [(13, "cmpxchg16b"), (26, "xsave"), (27, "osxsave")] {
             assert_eq!(ecx & (1 << bit), 0, "{name} should not be advertised");
         }
+        assert_ne!(ecx & (1 << 1), 0, "PCLMULQDQ");
+        assert_ne!(ecx & (1 << 23), 0, "POPCNT");
         assert_ne!(ecx & (1 << 28), 0, "AVX should advertise VEX 128 support");
         // Emulated, and saying so.
         assert_ne!(ecx & (1 << 31), 0, "hypervisor bit should be set");

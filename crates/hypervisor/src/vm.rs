@@ -211,7 +211,12 @@ const MACH_VM_REMAP: u32 = 4813;
 const MACH_VM_REGION: u32 = 4816;
 const MACH_MAKE_MEMORY_ENTRY: u32 = 4817;
 const MACH_VM_PURGABLE_CONTROL: u32 = 4818;
-const MACH_VM_RANGE_CREATE: u32 = 4822;
+const MACH_VM_DEFERRED_RECLAMATION_BUFFER_ALLOCATE: u32 = 4822;
+const MACH_VM_DEFERRED_RECLAMATION_BUFFER_FLUSH: u32 = 4823;
+const MACH_VM_RANGE_CREATE: u32 = 4825;
+const MACH_VM_DEFERRED_RECLAMATION_BUFFER_RESIZE: u32 = 4826;
+const MACH_VM_DEFERRED_RECLAMATION_BUFFER_QUERY: u32 = 4828;
+const MACH_VM_REALLOCATE: u32 = 4829;
 /// The `mach_vm` (4800) and older `vm_map` (3800) subsystems.
 const MACH_VM_SUBSYSTEM: core::ops::Range<u32> = 4800..4900;
 const VM_MAP_SUBSYSTEM: core::ops::Range<u32> = 3800..3900;
@@ -232,7 +237,12 @@ const ENTRY_ARGS: usize = 48;
 pub fn acts_on_one_task(id: u32) -> bool {
     matches!(
         id,
-        MACH_VM_ALLOCATE | MACH_VM_DEALLOCATE | MACH_VM_PROTECT | MACH_VM_INHERIT | MACH_VM_COPY
+        MACH_VM_ALLOCATE
+            | MACH_VM_DEALLOCATE
+            | MACH_VM_PROTECT
+            | MACH_VM_INHERIT
+            | MACH_VM_COPY
+            | MACH_VM_REALLOCATE
     )
 }
 
@@ -334,6 +344,34 @@ pub fn routine(k: &mut Kernel, id: u32, req: &[u8]) -> Option<(u32, Vec<u8>)> {
             let (at, control, state) = (u64_at(a)?, u32_at(a + 8)?, u32_at(a + 12)?);
             Some(purgable_control(k, at, control, state).map(|s| s.to_le_bytes().to_vec()))
         })(),
+        // (src, src_size, dst, dst_size, align_mask, options, flags) -> dst
+        MACH_VM_REALLOCATE => (|| {
+            let r = Reallocation {
+                src: u64_at(a)?,
+                src_size: u64_at(a + 8)?,
+                dst: u64_at(a + 16)?,
+                dst_size: u64_at(a + 24)?,
+                mask: u64_at(a + 32)?,
+                options: u32_at(a + 40)?,
+                flags: u64::from(u32_at(a + 44)?),
+            };
+            Some(reallocate(k, &r).map(|at| at.to_le_bytes().to_vec()))
+        })(),
+        // (len, max_len) -> address, next sample time
+        MACH_VM_DEFERRED_RECLAMATION_BUFFER_ALLOCATE => (|| {
+            let (len, max_len) = (u32_at(a)?, u32_at(a + 4)?);
+            Some(crate::reclaim::allocate(k, len, max_len).map(words))
+        })(),
+        // (num_entries_to_reclaim) -> bytes_reclaimed, next sample time
+        MACH_VM_DEFERRED_RECLAMATION_BUFFER_FLUSH => {
+            u32_at(a).map(|count| crate::reclaim::flush(k, count).map(words))
+        }
+        // (new_len) -> bytes_reclaimed, next sample time
+        MACH_VM_DEFERRED_RECLAMATION_BUFFER_RESIZE => {
+            u32_at(a).map(|len| crate::reclaim::resize(k, len).map(words))
+        }
+        // () -> address, size
+        MACH_VM_DEFERRED_RECLAMATION_BUFFER_QUERY => Some(Ok(words(crate::reclaim::query(k)))),
         // (flavor, recipes: count, then bytes)
         MACH_VM_RANGE_CREATE => (|| {
             let (flavor, count) = (u32_at(a)?, u32_at(a + 4)? as usize);
@@ -372,6 +410,11 @@ pub fn routine(k: &mut Kernel, id: u32, req: &[u8]) -> Option<(u32, Vec<u8>)> {
         Some(Err(kr)) => (kr, Vec::new()),
         None => (KERN_INVALID_ARGUMENT, Vec::new()),
     })
+}
+
+/// Two words of reply arguments.
+fn words((a, b): (u64, u64)) -> Vec<u8> {
+    [a.to_le_bytes(), b.to_le_bytes()].concat()
 }
 
 /// Answer `_mach_make_memory_entry`, whose reply carries a port and so is a
@@ -764,6 +807,116 @@ pub fn inherit_range(k: &Kernel, at: u64, size: u64, raw: u32) -> Result<(), u32
     k.space()
         .set_inherit(at, size, inherit)
         .map_err(|_| KERN_INVALID_ADDRESS)
+}
+
+/// The options `mach_vm_reallocate` takes; without this one the source is unmapped.
+const VM_REALLOCATE_ZERO_FILL_SOURCE: u32 = 0x1;
+/// `VM_FLAGS_ALIAS_MASK`: the VM tag, which is not tracked.
+const VM_FLAGS_ALIAS_MASK: u64 = 0xff00_0000;
+
+struct Reallocation {
+    src: u64,
+    src_size: u64,
+    dst: u64,
+    dst_size: u64,
+    mask: u64,
+    options: u32,
+    flags: u64,
+}
+
+/// `mach_vm_reallocate`: move the pages of `[src, src + src_size)` to the
+/// start of `dst_size` bytes at `dst` or, with `VM_FLAGS_ANYWHERE`, in place
+/// if the space after the source is free and else wherever `mask` allows.
+/// Returns where. The rest is zero-filled, with the source's first mapping's
+/// protection and inheritance; the source is left unmapped or zero-filled.
+fn reallocate(k: &mut Kernel, r: &Reallocation) -> Result<u64, u32> {
+    use crate::arm::USER_PAGE_SIZE;
+    let anywhere = r.flags & VM_FLAGS_ANYWHERE != 0;
+    let aligned = |v: u64| v.is_multiple_of(USER_PAGE_SIZE);
+    let valid = r.options & !VM_REALLOCATE_ZERO_FILL_SOURCE == 0
+        && r.flags & !(VM_FLAGS_ANYWHERE | VM_FLAGS_OVERWRITE | VM_FLAGS_ALIAS_MASK) == 0
+        && aligned(r.src)
+        && aligned(r.src_size)
+        && aligned(r.dst_size)
+        && (anywhere || aligned(r.dst))
+        && r.src_size != 0
+        && r.dst_size >= r.src_size
+        && r.src.checked_add(r.dst_size).is_some();
+    if !valid {
+        return Err(KERN_INVALID_ARGUMENT);
+    }
+    let end = r.src + r.src_size;
+    let grow = r.dst_size - r.src_size;
+    let mut space = k.space();
+    if end > crate::space::user_end() || !space.covers(r.src, end) {
+        return Err(KERN_INVALID_ADDRESS);
+    }
+    let first = space.vma_at(r.src).unwrap().1;
+    let extend =
+        |space: &mut crate::space::GuestSpace, at: u64, len: u64, from: &crate::space::Vma| {
+            if len != 0 {
+                space.insert(at, len, from.prot, Backing::Anon);
+                space.set_inherit(at, len, from.inherit).unwrap();
+            }
+        };
+    if anywhere && r.src & r.mask == 0 && (grow == 0 || space.hint_ok(end, grow)) {
+        extend(&mut space, end, grow, &first);
+        return Ok(r.src);
+    }
+    if !space.relocatable(r.src, end) {
+        eprintln!(
+            "[hv] unimplemented mach_vm_reallocate of memory a fork shares at {:#x}",
+            r.src
+        );
+        return Err(KERN_NOT_SUPPORTED);
+    }
+    let dst = if anywhere {
+        let align = (r.mask + 1).max(USER_PAGE_SIZE);
+        space
+            .find_free(r.dst_size, align, ANYWHERE_MIN)
+            .ok_or(KERN_NO_SPACE)?
+    } else {
+        let dst_end = r
+            .dst
+            .checked_add(r.dst_size)
+            .filter(|&e| e <= crate::space::user_end())
+            .ok_or(KERN_INVALID_ADDRESS)?;
+        if r.dst & r.mask != 0 {
+            return Err(KERN_INVALID_ADDRESS);
+        }
+        if r.flags & VM_FLAGS_OVERWRITE == 0 {
+            if !space.is_free(r.dst, r.dst_size) {
+                return Err(KERN_NO_SPACE);
+            }
+        } else if r.dst < end && r.src < dst_end {
+            return Err(KERN_INVALID_ADDRESS);
+        } else {
+            // Before the unmap, so a shortage leaves the destination as it was.
+            space
+                .prepare_relocation(r.src, end, r.dst)
+                .map_err(|_| KERN_RESOURCE_SHORTAGE)?;
+            space.unmap(r.dst, r.dst_size);
+        }
+        r.dst
+    };
+    let mut source = Vec::new();
+    if r.options & VM_REALLOCATE_ZERO_FILL_SOURCE != 0 {
+        let mut va = r.src;
+        while va < end {
+            let vma = space.vma_at(va).unwrap().1;
+            let piece_end = vma.end.min(end);
+            source.push((va, piece_end - va, vma));
+            va = piece_end;
+        }
+    }
+    space
+        .relocate(r.src, end, dst)
+        .map_err(|_| KERN_RESOURCE_SHORTAGE)?;
+    extend(&mut space, dst + r.src_size, grow, &first);
+    for (at, len, vma) in source {
+        extend(&mut space, at, len, &vma);
+    }
+    Ok(dst)
 }
 
 /// `vm_purgable_t` controls and `VM_PURGABLE_*` states.

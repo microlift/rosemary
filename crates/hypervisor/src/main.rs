@@ -69,9 +69,11 @@ fn main() {
             entry
         })
         .collect();
-    let image = match hypervisor::exec::Program::open(path, &argv)
-        .and_then(|program| hypervisor::exec::exec(&mut kernel.space(), &program, &envp))
-    {
+    let image = match hypervisor::exec::Program::open(path, &argv).and_then(|program| {
+        let image = hypervisor::exec::exec(&mut kernel.space(), &program, &envp)?;
+        kernel.process.record_exec(&program, &image);
+        Ok(image)
+    }) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("rosemary-hv: exec failed: {e}");

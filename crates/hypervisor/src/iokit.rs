@@ -141,7 +141,23 @@ const MAX_SUBMISSION: u64 = 0x40;
 /// `IOGPUResourceSetPurgeable`: `(connect, 3, resource id, new state,
 /// old state)`, the old state a 64-bit word written back.
 const IOGPU_SET_PURGEABLE_TRAP: u64 = 3;
-const IOGPU_CLASS: &core::ffi::CStr = c"IOGPU";
+/// `ioGPUResourceFinalize`: `(connect, 1, resource id)`.
+const IOGPU_RESOURCE_FINALIZE_TRAP: u64 = 1;
+/// `IOGPUResourceGroupUpdateResources`: `(connect, 4, group, added count,
+/// added)`, `(connect, 5, group, removed count, removed)` and `(connect, 6,
+/// group, added count, added, removed count, removed)`. A list of one is
+/// passed inline, a longer one by address: added resources are 32-bit ids,
+/// removed ones 64-bit words (inline as two halves). Longer lists than
+/// `MAX_GROUP_UPDATE` go through `io_connect_method` instead.
+const IOGPU_GROUP_ADD_TRAP: u64 = 4;
+const IOGPU_GROUP_REMOVE_TRAP: u64 = 5;
+const IOGPU_GROUP_UPDATE_TRAP: u64 = 6;
+const MAX_GROUP_UPDATE: u64 = 0x100;
+const GROUP_ADDED_SIZE: u64 = 4;
+const GROUP_REMOVED_SIZE: u64 = 8;
+/// `IOSurfaceClientSignalEvent`: `(connect, 10, surface id, options, event
+/// port, value)`.
+const IOSURFACE_SIGNAL_EVENT_TRAP: u64 = 10;
 const KIO_RETURN_BAD_ARGUMENT: u64 = 0xe000_02c2;
 
 /// `io_service_open_extended` and `io_service_close`.
@@ -153,39 +169,79 @@ const OPEN_REPLY_CONNECTION: usize = 24 + 4;
 const OPEN_REPLY_RESULT: usize = OPEN_REPLY_CONNECTION + 12 + 8;
 const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
 
-/// Connections to IOGPU accelerators. A connection's port cannot name its
-/// service (`IOConnectGetService` is unsupported there), so they are noted
-/// as they are opened.
-static IOGPU_CONNECTIONS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// The drivers whose traps' layouts are known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Driver {
+    Iogpu,
+    Surface,
+}
+
+const DRIVER_CLASSES: [(Driver, &core::ffi::CStr); 2] = [
+    (Driver::Iogpu, c"IOGPU"),
+    (Driver::Surface, c"IOSurfaceRoot"),
+];
+
+/// Connections to drivers in [`DRIVER_CLASSES`]. A connection's port cannot
+/// name its service (`IOConnectGetService` is unsupported on IOGPU's), so
+/// they are noted as they are opened.
+static CONNECTIONS: std::sync::Mutex<Vec<(u32, Driver)>> = std::sync::Mutex::new(Vec::new());
 
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     fn IOObjectConformsTo(object: u32, class: *const core::ffi::c_char) -> u32;
 }
 
-/// An `io_service_open_extended` on an IOGPU service, whose reply names a
-/// connection to note.
-pub struct IogpuOpen;
+/// `IOSurfaceClientSignalEvent`'s value register.
+const SIGNAL_EVENT_VALUE: usize = 5;
+
+/// Whether an argument register of `x`, other than those `unchecked`, holds
+/// an address in the guest's memory.
+fn names_guest_memory(k: &Kernel, x: &[u64; 8], unchecked: &[usize]) -> bool {
+    let space = k.space();
+    (2..x.len()).any(|i| !unchecked.contains(&i) && space.is_guest_pointer(x[i]))
+}
+
+unsafe extern "C" {
+    static mach_task_self_: u32;
+    fn mach_port_type(task: u32, name: u32, ty: *mut u32) -> i32;
+}
+
+/// Forget `name` as a connection once the caller holds no right under it,
+/// so that the name, handed out again, is not taken for one.
+pub fn forget_if_gone(name: u32) {
+    let mut connections = CONNECTIONS.lock().unwrap();
+    if !connections.iter().any(|&(c, _)| c == name) {
+        return;
+    }
+    let mut ty = 0;
+    // SAFETY: a valid out-pointer.
+    if unsafe { mach_port_type(mach_task_self_, name, &mut ty) } != 0 {
+        connections.retain(|&(c, _)| c != name);
+    }
+}
+
+/// An `io_service_open_extended` on a known driver's service, whose reply
+/// names a connection to note.
+pub struct DriverOpen(Driver);
 
 /// Watch the IOKit message `id` to `remote` for connections opening and
 /// closing.
-pub fn watch_connections(id: u32, remote: u32) -> Option<IogpuOpen> {
+pub fn watch_connections(id: u32, remote: u32) -> Option<DriverOpen> {
     match id {
-        // SAFETY: a bad name only makes the call return false.
-        IO_SERVICE_OPEN_EXTENDED
-            if unsafe { IOObjectConformsTo(remote, IOGPU_CLASS.as_ptr()) } != 0 =>
-        {
-            Some(IogpuOpen)
-        }
+        IO_SERVICE_OPEN_EXTENDED => DRIVER_CLASSES
+            .iter()
+            // SAFETY: a bad name only makes the call return false.
+            .find(|(_, class)| unsafe { IOObjectConformsTo(remote, class.as_ptr()) } != 0)
+            .map(|&(driver, _)| DriverOpen(driver)),
         IO_SERVICE_CLOSE => {
-            IOGPU_CONNECTIONS.lock().unwrap().retain(|&c| c != remote);
+            CONNECTIONS.lock().unwrap().retain(|&(c, _)| c != remote);
             None
         }
         _ => None,
     }
 }
 
-impl IogpuOpen {
+impl DriverOpen {
     /// Note the connection a successful reply `msg` carries.
     pub fn finish(self, msg: &[u8]) {
         let word = |at: usize| {
@@ -196,13 +252,17 @@ impl IogpuOpen {
             && word(OPEN_REPLY_RESULT) == Some(0)
             && let Some(connection) = word(OPEN_REPLY_CONNECTION)
         {
-            IOGPU_CONNECTIONS.lock().unwrap().push(connection);
+            CONNECTIONS.lock().unwrap().push((connection, self.0));
         }
     }
 }
 
-fn is_iogpu(connect: u32) -> bool {
-    IOGPU_CONNECTIONS.lock().unwrap().contains(&connect)
+fn driver(connect: u32) -> Option<Driver> {
+    let connections = CONNECTIONS.lock().unwrap();
+    connections
+        .iter()
+        .find(|&&(c, _)| c == connect)
+        .map(|&(_, d)| d)
 }
 
 /// Service `iokit_user_client_trap`. Its arguments mean what the user
@@ -215,7 +275,35 @@ fn is_iogpu(connect: u32) -> bool {
 /// memory; [`crate::watch`] retires what it frees.
 pub fn user_client_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
     let (connect, index) = (x[0] as u32, x[1]);
-    if index == IOGPU_SUBMIT_TRAP && is_iogpu(connect) {
+    let driver = driver(connect);
+    let iogpu = driver == Some(Driver::Iogpu);
+    // Scalars only, but still refused if one names guest memory: a
+    // connection is known only by its name, which may since mean another.
+    if (iogpu && index == IOGPU_RESOURCE_FINALIZE_TRAP)
+        || (driver == Some(Driver::Surface) && index == IOSURFACE_SIGNAL_EVENT_TRAP)
+    {
+        // The event's value is a 64-bit counter, which may look like anything.
+        let unchecked: &[usize] = match index {
+            IOSURFACE_SIGNAL_EVENT_TRAP => &[SIGNAL_EVENT_VALUE],
+            _ => &[],
+        };
+        if names_guest_memory(k, x, unchecked) {
+            return KIO_RETURN_BAD_ARGUMENT;
+        }
+        // SAFETY: no argument names guest memory.
+        return unsafe {
+            crate::sync::host_mach_trap(crate::numbers::mach::iokit_user_client_trap, x)
+        };
+    }
+    if iogpu
+        && matches!(
+            index,
+            IOGPU_GROUP_ADD_TRAP | IOGPU_GROUP_REMOVE_TRAP | IOGPU_GROUP_UPDATE_TRAP
+        )
+    {
+        return group_update(k, x);
+    }
+    if index == IOGPU_SUBMIT_TRAP && iogpu {
         let (size, record, result) = (x[3], x[4], x[5]);
         if size > MAX_SUBMISSION {
             return KIO_RETURN_BAD_ARGUMENT;
@@ -240,7 +328,7 @@ pub fn user_client_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
         }
         return kr;
     }
-    if index == IOGPU_SET_PURGEABLE_TRAP && is_iogpu(connect) && x[4] != 0 {
+    if index == IOGPU_SET_PURGEABLE_TRAP && iogpu && x[4] != 0 {
         let mut old = 0u64;
         let mut args = *x;
         args[4] = &raw mut old as u64;
@@ -252,9 +340,45 @@ pub fn user_client_trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
         return kr;
     }
     if x[2..].iter().any(|&p| k.space().is_guest_pointer(p)) {
-        eprintln!("[hv] refusing iokit_user_client_trap {index} with guest memory arguments");
+        let driver = driver.map_or("an unknown driver".into(), |d| format!("{d:?}"));
+        eprintln!(
+            "[hv] refusing iokit_user_client_trap {index} on {driver} with guest memory arguments"
+        );
         return KIO_RETURN_BAD_ARGUMENT;
     }
     // SAFETY: no argument names guest memory, so none is a guest pointer.
     unsafe { crate::sync::host_mach_trap(crate::numbers::mach::iokit_user_client_trap, x) }
+}
+
+/// An IOGPU resource group update, its lists longer than one bounced.
+fn group_update(k: &mut Kernel, x: &[u64; 8]) -> u64 {
+    // Each list's count and address registers, and its element size.
+    let lists: &[(usize, usize, u64)] = match x[1] {
+        IOGPU_GROUP_ADD_TRAP => &[(3, 4, GROUP_ADDED_SIZE)],
+        IOGPU_GROUP_REMOVE_TRAP => &[(3, 4, GROUP_REMOVED_SIZE)],
+        _ => &[(3, 4, GROUP_ADDED_SIZE), (5, 6, GROUP_REMOVED_SIZE)],
+    };
+    let mut args = *x;
+    let mut buffers = Vec::new();
+    let mut bounced = Vec::new();
+    for &(count, list, size) in lists {
+        let count = x[count];
+        if count > MAX_GROUP_UPDATE {
+            return KIO_RETURN_BAD_ARGUMENT;
+        }
+        if count > 1 {
+            let mut buffer = vec![0u8; (count * size) as usize];
+            if k.space().copy_in(x[list], &mut buffer).is_err() {
+                return KIO_RETURN_BAD_ARGUMENT;
+            }
+            args[list] = buffer.as_ptr() as u64;
+            buffers.push(buffer);
+            bounced.push(list);
+        }
+    }
+    if names_guest_memory(k, x, &bounced) {
+        return KIO_RETURN_BAD_ARGUMENT;
+    }
+    // SAFETY: every list address names a live host copy of the guest's list.
+    unsafe { crate::sync::host_mach_trap(crate::numbers::mach::iokit_user_client_trap, &args) }
 }

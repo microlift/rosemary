@@ -64,16 +64,11 @@ impl HostImport {
         let alignment = host.min_imported_host_pointer_alignment;
         // A mapping is page aligned and no more; a device which wants more
         // keeps every buffer in heap blocks.
-        (alignment.is_power_of_two() && alignment <= page_size()).then(|| Self {
+        (alignment.is_power_of_two() && alignment <= starnix::system::page_size()).then(|| Self {
             api: ash::ext::external_memory_host::Device::new(instance, device),
             alignment,
         })
     }
-}
-
-fn page_size() -> u64 {
-    // SAFETY: sysconf has no preconditions.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
 
 /// One stretch of a mapping the device can see.

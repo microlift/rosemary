@@ -2231,11 +2231,7 @@ fn linear_dmabuf_cpu_fallback(layer: &ScenePlacement) -> Option<ScenePlacement> 
     }
     // Map only the used rows, not the entire producer allocation from byte
     // zero. A large offscreen NSView can expose a tiny far-offset viewport.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if page <= 0 {
-        return None;
-    }
-    let page = usize::try_from(page).ok()?;
+    let page = starnix::system::page_size() as usize;
     let map_start = first_row - first_row % page;
     let map_size = last_end.checked_sub(map_start)?;
     if map_size == 0 || map_size > 256 * 1024 * 1024 {

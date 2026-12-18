@@ -78,6 +78,7 @@ fn observe(sel: u64) {
 }
 
 /// Called for every message the guest sends, before it is dispatched.
+#[inline]
 pub fn before_send(sel: u64, receiver: u64, argument: u64) {
     let selectors = selectors();
     // Counted before the `armed` gate below, and deliberately: the frame rate is
@@ -91,9 +92,12 @@ pub fn before_send(sel: u64, receiver: u64, argument: u64) {
     {
         crate::stats::record_frame();
     }
-    if !super::armed() {
-        return;
+    if super::armed() {
+        armed_send(selectors, sel, receiver, argument);
     }
+}
+
+fn armed_send(selectors: &Selectors, sel: u64, receiver: u64, argument: u64) {
     if super::debugging() {
         observe(sel);
     }

@@ -19,6 +19,7 @@ pub(crate) mod fill;
 pub(crate) mod host;
 pub mod intdiv;
 pub mod ioctl;
+pub mod ldt;
 pub mod openat;
 pub mod opengl;
 pub mod printf;
@@ -212,6 +213,7 @@ pub enum Resolved {
 
 impl Resolved {
     /// Run the shim. It already knows which symbol it serves.
+    #[inline]
     pub fn call(
         self,
         ctx: &mut RegisterContext,

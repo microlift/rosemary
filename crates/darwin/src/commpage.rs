@@ -155,7 +155,7 @@ fn fill(page: &mut [u8]) {
     };
     let ncpus = crate::sysctl::ncpu().min(u8::MAX as u32) as u8;
     let capabilities = cpu_capabilities(ncpus);
-    let page_shift = crate::sysctl::page_size().trailing_zeros() as u8;
+    let page_shift = starnix::system::page_size().trailing_zeros() as u8;
 
     put(COMM_PAGE_SIGNATURE, COMM_PAGE_SIGNATURE64);
     put(COMM_PAGE_CPU_CAPABILITIES64, &capabilities.to_le_bytes());

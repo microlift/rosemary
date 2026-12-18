@@ -30,6 +30,12 @@ impl Drop for TestDir {
 }
 
 pub fn run_guest(fixture: &str, args: &[&str]) {
+    run_guest_on_vcpus(fixture, args, 1);
+}
+
+/// Run `fixture` with at most `vcpus` vCPUs, so that more than one guest
+/// thread can be in the companion at once.
+pub fn run_guest_on_vcpus(fixture: &str, args: &[&str], vcpus: usize) {
     let dir = TestDir::new();
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let guest = dir.0.join("guest");
@@ -65,7 +71,7 @@ pub fn run_guest(fixture: &str, args: &[&str]) {
         .stderr(fs::File::create(&stderr).expect("capture guest diagnostics"))
         .arg(guest)
         .args(args)
-        .env("ROSEMARY_HV_VCPUS", "1")
+        .env("ROSEMARY_HV_VCPUS", vcpus.to_string())
         .spawn()
         .expect("start guest fixture");
     let timeout = Duration::from_secs(10);
@@ -83,7 +89,7 @@ pub fn run_guest(fixture: &str, args: &[&str]) {
             child.kill().expect("kill timed-out guest fixture");
             child.wait().expect("reap timed-out guest fixture");
             panic!(
-                "guest fixture timed out after {timeout:?} with one vCPU\n{}",
+                "guest fixture timed out after {timeout:?} with {vcpus} vCPUs\n{}",
                 fs::read_to_string(&stderr).unwrap_or_default()
             );
         }

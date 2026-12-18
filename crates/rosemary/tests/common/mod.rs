@@ -1852,6 +1852,104 @@ pub fn syscall_fixture() -> Option<String> {
         .clone()
 }
 
+pub const TRANSLATED_SYSCALL_C: &str = r#"
+#include <errno.h>
+#include <stdio.h>
+#include <unistd.h>
+
+int main(void) {
+    long pid, err;
+    unsigned char pid_cf, err_cf;
+    errno = 77;
+    // CF set going in, so a success has to clear it.
+    __asm__ volatile("stc\n\tsyscall\n\tsetc %1"
+                     : "=a"(pid), "=r"(pid_cf) : "a"(0x2000014L)
+                     : "rcx", "rdx", "r11", "memory", "cc");
+    // close(-1)
+    __asm__ volatile("syscall\n\tsetc %1"
+                     : "=a"(err), "=r"(err_cf) : "a"(0x2000006L), "D"(-1L)
+                     : "rcx", "rdx", "r11", "memory", "cc");
+    int seen = errno;
+    printf("getpid %d cf %d close %ld cf %d errno %d\n", pid == getpid(), pid_cf, err, err_cf, seen);
+    return 0;
+}
+"#;
+
+/// Build [`TRANSLATED_SYSCALL_C`], or `None` if this host cannot.
+pub fn translated_syscall_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("guest_translated_syscall", TRANSLATED_SYSCALL_C, &[]))
+        .clone()
+}
+
+pub const SET_LDT_C: &str = r#"
+#include <architecture/i386/table.h>
+#include <errno.h>
+#include <i386/user_ldt.h>
+#include <stdio.h>
+
+int main(void) {
+    union ldt_entry entry = {0};
+    errno = 0;
+    int ret = i386_set_ldt(LDT_AUTO_ALLOC, &entry, 1);
+    int seen = errno;
+    long raw;
+    unsigned char raw_cf;
+    // i386_set_ldt64, the machdep trap libsystem_kernel's wrapper issues.
+    __asm__ volatile("syscall\n\tsetc %1"
+                     : "=a"(raw), "=r"(raw_cf)
+                     : "a"(0x3000005L), "D"((long)LDT_AUTO_ALLOC), "S"(&entry), "d"(1L)
+                     : "rcx", "r11", "memory", "cc");
+    printf("call %d errno %d raw %ld cf %d\n", ret, seen, raw, raw_cf);
+    return 0;
+}
+"#;
+
+/// Build [`SET_LDT_C`], or `None` if this host cannot.
+pub fn set_ldt_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("guest_set_ldt", SET_LDT_C, &[]))
+        .clone()
+}
+
+pub const RDTSC_C: &str = r#"
+#include <mach/mach_time.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <unistd.h>
+
+static uint64_t rdtsc(int *zero_extended) {
+    uint64_t lo, hi;
+    // All ones going in, so the upper halves have to be written.
+    __asm__ volatile("movq $-1, %%rax\n\tmovq $-1, %%rdx\n\trdtsc" : "=a"(lo), "=d"(hi));
+    *zero_extended = (lo >> 32) == 0 && (hi >> 32) == 0;
+    return hi << 32 | lo;
+}
+
+int main(void) {
+    int z0, z1;
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    uint64_t t0 = rdtsc(&z0), m0 = mach_absolute_time();
+    usleep(50000);
+    uint64_t t1 = rdtsc(&z1), m1 = mach_absolute_time();
+    double nanos = (double)(m1 - m0) * tb.numer / tb.denom;
+    double ratio = (double)(t1 - t0) / nanos;
+    printf("zero-extended %d advances %d nanoseconds %d\n", z0 && z1, t1 > t0, ratio > 0.9 && ratio < 1.1);
+    return 0;
+}
+"#;
+
+/// Build [`RDTSC_C`], or `None` if this host cannot.
+pub fn rdtsc_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("guest_rdtsc", RDTSC_C, &[]))
+        .clone()
+}
+
 /// Build [`FAULT_C`], or `None` if this host cannot.
 pub fn fault_fixture() -> Option<String> {
     static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();

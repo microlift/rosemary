@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use machish::memory::{AddressSpace, Placement, Prot};
@@ -187,6 +187,15 @@ struct HostCopyPage {
     host: u64,
     /// Refreshed in place rather than invalidated.
     hot: bool,
+    /// Messages in a row after which the guest read the page again before the next.
+    streak: u32,
+}
+
+/// A `HostCopy` page the latest `drop_host_copies` invalidated, which the
+/// guest reading before the next one would extend the streak of.
+struct CooledPage {
+    va: u64,
+    streak: u32,
 }
 
 /// Most `HostCopy` pages refreshed in place after each message; each costs
@@ -195,6 +204,10 @@ const MAX_HOT_HOST_COPIES: usize = 8;
 /// How many messages a hot `HostCopy` page stays hot before it is
 /// invalidated again, to be made hot only if the guest reads it again.
 const HOT_HOST_COPY_ROUNDS: u64 = 256;
+/// How many messages in a row the guest must read a `HostCopy` page after
+/// before it is refreshed in place: one read less often costs less as a
+/// fault on each read than as a copy after every message.
+const HOT_HOST_COPY_STREAK: u32 = 4;
 
 /// Past this many pages, invalidating the whole TLB is cheaper.
 const MAX_PAGE_INVALIDATIONS: usize = 64;
@@ -254,6 +267,8 @@ pub struct GuestSpace {
     /// Populated pages of `HostCopy` mappings, which `drop_host_copies`
     /// refreshes or invalidates.
     host_copies: Vec<HostCopyPage>,
+    /// Pages the latest `drop_host_copies` invalidated.
+    cooled_host_copies: Vec<CooledPage>,
     /// Calls to `drop_host_copies`, which demotes every hot page now and then.
     host_copy_rounds: u64,
     /// `MACH_VM_RANGE_FIXED` ranges from `mach_vm_range_create`, which
@@ -329,6 +344,7 @@ impl GuestSpace {
             stale_tlb: StaleTlb::default(),
             stale_pending: Arc::default(),
             host_copies: Vec::new(),
+            cooled_host_copies: Vec::new(),
             host_copy_rounds: 0,
             fixed_ranges: Vec::new(),
             purgeable: BTreeMap::new(),
@@ -1010,6 +1026,104 @@ impl GuestSpace {
         self.shm_attachments.retain(|&s, _| s < start || s >= end);
     }
 
+    /// Whether [`relocate`](Self::relocate) can move `[start, end)`: pages a
+    /// fork shares are found by their address in every process sharing them.
+    pub fn relocatable(&self, start: u64, end: u64) -> bool {
+        self.vmas
+            .range(..end)
+            .rev()
+            .take_while(|(_, vma)| vma.end > start)
+            .all(|(_, vma)| vma.shared.is_none())
+    }
+
+    /// Move the mappings in `[src, end)` and their pages to `dst`, as xnu
+    /// moves map entries: no page is copied, and copy-on-write stays as it
+    /// was. The range must be [`relocatable`](Self::relocatable) and the
+    /// destination free.
+    pub fn relocate(&mut self, src: u64, end: u64, dst: u64) -> Result<(), Fault> {
+        debug_assert!(self.relocatable(src, end) && self.is_free(dst, end - src));
+        // Every table first, so running out of pool pages changes nothing.
+        self.prepare_relocation(src, end, dst)?;
+        let leaves = self.leaves(src, end);
+        self.split(src);
+        self.split(end);
+        let moved: Vec<(u64, Vma)> = self
+            .vmas
+            .range(src..end)
+            .map(|(&s, v)| (s, v.clone()))
+            .collect();
+        for (start, mut vma) in moved {
+            self.vmas.remove(&start);
+            vma.end = dst + (vma.end - src);
+            self.vmas.insert(dst + (start - src), vma);
+        }
+        for (va, entry) in leaves {
+            if let (Ok(Some(from)), Ok(Some(to))) =
+                (self.walk(va, false), self.walk(dst + (va - src), false))
+            {
+                // SAFETY: live level-3 slots; the destination's was empty.
+                unsafe {
+                    from.write(0);
+                    to.write(entry);
+                }
+            }
+            if entry & pte::VALID != 0 {
+                self.invalidate(va);
+            }
+        }
+        for page in &mut self.host_copies {
+            if (src..end).contains(&page.va) {
+                page.va = dst + (page.va - src);
+            }
+        }
+        for page in &mut self.cooled_host_copies {
+            if (src..end).contains(&page.va) {
+                page.va = dst + (page.va - src);
+            }
+        }
+        // Records are split where the range is, as the mappings were: the
+        // parts outside it stay where they are.
+        let purgeable: Vec<(u64, (u64, u32))> = self
+            .purgeable
+            .range(..end)
+            .filter(|&(_, &(record_end, _))| record_end > src)
+            .map(|(&s, &v)| (s, v))
+            .collect();
+        for (start, (record_end, state)) in purgeable {
+            self.purgeable.remove(&start);
+            if start < src {
+                self.purgeable.insert(start, (src, state));
+            }
+            if record_end > end {
+                self.purgeable.insert(end, (record_end, state));
+            }
+            let (from, to) = (start.max(src), record_end.min(end));
+            self.purgeable
+                .insert(dst + (from - src), (dst + (to - src), state));
+        }
+        let attached: Vec<(u64, u64)> = self
+            .shm_attachments
+            .range(src..end)
+            .map(|(&s, &len)| (s, len))
+            .collect();
+        for (at, len) in attached {
+            self.shm_attachments.remove(&at);
+            self.shm_attachments.insert(dst + (at - src), len);
+        }
+        Ok(())
+    }
+
+    /// Make the page tables [`relocate`](Self::relocate) needs to move
+    /// `[src, end)` to `dst`, so that it cannot then run out of pool pages.
+    /// Unmapping keeps tables, so they survive clearing the destination.
+    pub fn prepare_relocation(&mut self, src: u64, end: u64, dst: u64) -> Result<(), Fault> {
+        for (va, _) in self.leaves(src, end) {
+            self.walk(dst + (va - src), true)?
+                .ok_or(Fault::OutOfMemory)?;
+        }
+        Ok(())
+    }
+
     /// Unmap guest mappings of host memory the host has since unmapped or
     /// replaced, so the next touch faults and adopts what is there now.
     /// Returns the retired regions' IPAs, still in stage 2.
@@ -1099,6 +1213,8 @@ impl GuestSpace {
     /// pages to the pool if `free` (they are not borrowed host memory).
     fn clear_leaves(&mut self, start: u64, end: u64, free: bool) {
         self.host_copies.retain(|p| p.va < start || p.va >= end);
+        self.cooled_host_copies
+            .retain(|p| p.va < start || p.va >= end);
         // Only the leaves that exist: a mapping can span gigabytes, most of
         // it never touched.
         for (va, entry) in self.leaves(start, end) {
@@ -1129,6 +1245,8 @@ impl GuestSpace {
         // Now and then every page must prove again that the guest reads it.
         self.host_copy_rounds += 1;
         let keep_hot = !self.host_copy_rounds.is_multiple_of(HOT_HOST_COPY_ROUNDS);
+        // Read since the previous message or not, they are too late now.
+        self.cooled_host_copies.clear();
         for page in pages {
             if page.hot && keep_hot {
                 let host = self.phys().host_ptr(page.ipa).unwrap();
@@ -1147,20 +1265,32 @@ impl GuestSpace {
                     // SAFETY: as above.
                     unsafe { slot.write(entry & !pte::VALID) };
                     self.invalidate(page.va);
+                    self.cooled_host_copies.push(CooledPage {
+                        va: page.va,
+                        streak: page.streak,
+                    });
                 }
             }
         }
     }
 
-    /// Note a `HostCopy` page `touch` just filled. One filled before and
-    /// invalidated is one the guest keeps reading: refreshing it in place
-    /// is cheaper than a fault after every message.
-    fn note_host_copy(&mut self, va: u64, ipa: HvIpa, host: u64, refilled: bool) {
+    /// Note a `HostCopy` page `touch` just filled. One the guest reads again
+    /// after every message is cheaper to refresh in place than to fault on.
+    fn note_host_copy(&mut self, va: u64, ipa: HvIpa, host: u64) {
+        let streak = match self.cooled_host_copies.iter().position(|p| p.va == va) {
+            Some(i) => self
+                .cooled_host_copies
+                .swap_remove(i)
+                .streak
+                .saturating_add(1),
+            None => 0,
+        };
         self.host_copies.push(HostCopyPage {
             va,
             ipa,
             host,
-            hot: refilled,
+            hot: streak >= HOT_HOST_COPY_STREAK,
+            streak,
         });
         let hot = self.host_copies.iter().filter(|p| p.hot).count();
         if hot > MAX_HOT_HOST_COPIES
@@ -1308,7 +1438,7 @@ impl GuestSpace {
                     }
                     return Err(Fault::Io(va));
                 }
-                self.note_host_copy(page, ipa, host + (page - start), entry != 0);
+                self.note_host_copy(page, ipa, host + (page - start));
                 ipa
             }
         };
@@ -1472,6 +1602,30 @@ impl GuestSpace {
         let mut b = [0u8; 8];
         self.copy_in(va, &mut b)?;
         Ok(u64::from_le_bytes(b))
+    }
+
+    /// The aligned word at `va`, read in one access: guest threads may be
+    /// storing to it as it is read.
+    pub fn load_word(&mut self, va: u64) -> Result<u64, Fault> {
+        Ok(self.word(va, Access::Read)?.load(Ordering::SeqCst))
+    }
+
+    /// Store the aligned word at `va` in one access.
+    pub fn store_word(&mut self, va: u64, value: u64) -> Result<(), Fault> {
+        self.word(va, Access::Write)?.store(value, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn word(&mut self, va: u64, access: Access) -> Result<&AtomicU64, Fault> {
+        assert!(va.is_multiple_of(8), "unaligned guest word at {va:#x}");
+        let ipa = self.touch(va, access)?;
+        let host = self
+            .phys()
+            .host_ptr(ipa + (va & (page_size() - 1)))
+            .ok_or(Fault::Unmapped(va))?;
+        // SAFETY: an aligned word of a guest page, which stays mapped while
+        // the space is borrowed.
+        Ok(unsafe { AtomicU64::from_ptr(host.cast()) })
     }
 }
 

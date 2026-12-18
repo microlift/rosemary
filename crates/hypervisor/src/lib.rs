@@ -9,7 +9,9 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+pub mod amfi;
 pub mod arm;
+mod dtrace;
 pub mod exec;
 pub mod fd;
 mod forward;
@@ -26,6 +28,7 @@ mod numbers;
 pub mod phys;
 mod pool;
 pub mod process;
+mod reclaim;
 pub mod relay;
 mod signal;
 mod slide;

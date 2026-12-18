@@ -13,6 +13,39 @@ use microlift::core::sidestack::SideStackConfig;
 use microlift::core::split::SplitConfig;
 use static_init::dynamic;
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) mod crypto;
+#[cfg(all(test, target_arch = "aarch64", target_endian = "little"))]
+mod tests_aarch64;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod tso;
+
+/// Lift executable x86 code with the same memory model for the JIT, AOT and liftdump.
+pub fn lift_region(
+    bytes: &[u8],
+    ip: u64,
+    config: microlift::core::LifterConfig,
+) -> microlift::Result<microlift::core::LiftedCode> {
+    use microlift::arch::x86_64::X86_64;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if opt_level().host_specific() {
+        // Defer Microlift's fence pass so we can distinguish inserted
+        // barriers from the guest's explicit memory-ordering instructions.
+        let tso = config.total_store_order;
+        let mut config = config;
+        config.total_store_order = false;
+        let mut code = microlift::core::lift_to_code::<X86_64>(bytes, ip, config)?;
+        crypto::specialize(&mut code);
+        if tso {
+            for func in std::iter::once(&mut code.func).chain(&mut code.parts) {
+                tso::order_guest_memory(func, bytes, code.source_map);
+            }
+        }
+        return Ok(code);
+    }
+    microlift::core::lift_to_code::<X86_64>(bytes, ip, config)
+}
+
 /// The environment variables this module reads.
 pub const OPT_ENV: &str = "ROSEMARY_JIT_OPT";
 pub const VERIFY_ENV: &str = "ROSEMARY_JIT_VERIFY";

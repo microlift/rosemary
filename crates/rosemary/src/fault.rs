@@ -426,30 +426,116 @@ fn keep_the_fault_signals() {
 /// wild pointer that has already made that stack unusable. A guest thread must
 /// call this before it enters the guest.
 pub fn install_alternate_stack() {
-    /// Room for the report's frames with a wide margin. Leaked deliberately:
-    /// this stack has to outlive everything, including a fault during exit.
-    const BYTES: usize = 512 * 1024;
-
-    // SAFETY: reading the disposition this thread already has.
-    let existing = unsafe {
-        let mut current: libc::stack_t = std::mem::zeroed();
-        libc::sigaltstack(std::ptr::null(), &mut current);
-        current
-    };
-    if existing.ss_size >= BYTES && existing.ss_flags & libc::SS_DISABLE == 0 {
+    let existing = current_alternate_stack();
+    if existing.ss_size >= ALTERNATE_STACK_BYTES && existing.ss_flags & libc::SS_DISABLE == 0 {
         return;
     }
 
-    let stack = Box::leak(vec![0u8; BYTES].into_boxed_slice());
-    // SAFETY: `stack` is a live, leaked, writable allocation of `BYTES` bytes,
+    // Reused if the guest displaced this thread's own stack, rather than
+    // mapping a second one.
+    // SAFETY: reading this thread's slot of a key this module created.
+    let owned = unsafe { libc::pthread_getspecific(*ALTERNATE_STACK) };
+    let stack = match owned.is_null() {
+        // Anonymous memory, so a thread that never takes a signal never
+        // touches more than the mapping.
+        // SAFETY: a fresh anonymous mapping, checked against `MAP_FAILED`.
+        true => match unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                ALTERNATE_STACK_BYTES,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        } {
+            libc::MAP_FAILED => {
+                // No error channel, and the thread can run without one.
+                eprintln!(
+                    "rosemary: no alternate signal stack for this thread: {}",
+                    std::io::Error::last_os_error()
+                );
+                return;
+            }
+            mapped => mapped,
+        },
+        false => owned,
+    };
+
+    let wanted = libc::stack_t {
+        ss_sp: stack,
+        ss_size: ALTERNATE_STACK_BYTES,
+        ss_flags: 0,
+    };
+    // SAFETY: `stack` is a live writable mapping of `ALTERNATE_STACK_BYTES`,
     // which is what `sigaltstack` is being told.
-    unsafe {
-        let mut wanted: libc::stack_t = std::mem::zeroed();
-        wanted.ss_sp = stack.as_mut_ptr().cast();
-        wanted.ss_size = BYTES;
-        wanted.ss_flags = 0;
-        libc::sigaltstack(&wanted, std::ptr::null_mut());
+    if unsafe { libc::sigaltstack(&wanted, std::ptr::null_mut()) } != 0 {
+        if owned.is_null() {
+            // SAFETY: mapped above and never handed to the kernel.
+            unsafe { libc::munmap(stack, ALTERNATE_STACK_BYTES) };
+        }
+        return;
     }
+    // SAFETY: setting this thread's slot; `release_alternate_stack` takes the
+    // mapping when the thread ends.
+    unsafe { libc::pthread_setspecific(*ALTERNATE_STACK, stack) };
+}
+
+/// Room for the report's frames with a wide margin.
+const ALTERNATE_STACK_BYTES: usize = 512 * 1024;
+
+/// The key a thread's own alternate stack hangs off.
+///
+/// A raw key rather than `thread_local!`, for the reason [`crate::thread`]'s is
+/// one: macOS destroys the main thread's `thread_local!`s inside `exit`, and the
+/// main thread's stack has to outlive everything, including a fault during exit.
+/// libpthread runs a key's destructor only when a thread ends.
+#[dynamic]
+static ALTERNATE_STACK: libc::pthread_key_t = {
+    let mut key: libc::pthread_key_t = 0;
+    // SAFETY: `key` is a live local of the right type, and the destructor has the
+    // signature libpthread calls it with.
+    let rc = unsafe { libc::pthread_key_create(&mut key, Some(release_alternate_stack)) };
+    assert_eq!(
+        rc, 0,
+        "pthread_key_create failed for the alternate signal stack"
+    );
+    key
+};
+
+fn current_alternate_stack() -> libc::stack_t {
+    // SAFETY: reading the disposition this thread already has.
+    unsafe {
+        let mut current: libc::stack_t = std::mem::zeroed();
+        libc::sigaltstack(std::ptr::null(), &mut current);
+        current
+    }
+}
+
+/// Unmap a finished thread's alternate stack, once the kernel can no longer
+/// deliver a signal onto it.
+unsafe extern "C" fn release_alternate_stack(stack: *mut libc::c_void) {
+    let current = current_alternate_stack();
+    if current.ss_sp == stack && current.ss_flags & libc::SS_DISABLE == 0 {
+        // A handler that ended its thread is still running on this stack.
+        if current.ss_flags & libc::SS_ONSTACK != 0 {
+            return;
+        }
+        // The size is kept because macOS checks it against `MINSIGSTKSZ` even
+        // when disabling.
+        let disabled = libc::stack_t {
+            ss_flags: libc::SS_DISABLE,
+            ..current
+        };
+        // SAFETY: disabling this thread's alternate stack. A fault in a later
+        // destructor is reported on the thread's own stack instead.
+        if unsafe { libc::sigaltstack(&disabled, std::ptr::null_mut()) } != 0 {
+            return;
+        }
+    }
+    // SAFETY: the mapping `install_alternate_stack` made for this thread, which
+    // the kernel no longer has as anyone's alternate stack.
+    unsafe { libc::munmap(stack, ALTERNATE_STACK_BYTES) };
 }
 
 /// The disposition [`install`] displaced, taken apart into fields a handler may read
@@ -1527,6 +1613,66 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The word at `addr`, or `None` if it cannot be read. Through a pipe, because
+    /// the kernel reports an unreadable source as `EFAULT` where a load would fault.
+    fn read_word(addr: usize) -> Option<u64> {
+        let mut fds = [0; 2];
+        let mut word = 0u64;
+        // SAFETY: a fresh pipe; `write` validates `addr` itself, and `read` fills a
+        // live local of the size asked for.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            let wrote = libc::write(fds[1], addr as *const libc::c_void, 8);
+            if wrote == 8 {
+                libc::read(fds[0], (&raw mut word).cast(), 8);
+            }
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+            (wrote == 8).then_some(word)
+        }
+    }
+
+    #[test]
+    fn a_finished_threads_alternate_stack_is_unmapped() {
+        const MARKER: u64 = 0x616c_7473_7461_636b;
+        let stack = std::thread::spawn(|| {
+            install_alternate_stack();
+            let stack = current_alternate_stack();
+            assert_eq!(stack.ss_size, ALTERNATE_STACK_BYTES);
+            // SAFETY: the bottom word of the writable mapping just installed.
+            unsafe { stack.ss_sp.cast::<u64>().write(MARKER) };
+            stack.ss_sp as usize
+        })
+        .join()
+        .unwrap();
+        // Unmapped, or already handed to some other mapping.
+        assert_ne!(read_word(stack), Some(MARKER));
+    }
+
+    #[test]
+    fn a_displaced_alternate_stack_is_reinstalled_rather_than_remapped() {
+        std::thread::spawn(|| {
+            install_alternate_stack();
+            let own = current_alternate_stack().ss_sp;
+            // What Crashpad installs over it.
+            let mut small = vec![0u8; libc::MINSIGSTKSZ];
+            let guest = libc::stack_t {
+                ss_sp: small.as_mut_ptr().cast(),
+                ss_size: small.len(),
+                ss_flags: 0,
+            };
+            // SAFETY: `small` outlives its time as this thread's alternate stack.
+            assert_eq!(
+                unsafe { libc::sigaltstack(&guest, std::ptr::null_mut()) },
+                0
+            );
+            install_alternate_stack();
+            assert_eq!(current_alternate_stack().ss_sp, own);
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn hex_has_no_leading_zeros_and_a_zero_is_a_zero() {
