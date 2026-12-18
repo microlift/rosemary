@@ -1626,6 +1626,9 @@ pub(crate) fn call(k: &mut Kernel, number: u32, a: &Args) -> Option<SysResult> {
         bsd::SYS_waitid | bsd::SYS_waitid_nocancel => crate::workq::blocking(k, |k| waitid(k, a)),
         bsd::SYS_kill => kill(k, a),
         bsd::SYS_proc_info if a.x[0] == PROC_INFO_CALL_SET_DYLD_IMAGES => set_dyld_images(k, a),
+        bsd::SYS_proc_info if a.x[0] == crate::forward::PROC_INFO_CALL_SETCONTROL => {
+            set_control(k, a)
+        }
         bsd::SYS_setpriority => setpriority(k, a),
         bsd::SYS_getpriority => getpriority(k, a),
         bsd::SYS_getpid => Ok((k.process.pid as u64, 0)),
@@ -1654,6 +1657,8 @@ const TASK_INFO_COUNT: usize = 36;
 const TASK_AUDIT_TOKEN: u32 = 15;
 const TASK_DYLD_INFO: u32 = 17;
 const PROC_INFO_CALL_SET_DYLD_IMAGES: u64 = 15;
+/// The `PROC_INFO_CALL_SETCONTROL` flavor that names the calling thread.
+const PROC_SELFSET_THREADNAME: u64 = 2;
 /// `task_dyld_info` in `natural_t`s, and without its format, which older callers omit.
 const TASK_DYLD_INFO_COUNT: u32 = 5;
 const TASK_LEGACY_DYLD_INFO_COUNT: u32 = 4;
@@ -1721,6 +1726,31 @@ pub(crate) fn set_dyld_images(k: &Kernel, a: &Args) -> SysResult {
         size: u64::from(size),
     };
     Ok((0, 0))
+}
+
+/// `proc_info(PROC_INFO_CALL_SETCONTROL, pid, flavor, arg, buffer, size)`:
+/// xnu takes it only for the caller's own pid, and on the host the caller
+/// is the companion, whose pid only the first guest process shares.
+pub(crate) fn set_control(k: &mut Kernel, a: &Args) -> SysResult {
+    let flavor = a.x[2];
+    if a.int(1) != k.process.pid {
+        return Err(libc::EINVAL);
+    }
+    // A thread's name is its own, and a guest thread runs on its host thread.
+    if flavor != PROC_SELFSET_THREADNAME && !is_initial(&k.process) {
+        // FIXME (ACCURACY): process-wide controls of a guest other than the
+        // first would be the companion's.
+        eprintln!(
+            "[hv] refusing proc_info set control {flavor} on guest process {}",
+            k.process.pid
+        );
+        return Err(libc::ENOTSUP);
+    }
+    let mut host = *a;
+    // SAFETY: no arguments.
+    host.x[1] = unsafe { libc::getpid() } as u64;
+    crate::forward::forward(k, crate::numbers::bsd::SYS_proc_info, &host)
+        .expect("proc_info is a forwarded call")
 }
 
 /// `chdir(path)`.

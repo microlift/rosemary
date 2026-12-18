@@ -123,3 +123,8 @@ fn fork_copies_the_reclaim_ring() {
 fn exec_drops_the_reclaim_ring() {
     run_guest("reclaim_ring.c", &["exec"]);
 }
+
+#[test]
+fn a_forked_child_can_name_its_threads() {
+    run_guest("thread_name.c", &[]);
+}

@@ -308,7 +308,7 @@ first process exits while others still run, its host parent only sees it end onc
 
 1. Remaining calls seen at startup, Rosemary's included: `getattrlist`, `ioctl`, `socket`, `shm_open`,
    `__mac_syscall`, `csrctl`, `crossarch_trap`, `__disable_threadsignal`, `gettid`, `fcntl(F_ADDSIGS)`,
-   `proc_info` call 5 (`PROC_INFO_CALL_SETCONTROL`), `thread_get_special_reply_port`,
+   `thread_get_special_reply_port`,
    `host_create_mach_voucher_trap`, and the `mach_msg2` vector form. Rosemary's background AOT build and
    process server are started with `posix_spawn` (see "Processes"), not yet tried.
    Sandbox `__mac_syscall`s (check, extension issue/consume) are unimplemented; their argument blocks are

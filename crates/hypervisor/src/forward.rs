@@ -30,7 +30,7 @@ const MTYPE_SIZE: u64 = 8;
 const GUARDID_SIZE: u64 = 8;
 
 /// The `proc_info` call that sets the thread's name, among others.
-const PROC_INFO_CALL_SETCONTROL: u64 = 5;
+pub(crate) const PROC_INFO_CALL_SETCONTROL: u64 = 5;
 
 /// `_IOC` encoding of an ioctl command: parameter length and direction.
 const IOCPARM_SHIFT: u64 = 16;
