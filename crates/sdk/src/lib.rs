@@ -1,5 +1,6 @@
 //! The headers and link stubs a Darwin program is compiled against, generated
-//! from the frameworks' own declarations ([`exports::decl`]).
+//! from the frameworks' own declarations ([`exports::decl`]), and laid over a
+//! base SDK that describes the rest of the system.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
@@ -8,42 +9,98 @@ use std::path::PathBuf;
 use exports::Recording;
 use exports::decl::{Api, Definition, Enum, Function, Named, Type, Variable};
 
-/// One framework as an SDK carries it.
-pub struct Framework {
+pub mod stubs;
+
+/// Where libSystem's members are installed. libSystem re-exports every one,
+/// and a program links them only through it.
+pub const LIBSYSTEM_MEMBERS: &str = "/usr/lib/system/";
+
+/// libSystem's stub in a base SDK, which this one extends.
+pub const LIBSYSTEM_STUB: &str = "usr/lib/libSystem.B.tbd";
+
+/// Base SDK stubs for a library macOS keeps in libSystem but the base installs
+/// under an install name of its own, which macOS does not have.
+pub const SUPERSEDED: &[&str] = &["usr/lib/libcopyfile.tbd", "usr/lib/libcopyfile.1.tbd"];
+
+/// Where a linker looks first for the libSystem member `install_name`: it
+/// tries a re-exported library's file name in the library search path before
+/// its install name, so a base stub here stands in for the member.
+pub fn shadow_of(install_name: &str) -> Option<PathBuf> {
+    let file = std::path::Path::new(install_name).file_name()?;
+    Some(PathBuf::from("usr/lib").join(file).with_extension("tbd"))
+}
+
+/// One library as an SDK carries it, generated from its declarations.
+pub struct Library {
     pub api: &'static Api,
+    /// A framework's, or a libSystem member's under [`LIBSYSTEM_MEMBERS`].
     pub install_name: &'static str,
     /// Its current and compatibility version, which a program records when it
-    /// links and dyld checks when it loads.
-    pub version: &'static str,
+    /// links and dyld checks when it loads. None is 1.0.
+    pub version: Option<&'static str>,
     /// Every symbol it exports, in the Mach-O spelling.
     pub symbols: BTreeSet<String>,
 }
 
-impl Framework {
+impl Library {
     /// Its headers and stub, by path relative to the SDK root.
     pub fn files(&self) -> Result<BTreeMap<PathBuf, String>, Error> {
         check_exported(self.api, &self.symbols)?;
         let name = self.api.framework;
-        let root = PathBuf::from(format!("System/Library/Frameworks/{name}.framework"));
+        let (header_dir, stub_path) = match self.install_name.strip_prefix(LIBSYSTEM_MEMBERS) {
+            Some(file) => (
+                PathBuf::from("usr/include").join(name),
+                PathBuf::from("usr/lib/system")
+                    .join(file)
+                    .with_extension("tbd"),
+            ),
+            None => {
+                let root = PathBuf::from(format!("System/Library/Frameworks/{name}.framework"));
+                (root.join("Headers"), root.join(format!("{name}.tbd")))
+            }
+        };
         let mut out = BTreeMap::new();
         for (include, text) in headers(self.api)? {
             let file = include
                 .strip_prefix(&format!("{name}/"))
                 .unwrap_or(&include)
                 .to_string();
-            out.insert(root.join("Headers").join(file), text);
+            out.insert(header_dir.join(file), text);
         }
-        let stub = stub(self.install_name, self.version, &self.symbols);
-        out.insert(root.join(format!("{name}.tbd")), stub);
+        let symbols: Vec<&str> = self.symbols.iter().map(String::as_str).collect();
+        let stub = Stub {
+            install_name: self.install_name,
+            version: self.version,
+            targets: stubs::BOTH,
+            symbols: &symbols,
+        };
+        out.insert(stub_path, stub.render());
         Ok(out)
     }
 }
 
-/// CoreFoundation, as the `corefoundation` crate implements it.
+/// Every library generated from declarations.
+pub fn libraries() -> Vec<Library> {
+    vec![corefoundation(), commoncrypto()]
+}
+
+/// The install name of every libSystem member this SDK adds, for libSystem's
+/// stub to re-export.
+pub fn libsystem_members() -> BTreeSet<&'static str> {
+    libraries()
+        .iter()
+        .map(|library| library.install_name)
+        .chain(stubs::STUBS.iter().map(|stub| stub.install_name))
+        .filter(|name| name.starts_with(LIBSYSTEM_MEMBERS))
+        .collect()
+}
+
+/// CoreFoundation, as the `corefoundation` crate implements it, less what the
+/// crate answers for other frameworks.
 ///
 /// Its data symbols are only known once the crate has registered its classes,
 /// so this bootstraps it.
-pub fn corefoundation() -> Framework {
+pub fn corefoundation() -> Library {
     let mut recording = Recording::default();
     corefoundation::provide(&mut recording);
     let mut symbols: BTreeSet<String> = recording.symbols().into_iter().map(String::from).collect();
@@ -52,14 +109,109 @@ pub fn corefoundation() -> Framework {
             .into_iter()
             .map(|(name, _)| name),
     );
-    Framework {
+    for symbol in corefoundation::foreign_symbols() {
+        symbols.remove(&symbol);
+    }
+    Library {
         api: &corefoundation::decl::API,
         install_name: "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
         // macOS's: dyld refuses a library older than the one a program was
         // linked against, so a program linked here still loads there.
-        version: "150",
+        version: Some("150"),
         symbols,
     }
+}
+
+/// CommonCrypto, as the `darwin` crate implements it: every name it says
+/// libcommonCrypto exports.
+pub fn commoncrypto() -> Library {
+    use darwin::commoncrypto::MODULE;
+    let install_name = darwin::library::COMMONCRYPTO;
+    let symbols = (MODULE.names)()
+        .into_iter()
+        .filter(|name| (MODULE.library)(name) == Some(install_name))
+        .map(|name| format!("_{name}"))
+        .collect();
+    Library {
+        api: &darwin::commoncrypto::decl::API,
+        install_name,
+        version: None,
+        symbols,
+    }
+}
+
+/// A text-based dylib stub (`.tbd`, version 4) a linker resolves against.
+pub struct Stub<'a> {
+    pub install_name: &'a str,
+    /// Current and compatibility version. None is 1.0.
+    pub version: Option<&'a str>,
+    /// The architectures it answers for, as a YAML list.
+    pub targets: &'a str,
+    /// Mach-O spelling.
+    pub symbols: &'a [&'a str],
+}
+
+impl Stub<'_> {
+    pub fn render(&self) -> String {
+        let targets = self.targets;
+        let mut out = format!(
+            "--- !tapi-tbd\n\
+             tbd-version: 4\n\
+             targets: {targets}\n\
+             install-name: '{}'\n",
+            self.install_name
+        );
+        if let Some(version) = self.version {
+            let _ = writeln!(out, "current-version: {version}");
+            let _ = writeln!(out, "compatibility-version: {version}");
+        }
+        if self.install_name.starts_with(LIBSYSTEM_MEMBERS) {
+            let _ = writeln!(
+                out,
+                "parent-umbrella:\n  - targets: {targets}\n    umbrella: System"
+            );
+        }
+        let list = self
+            .symbols
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(
+            out,
+            "exports:\n  - targets: {targets}\n    symbols: [ {list} ]\n...\n"
+        );
+        out
+    }
+}
+
+/// A base SDK's libSystem stub, re-exporting `members` as well as what it
+/// already does.
+pub fn reexport(libsystem: &str, members: &BTreeSet<&str>) -> Result<String, Error> {
+    const KEY: &str = "\nreexported-libraries:\n";
+    let (Some(targets), Some(at)) = (
+        libsystem
+            .lines()
+            .find_map(|line| line.strip_prefix("targets:")),
+        libsystem.find(KEY),
+    ) else {
+        return Err(Error::NotAnUmbrella);
+    };
+    let added: Vec<String> = members
+        .iter()
+        .map(|member| format!("'{member}'"))
+        .filter(|quoted| !libsystem.contains(quoted.as_str()))
+        .collect();
+    if added.is_empty() {
+        return Ok(libsystem.to_string());
+    }
+    let at = at + KEY.len();
+    let item = format!(
+        "  - targets: {}\n    libraries: [ {} ]\n",
+        targets.trim(),
+        added.join(", ")
+    );
+    Ok([&libsystem[..at], &item, &libsystem[at..]].concat())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -77,6 +229,8 @@ pub enum Error {
     IncludeCycle { header: String },
     /// A declaration names a symbol the framework does not export.
     NotExported { symbol: String },
+    /// A libSystem stub with no `reexported-libraries` to add members to.
+    NotAnUmbrella,
 }
 
 impl fmt::Display for Error {
@@ -95,6 +249,9 @@ impl fmt::Display for Error {
             Error::IncludeCycle { header } => write!(f, "`{header}` includes itself"),
             Error::NotExported { symbol } => {
                 write!(f, "`{symbol}` is declared but not exported")
+            }
+            Error::NotAnUmbrella => {
+                write!(f, "the base libSystem stub re-exports no libraries")
             }
         }
     }
@@ -182,30 +339,6 @@ pub fn check_exported(api: &Api, exported: &BTreeSet<String>) -> Result<(), Erro
         }
     }
     Ok(())
-}
-
-/// The targets a stub answers for.
-const STUB_TARGETS: &str = "[ x86_64-macos, arm64-macos ]";
-
-/// A text-based dylib stub (`.tbd`, version 4) a linker resolves against.
-pub fn stub(install_name: &str, version: &str, symbols: &BTreeSet<String>) -> String {
-    let list = symbols
-        .iter()
-        .map(|s| format!("'{s}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "--- !tapi-tbd\n\
-         tbd-version: 4\n\
-         targets: {STUB_TARGETS}\n\
-         install-name: '{install_name}'\n\
-         current-version: {version}\n\
-         compatibility-version: {version}\n\
-         exports:\n  \
-         - targets: {STUB_TARGETS}\n    \
-         symbols: [ {list} ]\n\
-         ...\n"
-    )
 }
 
 #[derive(Default)]

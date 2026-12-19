@@ -8,6 +8,19 @@ fn every_corefoundation_declaration_is_exported() {
     }
 }
 
+#[test]
+fn corefoundation_leaves_other_frameworks_symbols_out() {
+    let symbols = sdk::corefoundation().symbols;
+    assert!(symbols.contains("_CFRelease"));
+    for foreign in [
+        "_FSEventStreamCreate",
+        "_DASessionCreate",
+        "_SCDynamicStoreCreate",
+    ] {
+        assert!(!symbols.contains(foreign), "{foreign}");
+    }
+}
+
 /// Needs a clang that targets Darwin. Without one this test checks nothing,
 /// and says so.
 #[test]

@@ -146,12 +146,59 @@ fn a_declared_symbol_must_be_exported() {
     );
 }
 
+fn kit_stub<'a>(install_name: &'a str, symbols: &'a [&'a str]) -> Stub<'a> {
+    Stub {
+        install_name,
+        version: None,
+        targets: stubs::ARM64,
+        symbols,
+    }
+}
+
 #[test]
 fn a_stub_lists_its_symbols_quoted() {
-    let symbols: BTreeSet<String> = ["_A", "_OBJC_CLASS_$_B"].map(String::from).into();
-    let text = stub("/K", "1", &symbols);
+    let text = kit_stub("/K", &["_A", "_OBJC_CLASS_$_B"]).render();
     assert!(text.starts_with("--- !tapi-tbd\ntbd-version: 4\n"));
     assert!(text.contains("symbols: [ '_A', '_OBJC_CLASS_$_B' ]"));
+    assert!(!text.contains("current-version"));
+    assert!(!text.contains("parent-umbrella"));
+}
+
+#[test]
+fn a_libsystem_member_is_linked_only_through_libsystem() {
+    let text = kit_stub("/usr/lib/system/libkit.dylib", &["_A"]).render();
+    assert!(
+        text.contains("parent-umbrella:\n  - targets: [ arm64-macos ]\n    umbrella: System\n")
+    );
+}
+
+const BASE_LIBSYSTEM: &str = "--- !tapi-tbd\n\
+    targets:         [ arm64-macos ]\n\
+    install-name:    '/usr/lib/libSystem.B.dylib'\n\
+    reexported-libraries:\n\
+    \x20 - targets:         [ arm64-macos ]\n\
+    \x20   libraries:       [ '/usr/lib/system/libsystem_c.dylib' ]\n\
+    ...\n";
+
+#[test]
+fn libsystem_reexports_each_member_once() {
+    let members = BTreeSet::from([
+        "/usr/lib/system/libsystem_c.dylib",
+        "/usr/lib/system/libkit.dylib",
+    ]);
+    let text = reexport(BASE_LIBSYSTEM, &members).unwrap();
+    assert!(text.contains(
+        "reexported-libraries:\n  - targets: [ arm64-macos ]\n    libraries: [ '/usr/lib/system/libkit.dylib' ]\n  - targets:"
+    ));
+    assert_eq!(text.matches("libsystem_c").count(), 1);
+    assert_eq!(reexport(&text, &members).unwrap(), text);
+}
+
+#[test]
+fn a_libsystem_stub_without_reexports_is_refused() {
+    let flat = BASE_LIBSYSTEM.replace("reexported-libraries", "exports");
+    let members = BTreeSet::from(["/usr/lib/system/libkit.dylib"]);
+    assert_eq!(reexport(&flat, &members), Err(Error::NotAnUmbrella));
 }
 
 #[test]
@@ -159,5 +206,13 @@ fn void_is_not_a_value_type() {
     assert_eq!(
         value_type(&Type::Builtin("void"), "x"),
         Err(Error::VoidValue { item: "x" })
+    );
+}
+
+#[test]
+fn a_member_is_shadowed_by_a_base_stub_of_its_file_name() {
+    assert_eq!(
+        shadow_of("/usr/lib/system/libcopyfile.dylib"),
+        Some(PathBuf::from("usr/lib/libcopyfile.tbd"))
     );
 }
