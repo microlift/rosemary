@@ -113,6 +113,39 @@ fn sync_system_text(board: &mut Board) {
     board.change_count += 1;
 }
 
+/// Store one flavour's bytes, replacing whatever that flavour held. Plain text
+/// on the general board goes out to the desktop as well, so another
+/// application can paste it.
+fn write_entry(receiver: Id, ty: &[u8], bytes: Vec<u8>) -> bool {
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let general = is_general(&all, receiver);
+    let Some(board) = board_mut(&mut all, receiver) else {
+        return false;
+    };
+    let system_text = (general && ty == STRING.as_bytes()).then(|| bytes.clone());
+    let entry = entry_mut(board, ty);
+    objc::arc::release(entry.property_list as Id);
+    entry.property_list = 0;
+    entry.data = Some(bytes);
+    board.more_items.clear();
+    board.change_count += 1;
+    if let Some(text) = system_text {
+        let _ = sdl3::clipboard::set_text(&text);
+    }
+    true
+}
+
+/// Empty a board, and the desktop clipboard with the general one.
+fn clear_board(receiver: Id) -> isize {
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let general = is_general(&all, receiver);
+    let count = board_mut(&mut all, receiver).map_or(0, clear);
+    if general {
+        let _ = sdl3::clipboard::set_text(b"");
+    }
+    count
+}
+
 /// The current plain text from the desktop-backed general pasteboard.
 ///
 /// Text controls use this rather than reading SDL directly so text copied by
@@ -200,35 +233,12 @@ pub(crate) fn flavor_data(name: &[u8], ty: &[u8]) -> Option<Vec<u8>> {
 
 /// Write one flavour, replacing whatever that flavour held.
 pub(crate) fn put_flavor(name: &[u8], ty: &[u8], bytes: Vec<u8>) {
-    let general = name == CLIPBOARD;
-    let receiver = named(name);
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(board) = board_mut(&mut all, receiver) else {
-        return;
-    };
-    let entry = entry_mut(board, ty);
-    objc::arc::release(entry.property_list as Id);
-    entry.property_list = 0;
-    entry.data = Some(bytes.clone());
-    board.more_items.clear();
-    board.change_count += 1;
-    // Out to the desktop as well, so another application can paste it - the same
-    // thing `-setData:forType:` does for the same board and the same flavour.
-    if general && ty == STRING.as_bytes() {
-        let _ = sdl3::clipboard::set_text(&bytes);
-    }
+    write_entry(named(name), ty, bytes);
 }
 
 /// Empty a named board, and return its new change count.
 pub(crate) fn clear_named(name: &[u8]) -> isize {
-    let general = name == CLIPBOARD;
-    let receiver = named(name);
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let count = board_mut(&mut all, receiver).map_or(0, clear);
-    if general {
-        let _ = sdl3::clipboard::set_text(b"");
-    }
-    count
+    clear_board(named(name))
 }
 
 /// A named board's change count, after taking in anything the desktop changed.
@@ -372,13 +382,7 @@ fn clear(board: &mut Board) -> isize {
 }
 
 unsafe extern "C" fn clear_contents(receiver: Id, _sel: Sel) -> isize {
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let general = is_general(&all, receiver);
-    let count = board_mut(&mut all, receiver).map_or(0, clear);
-    if general {
-        let _ = sdl3::clipboard::set_text(b"");
-    }
-    count
+    clear_board(receiver)
 }
 
 unsafe extern "C" fn declare_types(receiver: Id, _sel: Sel, types: Id, _owner: Id) -> isize {
@@ -427,22 +431,7 @@ unsafe extern "C" fn set_data(receiver: Id, _sel: Sel, data: Id, ty: Id) -> u8 {
     let ty = type_bytes(ty);
     let data = unsafe { collections::data(data as CFTypeRef) }.map(|bytes| bytes.clone());
     let Some(data) = data else { return 0 };
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let general = is_general(&all, receiver);
-    let system_text = (general && ty == STRING.as_bytes()).then(|| data.clone());
-    let Some(board) = board_mut(&mut all, receiver) else {
-        return 0;
-    };
-    let entry = entry_mut(board, &ty);
-    objc::arc::release(entry.property_list as Id);
-    entry.property_list = 0;
-    entry.data = Some(data);
-    board.more_items.clear();
-    board.change_count += 1;
-    if let Some(text) = system_text {
-        let _ = sdl3::clipboard::set_text(&text);
-    }
-    1
+    write_entry(receiver, &ty, data) as u8
 }
 
 unsafe extern "C" fn data_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
@@ -464,24 +453,7 @@ unsafe extern "C" fn data_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
 }
 
 unsafe extern "C" fn set_string(receiver: Id, _sel: Sel, string: Id, ty: Id) -> u8 {
-    let value = type_bytes(string);
-    let ty = type_bytes(ty);
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let general = is_general(&all, receiver);
-    let system_text = (general && ty == STRING.as_bytes()).then(|| value.clone());
-    let Some(board) = board_mut(&mut all, receiver) else {
-        return 0;
-    };
-    let entry = entry_mut(board, &ty);
-    objc::arc::release(entry.property_list as Id);
-    entry.property_list = 0;
-    entry.data = Some(value);
-    board.more_items.clear();
-    board.change_count += 1;
-    if let Some(text) = system_text {
-        let _ = sdl3::clipboard::set_text(&text);
-    }
-    1
+    write_entry(receiver, &type_bytes(ty), type_bytes(string)) as u8
 }
 
 unsafe extern "C" fn string_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
