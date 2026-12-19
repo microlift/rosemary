@@ -12,11 +12,8 @@ use crate::exec::Engine;
 use crate::program::ImportSite;
 
 /// The thunk descriptors of an image run under `engine` point at.
-pub(super) fn entry(engine: Engine) -> u64 {
-    match engine {
-        Engine::Emulated => guest::entry(),
-        Engine::Native => native_entry(),
-    }
+pub(super) fn entry(_engine: Engine) -> u64 {
+    native_entry()
 }
 
 /// The host's own fast path, where a native guest's thread pointer reaches the keys.

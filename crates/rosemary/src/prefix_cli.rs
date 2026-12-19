@@ -437,15 +437,10 @@ pub fn check_guest_arch(guest_arch: &str) {
     }
 }
 
-/// Make sure `engine`'s guests have a C++ runtime to link against: the prefix's
-/// base, else the pinned MiniDarwin base for the guest's architecture, asking
-/// before it is downloaded. There is no third source, so declining is an error.
-pub fn ensure_cxx_runtime(engine: rosemary::exec::Engine) -> Result<(), String> {
+/// Make sure the native backend's guests have a C++ runtime to link against.
+pub fn ensure_cxx_runtime(_engine: rosemary::exec::Engine) -> Result<(), String> {
     use rosemary::cxxlib::{self, Flavor};
-    let flavor = match engine {
-        rosemary::exec::Engine::Emulated => Flavor::Intel,
-        rosemary::exec::Engine::Native => cxxlib::HOST,
-    };
+    let flavor = cxxlib::HOST;
     if cxxlib::locate(flavor).is_ok() {
         return Ok(());
     }

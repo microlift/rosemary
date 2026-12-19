@@ -158,12 +158,9 @@ impl LinkedExports {
         })
     }
 
-    /// As [`LinkedExports::parse`], for the backend now running.
+    /// As [`LinkedExports::parse`], for the native backend.
     fn parse_for_engine(bytes: &[u8]) -> Option<Self> {
-        match crate::exec::active()?.engine() {
-            crate::exec::Engine::Native => Self::parse(bytes, crate::exec::native::HOST_SPEC),
-            crate::exec::Engine::Emulated => Self::parse(bytes, X86_64),
-        }
+        Self::parse(bytes, crate::exec::native::HOST_SPEC)
     }
 }
 
@@ -1077,11 +1074,6 @@ pub fn open(path: &str) -> std::result::Result<u64, String> {
             crate::exec::native::HOST_SPEC,
             crate::cxxlib::HOST,
         ),
-        Some(crate::exec::Engine::Emulated) => {
-            let handle = open_with(&resolved, bytes, X86_64, Flavor::Intel)?;
-            crate::aot::profile::note_dlopen(&resolved);
-            Ok(handle)
-        }
         None => Err("no execution backend is active".to_string()),
     }
 }
@@ -1192,7 +1184,7 @@ fn open_with<S: MachSpec + 'static>(
 
     // A loaded image's thread-locals are its own, and nothing else registers
     // them.
-    let engine = crate::exec::active().map_or(crate::exec::Engine::Emulated, |e| e.engine());
+    let engine = crate::exec::active().map_or(crate::exec::Engine::Native, |e| e.engine());
     crate::tls::register(&leaked.report, engine);
 
     // Before any of this image's code runs, and after it is findable. Asked of
@@ -3520,14 +3512,7 @@ pub(crate) mod entry {
         let name = unsafe { CStr::from_ptr(name) }
             .to_string_lossy()
             .into_owned();
-        // Emulated, this is reached from the import exit, so the guest's
-        // return address is in its context rather than in a register.
-        let caller = match crate::exec::active().map(|exec| exec.engine()) {
-            Some(crate::exec::Engine::Emulated) => {
-                crate::thunk::current().and_then(|vm| vm.import_return_address())
-            }
-            _ => Some(return_address),
-        };
+        let caller = Some(return_address);
         let caller = caller.and_then(super::Scope::containing);
         match super::lookup_from(handle as usize as u64, &name, caller) {
             Some(addr) => {

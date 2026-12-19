@@ -64,13 +64,11 @@ pub trait Execution: Sync {
     /// Realize the Objective-C metadata of an image the guest just loaded, and
     /// unique its selector references.
     ///
-    /// On the trait rather than done by `dyld` itself because the two backends
-    /// realize against different things: the emulated one extends the snapshot
-    /// its `Vm` holds, and the native one has no `Vm` at all. `dlopen` used to
-    /// ask for a `Vm` and do nothing when there was none, which left a native
-    /// guest's loaded image with *raw selector strings* in its `__objc_selrefs`
-    /// - so the first message it sent was refused by name, for a selector the
-    /// runtime really did have.
+    /// On the trait rather than done by `dyld` itself because the native backend
+    /// has no `Vm` at all. `dlopen` used to ask for a `Vm` and do nothing when
+    /// there was none, which left a native guest's loaded image with *raw
+    /// selector strings* in its `__objc_selrefs` - so the first message it sent
+    /// was refused by name, for a selector the runtime really did have.
     fn realize_loaded_objc(&self, report: &LinkReport) -> Result<(), VmError>;
 
     /// Call the `+load` methods the image declares, returning how many ran.
@@ -88,15 +86,13 @@ pub trait Execution: Sync {
 /// Which backend runs a program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
-    /// Recompile the guest through microlift.
-    Emulated,
     /// Link it against the host's real dylibs and call it.
     Native,
 }
 
 impl Engine {
     /// The backend `bytes` should run under: native when it has a slice this
-    /// CPU can execute, emulated when it has one this runtime can recompile.
+    /// CPU can execute.
     ///
     /// `fat::slices` answers for a thin file too, so a universal binary and a
     /// single-slice one take the same path.
@@ -105,58 +101,42 @@ impl Engine {
         if slices.iter().any(native::runnable) {
             return Some(Engine::Native);
         }
-        slices.iter().any(emulatable).then_some(Engine::Emulated)
+        None
     }
 
     /// Why this backend cannot run `bytes`, as a sentence naming what was found.
     pub fn refusal(self, bytes: &[u8]) -> Option<String> {
         let slices = machish::fat::slices(bytes).ok()?;
-        let accepts: fn(&machish::fat::Slice) -> bool = match self {
-            Engine::Native => native::runnable,
-            Engine::Emulated => emulatable,
-        };
-        if slices.iter().any(accepts) {
+        if slices.iter().any(native::runnable) {
             return None;
         }
-        if self == Engine::Native
-            && slices
-                .iter()
-                .any(|s| s.cputype == <native::HostSpec as machish::spec::MachSpec>::CPU_TYPE)
+        if slices
+            .iter()
+            .any(|s| s.cputype == <native::HostSpec as machish::spec::MachSpec>::CPU_TYPE)
             && let Some(why) = darwin::tls::darwin_entry_refusal()
         {
             return Some(format!("the native backend cannot run here: {why}"));
         }
         let found: Vec<String> = slices.iter().map(slice_name).collect();
         Some(format!(
-            "the {} backend needs {}; this binary has {}",
-            self.name(),
+            "the native backend needs {}; this binary has {}",
             self.wants(),
             found.join(", ")
         ))
     }
 
     pub fn name(self) -> &'static str {
-        match self {
-            Engine::Emulated => "emulated",
-            Engine::Native => "native",
-        }
+        "native"
     }
 
     /// What a slice would have to be for this backend to take it.
     fn wants(self) -> &'static str {
-        match self {
-            Engine::Emulated => "an x86-64 slice",
-            Engine::Native if cfg!(target_arch = "aarch64") => "an arm64 or arm64e slice",
-            Engine::Native => "an x86-64 slice",
+        if cfg!(target_arch = "aarch64") {
+            "an arm64 or arm64e slice"
+        } else {
+            "an x86-64 slice"
         }
     }
-}
-
-/// Whether the lifter can recompile this slice.
-fn emulatable(slice: &machish::fat::Slice) -> bool {
-    use machish::spec::MachSpec;
-    slice.cputype == machish::spec::constants::CPU_TYPE_X86_64
-        && machish::spec::arch::X86_64.accepts_subtype(slice.cpusubtype)
 }
 
 /// A slice as a person would name it, `arm64e` included.

@@ -3,14 +3,11 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 use rosemary::{
-    Classification, Engine, Execution, ImportPolicy, Native, Program, Vm, audit_call_targets,
+    Classification, Engine, Execution, ImportPolicy, Native, Program, audit_call_targets,
     startup,
 };
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use darwin::spawn::Emulation;
-use microlift::arch::x86_64::X86_64;
-use microlift::core::lift_to_function;
+use clap::{Args, Parser, Subcommand};
 
 use mimalloc::MiMalloc;
 
@@ -45,48 +42,24 @@ fn run(
     guest: &str,
     args: Vec<OsString>,
     policy: ImportPolicy,
-    backend: Backend,
 ) -> ExitCode {
     let mut argv = vec![OsString::from(guest)];
     argv.extend(args);
     rosemary::stats::start();
 
-    let engine = match choose(path, backend) {
-        Ok(engine) => engine,
+    darwin::spawn::set_emulation(None);
+    if let Err(e) = prefix_cli::ensure_cxx_runtime(Engine::Native) {
+        eprintln!("rosemary: {path}: {e}");
+        return ExitCode::FAILURE;
+    }
+    prefix_cli::check_guest_arch(prefix::pinned::host_arch());
+
+    let exec: &'static dyn Execution = match Native::load(path, &argv) {
+        Ok(native) => Box::leak(Box::new(native)),
         Err(e) => {
             eprintln!("rosemary: {path}: {e}");
             return ExitCode::FAILURE;
         }
-    };
-    darwin::spawn::set_emulation(match (backend, engine) {
-        (Backend::Emulated(emulation), Engine::Emulated) => Some(emulation),
-        _ => None,
-    });
-    if let Err(e) = prefix_cli::ensure_cxx_runtime(engine) {
-        eprintln!("rosemary: {path}: {e}");
-        return ExitCode::FAILURE;
-    }
-    prefix_cli::check_guest_arch(match engine {
-        Engine::Native => prefix::pinned::host_arch(),
-        Engine::Emulated => "x86_64",
-    });
-
-    let exec: &'static dyn Execution = match engine {
-        // Deliberately leaked: the program's mappings must outlive `main`.
-        Engine::Native => match Native::load(path, &argv) {
-            Ok(native) => Box::leak(Box::new(native)),
-            Err(e) => {
-                eprintln!("rosemary: {path}: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
-        Engine::Emulated => match emulated(path, &argv, policy) {
-            Ok(vm) => vm,
-            Err(e) => {
-                eprintln!("rosemary: {path}: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
     };
     rosemary::exec::publish(exec);
     // After loading, which settles the CPU type the guest is listed with, and
@@ -112,56 +85,7 @@ fn run(
     }
 }
 
-/// The backend a run was asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
-    /// Whatever the file's slices allow, native first.
-    Auto,
-    Native,
-    Emulated(Emulation),
-}
 
-/// The backend for `path`: what was asked for, or what the file's slices allow.
-fn choose(path: &str, backend: Backend) -> Result<Engine, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let forced = |engine: Engine| match engine.refusal(&bytes) {
-        Some(why) => Err(why),
-        None => Ok(engine),
-    };
-    match backend {
-        Backend::Auto => Engine::select(&bytes)
-            .ok_or_else(|| "no slice this runtime can run or recompile".to_string()),
-        Backend::Native => forced(Engine::Native),
-        Backend::Emulated(Emulation::X86_64Strict) => forced(Engine::Emulated),
-        // A translated process on an Apple silicon Mac runs a child's x86-64
-        // slice when it has one, and an arm64-only child natively.
-        Backend::Emulated(Emulation::X86_64) => {
-            forced(Engine::Emulated).or_else(|why| forced(Engine::Native).map_err(|_| why))
-        }
-    }
-}
-
-/// The emulated backend, published for the rest of the process.
-fn emulated(
-    path: &str,
-    argv: &[OsString],
-    policy: ImportPolicy,
-) -> Result<&'static Vm, Box<dyn std::error::Error>> {
-    let program = Program::load_executable(path, &[])?;
-    let vm = Vm::with_policy(program, path, argv, policy)?;
-    // Deliberately leaked, and published for the rest of the process.
-    let vm: &'static Vm = Box::leak(Box::new(vm));
-    rosemary::thunk::publish(vm);
-    // Before any guest code runs; see `aot::spawn`.
-    rosemary::aot::spawn::if_stale(&vm.program, path);
-
-    // Objective-C registration happens inside `startup::run`, in dyld's order.
-    // It is driven from here first only so that its refusals reach the user.
-    for r in vm.register_objc()?.refusals() {
-        eprintln!("rosemary: objc: {r:?}");
-    }
-    Ok(vm)
-}
 
 /// The program to open, for a path that may be spelled either way.
 ///
@@ -264,44 +188,12 @@ fn imply_builtin_runtime() {
     }
 }
 
-/// The `--emulated` modes.
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum EmulatedMode {
-    #[value(name = "x86-64")]
-    X86_64,
-    #[value(name = "x86-64-strict")]
-    X86_64Strict,
-}
-
-impl From<EmulatedMode> for Emulation {
-    fn from(mode: EmulatedMode) -> Self {
-        match mode {
-            EmulatedMode::X86_64 => Emulation::X86_64,
-            EmulatedMode::X86_64Strict => Emulation::X86_64Strict,
-        }
-    }
-}
-
 /// How a guest is run; shared by `rosemary run` and the bare form.
 #[derive(Args, Debug, Default)]
 struct RunOptions {
     /// Turn every import into a VM exit instead of binding known ones directly
     #[arg(long)]
     slow: bool,
-    /// Run the host-architecture slice directly, never through the lifter
-    #[arg(long, conflicts_with = "emulated")]
-    native: bool,
-    /// Recompile the x86-64 slice through Microlift even when a native slice
-    /// exists. `x86-64` (the default) lets a Mach-O with no x86-64 slice run
-    /// natively, as Rosetta 2 does; `x86-64-strict` refuses it
-    #[arg(
-        long,
-        value_name = "MODE",
-        num_args = 0..=1,
-        require_equals = true,
-        default_missing_value = "x86-64"
-    )]
-    emulated: Option<EmulatedMode>,
     /// Enable the built-in Objective-C runtime's fail-fast checks (needs ROSEMARY_OBJC=builtin)
     #[arg(long)]
     objc_debug: bool,
@@ -455,16 +347,10 @@ fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode
     prefix_cli::settle_prefix();
     #[cfg(target_os = "macos")]
     imply_builtin_runtime();
-    // `--slow` turns every import into a VM exit; `--native`/`--emulated`
-    // force a backend the file's own slices would not have chosen.
+    // `--slow` turns every import into a VM exit.
     let policy = match options.slow {
         true => ImportPolicy::AlwaysSlow,
         false => ImportPolicy::FastWhenKnown,
-    };
-    let backend = match (options.native, options.emulated) {
-        (true, _) => Backend::Native,
-        (_, Some(mode)) => Backend::Emulated(mode.into()),
-        _ => Backend::Auto,
     };
     let objc_debug = options.objc_debug;
     // Before anything can ask which prefix this is, including the paths
@@ -548,7 +434,7 @@ fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode
         // strictly better than not running.
         eprintln!("rosemary: could not re-execute from the bundle mirror: {e}");
     }
-    run(path, &guest, args, policy, backend)
+    run(path, &guest, args, policy)
 }
 
 /// LaunchServices' rule that an application runs once, before the program is
@@ -643,91 +529,8 @@ fn aot(options: AotOptions) -> ExitCode {
         eprintln!("rosemary: the bundle executable's path is not valid UTF-8");
         return ExitCode::FAILURE;
     };
-    if let Err(e) = choose(path, Backend::Emulated(Emulation::X86_64Strict)) {
-        eprintln!("rosemary: {path}: {e}");
-        return ExitCode::FAILURE;
-    }
-    if let Err(e) = prefix_cli::ensure_cxx_runtime(Engine::Emulated) {
-        eprintln!("rosemary: {path}: {e}");
-        return ExitCode::FAILURE;
-    }
-    // What the providers a run links against are told before loading.
-    rosemary::shims::runtime::set_executable_path(std::path::Path::new(path));
-    rosemary::frameworks::set_main_bundle(std::path::Path::new(path));
-
-    use rosemary::aot::progress::{Board, Phase};
-    let panel = !options.detach && !options.no_progress && rosemary::aot::tui::available();
-    let board = std::sync::Arc::new(Board::new(path, panel));
-    board.set_phase(Phase::Loading, path);
-    let display = panel
-        .then(|| rosemary::aot::tui::start(board.clone()))
-        .flatten();
-
-    let argv = [OsString::from(guest_spelling(path))];
-    let vm = match Program::load_executable(path, &[])
-        .map_err(|e| e.to_string())
-        .and_then(|program| {
-            Vm::with_policy(program, path, &argv, ImportPolicy::FastWhenKnown)
-                .map_err(|e| e.to_string())
-        }) {
-        Ok(vm) => vm,
-        Err(e) => {
-            // The panel is redrawn in place, so it must be gone before anything prints.
-            drop(display);
-            eprintln!("rosemary: {path}: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    // Published as a run publishes it: linking the images runs `dlopen`ed asks it.
-    let vm: &'static Vm = Box::leak(Box::new(vm));
-    rosemary::thunk::publish(vm);
-    let threads = options.threads.unwrap_or_else(|| {
-        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
-    });
-    let build = rosemary::aot::build::Options {
-        deadline: options
-            .deadline
-            .map(|seconds| std::time::Instant::now() + std::time::Duration::from_secs(seconds)),
-        threads,
-        only_missing: options.only_missing,
-        hot_only: options.hot_only,
-        refresh: options.refresh,
-    };
-    board.set_deadline(build.deadline);
-    let outcomes = rosemary::aot::build::build(vm, layout, &build, &board);
-    board.set_phase(Phase::Done, "");
-    if let Some(display) = display {
-        display.finish();
-    }
-    let mut failed = false;
-    for (image, outcome) in outcomes {
-        use rosemary::aot::build::Outcome;
-        match outcome {
-            Outcome::Written {
-                regions,
-                refused,
-                planned,
-                parts,
-                complete,
-            } => println!(
-                "{image}: {regions} of {planned} region(s) cached in {parts} file(s), {refused} refused{}",
-                if complete {
-                    ""
-                } else {
-                    ", stopped at the deadline"
-                }
-            ),
-            Outcome::Skipped(reason) => println!("{image}: skipped: {reason}"),
-            Outcome::Failed(e) => {
-                failed = true;
-                eprintln!("rosemary: aot: {image}: {e}");
-            }
-        }
-    }
-    match failed {
-        true => ExitCode::FAILURE,
-        false => ExitCode::SUCCESS,
-    }
+    eprintln!("rosemary: AOT compilation requires the emulated backend, which is not compiled in");
+    return ExitCode::FAILURE;
 }
 
 /// Load `path` without running it and report what was found.
@@ -748,7 +551,7 @@ fn analyze(path: OsString, show_ir: bool, audit_calls: bool) -> ExitCode {
         false => path,
     };
 
-    if let Err(e) = prefix_cli::ensure_cxx_runtime(Engine::Emulated) {
+    if let Err(e) = prefix_cli::ensure_cxx_runtime(Engine::Native) {
         eprintln!("rosemary: {path}: {e}");
         return ExitCode::FAILURE;
     }
@@ -853,65 +656,10 @@ fn analyze(path: OsString, show_ir: bool, audit_calls: bool) -> ExitCode {
     }
 
     // One lift, on demand, of the region control would actually reach first.
-    let config = program.lifter_config();
-    match program.entry() {
-        Some(entry) => match program.lift_region(entry) {
-            Some((region, bytes)) => {
-                let start = region.range.start;
-                println!(
-                    "  entry {entry:#x} in region {start:#x} + {:#x}",
-                    bytes.len()
-                );
-                match lift_to_function::<X86_64>(&bytes, start, config) {
-                    Ok(func) => {
-                        println!("  lifted to {} IR block(s)", func.dfg.num_blocks());
-                        if show_ir {
-                            println!("{}", func.display());
-                        }
-                    }
-                    // An unimplemented instruction is a gap in the *recompiler*,
-                    // not evidence that linking or interception is wrong, so it
-                    // is reported rather than treated as a load failure.
-                    Err(e) => println!("  lift failed: {e}"),
-                }
-            }
-            None => println!("  entry {entry:#x} is outside any known function"),
-        },
-        None => println!("  no entry point (a dylib or bundle)"),
+    eprintln!("rosemary: lifting requires the emulated backend, which is not compiled in");
+    if show_ir || audit_calls {
+        eprintln!("rosemary: --ir and --audit require the emulated backend");
+        return ExitCode::FAILURE;
     }
-
-    if !audit_calls {
-        return ExitCode::SUCCESS;
-    }
-
-    let registered: BTreeSet<u64> = program.import_addresses().collect();
-    let audit = audit_call_targets(
-        text,
-        *text_va,
-        &program.functions,
-        program.text_range(),
-        &registered,
-    );
-    println!(
-        "\n  audit: {} of {} function(s) analysable ({} refused by the lifter)",
-        audit.functions_lifted,
-        program.functions.len(),
-        audit.functions_skipped
-    );
-    println!(
-        "  audit: {} direct call target(s), {} leaving __text, {} recognised as imports",
-        audit.direct_calls, audit.out_of_region, audit.intercepted
-    );
-    for u in &audit.unresolved {
-        println!(
-            "  audit: call to {:#x} would be followed into as guest code",
-            u.target
-        );
-    }
-
-    if audit.is_clean() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    ExitCode::SUCCESS
 }

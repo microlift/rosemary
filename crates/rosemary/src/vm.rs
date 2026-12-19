@@ -566,7 +566,7 @@ impl Vm {
 
         // Every `_Thread_local` in the program becomes addressable here, before
         // a line of guest code runs - an initializer may touch one.
-        crate::tls::register(&program.report, crate::exec::Engine::Emulated);
+        crate::tls::register(&program.report, crate::exec::Engine::Native);
         // Where `@executable_path` points, and where a guest `dlopen` of a bare
         // library name looks.
         crate::dyld::set_executable_path(exe_path, program.report.root().map_or(0, |i| i.slide));
@@ -1705,97 +1705,79 @@ impl Vm {
     }
 }
 
-impl crate::exec::Execution for Vm {
-    fn engine(&self) -> crate::exec::Engine {
-        crate::exec::Engine::Emulated
-    }
-
-    fn report(&self) -> &machish::report::LinkReport {
-        &self.program.report
-    }
-
-    fn main_args(&self) -> (u64, u64, u64, u64) {
-        Vm::main_args(self)
-    }
-
-    fn call(&self, entry: u64, args: &[u64]) -> Result<u64, VmError> {
-        Vm::call(self, entry, args)
-    }
-
-    /// The emulated backend extends the snapshot this `Vm` holds. No
-    /// `rewrite_refs` pass: a send from an emulated image is intercepted and
-    /// `dispatch` translates the receiver, so the guest's own class references
-    /// never have to hold a host pointer.
-    fn objc_realizer(&self) -> &dyn crate::objc::Realizer {
-        self
-    }
-
-    fn realize_loaded_objc(&self, report: &machish::report::LinkReport) -> Result<(), VmError> {
-        match self.objc() {
-            // Registered classes: extend that runtime, selectors included.
-            Some(_) => Vm::register_loaded_objc(self, report),
-            // A program with no Objective-C of its own never registered, so
-            // there is no runtime to extend and no class of the program's a
-            // loaded image could subclass. The selectors are still its own.
-            None => crate::objc::unique_loaded_selectors(self, report).map(|_| ()),
-        }
-    }
-
-    fn run_loaded_load_methods(
-        &self,
-        report: &machish::report::LinkReport,
-    ) -> Result<usize, VmError> {
-        Vm::run_loaded_load_methods(self, report)
-    }
-
-    fn expect_calls(&self, entries: &[u64]) {
-        if let Some(vm) = self.as_published() {
-            crate::prelift::expect(vm, entries.iter().copied());
-        }
-    }
-
-    fn prepare(&self) -> Result<(), VmError> {
-        // Another task's `vm_protect` and `vm_write` reach this one's memory
-        // from the service handler, past the shims, and an unmap by any route
-        // takes away memory the code cache reads: they keep its books through
-        // these instead.
-        crate::smc::warm();
-        darwin::mach::local::set_protect_hook(crate::shims::vmmap::protect_hook);
-        darwin::mach::local::set_write_hook(crate::smc::before_write);
-        darwin::vmmap::set_readability_hooks(crate::smc::revoke, crate::smc::restore);
-        // The sampler and the overlay, neither of which a host without Mach and
-        // Metal has. See the module list in `lib.rs`.
-        #[cfg(target_os = "macos")]
-        {
-            crate::profile::start();
-            crate::stats::start_fps_reporter();
-            crate::gui::install();
-            crate::shims::machthread::warm();
-        }
-        let objc = self.register_objc()?;
-        // `+load` before the C constructors of the same image, which is dyld's
-        // order and the one a program that uses both depends on.
-        crate::objc::call_load_methods(self, objc)?;
-        Ok(())
-    }
-
-    fn enter_main(&self) -> Result<u64, VmError> {
-        let entry = self
-            .program
-            .entry()
-            .ok_or(VmError::NoCode { pc: 0, from: None })?;
-        // Which of the two entry-point encodings the root image used decides how it
-        // is reached, and the difference is not cosmetic.
-        if self.program.entry_reads_stack() {
-            let sp = self.kernel_sp().expect(
-                "an LC_UNIXTHREAD program starts on the stack its arguments were laid out on",
-            );
-            return Ok(self.jump_to(entry, RegisterContext::new(), sp)?.rax);
-        }
-        let (argc, argv, envp, apple) = Vm::main_args(self);
-        Vm::call(self, entry, &[argc, argv, envp, apple])
-    }
-}
+// impl crate::exec::Execution for Vm {
+//     fn engine(&self) -> crate::exec::Engine {
+//         crate::exec::Engine::Native
+//     }
+//
+//     fn report(&self) -> &machish::report::LinkReport {
+//         &self.program.report
+//     }
+//
+//     fn main_args(&self) -> (u64, u64, u64, u64) {
+//         Vm::main_args(self)
+//     }
+//
+//     fn call(&self, entry: u64, args: &[u64]) -> Result<u64, VmError> {
+//         Vm::call(self, entry, args)
+//     }
+//
+//     fn objc_realizer(&self) -> &dyn crate::objc::Realizer {
+//         self
+//     }
+//
+//     fn realize_loaded_objc(&self, report: &machish::report::LinkReport) -> Result<(), VmError> {
+//         match self.objc() {
+//             Some(_) => Vm::register_loaded_objc(self, report),
+//             None => crate::objc::unique_loaded_selectors(self, report).map(|_| ()),
+//         }
+//     }
+//
+//     fn run_loaded_load_methods(
+//         &self,
+//         report: &machish::report::LinkReport,
+//     ) -> Result<usize, VmError> {
+//         Vm::run_loaded_load_methods(self, report)
+//     }
+//
+//     fn expect_calls(&self, entries: &[u64]) {
+//         if let Some(vm) = self.as_published() {
+//             crate::prelift::expect(vm, entries.iter().copied());
+//         }
+//     }
+//
+//     fn prepare(&self) -> Result<(), VmError> {
+//         crate::smc::warm();
+//         darwin::mach::local::set_protect_hook(crate::shims::vmmap::protect_hook);
+//         darwin::mach::local::set_write_hook(crate::smc::before_write);
+//         darwin::vmmap::set_readability_hooks(crate::smc::revoke, crate::smc::restore);
+//         #[cfg(target_os = "macos")]
+//         {
+//             crate::profile::start();
+//             crate::stats::start_fps_reporter();
+//             crate::gui::install();
+//             crate::shims::machthread::warm();
+//         }
+//         let objc = self.register_objc()?;
+//         crate::objc::call_load_methods(self, objc)?;
+//         Ok(())
+//     }
+//
+//     fn enter_main(&self) -> Result<u64, VmError> {
+//         let entry = self
+//             .program
+//             .entry()
+//             .ok_or(VmError::NoCode { pc: 0, from: None })?;
+//         if self.program.entry_reads_stack() {
+//             let sp = self.kernel_sp().expect(
+//                 "an LC_UNIXTHREAD program starts on the stack its arguments were laid out on",
+//             );
+//             return Ok(self.jump_to(entry, RegisterContext::new(), sp)?.rax);
+//         }
+//         let (argc, argv, envp, apple) = Vm::main_args(self);
+//         Vm::call(self, entry, &[argc, argv, envp, apple])
+//     }
+// }
 
 impl crate::objc::Realizer for Vm {
     fn report(&self) -> &machish::report::LinkReport {
