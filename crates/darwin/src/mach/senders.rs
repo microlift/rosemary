@@ -191,6 +191,7 @@ fn run(wake_read: c_int, owner: u32) {
                     continue;
                 }
                 match item {
+                    What::Wake if poll.revents & libc::POLLNVAL != 0 => return,
                     What::Wake => {
                         let mut drain = [0u8; 64];
                         // SAFETY: a live buffer of the length given.
@@ -206,6 +207,10 @@ fn run(wake_read: c_int, owner: u32) {
                         else {
                             continue;
                         };
+                        if poll.revents & libc::POLLNVAL != 0 {
+                            entry.listener = -1;
+                            continue;
+                        }
                         loop {
                             // SAFETY: the registry's own listener; no peer
                             // address is wanted.
@@ -341,5 +346,48 @@ fn closed(fd: c_int) -> bool {
         }
         let error = std::io::Error::last_os_error().raw_os_error();
         return !matches!(error, Some(libc::EAGAIN) | Some(libc::EINTR));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn senders_ticks() -> u64 {
+        let read = |task: &std::path::Path, file| {
+            std::fs::read_to_string(task.join(file)).unwrap_or_default()
+        };
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .map(|task| task.path())
+            .filter(|task| read(task, "comm").trim() == "mach-senders")
+            .map(|task| cpu_ticks(&read(&task, "stat")))
+            .sum()
+    }
+
+    fn cpu_ticks(stat: &str) -> u64 {
+        let (_, fields) = stat.rsplit_once(')').unwrap();
+        let times = fields.split_whitespace().skip(11).take(2);
+        times.map(|time| time.parse::<u64>().unwrap()).sum()
+    }
+
+    #[test]
+    fn a_listener_closed_under_the_thread_does_not_spin_it() {
+        let mut pipe = [0 as c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        let address = 0x5eed_0000_0000_0001;
+        track(address, pipe[0], true, Vec::new());
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+        assert!(request(address, None, 0));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let before = senders_ticks();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let spent = senders_ticks() - before;
+        untrack(address);
+        assert!(spent < 10, "mach-senders used {spent} ticks in 500 ms");
     }
 }
