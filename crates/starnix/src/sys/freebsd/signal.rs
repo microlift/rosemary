@@ -4,6 +4,8 @@ use crate::signal::{Code, Context};
 
 pub const SIGEMT: Option<c_int> = Some(libc::SIGEMT);
 pub const SIGINFO: Option<c_int> = Some(libc::SIGINFO);
+/// The fault's code, not its signal, says whether anything was mapped.
+pub const FAULT_SIGNAL_IS_THE_REASON: bool = false;
 /// FreeBSD reports `kill` as `SI_USER`, so code 0 has no sender.
 pub const KERNEL_CODE_HAS_SENDER: bool = false;
 

@@ -4,6 +4,8 @@ use crate::signal::{Code, Context};
 
 pub const SIGEMT: Option<c_int> = None;
 pub const SIGINFO: Option<c_int> = None;
+/// The fault's code, not its signal, says whether anything was mapped.
+pub const FAULT_SIGNAL_IS_THE_REASON: bool = false;
 /// `si_pid`/`si_uid` overlap other members for a kernel-sent signal.
 pub const KERNEL_CODE_HAS_SENDER: bool = false;
 
