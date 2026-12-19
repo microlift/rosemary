@@ -40,6 +40,7 @@ pub mod jmpbuf;
 pub mod lldb;
 pub mod prelift;
 pub mod program;
+mod recover;
 pub mod region;
 pub mod retstub;
 pub mod shims;

@@ -48,6 +48,8 @@ pub enum VmError {
         code: u32,
         pc: u64,
     },
+    /// A memory fault in translated code that the guest's handler could not take.
+    Fault { signum: i32, addr: u64, pc: u64 },
     /// The guest stack could not be reserved or written.
     Stack { source: machish::Error },
     /// A host->guest thunk could not be built.
@@ -180,6 +182,11 @@ impl fmt::Display for VmError {
             VmError::Trap { reason, code, pc } => {
                 write!(f, "guest stopped at {pc:#x}: {reason} (code {code:#x})")
             }
+            VmError::Fault { signum, addr, pc } => write!(
+                f,
+                "guest faulted at {pc:#x} on an access to {addr:#x} (signal {signum}), \
+                 which its handler can no longer take"
+            ),
             VmError::Stack { source } => write!(f, "guest stack: {source}"),
             VmError::Thunk { guest, reason } => {
                 write!(f, "no host->guest thunk for {guest:#x}: {reason}")
@@ -1037,7 +1044,22 @@ impl Vm {
             // have this loop do it.
             ctx.link_table = state.code().link_table();
             crate::stats::record_entry(missed);
-            let exit = crate::cache::enter(&translation, ctx);
+            let exit = match crate::recover::enter(state, &translation, ctx) {
+                Ok(exit) => exit,
+                Err(fault) => {
+                    state.rsp.set(ctx.rsp);
+                    crate::recover::trace(&fault, ctx.rip);
+                    if !crate::siginfo::fault(self, state, ctx, &fault) {
+                        return Err(VmError::Fault {
+                            signum: fault.signum,
+                            addr: fault.addr,
+                            pc: ctx.rip,
+                        });
+                    }
+                    from = None;
+                    continue;
+                }
+            };
             state.rsp.set(ctx.rsp);
             // Reaching here at all is what makes this a probe miss: a linked exit
             // continues in guest code and never comes back to this loop.

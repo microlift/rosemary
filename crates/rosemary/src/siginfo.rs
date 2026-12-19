@@ -26,6 +26,10 @@ use crate::vm::Vm;
 const T_DIVIDE_ERROR: u16 = 0;
 const T_INT3: u16 = 3;
 const T_INVALID_OPCODE: u16 = 6;
+/// `#PF`, and the bits of its error code.
+const T_PAGE_FAULT: u16 = 14;
+const PF_WRITE: u32 = 1 << 1;
+const PF_USER: u32 = 1 << 2;
 
 /// The length of `int3`, which is a trap: it reports the address after itself.
 const INT3_LENGTH: u64 = 1;
@@ -42,9 +46,9 @@ const SS_DISABLE: i32 = 0x4;
 
 /// Signals an instruction raises.
 ///
-/// FIXME (ACCURACY): their handlers are recorded and run only by [`trap`]. A memory
-/// fault would need the registers at an instruction inside translated code, and one
-/// of these sent by `raise` cannot be told from a host library's own trap.
+/// FIXME (ACCURACY): their handlers are recorded and run only by [`trap`] and, for a
+/// fault in translated code, [`fault`]. One of these sent by `raise` cannot be told
+/// from a host library's own trap.
 const SYNCHRONOUS: [i32; 5] = [
     signum::SIGILL,
     signum::SIGTRAP,
@@ -607,14 +611,64 @@ pub(crate) fn trap(
         trapno,
         ..Default::default()
     };
-    let at = push(state, ctx, es, &action, &info, mask);
+    enter_handler(state, ctx, signum, &action, &info, es, mask);
+    true
+}
+
+/// Continue the guest in its handler for the memory fault the instruction at
+/// `ctx.rip` took, with `ctx` the registers from before it. Answers whether there is
+/// a handler to continue in.
+pub(crate) fn fault(
+    vm: &Vm,
+    state: &ThreadState,
+    ctx: &mut RegisterContext,
+    fault: &crate::recover::Fault,
+) -> bool {
+    let signum = fault.signum;
+    let mask = darwin::signal::block(0);
+    let action = crate::signal::disposition(signum, vm);
+    // An ignored or blocked fault is taken again forever on macOS; refused here,
+    // as one with no handler is.
+    if !vm.program.is_guest_address(action.handler) || mask & bit(signum) != 0 {
+        return false;
+    }
+    crate::signal::reset_if_one_shot(signum, &action);
+
+    let info = Siginfo::raised(signum, fault.code, fault.addr);
+    // Rosetta's: no protection bit, even for a page that is mapped. FIXME (ACCURACY):
+    // a host that does not say whether the access was a store reports a load.
+    let write = match fault.write {
+        Some(true) => PF_WRITE,
+        _ => 0,
+    };
+    let es = ExceptionState {
+        trapno: T_PAGE_FAULT,
+        err: PF_USER | write,
+        faultvaddr: fault.addr,
+        ..Default::default()
+    };
+    enter_handler(state, ctx, signum, &action, &info, es, mask);
+    true
+}
+
+/// Point `ctx` at the handler of `action`, over a frame describing the registers it
+/// holds now. `mask` is the one the handler returns to.
+fn enter_handler(
+    state: &ThreadState,
+    ctx: &mut RegisterContext,
+    signum: i32,
+    action: &Disposition,
+    info: &Siginfo,
+    es: ExceptionState,
+    mask: u32,
+) {
+    let at = push(state, ctx, es, action, info, mask);
     set_arguments(ctx, signum, at);
     ctx.df = 0;
     ctx.rip = action.handler;
     ctx.rsp = push_return(at, crate::retstub::sigreturn());
     state.rsp.set(ctx.rsp);
-    darwin::signal::set_mask(mask | handler_mask(signum, &action));
-    true
+    darwin::signal::set_mask(mask | handler_mask(signum, action));
 }
 
 /// Continue from what a handler [`trap`] entered left in its frame, which its return

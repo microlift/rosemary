@@ -73,6 +73,8 @@ pub const LINK_PUBLISH_ENV: &str = "ROSEMARY_LINK_PUBLISH";
 pub const HOST_FRAMES_ENV: &str = "ROSEMARY_HOST_FRAMES";
 /// Turns [`side_stack`] **on**. Off by default while it is being measured.
 pub const SIDE_STACK_ENV: &str = "ROSEMARY_SIDE_STACK";
+/// Turns [`fault_states`] off.
+pub const NO_FAULT_STATES_ENV: &str = "ROSEMARY_NO_FAULT_STATES";
 /// `0` turns [`direct_entries`] off.
 pub const DIRECT_ENTRIES_ENV: &str = "ROSEMARY_DIRECT_ENTRIES";
 /// How many instructions an entry's function may share with the region's others.
@@ -583,6 +585,14 @@ pub fn side_stack() -> Option<SideStackConfig> {
         && switch(SIDE_STACK_ENV, false))
     .then(|| SideStackConfig::new(SIDE_STACK_PAIRS).counting_returns(crate::stats::enabled()));
     *CONFIG
+}
+
+/// Record where the guest's registers are at every instruction that can fault, so a fault
+/// in translated code can reach the guest's own handler. See [`crate::recover`].
+pub fn fault_states() -> bool {
+    #[dynamic]
+    static ON: bool = !switch(NO_FAULT_STATES_ENV, false);
+    *ON
 }
 
 /// Compile a region as one function per entry, so a link to an address runs only the

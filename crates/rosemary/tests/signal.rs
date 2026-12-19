@@ -1,8 +1,8 @@
 mod common;
 
 use common::{
-    SIGNAL_C, async_siginfo_fixture, build_native, build_x86_64, run_guest, run_native,
-    siginfo_fixture, signal_fixture, trap_fixture,
+    SIGNAL_C, async_siginfo_fixture, build_native, build_x86_64, run_guest, run_guest_env,
+    run_native, siginfo_fixture, signal_fixture, trap_fixture,
 };
 
 const EXPECTED: &str = "\
@@ -292,4 +292,175 @@ int main(void) {
     };
     let (status, _, err) = run_guest(&path, &[]);
     assert_eq!(status, Some(0), "stderr: {err}");
+}
+
+/// Faulting loads and stores in translated code: what the handler is told, what it can
+/// change, a Mono-style call on the way back, a fault mid-loop and `siglongjmp` out.
+const FAULT_C: &str = r#"
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
+extern char load_at[], load_after[], store_at[], store_after[], call_at[], call_after[];
+static char *at;
+static char *resume;
+static char *base;
+static int redirect;
+static sigjmp_buf out;
+static uint64_t rsp_before;
+
+static void landed(long x) { printf("landed %ld\n", x); }
+
+static void fixup(int sig, siginfo_t *info, void *raw) {
+    _STRUCT_MCONTEXT64 *mc = ((ucontext_t *)raw)->uc_mcontext;
+    printf("signal %d %d code %d addr %lx rip %ld trapno %d err %x faultvaddr %llx\n", sig,
+           info->si_signo, info->si_code, (unsigned long)((char *)info->si_addr - base),
+           (long)((char *)mc->__ss.__rip - at), mc->__es.__trapno, mc->__es.__err,
+           (unsigned long long)((char *)mc->__es.__faultvaddr - base));
+    printf("rbx %llx r12 %llx r13 %llx r14 %llx r15 %llx rsp %lld rbp-rsp %lld xmm6 %x\n",
+           mc->__ss.__rbx, mc->__ss.__r12, mc->__ss.__r13, mc->__ss.__r14, mc->__ss.__r15,
+           (long long)(mc->__ss.__rsp - rsp_before), (long long)(mc->__ss.__rbp - mc->__ss.__rsp),
+           *(unsigned *)&mc->__fs.__fpu_xmm6);
+    mc->__ss.__rbx = 0x77;
+    if (redirect) {
+        /* As Mono does: call a function on the way back. */
+        mc->__ss.__rsp -= 8;
+        *(uint64_t *)mc->__ss.__rsp = (uint64_t)resume;
+        mc->__ss.__rdi = 42;
+        mc->__ss.__rip = (uint64_t)landed;
+    } else {
+        mc->__ss.__rip = (uint64_t)resume;
+    }
+}
+
+static void leave(int sig, siginfo_t *info, void *raw) {
+    (void)info, (void)raw;
+    siglongjmp(out, sig);
+}
+
+/* The registers are read after the fault, so they are live across it. */
+#define FAULT(label, after, insn, ptr) ({ \
+    unsigned long long rbx, sum; \
+    __asm__ volatile("mov %%rsp, %2\n mov $0x22, %%rbx\n mov $0x44, %%r12\n lea 0x11(%%rbx), %%r13\n" \
+        " mov $0x55, %%r14d\n mov $0x66, %%r15\n movd %%r14d, %%xmm6\n" \
+        " .globl _" label "\n_" label ": " insn "\n .globl _" after "\n_" after ":\n" \
+        " mov %%r12, %%rcx\n add %%r13, %%rcx\n add %%r14, %%rcx\n add %%r15, %%rcx\n" \
+        " movd %%xmm6, %%edx\n add %%rdx, %%rcx\n" \
+        : "=b"(rbx), "+a"(ptr), "=m"(rsp_before), "=c"(sum) :: "rdx", "rsi", "rdi", "r8", \
+          "r9", "r10", "r11", "r12", "r13", "r14", "r15", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", \
+          "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", \
+          "xmm15", "cc", "memory"); \
+    printf("after: rbx %llx sum %llx\n", rbx, sum); })
+
+__attribute__((noinline)) static long sum(volatile long *p, long n) {
+    long s = 0;
+    for (long i = 0; i < n; i++) s += p[i] * 3 + i;
+    return s;
+}
+
+static void loop_fault(int sig, siginfo_t *info, void *raw) {
+    _STRUCT_MCONTEXT64 *mc = ((ucontext_t *)raw)->uc_mcontext;
+    printf("loop: signal %d rip %ld", sig, (long)((char *)mc->__ss.__rip - (char *)sum));
+    /* Only what the loop still needs: a dead register holds whatever it last did. */
+    printf(" rax %llx rcx %lld rdx %llx rsi %llx r9 %llx", mc->__ss.__rax, (long long)mc->__ss.__rcx,
+           mc->__ss.__rdx, mc->__ss.__rsi, mc->__ss.__r9);
+    printf("\n");
+    siglongjmp(out, sig);
+}
+
+int main(void) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    struct sigaction sa = { 0 };
+    sa.sa_sigaction = fixup;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, 0);
+    sigaction(SIGBUS, &sa, 0);
+
+    at = load_at, resume = load_after;
+    void *p0 = 0;
+    FAULT("load_at", "load_after", "mov 0x10(%%rax), %%rcx", p0);
+
+    long page = sysconf(_SC_PAGESIZE);
+    char *ro = mmap(0, page, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+    at = store_at, resume = store_after, base = ro;
+    FAULT("store_at", "store_after", "movl $1, 8(%%rax)", ro);
+    base = 0;
+
+    at = call_at, resume = call_after, redirect = 1;
+    void *p30 = (void *)0x30;
+    FAULT("call_at", "call_after", "addq $1, (%%rax)", p30);
+    redirect = 0;
+
+    sa.sa_sigaction = loop_fault;
+    sigaction(SIGSEGV, &sa, 0);
+    /* The larger of the two hosts' pages, so both fault at the same element. */
+    const long region = 16384;
+    char *two = mmap(0, 2 * region, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    for (long i = 0; i < region / 8; i++) ((long *)two)[i] = i;
+    munmap(two + region, region);
+    if (!sigsetjmp(out, 1)) printf("sum %ld\n", sum((long *)two, region / 4));
+
+    sa.sa_sigaction = leave;
+    sigaction(SIGSEGV, &sa, 0);
+    for (volatile int i = 0; i < 3; i++)
+        if (!sigsetjmp(out, 1)) *(volatile int *)8 = i;
+    sigset_t now;
+    sigprocmask(0, 0, &now);
+    printf("left: blocked %d\n", sigismember(&now, SIGSEGV));
+    return 0;
+}
+"#;
+
+/// Build [`FAULT_C`] once for every test that runs it.
+fn fault_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("fault", FAULT_C, &["-O1"]))
+        .clone()
+}
+
+const FAULT_EXPECTED: &str = "\
+signal 11 11 code 1 addr 10 rip 0 trapno 14 err 4 faultvaddr 10
+rbx 22 r12 44 r13 33 r14 55 r15 66 rsp 0 rbp-rsp 80 xmm6 55
+after: rbx 77 sum 187
+signal 10 10 code 2 addr 8 rip 0 trapno 14 err 6 faultvaddr 8
+rbx 22 r12 44 r13 33 r14 55 r15 66 rsp 0 rbp-rsp 80 xmm6 55
+after: rbx 77 sum 187
+signal 11 11 code 1 addr 30 rip 0 trapno 14 err 4 faultvaddr 30
+rbx 22 r12 44 r13 33 r14 55 r15 66 rsp 0 rbp-rsp 80 xmm6 55
+landed 42
+after: rbx 77 sum 187
+loop: signal 11 rip 35 rax 7ff000 rcx -2047 rdx 800 rsi 1000 r9 7ff000
+left: blocked 0
+";
+
+#[test]
+fn a_fault_in_translated_code_enters_the_guests_handler_with_its_registers() {
+    let Some(path) = fault_fixture() else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    // Both tiers: optimized code keeps fewer values where the unoptimized code did.
+    for tiers in ["0", "1"] {
+        let (status, out, err) = run_guest_env(&[("ROSEMARY_NO_JIT_TIERS", tiers)], &path, &[]);
+        assert_eq!(status, Some(0), "no tiers {tiers}, stderr: {err}");
+        assert_eq!(out, FAULT_EXPECTED, "no tiers {tiers}, stderr: {err}");
+    }
+    if let Some(native) = run_native(&path) {
+        assert_eq!(native, (Some(0), FAULT_EXPECTED.to_string()));
+    }
+}
+
+#[test]
+fn a_fault_with_no_recorded_registers_still_crashes() {
+    let Some(path) = fault_fixture() else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = run_guest_env(&[("ROSEMARY_NO_FAULT_STATES", "1")], &path, &[]);
+    assert_ne!(status, Some(0));
+    assert_eq!(out, "", "stderr: {err}");
+    assert!(err.contains("rosemary: fault: SIGSEGV"), "stderr: {err}");
 }

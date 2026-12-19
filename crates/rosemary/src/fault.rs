@@ -1,3 +1,4 @@
+use microlift::core::fault::{FaultStates, HostState, Recovered};
 use microlift::core::srcloc::{GuestCodeMap, GuestCodeRange};
 use static_init::dynamic;
 
@@ -22,6 +23,10 @@ struct Placed {
     lifted_for: u64,
     /// Host offset -> guest instruction, from microlift's own source locations.
     map: Vec<GuestCodeRange>,
+    /// Where the guest's registers are at each instruction that can fault.
+    ///
+    /// Outside [`map_budget`]: a guest that handles its own faults depends on it.
+    faults: FaultStates,
 }
 
 impl Placed {
@@ -101,6 +106,7 @@ pub fn placed(
             true => ranges.to_vec(),
             false => Vec::new(),
         },
+        faults: map.faults().clone(),
     };
     let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
     placed.insert(code, entry);
@@ -156,6 +162,57 @@ fn covering(placed: &BTreeMap<u64, Placed>, pc: u64) -> Option<&Placed> {
         .map_or(u64::MAX, |(&next, _)| next)
         .min(entry.code.saturating_add(MAX_BLOB));
     (pc < end).then_some(entry)
+}
+
+/// How often [`recover_guest`] asks for [`PLACED`] before giving up on a thread
+/// that holds it. Bounded because the caller is a signal handler.
+const RECOVERY_TRIES: u32 = 100_000;
+
+/// Write into `ctx` the guest registers of the translated code a host fault at
+/// `pc` interrupted, as they were before the faulting guest instruction began.
+/// `None` when `pc` is no instruction a table describes. Async-signal-safe: the
+/// faulting thread never holds [`PLACED`] while it runs translated code.
+///
+/// # Safety
+///
+/// `ctx` is the context the faulting translation was entered with.
+pub(crate) unsafe fn recover_guest(
+    pc: u64,
+    host: &impl HostState,
+    ctx: *mut microlift::arch::x86_64::context::RegisterContext,
+) -> Option<u32> {
+    use microlift::arch::x86_64::context::RegisterContext;
+
+    let mut tries = 0;
+    let placed = loop {
+        if let Ok(placed) = PLACED.try_lock() {
+            break placed;
+        }
+        tries += 1;
+        if tries == RECOVERY_TRIES {
+            return None;
+        }
+        std::thread::yield_now();
+    };
+    let entry = covering(&placed, pc)?;
+    let offset = u32::try_from(pc.checked_sub(entry.map_base)?).ok()?;
+    let base = ctx.cast::<u8>();
+    let mut unknown = 0;
+    let guest_va = entry.faults.recover(offset, host, |field, value| {
+        let (start, len) = (field.offset as usize, usize::from(field.bytes));
+        match value {
+            Recovered::Value(value) if start + len <= size_of::<RegisterContext>() => {
+                let bytes = value.to_le_bytes();
+                // SAFETY: inside the context, which the caller says is live.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(start), len) };
+            }
+            Recovered::Context => {}
+            _ => unknown += 1,
+        }
+    })?;
+    // SAFETY: as above.
+    unsafe { (*ctx).rip = guest_va };
+    Some(unknown)
 }
 
 /// Which guest code a host `pc` is, if it is any.
@@ -333,7 +390,7 @@ pub fn install() {
     if INSTALLED.swap(true, Ordering::SeqCst) {
         return;
     }
-    darwin::signal::set_fault_filter(guarded_write_filter);
+    darwin::signal::set_fault_filter(fault_filter);
     // The main thread runs the guest too, and still has the 8 KiB stack the
     // Rust runtime gave it.
     install_alternate_stack();
@@ -692,10 +749,14 @@ fn is_guarded_write(signal: i32, info: *mut libc::siginfo_t) -> bool {
     true
 }
 
-/// The same question for [`darwin::signal`]'s handler, which displaces this one
-/// when the guest installs a fault handler of its own.
-pub(crate) fn guarded_write_filter(signal: i32, info: *mut libc::siginfo_t) -> bool {
-    is_guarded_write(signal, info)
+/// The faults [`darwin::signal`]'s handler, which displaces this one when the guest
+/// installs a fault handler of its own, must not deliver as they are.
+pub(crate) fn fault_filter(
+    signal: i32,
+    info: *mut libc::siginfo_t,
+    context: *mut libc::c_void,
+) -> bool {
+    is_guarded_write(signal, info) || crate::recover::intercept(signal, info, context)
 }
 
 /// The handler. Prints, restores the previous disposition, and returns.
@@ -704,6 +765,10 @@ extern "C" fn report(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
     // and let the store retry. First, and before any lock, since the store may be a
     // host `memcpy` as easily as lifted code. See [`crate::smc`].
     if is_guarded_write(signal, info) {
+        return;
+    }
+    // A fault in translated code that the guest handles itself is the guest's.
+    if crate::recover::intercept(signal, info, context) {
         return;
     }
     // A fault *inside* this handler would recurse until the alternate stack ran
