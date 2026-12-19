@@ -448,6 +448,7 @@ impl<S: MachSpec + 'static> Loader<S> {
                 initializers: Vec::new(),
                 terminators: Vec::new(),
                 dyld_data: None,
+                program_vars: None,
                 interpositions: Vec::new(),
                 thread_locals: Vec::new(),
                 tlv_init_funcs: Vec::new(),

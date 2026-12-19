@@ -112,6 +112,9 @@ pub struct ImageReport {
     /// Slid VA of the `__DATA,__dyld` section, which the loader is expected to
     /// fill in; see [`Section::is_dyld_data`](crate::image::Section::is_dyld_data).
     pub dyld_data: Option<Word>,
+    /// Slid VA of the `__DATA,__program_vars` section; see
+    /// [`Section::is_program_vars`](crate::image::Section::is_program_vars).
+    pub program_vars: Option<Word>,
     /// Thread-local descriptors, enumerated and not otherwise honoured.
     pub thread_locals: Vec<ThreadLocalDescriptor>,
     /// Slid `__thread_bss_init_func` pointers in section order. The runtime

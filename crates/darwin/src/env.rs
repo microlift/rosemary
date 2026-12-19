@@ -6,6 +6,17 @@ use std::sync::{Condvar, Mutex};
 /// is published and what `_NSGetEnviron` answers with.
 static ENVIRON: AtomicPtr<*mut c_char> = AtomicPtr::new(std::ptr::null_mut());
 
+/// The variable the environment lives in: [`ENVIRON`], or the main executable's
+/// own once [`adopt_program_variable`] has handed it over.
+static VARIABLE: AtomicPtr<AtomicPtr<*mut c_char>> =
+    AtomicPtr::new(std::ptr::addr_of!(ENVIRON).cast_mut());
+
+fn variable() -> &'static AtomicPtr<*mut c_char> {
+    // SAFETY: either `ENVIRON` or a process-lifetime variable that
+    // `adopt_program_variable`'s caller vouched for.
+    unsafe { &*VARIABLE.load(Ordering::Acquire) }
+}
+
 // Serialize our API calls, but keep the published vector authoritative:
 // guests can replace it, edit its entries, or lend strings through `putenv`.
 // Direct guest edits must not race environment API calls.
@@ -323,13 +334,13 @@ fn publish(entries: &[*mut c_char]) {
     let mut vector = entries.to_vec();
     vector.push(std::ptr::null_mut());
     let leaked = Box::leak(vector.into_boxed_slice());
-    ENVIRON.store(leaked.as_mut_ptr(), Ordering::Release);
+    variable().store(leaked.as_mut_ptr(), Ordering::Release);
 }
 
 /// Read the live block while the environment lock is held.
 fn pointers() -> Vec<*mut c_char> {
     let mut entries = Vec::new();
-    let mut at = ENVIRON.load(Ordering::Acquire);
+    let mut at = variable().load(Ordering::Acquire);
     if !at.is_null() {
         // SAFETY: the published block, including guest replacements, must be
         // null-terminated and live until the next environment mutation.
@@ -347,7 +358,33 @@ fn pointers() -> Vec<*mut c_char> {
 pub fn environ_slot() -> *mut *mut *mut c_char {
     // Built now if it has not been, so that the address is of a live block.
     drop(block());
-    std::ptr::addr_of!(ENVIRON) as *mut *mut *mut c_char
+    variable().as_ptr()
+}
+
+/// Move the environment into `slot`, the `environ` a `crt1`-linked executable
+/// defines for itself and names in its `__program_vars`.
+///
+/// dyld does this before the first initializer: such an executable's `start`
+/// and its flat-namespace importers read that variable, not libSystem's, and
+/// `_NSGetEnviron` answers with it from then on.
+///
+/// # Safety
+///
+/// `slot` is an aligned, writable `char **` that lives as long as the process.
+pub unsafe fn adopt_program_variable(slot: *mut *mut *mut c_char) {
+    #[cfg(target_os = "macos")]
+    if !crate::libc_backend::using_builtin() {
+        // FIXME (ACCURACY): the host libc keeps answering with its own
+        // variable, so the guest's later writes to this one go unseen by it.
+        // SAFETY: the caller's promise, and the host's process-lifetime slot.
+        unsafe { *slot = *libc::_NSGetEnviron() };
+        return;
+    }
+    let _guard = block();
+    // SAFETY: the caller's promise; every access to it goes through an atomic.
+    let adopted: &'static AtomicPtr<*mut c_char> = unsafe { AtomicPtr::from_ptr(slot) };
+    adopted.store(variable().load(Ordering::Acquire), Ordering::Release);
+    VARIABLE.store(std::ptr::from_ref(adopted).cast_mut(), Ordering::Release);
 }
 
 /// The slot used by the selected guest libc, including native macOS libc.
@@ -999,6 +1036,42 @@ mod tests {
         }
         assert!(found, "the block's entry is not in `environ`");
         unsafe { unsetenv(name.as_ptr()) };
+    }
+
+    /// A `crt1` executable's own `environ` holds the block once adopted, and
+    /// stays the variable both the runtime and the guest write through.
+    #[test]
+    fn an_adopted_program_variable_holds_the_environment() {
+        if !crate::libc_backend::using_builtin() {
+            return;
+        }
+        let before = unique("BEFORE_ADOPTION");
+        let after = unique("AFTER_ADOPTION");
+        // SAFETY: NUL-terminated strings this test owns.
+        unsafe { assert_eq!(setenv(before.as_ptr(), c"1".as_ptr(), 1), 0) };
+        let slot: &'static mut *mut *mut c_char = Box::leak(Box::new(std::ptr::null_mut()));
+        let slot: *mut *mut *mut c_char = slot;
+        // SAFETY: a leaked, aligned `char **`.
+        unsafe { adopt_program_variable(slot) };
+        assert_eq!(environ_slot(), slot);
+        // SAFETY: the adopted slot holds a live, null-terminated block.
+        unsafe {
+            assert!(
+                !(*slot).is_null(),
+                "the executable's `environ` is still null"
+            );
+            assert!(!getenv(before.as_ptr()).is_null());
+            assert_eq!(setenv(after.as_ptr(), c"2".as_ptr(), 1), 0);
+            let seen = vector_entries(*slot)
+                .iter()
+                .any(|&e| CStr::from_ptr(e).to_bytes().starts_with(after.to_bytes()));
+            assert!(
+                seen,
+                "a later setenv did not reach the executable's `environ`"
+            );
+            unsetenv(before.as_ptr());
+            unsetenv(after.as_ptr());
+        }
     }
 
     /// The child of a rewritten `exec` gets the guest's block entry by entry,

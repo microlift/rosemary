@@ -39,6 +39,53 @@ fn fill_dyld_sections(exec: &dyn Execution) {
     }
 }
 
+/// dyld's `struct ProgramVars`, as a `crt1`-linked executable lays it out in
+/// `__DATA,__program_vars`.
+#[repr(C)]
+struct ProgramVars {
+    mh: *const std::ffi::c_void,
+    nx_argc: *mut std::ffi::c_int,
+    nx_argv: *mut *const *const std::ffi::c_char,
+    environ: *mut *mut *mut std::ffi::c_char,
+    progname: *mut *const std::ffi::c_char,
+}
+
+/// Fill the variables a `crt1`-linked executable defines for itself, as dyld
+/// does before the first initializer: its `start` sets them only after every
+/// initializer has run, and a library that binds `environ` flat - libswiftCore
+/// does - finds the executable's.
+fn fill_program_vars(exec: &dyn Execution) {
+    let Some(addr) = exec.report().root().and_then(|root| root.program_vars) else {
+        return;
+    };
+    let (argc, argv, _, _) = exec.main_args();
+    let argv = argv as usize as *const *const std::ffi::c_char;
+    // SAFETY: the section is part of the main executable's mapped, writable
+    // `__DATA`, its pointers were slid with it, and each names a variable in
+    // that same image. `argv` is the vector laid out on the guest's stack.
+    unsafe {
+        let vars = (addr as usize as *const ProgramVars).read_unaligned();
+        *vars.nx_argc = argc as std::ffi::c_int;
+        *vars.nx_argv = argv;
+        darwin::env::adopt_program_variable(vars.environ);
+        *vars.progname = match argc {
+            0 => c"".as_ptr(),
+            _ => progname(*argv),
+        };
+    }
+}
+
+/// libc's `__progname`: `argv[0]` past its last slash.
+///
+/// # Safety
+///
+/// `argv0` is a NUL-terminated string that lives as long as the process.
+unsafe fn progname(argv0: *const std::ffi::c_char) -> *const std::ffi::c_char {
+    let bytes = unsafe { std::ffi::CStr::from_ptr(argv0) }.to_bytes();
+    let start = bytes.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    unsafe { argv0.add(start) }
+}
+
 /// Run initializers and then the entry point, returning `main`'s status.
 pub fn run(exec: &dyn Execution) -> Result<i32, VmError> {
     // Before anything the program can fault in, which is everything below. The
@@ -67,6 +114,7 @@ pub fn run(exec: &dyn Execution) -> Result<i32, VmError> {
     // a clean one - after this line every write to it is the guest's own.
     crate::thread::clear_errno();
     fill_dyld_sections(exec);
+    fill_program_vars(exec);
     run_initializers(exec)?;
     let status = exec.enter_main()?;
     // `exit(main(...))`, as dyld's start does: the main thread's thread-local
