@@ -1524,7 +1524,7 @@ fn make_rows(receiver: Id) {
                     // so a subclass's placement is used.
                     let frame = unsafe {
                         let f: unsafe extern "C" fn(Id, Sel, isize, isize) -> NSRect =
-                            std::mem::transmute(objc::msg::entry());
+                            std::mem::transmute(objc::msg::entry_stret());
                         f(
                             receiver,
                             objc::sel::get("frameOfCellAtColumn:row:"),
