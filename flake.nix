@@ -51,6 +51,18 @@
               doCheck = false;
             });
           };
+          # Rosemary for Apple silicon Macs, cross-compiled against the
+          # Rosemary SDK; see docs/sdk.md.
+          macos = rec {
+            minidarwin-sdk = pkgs.callPackage ./nix/minidarwin-sdk.nix { };
+            sdk = pkgs.callPackage ./nix/sdk.nix { inherit craneLib minidarwin-sdk; };
+            rosemary = pkgs.callPackage ./nix/macos.nix {
+              craneLib = (crane.mkLib pkgs).overrideToolchain
+                (toolchain.override { targets = [ "aarch64-apple-darwin" ]; });
+              rosemary-sdk = sdk;
+            };
+          };
+
           portable = rec {
             launcher = pkgs.callPackage ./nix/launcher.nix { };
             fhs = pkgs.callPackage ./nix/fhs.nix {
@@ -92,6 +104,9 @@
           rosemary-appimage = portable.appimage;
           rosemary-steam-tool = portable.steamTool;
           rosemary-steam-tool-archive = portable.steamTool.archive;
+          rosemary-sdk-aarch64-darwin = macos.sdk;
+          rosemary-aarch64-darwin = macos.rosemary;
+          rosemary-aarch64-darwin-archive = macos.rosemary.archive;
         });
 
       # Builds the Steam tool around any rosemary package.
