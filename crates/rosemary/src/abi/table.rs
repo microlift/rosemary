@@ -5051,6 +5051,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("PMRelease", I32, P),
     sig!("PMSessionDefaultPageFormat", I32, P, P),
     vsig!("CFStringCreateWithFormat", P, P, P, P),
+    // Steam Overlay API
+    sig!("ValveHookScreenshots", V, P, BOOL),
 ];
 
 /// The commonest refusal by far, and the least interesting: a symbol that is a
