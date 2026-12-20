@@ -28,7 +28,10 @@ const SQUARE_LENGTH: CGFloat = -2.0;
 /// The largest icon handed to the desktop; trays draw at 16-32 pixels, and a
 /// 1024-pixel application icon would be sent over D-Bus as it is.
 const ICON_LIMIT: u32 = 64;
+/// The notification area may become available after the application starts.
+const TRAY_RETRY_SECONDS: f64 = 1.0;
 
+#[derive(Default)]
 #[repr(C)]
 struct StatusItem {
     isa: *const c_void,
@@ -40,6 +43,8 @@ struct StatusItem {
     visible: usize,
     /// The `sdl3::tray::Tray`, or 0 while there is none yet.
     tray: usize,
+    /// Earliest media time to try creating a missing tray.
+    retry_at: f64,
     /// What the tray was last built from; see [`signature`].
     built: u64,
     /// The image the tray's icon was last made from.
@@ -251,6 +256,7 @@ unsafe extern "C" fn remove_status_item(_receiver: Id, _sel: Sel, object: Id) {
 }
 
 fn take_down(item: &mut StatusItem) {
+    item.retry_at = 0.0;
     if item.tray != 0 {
         sdl3::tray::destroy(item.tray as sdl3::tray::Tray);
         item.tray = 0;
@@ -544,10 +550,23 @@ fn say_no_tray() {
     });
 }
 
+/// Without a notification area, rendering the icon and trying to load the
+/// tray libraries on every turn of the event pump can keep an idle app busy.
+fn creation_due(item: &mut StatusItem, now: f64) -> bool {
+    if now < item.retry_at {
+        return false;
+    }
+    item.retry_at = now + TRAY_RETRY_SECONDS;
+    true
+}
+
 /// Bring one item's tray up to date with the item.
 fn refresh(object: Id) {
     let item = item_of(object);
     if item.visible == 0 {
+        return;
+    }
+    if item.tray == 0 && !creation_due(item, darwin::mach::media_time()) {
         return;
     }
     let image = send_id(item.button, "image");
@@ -688,4 +707,20 @@ pub(crate) fn install() {
         "setAppearsDisabled:" => set_appears_disabled, c"v24@0:8c16";
     });
     crate::event::add_pump_hook(pump);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_tray_retries_after_a_delay_or_when_shown_again() {
+        let mut item = StatusItem::default();
+        assert!(creation_due(&mut item, 0.0));
+        assert!(!creation_due(&mut item, TRAY_RETRY_SECONDS / 2.0));
+        assert!(creation_due(&mut item, TRAY_RETRY_SECONDS));
+        assert!(!creation_due(&mut item, TRAY_RETRY_SECONDS));
+        take_down(&mut item);
+        assert!(creation_due(&mut item, TRAY_RETRY_SECONDS));
+    }
 }
