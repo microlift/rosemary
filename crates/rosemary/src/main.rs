@@ -375,7 +375,7 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
-    /// Run this prefix's virtual desktop, which guests start by themselves
+    /// Run a virtual desktop for this prefix
     #[command(disable_help_flag = true)]
     Desktop {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
