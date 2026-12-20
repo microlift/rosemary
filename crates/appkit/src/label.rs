@@ -631,10 +631,7 @@ mod tests {
 
     fn send_f64(receiver: Id, sel: &str) -> f64 {
         // SAFETY: `CGFloat (id, SEL)`.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-            f(receiver, objc::sel::get(sel))
-        }
+        unsafe { objc::msg_send!(receiver, objc::sel::get(sel); f64) }
     }
 
     fn make(class: &std::ffi::CStr, frame: NSRect) -> Id {

@@ -362,10 +362,7 @@ impl Names {
             return Err(format!("no metric named '{name}'"));
         }
         // SAFETY: an NSNumber, sent `-doubleValue`.
-        Ok(unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-            f(value, objc::sel::get("doubleValue"))
-        })
+        Ok(unsafe { objc::msg_send!(value, objc::sel::get("doubleValue"); f64) })
     }
 
     fn constant(&self, object: &Object) -> Result<f64, String> {
@@ -423,10 +420,7 @@ fn build(format: &Format, options: usize, names: &Names) -> Result<Vec<Spec>, St
         let (first, _) = format.views.first().ok_or("no views")?;
         let first = names.view(first)?;
         // SAFETY: a view, sent `-superview`.
-        let superview = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(first, objc::sel::get("superview"))
-        };
+        let superview = unsafe { objc::msg_send!(first, objc::sel::get("superview"); Id) };
         match superview.is_null() {
             true => Err("'|' used for a view with no superview".into()),
             false => Ok(superview),

@@ -16,6 +16,7 @@ pub mod object;
 pub mod property;
 pub mod protocol;
 pub mod sel;
+pub mod send;
 pub mod shorthand;
 
 use std::sync::Once;

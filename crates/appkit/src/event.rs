@@ -344,9 +344,11 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 // SAFETY: `-terminate:` is `void (id, SEL, id)` on the shared
                 // application, which this crate installed.
                 unsafe {
-                    let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                        std::mem::transmute(objc::msg::entry());
-                    f(app, objc::sel::get("terminate:"), std::ptr::null_mut());
+                    objc::msg_send!(
+                        app,
+                        objc::sel::get("terminate:"),
+                        std::ptr::null_mut() => Id; ()
+                    );
                 }
             }
         }
@@ -366,9 +368,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 // SAFETY: `-performClose:` is `void (id, SEL, id)` on a window
                 // this crate made.
                 unsafe {
-                    let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                        std::mem::transmute(objc::msg::entry());
-                    f(object, objc::sel::get("performClose:"), object);
+                    objc::msg_send!(object, objc::sel::get("performClose:"), object => Id; ());
                 }
             }
         }
@@ -1185,9 +1185,7 @@ fn send_to_window(window: Id, event: Id) {
     // SAFETY: `-sendEvent:` is `void (id, SEL, NSEvent *)`, and every window
     // has one - this crate installs the default on `NSWindow`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-            std::mem::transmute(objc::msg::entry());
-        f(window, sel, event);
+        objc::msg_send!(window, sel, event => Id; ());
     }
     if nsevent::kind_of(event) == kind::KEY_DOWN {
         window::follow_key_interpretation(window);
@@ -1813,11 +1811,7 @@ fn wants_mouse_moved(window: Id) -> bool {
 fn responder_of(window: Id) -> Id {
     let sel = objc::sel::get("firstResponder");
     // SAFETY: `-firstResponder` is `id (id, SEL)` on a window this crate made.
-    let responder = unsafe {
-        let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
-            std::mem::transmute(objc::msg::entry());
-        f(window, sel)
-    };
+    let responder = unsafe { objc::msg_send!(window, sel; Id) };
     match responder == window || responder.is_null() {
         true => window::content_view_of(window),
         false => responder,

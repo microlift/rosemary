@@ -179,10 +179,7 @@ fn send_id(receiver: Id, sel: &str, argument: Id) -> Id {
 
 fn send_void(receiver: Id, sel: &str, argument: Id) {
     // SAFETY: each selector this is used with is `void (id, SEL, id)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(sel), argument)
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(sel), argument => Id; ()) }
 }
 
 /// An `NSString` for `bytes`, released when dropped.

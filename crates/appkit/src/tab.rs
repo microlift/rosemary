@@ -97,8 +97,7 @@ pub(crate) fn forget(receiver: Id) {
 fn send_view(receiver: Id, selector: &str, argument: Id) {
     // SAFETY: each selector this module sends takes one object.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), argument);
+        objc::msg_send!(receiver, objc::sel::get(selector), argument => Id; ());
     }
 }
 

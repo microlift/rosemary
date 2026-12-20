@@ -163,10 +163,8 @@ fn zone_of(receiver: Id) -> std::sync::Arc<corefoundation::tzif::Zone> {
 /// nil is the reference date, as a message to nil would make it.
 fn unix_of(date: Id) -> i64 {
     // SAFETY: `-timeIntervalSinceReferenceDate` is `double (id, SEL)`.
-    let interval = unsafe {
-        let send: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-        send(date, objc::sel::get("timeIntervalSinceReferenceDate"))
-    };
+    let interval =
+        unsafe { objc::msg_send!(date, objc::sel::get("timeIntervalSinceReferenceDate"); f64) };
     (interval + UNIX_TO_REFERENCE).floor() as i64
 }
 

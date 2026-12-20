@@ -2162,10 +2162,7 @@ fn number(value: Id) -> Option<f64> {
         return None;
     }
     // SAFETY: `-doubleValue` is `double (id, SEL)`.
-    Some(unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-        f(value, objc::sel::get("doubleValue"))
-    })
+    Some(unsafe { objc::msg_send!(value, objc::sel::get("doubleValue"); f64) })
 }
 
 unsafe extern "C" fn key_path(receiver: Id, _sel: Sel) -> Id {

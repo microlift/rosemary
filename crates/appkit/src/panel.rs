@@ -73,10 +73,7 @@ fn with<R>(panel: Id, f: impl FnOnce(&mut Panel) -> R) -> R {
 
 fn send(receiver: Id, selector: &str) -> Id {
     // SAFETY: a getter is `id (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(selector); Id) }
 }
 
 fn text(string: Id) -> Option<String> {

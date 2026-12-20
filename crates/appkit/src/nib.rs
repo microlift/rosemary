@@ -393,11 +393,9 @@ fn shared_application_for(name: &str) -> Option<Id> {
         if std::ptr::eq(current, application) {
             // SAFETY: `+sharedApplication` is `id (Class, SEL)`.
             let app = unsafe {
-                let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
-                    std::mem::transmute(objc::msg::entry());
-                f(
+                objc::msg_send!(
                     objc::class::ptr(class) as Id,
-                    objc::sel::get("sharedApplication"),
+                    objc::sel::get("sharedApplication"); Id
                 )
             };
             return (!app.is_null()).then_some(app);
@@ -636,12 +634,10 @@ impl Builder<'_> {
             // SAFETY: `-makeKeyAndOrderFront:` is `void (id, SEL, id)`, which
             // every window this loader built answers.
             unsafe {
-                let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                    std::mem::transmute(objc::msg::entry());
-                f(
+                objc::msg_send!(
                     window,
                     objc::sel::get("makeKeyAndOrderFront:"),
-                    std::ptr::null_mut(),
+                    std::ptr::null_mut() => Id; ()
                 );
             }
         }
@@ -676,9 +672,11 @@ impl Builder<'_> {
                     // SAFETY: `-addConstraint:` is `void (id, SEL, NSLayoutConstraint *)`,
                     // which every view answers.
                     unsafe {
-                        let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                            std::mem::transmute(objc::msg::entry());
-                        f(view, objc::sel::get("addConstraint:"), constraint);
+                        objc::msg_send!(
+                            view,
+                            objc::sel::get("addConstraint:"),
+                            constraint => Id; ()
+                        );
                     }
                 }
             }
@@ -1299,11 +1297,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         // SAFETY: `-delegate` is `id (id, SEL)` on `NSApplication`.
-        let delegate = unsafe {
-            let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
-                std::mem::transmute(objc::msg::entry());
-            f(owner, objc::sel::get("delegate"))
-        };
+        let delegate = unsafe { objc::msg_send!(owner, objc::sel::get("delegate"); Id) };
         assert!(!delegate.is_null(), "the delegate outlet was not set");
         // SAFETY: a live object this runtime allocated.
         let class = unsafe { objc::object::class_of(delegate) }.expect("a class");
@@ -1460,11 +1454,7 @@ mod tests {
         crate::bootstrap();
         let class = objc::class::ptr(objc::class::lookup(c"NSApplication").expect("NSApplication"));
         // SAFETY: `+sharedApplication` is `id (Class, SEL)`.
-        let app = unsafe {
-            let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
-                std::mem::transmute(objc::msg::entry());
-            f(class as Id, objc::sel::get("sharedApplication"))
-        };
+        let app = unsafe { objc::msg_send!(class as Id, objc::sel::get("sharedApplication"); Id) };
         let path = write("menu", MENU_NIB);
         let loaded = load(&path, app).expect("a nib");
         let _ = std::fs::remove_file(&path);

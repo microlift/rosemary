@@ -87,10 +87,7 @@ struct TabObject {
 
 fn send_id(receiver: Id, sel: &str) -> Id {
     // SAFETY: `id (id, SEL)`, as each selector this is used with is.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(sel))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(sel); Id) }
 }
 
 fn is_kind(object: CFTypeRef, name: &std::ffi::CStr) -> bool {
@@ -112,10 +109,7 @@ fn number(value: CFTypeRef) -> Option<f64> {
         return None;
     }
     // SAFETY: `-doubleValue`, which a number answers.
-    Some(unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-        f(value as Id, objc::sel::get("doubleValue"))
-    })
+    Some(unsafe { objc::msg_send!(value as Id, objc::sel::get("doubleValue"); f64) })
 }
 
 /// The colour an attribute dictionary draws its text in, as a `CGColor`

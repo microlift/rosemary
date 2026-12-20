@@ -48,10 +48,7 @@ const SAFE_PLIST_CLASSES: &[&str] = &[
 
 fn send_id(receiver: Id, selector: &str) -> Id {
     // SAFETY: every selector sent here is `id (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(selector); Id) }
 }
 
 fn send_id_id(receiver: Id, selector: &str, argument: Id) -> Id {
@@ -247,12 +244,7 @@ impl Encoder {
         if is_a(object, c"NSDate") {
             // SAFETY: `-timeIntervalSinceReferenceDate` is `double (id, SEL)`.
             let time = unsafe {
-                let f: unsafe extern "C" fn(Id, Sel) -> f64 =
-                    std::mem::transmute(objc::msg::entry());
-                f(
-                    object as Id,
-                    objc::sel::get("timeIntervalSinceReferenceDate"),
-                )
+                objc::msg_send!(object as Id, objc::sel::get("timeIntervalSinceReferenceDate"); f64)
             };
             const DATE: &[&str] = &["NSDate", "NSObject"];
             return self.record(object, DATE, |_| Ok(vec![("NS.time", Value::Real(time))]));

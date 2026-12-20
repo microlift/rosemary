@@ -121,10 +121,7 @@ unsafe extern "C" fn null(class: Id, _sel: Sel) -> Id {
 pub fn null_object() -> Id {
     let class = objc::class::lookup(c"NSNull").expect("Foundation registered NSNull");
     // SAFETY: `+null` is `id (Class, SEL)`, installed below.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(objc::class::ptr(class) as Id, objc::sel::get("null"))
-    }
+    unsafe { objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("null"); Id) }
 }
 
 pub(crate) fn install() {

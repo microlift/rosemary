@@ -808,8 +808,7 @@ pub fn content_view_of(object: Id) -> Id {
 fn send_view(receiver: Id, sel: &str, argument: Id) {
     // SAFETY: `void (id, SEL, id)`, which every selector this is used with is.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(sel), argument);
+        objc::msg_send!(receiver, objc::sel::get(sel), argument => Id; ());
     }
 }
 
@@ -833,10 +832,7 @@ fn accessories_of(object: Id) -> Vec<Id> {
 /// The controller's view, loading it if need be.
 fn accessory_view(controller: Id) -> Id {
     // SAFETY: an `NSViewController`, sent `-view`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(controller, objc::sel::get("view"))
-    }
+    unsafe { objc::msg_send!(controller, objc::sel::get("view"); Id) }
 }
 
 /// Give the window its frame view, of the class `+frameViewClassForStyleMask:`
@@ -2698,10 +2694,7 @@ fn default_first_responder(receiver: Id) -> Id {
         return content;
     }
     // SAFETY: `-nextValidKeyView` is `NSView *(id, SEL)`.
-    let next = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(content, objc::sel::get("nextValidKeyView"))
-    };
+    let next = unsafe { objc::msg_send!(content, objc::sel::get("nextValidKeyView"); Id) };
     match crate::event::accepts_first_responder(next) {
         true => next,
         false => std::ptr::null_mut(),
@@ -3311,10 +3304,7 @@ unsafe extern "C" fn screen(receiver: Id, _sel: Sel) -> Id {
     }
     let class = objc::class::ptr(objc::class::lookup(c"NSScreen").expect("NSScreen")) as Id;
     // SAFETY: `+mainScreen` is `id (Class, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(class, objc::sel::get("mainScreen"))
-    }
+    unsafe { objc::msg_send!(class, objc::sel::get("mainScreen"); Id) }
 }
 
 /// `NSBackingStoreBuffered`.
@@ -3937,8 +3927,7 @@ unsafe extern "C" fn validate_menu_item(receiver: Id, _sel: Sel, item: Id) -> u8
     });
     // SAFETY: `-setTitle:` is `void (id, SEL, id)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(item, objc::sel::get("setTitle:"), title);
+        objc::msg_send!(item, objc::sel::get("setTitle:"), title => Id; ());
     }
     objc::arc::release(title);
     (window.fullscreen != 0 || can_go_full_screen(window)) as u8
@@ -4353,10 +4342,7 @@ fn ask_appearance(receiver: Id) {
         .is_some_and(|method| method.implementation() != background_color as *const c_void);
     let answered = match overridden {
         // SAFETY: `-backgroundColor` is `id (id, SEL)`.
-        true => objc::arc::retain(unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(receiver, background)
-        }),
+        true => objc::arc::retain(unsafe { objc::msg_send!(receiver, background; Id) }),
         false => std::ptr::null_mut(),
     };
     let window = window_of(receiver);
@@ -4501,10 +4487,7 @@ fn saved_frame_string(receiver: Id) -> String {
 
 fn visible_frame_of(receiver: Id) -> NSRect {
     // SAFETY: `NSScreen * (id, SEL)`.
-    let screen = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("screen"))
-    };
+    let screen = unsafe { objc::msg_send!(receiver, objc::sel::get("screen"); Id) };
     send_rect_stret(screen, "visibleFrame")
 }
 
@@ -5798,9 +5781,7 @@ mod tests {
             // Exercise the public Objective-C guest operation, not simply
             // mutate AppKit's visibility marker.
             unsafe {
-                let order: unsafe extern "C" fn(Id, Sel, Id) =
-                    std::mem::transmute(objc::msg::entry());
-                order(child, objc::sel::get("orderOut:"), std::ptr::null_mut());
+                objc::msg_send!(child, objc::sel::get("orderOut:"), std::ptr::null_mut() => Id; ());
             }
             assert!(!is_shown(child));
             assert_ne!(
@@ -5828,9 +5809,11 @@ mod tests {
             assert_eq!(draws_with_opengl(replacement_child), gl_child);
 
             unsafe {
-                let order: unsafe extern "C" fn(Id, Sel, Id) =
-                    std::mem::transmute(objc::msg::entry());
-                order(child, objc::sel::get("orderFront:"), std::ptr::null_mut());
+                objc::msg_send!(
+                    child,
+                    objc::sel::get("orderFront:"),
+                    std::ptr::null_mut() => Id; ()
+                );
             }
             assert!(is_shown(child));
             assert_eq!(

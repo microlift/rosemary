@@ -61,10 +61,7 @@ pub extern "C" fn NSAccessibilityRoleDescriptionForUIElement(element: Id) -> Id 
         return std::ptr::null_mut();
     }
     // SAFETY: `-accessibilityRole` returns an NSString.
-    let role = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(element, selector)
-    };
+    let role = unsafe { objc::msg_send!(element, selector; Id) };
     describe(role)
 }
 
@@ -87,10 +84,7 @@ pub extern "C" fn NSAccessibilityUnignoredAncestor(element: Id) -> Id {
             return at;
         }
         // SAFETY: `-accessibilityParent` returns an object.
-        at = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(at, parent)
-        };
+        at = unsafe { objc::msg_send!(at, parent; Id) };
     }
     at
 }

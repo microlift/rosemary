@@ -114,18 +114,12 @@ fn send_id(receiver: Id, selector: &str) -> Id {
         return std::ptr::null_mut();
     }
     // SAFETY: the selector is `id (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(selector); Id) }
 }
 
 fn send_object(receiver: Id, selector: &str, argument: Id) {
     // SAFETY: the selector is `void (id, SEL, id)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), argument)
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(selector), argument => Id; ()) }
 }
 
 fn send_frame(receiver: Id, selector: &str, frame: NSRect) {

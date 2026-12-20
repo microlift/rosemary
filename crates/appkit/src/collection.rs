@@ -33,10 +33,7 @@ const CATEGORY_ITEM: isize = 0;
 
 fn send_id(receiver: Id, sel: &str) -> Id {
     // SAFETY: `id (id, SEL)`, as each selector this is used with is.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(sel))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(sel); Id) }
 }
 
 fn send_id_id(receiver: Id, sel: &str, argument: Id) -> Id {

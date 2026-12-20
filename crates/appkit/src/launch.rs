@@ -356,11 +356,10 @@ fn reopen() {
     if let Some(window) = crate::window::all().into_iter().find(|w| miniaturized(*w)) {
         // SAFETY: `-deminiaturize:` is `void (id, SEL, id)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(
+            objc::msg_send!(
                 window,
                 objc::sel::get("deminiaturize:"),
-                std::ptr::null_mut(),
+                std::ptr::null_mut() => Id; ()
             );
         }
         return;

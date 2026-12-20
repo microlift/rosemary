@@ -23,8 +23,7 @@ fn window(controller: Id) -> Id {
 /// The selector must name a method taking one object and returning nothing.
 unsafe fn send_object(receiver: Id, selector: &str, argument: Id) {
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), argument);
+        objc::msg_send!(receiver, objc::sel::get(selector), argument => Id; ());
     }
 }
 
@@ -255,10 +254,7 @@ unsafe extern "C" fn set_frame_autosave_name(receiver: Id, _sel: Sel, name: Id) 
 /// The window, through `-window` so a nib is loaded first.
 fn loaded_window(receiver: Id) -> Id {
     // SAFETY: `-window` is `id (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("window"))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get("window"); Id) }
 }
 
 unsafe extern "C" fn show_window(receiver: Id, _sel: Sel, _sender: Id) {

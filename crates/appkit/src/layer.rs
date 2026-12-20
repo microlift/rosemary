@@ -378,16 +378,14 @@ unsafe extern "C" fn display(receiver: Id, _sel: Sel) {
     if let Some((delegate, sel)) = delegate_responding(receiver, "displayLayer:") {
         // SAFETY: `-displayLayer:` is `void (id, SEL, CALayer *)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(delegate, sel, receiver);
+            objc::msg_send!(delegate, sel, receiver => Id; ());
         }
         return;
     }
     if let Some((delegate, sel)) = delegate_responding(receiver, "layerWillDraw:") {
         // SAFETY: `-layerWillDraw:` is `void (id, SEL, CALayer *)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(delegate, sel, receiver);
+            objc::msg_send!(delegate, sel, receiver => Id; ());
         }
     }
     let layer = layer_of(receiver);
@@ -463,8 +461,7 @@ unsafe extern "C" fn layout_sublayers(receiver: Id, _sel: Sel) {
     if let Some((delegate, sel)) = delegate_responding(receiver, "layoutSublayersOfLayer:") {
         // SAFETY: `-layoutSublayersOfLayer:` is `void (id, SEL, CALayer *)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(delegate, sel, receiver);
+            objc::msg_send!(delegate, sel, receiver => Id; ());
         }
     }
 }
@@ -887,10 +884,7 @@ mod tests {
     unsafe extern "C" fn null_action(_: Id, _: Sel, _: Id, _: Id) -> Id {
         let class = objc::class::lookup(c"NSNull").expect("NSNull");
         // SAFETY: `+null` is `id (Class, SEL)`.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(objc::class::ptr(class) as Id, objc::sel::get("null"))
-        }
+        unsafe { objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("null"); Id) }
     }
 
     fn delegate_class(name: &std::ffi::CStr, displays: bool) -> &'static objc::class::Class {

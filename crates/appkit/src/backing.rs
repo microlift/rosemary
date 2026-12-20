@@ -6977,8 +6977,7 @@ mod tests {
     fn add(parent: Id, child: Id) {
         // SAFETY: `-addSubview:` is `void (id, SEL, id)` on views.
         unsafe {
-            let send: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            send(parent, objc::sel::get("addSubview:"), child);
+            objc::msg_send!(parent, objc::sel::get("addSubview:"), child => Id; ());
         }
     }
 

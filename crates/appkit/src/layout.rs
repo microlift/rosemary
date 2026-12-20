@@ -1570,8 +1570,7 @@ mod tests {
     fn send(receiver: Id, selector: &str, argument: Id) {
         // SAFETY: every selector used here is `void (id, SEL, id)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(receiver, objc::sel::get(selector), argument);
+            objc::msg_send!(receiver, objc::sel::get(selector), argument => Id; ());
         }
     }
 
@@ -1741,10 +1740,7 @@ mod tests {
 
     fn send_id(receiver: Id, selector: &str) -> Id {
         // SAFETY: every selector used here is `id (id, SEL)`.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(receiver, objc::sel::get(selector))
-        }
+        unsafe { objc::msg_send!(receiver, objc::sel::get(selector); Id) }
     }
 
     fn anchored(first: Id, anchor: &str, second: Id, other: &str, constant: f64) -> Id {

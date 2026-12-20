@@ -348,10 +348,7 @@ fn value(receiver: Id, column: Id, row: isize) -> String {
         return String::new();
     }
     // SAFETY: `-description` is `id (id, SEL)` on every object.
-    let text = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(object, objc::sel::get("description"))
-    };
+    let text = unsafe { objc::msg_send!(object, objc::sel::get("description"); Id) };
     // SAFETY: a string, or nil.
     String::from_utf8_lossy(&unsafe { foundation::string::bytes(text) }).into_owned()
 }
@@ -470,8 +467,7 @@ fn change_selection(receiver: Id, mut selected: Vec<isize>, origin: Origin) {
         let notification = foundation::notification::make(name, receiver, std::ptr::null_mut());
         // SAFETY: `void (id, SEL, NSNotification *)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(delegate, changed, notification);
+            objc::msg_send!(delegate, changed, notification => Id; ());
         }
     }
     foundation::notification::post(name, receiver, std::ptr::null_mut());
@@ -955,10 +951,7 @@ fn set_row_highlight_style(row_view: Id, style: isize) {
 
 fn send_id(receiver: Id, sel: &str) -> Id {
     // SAFETY: `id (id, SEL)`, as each selector this is used with is.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(sel))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(sel); Id) }
 }
 
 fn send_id_id(receiver: Id, sel: &str, argument: Id) -> Id {

@@ -102,10 +102,7 @@ unsafe extern "C" fn shared_application(class: Id, _sel: Sel) -> Id {
     // that reaches for it.
     let sel = objc::sel::get("init");
     // SAFETY: `-init` is `id (id, SEL)`.
-    let initialized = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(app, sel)
-    };
+    let initialized = unsafe { objc::msg_send!(app, sel; Id) };
     if !initialized.is_null() && initialized != app {
         publish(initialized);
     }
@@ -318,19 +315,12 @@ fn launch_files() -> Vec<String> {
         let class = objc::class::lookup(c"NSFileManager").expect("Foundation registered it");
         // SAFETY: `id (Class, SEL)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(
-                objc::class::ptr(class) as Id,
-                objc::sel::get("defaultManager"),
-            )
+            objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("defaultManager"); Id)
         }
     };
     let directory = {
         // SAFETY: `NSString * (id, SEL)`.
-        let path = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(manager, objc::sel::get("currentDirectoryPath"))
-        };
+        let path = unsafe { objc::msg_send!(manager, objc::sel::get("currentDirectoryPath"); Id) };
         // SAFETY: a string or nil.
         String::from_utf8_lossy(&unsafe { foundation::string::bytes(path) }).into_owned()
     };
@@ -594,10 +584,7 @@ fn wait_interval(until: Id) -> f64 {
         return 0.0;
     }
     // SAFETY: `-timeIntervalSinceNow` is `double (id, SEL)` on an `NSDate`.
-    let seconds = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-        f(until, objc::sel::get("timeIntervalSinceNow"))
-    };
+    let seconds = unsafe { objc::msg_send!(until, objc::sel::get("timeIntervalSinceNow"); f64) };
     seconds.max(0.0)
 }
 
@@ -859,8 +846,7 @@ pub(crate) fn check_last_window_closed() {
         // SAFETY: `-terminate:` is `void (id, SEL, id)`; sent so a subclass's
         // override runs.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(app, objc::sel::get("terminate:"), app);
+            objc::msg_send!(app, objc::sel::get("terminate:"), app => Id; ());
         }
     }
 }
@@ -1144,8 +1130,7 @@ pub(crate) unsafe fn send_event_through(receiver: Id, event: Id) {
     let outer = CURRENT_EVENT.swap(event as usize, Ordering::AcqRel);
     // SAFETY: the caller's obligation; `-sendEvent:` is `void (id, SEL, id)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("sendEvent:"), event);
+        objc::msg_send!(receiver, objc::sel::get("sendEvent:"), event => Id; ());
     }
     CURRENT_EVENT.store(outer, Ordering::Release);
 }
@@ -1240,11 +1225,10 @@ unsafe extern "C" fn begin_modal_session(receiver: Id, _sel: Sel, window: Id) ->
         // SAFETY: `-makeKeyAndOrderFront:` is `void (id, SEL, id)`, sent so a
         // window subclass's override runs.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(
+            objc::msg_send!(
                 window,
                 objc::sel::get("makeKeyAndOrderFront:"),
-                std::ptr::null_mut(),
+                std::ptr::null_mut() => Id; ()
             );
         }
     }
@@ -1810,12 +1794,8 @@ mod tests {
         unsafe extern "C" fn open_urls(_receiver: Id, _sel: Sel, _app: Id, urls: Id) {
             // SAFETY: an `NSArray` of `NSURL`, which is what is sent.
             let first = unsafe {
-                let f: unsafe extern "C" fn(Id, Sel) -> Id =
-                    std::mem::transmute(objc::msg::entry());
-                f(
-                    f(urls, objc::sel::get("firstObject")),
-                    objc::sel::get("absoluteString"),
-                )
+                let url = objc::msg_send!(urls, objc::sel::get("firstObject"); Id);
+                objc::msg_send!(url, objc::sel::get("absoluteString"); Id)
             };
             // SAFETY: an `NSString` the URL answered with.
             let bytes = unsafe { foundation::string::bytes(first) };

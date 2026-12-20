@@ -15,7 +15,6 @@ use chrome::menu::{Item, Panel, PanelLayout};
 use chrome::titlebar::{Bar, BarLayout, Lights, MenuTitle, Part};
 use chrome::{Canvas, Point, Rect, Theme, View};
 use objc::object::Id;
-use objc::sel::Sel;
 use static_init::dynamic;
 
 /// `ROSEMARY_DECORATIONS`: `client` (the default) draws the titlebar here;
@@ -1214,8 +1213,7 @@ pub(crate) fn pointer_button(id: u32, button: u8, down: bool, clicks: u8, x: f32
 fn send(window: Id, selector: &str) {
     // SAFETY: every selector sent here is `void (id, SEL, id)` on NSWindow.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(window, objc::sel::get(selector), window);
+        objc::msg_send!(window, objc::sel::get(selector), window => Id; ());
     }
 }
 

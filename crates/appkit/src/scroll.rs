@@ -48,8 +48,7 @@ pub(crate) fn forget(view: Id) {
 fn send_view(receiver: Id, selector: &str, view: Id) {
     // SAFETY: each selector here is `void (id, SEL, NSView *)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), view);
+        objc::msg_send!(receiver, objc::sel::get(selector), view => Id; ());
     }
 }
 
@@ -301,10 +300,7 @@ unsafe extern "C" fn scroll_document_visible_rect(receiver: Id, sel: Sel) -> NSR
 unsafe extern "C" fn scroll_wheel(receiver: Id, _sel: Sel, event: Id) {
     let delta = |sel: &str| {
         // SAFETY: `CGFloat (id, SEL)`.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-            f(event, objc::sel::get(sel))
-        }
+        unsafe { objc::msg_send!(event, objc::sel::get(sel); f64) }
     };
     let (dx, dy) = (delta("scrollingDeltaX"), delta("scrollingDeltaY"));
     let clip = clip_view_of(receiver);

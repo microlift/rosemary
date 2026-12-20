@@ -108,10 +108,7 @@ unsafe fn send_id(receiver: Id, selector: &str, argument: Id) -> Id {
 
 fn send_get(receiver: Id, selector: &str) -> Id {
     // SAFETY: every selector passed here is a getter answering an object.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(selector); Id) }
 }
 
 fn menu_of(button: Id) -> Id {

@@ -85,10 +85,7 @@ pub(crate) unsafe fn forward(receiver: Id, sel: Sel, event: Id) {
             .is_some_and(|c| c.method(objc::sel::get("nextResponder")).is_some());
     let set = match responds {
         // SAFETY: `-nextResponder` is `id (id, SEL)` on every responder.
-        true => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(receiver, objc::sel::get("nextResponder"))
-        },
+        true => unsafe { objc::msg_send!(receiver, objc::sel::get("nextResponder"); Id) },
         false => std::ptr::null_mut(),
     };
     // SAFETY: null or an object this runtime allocated.
@@ -104,8 +101,7 @@ pub(crate) unsafe fn forward(receiver: Id, sel: Sel, event: Id) {
     }
     // SAFETY: the prototype the caller vouches for.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(next, sel, event);
+        objc::msg_send!(next, sel, event => Id; ());
     }
 }
 
@@ -163,10 +159,7 @@ fn chain(receiver: Id) -> Vec<Id> {
     push(&mut out, application);
     if !application.is_null() {
         // SAFETY: `-delegate` is `id (id, SEL)` on the application.
-        let delegate = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(application, objc::sel::get("delegate"))
-        };
+        let delegate = unsafe { objc::msg_send!(application, objc::sel::get("delegate"); Id) };
         push(&mut out, delegate);
     }
     out
@@ -374,8 +367,7 @@ unsafe extern "C" fn send_action(_receiver: Id, _sel: Sel, action: Sel, to: Id, 
     // SAFETY: an action method is `void (id, SEL, id)`; sent rather than
     // called so a guest's forwarding runs.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(target, action, from);
+        objc::msg_send!(target, action, from => Id; ());
     }
     1
 }
@@ -733,8 +725,7 @@ mod tests {
         let sender = responder(c"NSView");
         // SAFETY: `-addSubview:` is `void (id, SEL, id)` on views of this crate's.
         unsafe {
-            let add: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            add(parent, objc::sel::get("addSubview:"), child);
+            objc::msg_send!(parent, objc::sel::get("addSubview:"), child => Id; ());
         }
         // SAFETY: `-tryToPerform:with:` is `BOOL (id, SEL, SEL, id)`.
         let answered =
