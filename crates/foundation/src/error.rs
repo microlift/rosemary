@@ -311,10 +311,8 @@ pub mod cf {
             return std::ptr::null_mut();
         }
         // SAFETY: `objc_msgSend`, called as `-localizedDescription` is.
-        let description = unsafe {
-            let send: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            send(err, objc::sel::get("localizedDescription"))
-        };
+        let description =
+            unsafe { objc::msg_send!(err, objc::sel::get("localizedDescription"); Id) };
         match description.is_null() {
             true => description,
             false => objc::arc::retain(description),

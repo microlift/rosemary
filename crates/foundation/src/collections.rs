@@ -712,11 +712,7 @@ unsafe fn describe(object: Id) -> Vec<u8> {
         .and_then(|class| class.method(sel))
         .map(|_| {
             // SAFETY: `-description` is `id (id, SEL)`.
-            unsafe {
-                let f: unsafe extern "C" fn(Id, Sel) -> Id =
-                    std::mem::transmute(objc::msg::entry());
-                f(object, sel)
-            }
+            unsafe { objc::msg_send!(object, sel; Id) }
         })
         .filter(|described| !described.is_null());
     match described {
@@ -882,10 +878,7 @@ unsafe fn contents_of(receiver: Id, argument: Id, want_array: bool, url: bool, i
     let owned = match (found.is_null(), mutable) {
         (true, _) => std::ptr::null_mut(),
         // SAFETY: `-mutableCopy` is `id (id, SEL)` and answers +1.
-        (false, true) => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(found, objc::sel::get("mutableCopy"))
-        },
+        (false, true) => unsafe { objc::msg_send!(found, objc::sel::get("mutableCopy"); Id) },
         (false, false) => objc::arc::retain(found),
     };
     if init {
@@ -1000,10 +993,7 @@ unsafe extern "C" fn write_plist_to_file(receiver: Id, _sel: Sel, path: Id, atom
 /// `-writeToURL:atomically:`, for a file URL.
 unsafe extern "C" fn write_plist_to_url(receiver: Id, sel: Sel, url: Id, atomically: u8) -> u8 {
     // SAFETY: `NSString * (id, SEL)` on an `NSURL`.
-    let path = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(url, objc::sel::get("path"))
-    };
+    let path = unsafe { objc::msg_send!(url, objc::sel::get("path"); Id) };
     // SAFETY: as above.
     unsafe { write_plist_to_file(receiver, sel, path, atomically) }
 }

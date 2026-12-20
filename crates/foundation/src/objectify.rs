@@ -37,11 +37,7 @@ fn retained(value: &Value, what: &str) -> CFTypeRef {
             let sel = objc::sel::get("null");
             // SAFETY: `+null` is `id (Class, SEL)`, installed by `crate::value`,
             // and hands back a singleton this runtime keeps forever.
-            let null = unsafe {
-                let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
-                    std::mem::transmute(objc::msg::entry());
-                f(objc::class::ptr(class) as Id, sel)
-            };
+            let null = unsafe { objc::msg_send!(objc::class::ptr(class) as Id, sel; Id) };
             objc::arc::retain(null) as CFTypeRef
         }
         Value::Array(values) => {

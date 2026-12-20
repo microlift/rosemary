@@ -31,10 +31,7 @@ fn class(name: &std::ffi::CStr) -> Id {
 
 fn send0(receiver: Id, sel: &str) -> Id {
     // SAFETY: `id (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(sel))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(sel); Id) }
 }
 
 /// `CFAttributedStringCreate(CFAllocatorRef, CFStringRef, CFDictionaryRef)`.

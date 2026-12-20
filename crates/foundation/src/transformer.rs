@@ -29,10 +29,7 @@ fn text(string: Id) -> Option<String> {
 
 fn send(receiver: Id, sel: &str) -> Id {
     // SAFETY: `id (id, SEL)`, which each selector this is used with is.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(sel))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(sel); Id) }
 }
 
 fn instantiate(class: &'static objc::class::Class) -> Id {

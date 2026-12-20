@@ -417,10 +417,7 @@ fn own_fields(notification: Id) -> Option<&'static Notification> {
 /// Send `notification` an accessor that is `id (id, SEL)`.
 fn accessor(notification: Id, selector: &str) -> Id {
     // SAFETY: `-name`, `-object` and `-userInfo` are all `id (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(notification, objc::sel::get(selector))
-    }
+    unsafe { objc::msg_send!(notification, objc::sel::get(selector); Id) }
 }
 
 /// A notification's name, object and user info.
@@ -989,10 +986,7 @@ mod tests {
 
     fn send0(receiver: Id, selector: &str) -> Id {
         // SAFETY: every selector sent here is `id (id, SEL)`.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(receiver, objc::sel::get(selector))
-        }
+        unsafe { objc::msg_send!(receiver, objc::sel::get(selector); Id) }
     }
 
     /// What each center's observer heard, as `(center, name)`.
@@ -1231,10 +1225,8 @@ mod tests {
         crate::bootstrap();
         let class = objc::class::lookup(c"NSOperationQueue").expect("registered by `operation`");
         // SAFETY: `+new` is `id (Class, SEL)`.
-        let queue = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(objc::class::ptr(class) as Id, objc::sel::get("new"))
-        };
+        let queue =
+            unsafe { objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("new"); Id) };
         assert!(!queue.is_null());
 
         let (token, _block) =

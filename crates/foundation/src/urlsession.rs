@@ -1363,10 +1363,7 @@ fn new_session(configuration: Id, delegate: Id) -> Id {
 
 fn send_copy(object: Id) -> Id {
     // SAFETY: `id (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(object, objc::sel::get("copy"))
-    }
+    unsafe { objc::msg_send!(object, objc::sel::get("copy"); Id) }
 }
 
 unsafe extern "C" fn session_configuration(receiver: Id, _sel: Sel) -> Id {

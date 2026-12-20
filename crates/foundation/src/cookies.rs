@@ -214,10 +214,7 @@ unsafe fn host_and_path(url: Id) -> (String, String) {
         return (String::new(), "/".to_string());
     }
     // SAFETY: `-absoluteString` is `id (id, SEL)`.
-    let string = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(url, objc::sel::get("absoluteString"))
-    };
+    let string = unsafe { objc::msg_send!(url, objc::sel::get("absoluteString"); Id) };
     // SAFETY: an `NSString`, or nil.
     split_url(&unsafe { text(string) })
 }

@@ -487,10 +487,7 @@ mod tests {
 
     unsafe extern "C" fn proxy_key_enumerator(_: Id, _: Sel) -> Id {
         // SAFETY: `id (id, SEL)` on a dictionary.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(backing(), objc::sel::get("keyEnumerator"))
-        }
+        unsafe { objc::msg_send!(backing(), objc::sel::get("keyEnumerator"); Id) }
     }
 
     unsafe extern "C" fn count_pair(_: Id, _key: Id, _value: Id, _stop: *mut u8) {
