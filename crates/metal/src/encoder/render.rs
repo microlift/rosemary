@@ -130,6 +130,17 @@ pub(super) unsafe fn draw_indexed(
     let Some((device, command)) = encoder.prepare_draw(primitive, base_instance) else {
         return;
     };
+    // Keep the index buffer bound across draws at different offsets.
+    // Vulkan's firstIndex counts whole indices and is only 32 bits.
+    let (index_type, stride) = index_format(index_type);
+    let (index_offset, first_index) = if index_offset != 0
+        && index_offset.is_multiple_of(stride)
+        && let Ok(first) = u32::try_from(index_offset / stride)
+    {
+        (0, first)
+    } else {
+        (index_offset, 0)
+    };
     unsafe {
         bind_index_buffer(
             encoder,
@@ -146,7 +157,7 @@ pub(super) unsafe fn draw_indexed(
             command,
             index_count as u32,
             instance_count.max(1) as u32,
-            0,
+            first_index,
             base_vertex as i32,
             base_instance as u32,
         );
@@ -241,6 +252,8 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives_indirect(
     let Some((device, command)) = encoder.prepare_draw(primitive, 0) else {
         return;
     };
+    // An indirect draw's first index is in the argument buffer.
+    let (index_type, _) = index_format(index_type);
     unsafe {
         bind_index_buffer(
             encoder,
@@ -258,6 +271,14 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives_indirect(
     encoder.record(|| unsafe { device.cmd_draw_indexed_indirect(command, buffer, offset, 1, 20) });
 }
 
+fn index_format(index_type: u64) -> (vk::IndexType, u64) {
+    const UINT32: u64 = 1; // MTLIndexTypeUInt32
+    match index_type {
+        UINT32 => (vk::IndexType::UINT32, size_of::<u32>() as u64),
+        _ => (vk::IndexType::UINT16, size_of::<u16>() as u64),
+    }
+}
+
 /// # Safety
 ///
 /// `index_buffer` must be an `MTLBuffer` of this crate's.
@@ -265,22 +286,16 @@ unsafe fn bind_index_buffer(
     encoder: &mut Encoder,
     device: &ash::Device,
     command: vk::CommandBuffer,
-    index_type: u64,
+    index_type: vk::IndexType,
     index_buffer: Id,
     index_offset: u64,
 ) {
     // SAFETY: the caller guarantees the buffer's class.
     let buffer = unsafe { object::body::<Buffer>(index_buffer) };
-    encoder.command().retain(index_buffer);
-    let binding = (
-        buffer.device_buffer(),
-        index_offset,
-        match index_type {
-            1 => vk::IndexType::UINT32,
-            _ => vk::IndexType::UINT16,
-        },
-    );
+    let binding = (buffer.device_buffer(), index_offset, index_type);
+    // A buffer still bound is already retained by this command buffer.
     if encoder.index_buffer != binding {
+        encoder.command().retain(index_buffer);
         encoder.index_buffer = binding;
         // SAFETY: recording into this command buffer.
         unsafe { device.cmd_bind_index_buffer(command, binding.0, binding.1, binding.2) };
