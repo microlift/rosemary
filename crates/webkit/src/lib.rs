@@ -240,10 +240,24 @@ mod tests {
                 send!(configuration, "userContentController"; Id),
                 controller
             );
-            let object = objc::object::create_instance(class, 0);
-            let object = send!(object, "initWithFrame:configuration:",
-                frame => foundation::geometry::NSRect, configuration => Id; Id);
+            let make_view = || {
+                let view = objc::object::create_instance(class, 0);
+                send!(view, "initWithFrame:configuration:",
+                    frame => foundation::geometry::NSRect, configuration => Id; Id)
+            };
+            let object = make_view();
             assert_eq!(send!(object, "configuration"; Id), configuration);
+
+            // Link previews are per view, even with a shared configuration.
+            let other = make_view();
+            assert_eq!(send!(object, "allowsLinkPreview"; u8), 1);
+            send!(object, "setAllowsLinkPreview:", 0u8 => u8; ());
+            assert_eq!(send!(object, "allowsLinkPreview"; u8), 0);
+            assert_eq!(send!(other, "allowsLinkPreview"; u8), 1);
+            send!(object, "setAllowsLinkPreview:", 1u8 => u8; ());
+            assert_eq!(send!(object, "allowsLinkPreview"; u8), 1);
+            objc::arc::release(other);
+
             // A structure this large is returned through memory, so the
             // method is called directly rather than through `objc_msgSend`.
             let get = class.method(objc::sel::get("frame")).expect("-frame");

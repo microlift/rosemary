@@ -50,6 +50,8 @@ struct View {
     cursor: Option<&'static str>,
     /// `-customUserAgent`, which replaces the configuration's agent.
     custom_user_agent: Option<String>,
+    // FIXME (ACCURACY): WebKitGTK has no link preview UI.
+    allows_link_preview: bool,
     /// `-pageZoom`, the scale of the whole page.
     page_zoom: f64,
 }
@@ -901,6 +903,14 @@ unsafe extern "C" fn set_custom_user_agent(receiver: Id, _sel: Sel, agent: Id) {
     unsafe { apply_user_agent(engine, gtk, configuration, &agent) };
 }
 
+unsafe extern "C" fn allows_link_preview(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(with_object(receiver, |v| v.allows_link_preview).unwrap_or(true))
+}
+
+unsafe extern "C" fn set_allows_link_preview(receiver: Id, _sel: Sel, allowed: u8) {
+    with_object(receiver, |v| v.allows_link_preview = allowed != 0);
+}
+
 /// `-tabFocusesLinks` for the live views whose configuration holds
 /// `preferences`: a change on macOS reaches the views already made with them.
 pub(crate) fn apply_tab_focuses_links(preferences: Id, enabled: bool) {
@@ -1213,6 +1223,7 @@ unsafe extern "C" fn init_with_frame_configuration(
             modifier_flags: 0,
             cursor: None,
             custom_user_agent: None,
+            allows_link_preview: true,
             page_zoom: DEFAULT_PAGE_ZOOM,
         })
     });
@@ -2139,6 +2150,8 @@ pub fn install() {
         "evaluateJavaScript:completionHandler:" => evaluate_javascript, c"v32@0:8@16@?24";
         "customUserAgent" => custom_user_agent, c"@16@0:8";
         "setCustomUserAgent:" => set_custom_user_agent, c"v24@0:8@16";
+        "allowsLinkPreview" => allows_link_preview, c"c16@0:8";
+        "setAllowsLinkPreview:" => set_allows_link_preview, c"v20@0:8c16";
         "pageZoom" => page_zoom, c"d16@0:8";
         "setPageZoom:" => set_page_zoom, c"v24@0:8d16";
         "setValue:forKey:" => set_value_for_key, c"v32@0:8@16@24";
