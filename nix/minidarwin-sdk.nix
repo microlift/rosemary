@@ -1,11 +1,14 @@
-{ lib, stdenvNoCC, fetchurl }:
+{ lib, stdenvNoCC, fetchurl, arch }:
 
 # MiniDarwin's SDK: the headers and stubs of the base system Rosemary ships,
 # from the release crates/prefix/src/specs pins for the rootfs. The hash is the
 # artifact's own, as that release's spec records it.
 let
   release = 21;
-  arch = "aarch64";
+  sha256 = {
+    aarch64 = "a01922e617075558f5f0f609e6a4fba68a334fd8eef442256cbe8c3c80d6d30f";
+    x86_64 = "0e43735673b3dfaecea82bda1627d9bff89ba6c00f930620760b3ac081331745";
+  }.${arch};
   spec = ../crates/prefix/src/specs + "/minidarwin-rootfs-${arch}-r${toString release}.spec.yaml";
 in
 assert lib.assertMsg (builtins.pathExists spec)
@@ -16,7 +19,7 @@ stdenvNoCC.mkDerivation {
 
   src = fetchurl {
     url = "https://github.com/microlift/minidarwin/releases/download/v${toString release}.0.0/minidarwin-sdk-${arch}-r${toString release}.tar.gz";
-    sha256 = "a01922e617075558f5f0f609e6a4fba68a334fd8eef442256cbe8c3c80d6d30f";
+    inherit sha256;
   };
   dontUnpack = true;
   dontConfigure = true;

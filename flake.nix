@@ -51,16 +51,22 @@
               doCheck = false;
             });
           };
-          # Rosemary for Apple silicon Macs, cross-compiled against the
-          # Rosemary SDK; see docs/sdk.md.
-          macos = rec {
-            minidarwin-sdk = pkgs.callPackage ./nix/minidarwin-sdk.nix { };
+          # Rosemary for Macs, cross-compiled against the Rosemary SDK; see
+          # docs/sdk.md.
+          macos = arch: rec {
+            minidarwin-sdk = pkgs.callPackage ./nix/minidarwin-sdk.nix { inherit arch; };
             sdk = pkgs.callPackage ./nix/sdk.nix { inherit craneLib minidarwin-sdk; };
             rosemary = pkgs.callPackage ./nix/macos.nix {
               craneLib = (crane.mkLib pkgs).overrideToolchain
-                (toolchain.override { targets = [ "aarch64-apple-darwin" ]; });
+                (toolchain.override { targets = [ "${arch}-apple-darwin" ]; });
               rosemary-sdk = sdk;
+              inherit arch;
             };
+          };
+          macosPackages = arch: let m = macos arch; in {
+            "rosemary-sdk-${arch}-darwin" = m.sdk;
+            "rosemary-${arch}-darwin" = m.rosemary;
+            "rosemary-${arch}-darwin-archive" = m.rosemary.archive;
           };
 
           portable = rec {
@@ -97,17 +103,14 @@
           default = release;
           rosemary = release;
           rosemary-debug = rosemary "debug";
-        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux ({
           rosemary-launcher = portable.launcher;
           rosemary-fhs = portable.fhs;
           rosemary-bundle = portable.bundle;
           rosemary-appimage = portable.appimage;
           rosemary-steam-tool = portable.steamTool;
           rosemary-steam-tool-archive = portable.steamTool.archive;
-          rosemary-sdk-aarch64-darwin = macos.sdk;
-          rosemary-aarch64-darwin = macos.rosemary;
-          rosemary-aarch64-darwin-archive = macos.rosemary.archive;
-        });
+        } // macosPackages "aarch64" // macosPackages "x86_64"));
 
       # Builds the Steam tool around any rosemary package.
       lib = forAllSystems (system: {

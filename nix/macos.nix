@@ -10,22 +10,29 @@
 , gnutar
 , gzip
 , rosemary-sdk
+, arch
 }:
 
-# Rosemary for Apple silicon Macs, cross-compiled with LLVM against the
-# Rosemary SDK (nix/sdk.nix): no Mac, Xcode or Apple SDK takes part.
+# Rosemary for Macs, cross-compiled with LLVM against the Rosemary SDK
+# (nix/sdk.nix): no Mac, Xcode or Apple SDK takes part.
 let
   workspace = import ./workspace.nix { inherit lib craneLib; };
-  target = "aarch64-apple-darwin";
+  target = "${arch}-apple-darwin";
+  targetEnv = lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] target);
+  appleArch = { aarch64 = "arm64"; x86_64 = "x86_64"; }.${arch};
+  macs = { aarch64 = "Apple silicon Macs"; x86_64 = "Intel Macs"; }.${arch};
   # Rust's own minimum for the target.
-  deploymentTarget = "11.0";
+  deploymentTarget = { aarch64 = "11.0"; x86_64 = "10.12"; }.${arch};
+  # Hypervisor.framework's arm64 API is the only one the companion uses.
+  withHv = arch == "aarch64";
+  binaries = [ "rosemary" ] ++ lib.optional withHv "rosemary-hv";
 
   # One driver compiles C and C++ and links: cc-rs and libffi's configure link
   # test programs with the compiler they are given. Without `-fuse-ld=lld`,
   # clang takes the linker for ld64 and leaves out `-platform_version`.
   driver = name: writeShellScript "${target}-${name}" ''
     exec ${llvmPackages.clang-unwrapped}/bin/${name} \
-      --target=arm64-apple-macos${deploymentTarget} -isysroot ${rosemary-sdk} \
+      --target=${appleArch}-apple-macos${deploymentTarget} -isysroot ${rosemary-sdk} \
       -fuse-ld=lld --ld-path=${lld}/bin/ld64.lld -Wno-unused-command-line-argument "$@"
   '';
   cc = driver "clang";
@@ -35,13 +42,14 @@ let
     pname = "rosemary-${target}";
     strictDeps = true;
 
-    cargoExtraArgs = "--locked --package rosemary --bin rosemary --package hypervisor --bin rosemary-hv";
+    cargoExtraArgs = "--locked --package rosemary --bin rosemary"
+      + lib.optionalString withHv " --package hypervisor --bin rosemary-hv";
     CARGO_PROFILE = "release";
     CARGO_BUILD_TARGET = target;
-    CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER = cc;
-    CC_aarch64_apple_darwin = cc;
-    CXX_aarch64_apple_darwin = driver "clang++";
-    AR_aarch64_apple_darwin = "${llvmPackages.llvm}/bin/llvm-ar";
+    "CARGO_TARGET_${targetEnv}_LINKER" = cc;
+    "CC_${arch}_apple_darwin" = cc;
+    "CXX_${arch}_apple_darwin" = driver "clang++";
+    "AR_${arch}_apple_darwin" = "${llvmPackages.llvm}/bin/llvm-ar";
     SDKROOT = rosemary-sdk;
     MACOSX_DEPLOYMENT_TARGET = deploymentTarget;
 
@@ -72,6 +80,7 @@ let
     # `codesign -s -`; the companion needs its entitlement to create a VM.
     postFixup = ''
       rcodesign sign --binary-identifier rosemary $out/bin/rosemary
+    '' + lib.optionalString withHv ''
       rcodesign sign --binary-identifier rosemary-hv \
         --entitlements-xml-file ${../crates/hypervisor/hypervisor.entitlements} \
         $out/bin/rosemary-hv
@@ -80,10 +89,10 @@ let
     doInstallCheck = true;
     installCheckPhase = ''
       runHook preInstallCheck
-      for bin in $out/bin/rosemary $out/bin/rosemary-hv; do
+      for bin in ${lib.concatMapStringsSep " " (b: "$out/bin/${b}") binaries}; do
         archs=$(llvm-lipo -archs $bin | tr -d ' ')
-        if [ "$archs" != arm64 ]; then
-          echo "$bin is $archs, not arm64" >&2
+        if [ "$archs" != ${appleArch} ]; then
+          echo "$bin is $archs, not ${appleArch}" >&2
           exit 1
         fi
         # Anything outside the system would tie the download to one Mac's
@@ -99,7 +108,7 @@ let
     passthru = { inherit archive; };
 
     meta = {
-      description = "Rosemary for Apple silicon Macs, cross-compiled";
+      description = "Rosemary for ${macs}, cross-compiled";
       license = with lib.licenses; [ mit asl20 ];
       mainProgram = "rosemary";
     };
@@ -107,10 +116,10 @@ let
 
   # The release archive: sorted entries, fixed owners and SOURCE_DATE_EPOCH's
   # time, as the other archives have.
-  archiveName = "Rosemary-${workspace.version}-aarch64-macos";
+  archiveName = "Rosemary-${workspace.version}-${arch}-macos";
   archive = runCommand archiveName { nativeBuildInputs = [ gnutar gzip ]; } ''
     mkdir -p stage/Rosemary/bin stage/Rosemary/share/doc/rosemary $out
-    install -m755 ${rosemary}/bin/rosemary ${rosemary}/bin/rosemary-hv stage/Rosemary/bin/
+    install -m755 ${lib.concatMapStringsSep " " (b: "${rosemary}/bin/${b}") binaries} stage/Rosemary/bin/
     install -m644 ${../packaging/macos/README.txt} stage/Rosemary/README.txt
     install -m644 ${../LICENSE} stage/Rosemary/share/doc/rosemary/LICENSE
     tar -C stage --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \

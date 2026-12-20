@@ -6,8 +6,10 @@ which describes the base system Rosemary ships, with what Rosemary supplies at
 run time laid over it by the `sdk` tool (`crates/sdk`):
 
 ```sh
-nix build .#rosemary-sdk-aarch64-darwin
+nix build .#rosemary-sdk-aarch64-darwin   # or rosemary-sdk-x86_64-darwin
 ```
+
+Each architecture has its own, laid over MiniDarwin's SDK for it.
 
 Rosemary's own macOS build is compiled against it, so the SDK is exercised on
 every release.
@@ -42,16 +44,18 @@ the copy here should be removed.
 On a Linux host:
 
 ```sh
-nix build .#rosemary-aarch64-darwin           # bin/rosemary, bin/rosemary-hv
-nix build .#rosemary-aarch64-darwin-archive   # the release archive
+nix build .#rosemary-aarch64-darwin           # Apple silicon: bin/rosemary, bin/rosemary-hv
+nix build .#rosemary-x86_64-darwin            # Intel: bin/rosemary
+nix build .#rosemary-aarch64-darwin-archive   # a release archive (x86_64 likewise)
 ```
 
-This cross-compiles with clang and `ld64.lld` against the SDK, for Apple
-silicon only. The build fails unless both binaries are arm64, validly signed,
-and link nothing outside `/usr/lib` and `/System/Library`. Both are signed ad
-hoc with `rcodesign`, after the build has rewritten their store paths;
-`rosemary-hv` carries the hypervisor entitlement. The `macos` workflow runs the
-same build on a Linux runner.
+This cross-compiles with clang and `ld64.lld` against the SDK for that
+architecture. `rosemary-hv` drives Hypervisor.framework's arm64 API, so only
+the Apple silicon build has it. The build fails unless every binary is of its
+architecture, validly signed, and links nothing outside `/usr/lib` and
+`/System/Library`. They are signed ad hoc with `rcodesign`, after the build has
+rewritten their store paths; `rosemary-hv` carries the hypervisor entitlement.
+The `macos` workflow runs the same builds on a Linux runner.
 
 The SDK is built from the workspace, so a change to any crate rebuilds it, and
 with it the macOS build's third-party dependencies, which compile against it.
@@ -74,4 +78,5 @@ become a generated library: declare its API in its crate and add it to
 `nix/minidarwin-sdk.nix` pins the SDK from the same MiniDarwin release as the
 rootfs specs in `crates/prefix/src/specs`, and refuses to evaluate once the
 rootfs pin moves. Update its `release` and `sha256` (the artifact hash in that
-release's `minidarwin-sdk-aarch64-rN.spec.yaml`) together with the specs.
+release's `minidarwin-sdk-<arch>-rN.spec.yaml`, one per architecture)
+together with the specs.

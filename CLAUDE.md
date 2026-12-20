@@ -22,6 +22,7 @@ cargo build --release --bin rosemary                                  # optimize
 cargo run --release --bin rosemary -- run --emulated <mach-o> [args]  # run a guest through the lifter explicitly
 cargo run --release --bin rosemary -- run --native <mach-o> [args]
 nix build .#rosemary-aarch64-darwin                                   # cross-compile for Apple silicon on Linux (docs/sdk.md)
+nix build .#rosemary-x86_64-darwin                                    # cross-compile for Intel Macs on Linux
 cargo test --release                                                  # full workspace test suite
 cargo test --release --test objc -- msgsend                           # one integration-test target + filter
 cargo check -p machish --no-default-features                          # verify the loader stays no_std

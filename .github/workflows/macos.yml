@@ -13,13 +13,17 @@ permissions:
 
 jobs:
   build:
-    name: package (aarch64-macos)
+    name: package (${{ matrix.arch }}-macos)
     runs-on: ubuntu-latest
     timeout-minutes: 180
     permissions:
       contents: read
       id-token: write
       attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64, x86_64]
     steps:
       - uses: actions/checkout@v7
 
@@ -36,22 +40,22 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - name: Build
-        run: nix build --print-build-logs -o result-macos .#rosemary-aarch64-darwin-archive
+        run: nix build --print-build-logs -o result-macos .#rosemary-${{ matrix.arch }}-darwin-archive
 
       # Not a compile: a difference means the download is not reproducible.
       - name: Check determinism
-        run: nix build --print-build-logs --rebuild .#rosemary-aarch64-darwin-archive
+        run: nix build --print-build-logs --rebuild .#rosemary-${{ matrix.arch }}-darwin-archive
 
       - name: Collect
         id: collect
         run: |
           set -euo pipefail
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          name="Rosemary-${version}-aarch64-macos"
+          name="Rosemary-${version}-${{ matrix.arch }}-macos"
           mkdir dist
           cp "result-macos/${name}.tar.gz" dist/
           chmod u+w dist/*
-          (cd dist && sha256sum -- * | tee SHA256SUMS.aarch64-macos)
+          (cd dist && sha256sum -- * | tee SHA256SUMS.${{ matrix.arch }}-macos)
           echo "name=${name}" >> "$GITHUB_OUTPUT"
 
       # Provenance for every push, as the other archives have. Pull requests
