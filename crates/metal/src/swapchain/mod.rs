@@ -781,15 +781,6 @@ fn recoverable_composite_rebuild_failure(reason: &str) -> bool {
         || reason.contains("ERROR_INITIALIZATION_FAILED")
 }
 
-// Converted SDL windows cannot use SDL_GetWindowSurface as fallback.
-// Terminal allocation/device failures stop the window, while transient
-// staging failures leave the Metal drawable queued for a later retry.
-fn terminal_composite_staging_failure(reason: &str) -> bool {
-    reason.contains("ERROR_DEVICE_LOST")
-        || reason.contains("ERROR_OUT_OF_HOST_MEMORY")
-        || reason.contains("ERROR_OUT_OF_DEVICE_MEMORY")
-}
-
 /// CPU backing-store damage is needed only once the *first* frame of a new
 /// Metal layer has actually entered the Vulkan window accumulator.
 fn composite_first_stage_needs_store(
@@ -1785,13 +1776,11 @@ fn present_impl(
             Ok(staged) => Ok(staged),
             Err(reason) if sdl3::video::vulkan::owns_window(frame.window) => {
                 gpu::trace(format!("converted layer staging failed: {reason}"));
-                if typed_device_loss || terminal_composite_staging_failure(&reason) {
-                    if typed_device_loss || reason.contains("ERROR_DEVICE_LOST") {
-                        record_device_loss(gpu);
-                    } else {
-                        window_swapchain.present_failure.store(2, Ordering::Release);
-                        wake_compositor_worker(&window_swapchain);
-                    }
+                // Converted SDL windows cannot fall back to SDL_GetWindowSurface.
+                // Only a lost device is final: out-of-memory leaves the device
+                // usable, and memory the guest frees lets a retry succeed.
+                if typed_device_loss || reason.contains("ERROR_DEVICE_LOST") {
+                    record_device_loss(gpu);
                     finish_source(owner.take());
                     Ok(Some(true))
                 } else {

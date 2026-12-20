@@ -113,7 +113,10 @@ pub(crate) fn new_buffer(gpu: &'static Gpu, length: usize, options: u64, fill: g
         },
     };
     let buffer = wrap_buffer(gpu, inner, options, host);
-    if !buffer.is_null() && !gpu.unified_memory && storage_mode(options) == MTL_STORAGE_MODE_MANAGED
+    if !buffer.is_null()
+        && !gpu.unified_memory
+        && storage_mode(options) == MTL_STORAGE_MODE_MANAGED
+        && gpu.private_memory_to_spare(length as u64)
     {
         match gpu.create_private_buffer(length as u64, gpu::Fill::Overwritten) {
             Ok(copy) => {

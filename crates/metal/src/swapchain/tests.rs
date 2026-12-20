@@ -15360,33 +15360,18 @@ fn converted_fifo_staging_failure_never_uses_cpu_fallback_or_dirties_first_layer
         window as usize
     ));
 
-    // The terminal error must also wake a clean, parked FIFO worker so it
-    // can retire instead of retaining the window indefinitely.
-    ensure_layer_compositor_worker(window as usize, &entry);
+    // Running out of memory leaves the device usable: a guest which frees
+    // memory must see its window presented again.
     {
         let mut state = entry.state.lock().unwrap();
         state.injected_stage_vk_error = Some(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
     }
     assert_eq!(
         present_nonblocking(gpu, child_layer, &frame, &source, &[]),
-        Ok(Some(true)),
-        "terminal FIFO error must not be routed to unusable SDL readback"
+        Ok(None),
+        "out-of-memory staging must keep the drawable for a retry"
     );
-    assert_eq!(entry.present_failure.load(Ordering::Acquire), 2);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !entry
-        .worker
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|h| h.is_finished())
-    {
-        assert!(
-            Instant::now() < deadline,
-            "terminal staging left FIFO worker asleep"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    assert_eq!(entry.present_failure.load(Ordering::Acquire), 0);
     forget_window(window);
     drop(entry);
     sdl3::video::destroy_window(window);
