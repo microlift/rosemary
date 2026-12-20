@@ -635,12 +635,18 @@ mod tests {
     fn a_server_run_by_another_user_is_refused() {
         // SAFETY: `getuid` has no preconditions.
         let me = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
         let other = Peer {
             pid: Some(1),
             uid: me.wrapping_add(1),
+            gid,
         };
         assert!(!is_this_user(Some(other)));
         assert!(!is_this_user(None));
-        assert!(is_this_user(Some(Peer { pid: None, uid: me })));
+        assert!(is_this_user(Some(Peer {
+            pid: None,
+            uid: me,
+            gid
+        })));
     }
 }
