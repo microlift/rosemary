@@ -38,6 +38,10 @@ fn set_window(controller: Id, value: Id) {
     if !value.is_null() {
         // SAFETY: an `NSWindow`, which answers it.
         unsafe { send_object(value, "setWindowController:", controller) };
+        let name = objc::arc::associated(controller, key_of(&FRAME_AUTOSAVE_NAME));
+        if !name.is_null() {
+            apply_frame_autosave_name(value, name);
+        }
     }
     if !old.is_null() {
         // SAFETY: as above; the old window no longer has this controller.
@@ -74,6 +78,7 @@ unsafe extern "C" fn init_with_nib_path_owner(receiver: Id, _sel: Sel, path: Id,
 static NIB_NAME: u8 = 0;
 static NIB_PATH: u8 = 0;
 static OWNER: u8 = 0;
+static FRAME_AUTOSAVE_NAME: u8 = 0;
 /// The nib's top-level objects, which the controller owns once loaded.
 static TOP_LEVEL: u8 = 0;
 /// Set once loading has been tried, so a nib without a window is not
@@ -221,6 +226,32 @@ unsafe extern "C" fn set_window_of(receiver: Id, _sel: Sel, value: Id) {
     set_window(receiver, value);
 }
 
+fn apply_frame_autosave_name(window: Id, name: Id) {
+    // SAFETY: `-setFrameAutosaveName:` is `BOOL (id, SEL, NSString *)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Id) -> u8 = std::mem::transmute(objc::msg::entry());
+        f(window, objc::sel::get("setFrameAutosaveName:"), name);
+    }
+}
+
+unsafe extern "C" fn frame_autosave_name(receiver: Id, _sel: Sel) -> Id {
+    let name = objc::arc::associated(receiver, key_of(&FRAME_AUTOSAVE_NAME));
+    if name.is_null() {
+        objc::arc::autorelease(foundation::string::from_str(""))
+    } else {
+        name
+    }
+}
+
+unsafe extern "C" fn set_frame_autosave_name(receiver: Id, _sel: Sel, name: Id) {
+    let key = key_of(&FRAME_AUTOSAVE_NAME);
+    objc::arc::set_associated_with_policy(receiver, key, name, 3);
+    let window = window(receiver);
+    if !window.is_null() {
+        apply_frame_autosave_name(window, objc::arc::associated(receiver, key));
+    }
+}
+
 /// The window, through `-window` so a nib is loaded first.
 fn loaded_window(receiver: Id) -> Id {
     // SAFETY: `-window` is `id (id, SEL)`.
@@ -280,6 +311,8 @@ pub(crate) fn install() {
         "synchronizeWindowTitleWithDocumentName" => nothing, c"v16@0:8";
         "window" => window_of, c"@16@0:8";
         "setWindow:" => set_window_of, c"v24@0:8@16";
+        "windowFrameAutosaveName" => frame_autosave_name, c"@16@0:8";
+        "setWindowFrameAutosaveName:" => set_frame_autosave_name, c"v24@0:8@16";
         "showWindow:" => show_window, c"v24@0:8@16";
         "close" => close, c"v16@0:8";
         "isWindowLoaded" => is_window_loaded, c"c16@0:8";
@@ -289,7 +322,6 @@ pub(crate) fn install() {
     });
     crate::props::properties!(class, {
         assigned "document", "setDocument:";
-        copied "windowFrameAutosaveName", "setWindowFrameAutosaveName:";
         bool "shouldCloseDocument", "setShouldCloseDocument:";
     });
     // AppKit's default is to cascade.

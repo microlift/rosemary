@@ -47,7 +47,18 @@ send!(send_void() -> ());
 send!(send_void_id(value: Id) -> ());
 send!(send_void_bool(value: bool) -> ());
 send!(send_void_f64(value: f64) -> ());
+send!(send_bool() -> bool);
 send!(send_bool_isize(value: isize) -> bool);
+
+pub(crate) fn is_zoomed(window: Window) -> bool {
+    if !video::is_video_thread() {
+        return false;
+    }
+    video::cocoa_window(window).is_some_and(|window| {
+        // SAFETY: the host NSWindow on the Cocoa video thread.
+        unsafe { send_bool(window, c"isZoomed") }
+    })
+}
 
 /// Set the host `NSApp`'s activation policy, on the main thread AppKit wants.
 pub fn set_activation_policy(policy: isize) {

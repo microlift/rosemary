@@ -4,6 +4,8 @@ use crate::signal::{Code, Context};
 
 pub const SIGEMT: Option<c_int> = None;
 pub const SIGINFO: Option<c_int> = None;
+/// The fault's code, not its signal, says whether anything was mapped.
+pub const FAULT_SIGNAL_IS_THE_REASON: bool = false;
 
 pub fn code(_signo: c_int, _code: c_int) -> Code {
     Code::Unknown

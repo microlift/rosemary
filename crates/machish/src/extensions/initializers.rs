@@ -17,9 +17,9 @@ impl<S: MachSpec> Extension<S> for InitializersExtension {
     }
 
     fn claims(&self, obj: &MachObject<'_, S>) -> bool {
-        obj.sections
-            .iter()
-            .any(|s| s.is_initializers() || s.is_mod_term() || s.is_dyld_data())
+        obj.sections.iter().any(|s| {
+            s.is_initializers() || s.is_mod_term() || s.is_dyld_data() || s.is_program_vars()
+        })
     }
 
     fn observe(
@@ -35,6 +35,11 @@ impl<S: MachSpec> Extension<S> for InitializersExtension {
             .sections
             .iter()
             .find(|s| s.is_dyld_data())
+            .map(|s| s.addr.wrapping_add(slide));
+        report.program_vars = obj
+            .sections
+            .iter()
+            .find(|s| s.is_program_vars())
             .map(|s| s.addr.wrapping_add(slide));
         Ok(())
     }

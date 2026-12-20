@@ -1,5 +1,6 @@
 use microlift::arch::x86_64::context::RegisterContext;
 use static_init::dynamic;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use darwin::signal::{Disposition, flag, signum};
 
@@ -80,8 +81,38 @@ fn recorded() -> &'static std::sync::Mutex<std::collections::HashMap<i32, SigAct
     &MAP
 }
 
+/// Darwin's `SIGSEGV` and `SIGBUS`, a bit each, while the guest has a handler for
+/// them. Read by a signal handler, so not behind [`recorded`]'s lock.
+static FAULT_HANDLERS: AtomicU32 = AtomicU32::new(0);
+
+/// Note what the guest installed for `signum`, its own address for `handler`.
+fn note_handler(signum: i32, handler: u64) {
+    if !matches!(signum, signum::SIGSEGV | signum::SIGBUS) {
+        return;
+    }
+    match is_sentinel(handler) {
+        true => FAULT_HANDLERS.fetch_and(!(1 << signum), Ordering::AcqRel),
+        false => FAULT_HANDLERS.fetch_or(1 << signum, Ordering::AcqRel),
+    };
+}
+
+/// Whether the guest has a handler for the memory fault `signum`. Async-signal-safe.
+pub(crate) fn handles_fault(signum: i32) -> bool {
+    FAULT_HANDLERS.load(Ordering::Acquire) & (1 << signum) != 0
+}
+
+/// Whether the guest has a handler for either memory fault. One load.
+#[inline(always)]
+pub(crate) fn handles_faults() -> bool {
+    FAULT_HANDLERS.load(Ordering::Relaxed) != 0
+}
+
 /// Say once, per signal, that a disposition was taken and will not be delivered.
 fn say_undeliverable(signum: i32) {
+    // A fault in translated code reaches them; see [`crate::recover`].
+    if matches!(signum, signum::SIGSEGV | signum::SIGBUS) && crate::jit::fault_states() {
+        return;
+    }
     static SAID: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.contains(&signum) {
@@ -142,6 +173,7 @@ pub(crate) fn reset_if_one_shot(signum: i32, action: &Disposition) {
     if !one_shot || matches!(signum, signum::SIGILL | signum::SIGTRAP) {
         return;
     }
+    note_handler(signum, 0);
     if take_recorded(signum).is_none() {
         // SAFETY: the default disposition.
         unsafe { darwin::signal::sigaction(signum, Some(Disposition::default()), None) };
@@ -167,6 +199,9 @@ pub fn signal(
     // runtime compiled or one of the kernel's own sentinels. The signal
     // *number* is Darwin's, which is why this does not go straight to `libc`.
     let previous = unsafe { darwin::signal::signal(signum, handler) };
+    if previous != u64::MAX {
+        note_handler(signum, ctx.rsi);
+    }
     ctx.rax = if previous == u64::MAX {
         previous
     } else if let Some(recorded) = take_recorded(signum) {
@@ -191,6 +226,7 @@ pub fn sigaction(
 
     // The guest's own struct is never rewritten.
     let mut act = None;
+    let mut guest_handler = None;
     if act_va != 0 {
         let mut bytes = [0u8; SigAction::SIZE];
         mem.read(act_va, &mut bytes).map_err(|_| AbiError::Memory {
@@ -198,11 +234,13 @@ pub fn sigaction(
             addr: act_va,
         })?;
         let mut a = SigAction::from_bytes(bytes);
+        guest_handler = Some(a.handler);
         let siginfo = a.flags & SA_SIGINFO != 0 && !is_sentinel(a.handler);
         if siginfo && !crate::siginfo::deliverable(signum) {
             // Accepted, recorded, and never installed. See the module note: the
             // installation is honest, the delivery would not be.
             say_undeliverable(signum);
+            note_handler(signum, a.handler);
             let previous = recorded()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -257,6 +295,9 @@ pub fn sigaction(
             // trampoline this runtime compiled.
             Some(a) => unsafe { darwin::signal::sigaction(signum, Some(a.into()), None) },
         };
+        if let (0, Some(handler)) = (rc, guest_handler) {
+            note_handler(signum, handler);
+        }
         crate::shims::set_int_return(ctx, rc);
         return Ok(());
     }
@@ -274,6 +315,9 @@ pub fn sigaction(
         )
     };
 
+    if let (0, Some(handler)) = (rc, guest_handler) {
+        note_handler(signum, handler);
+    }
     if rc == 0 && old_va != 0 {
         let mut old = SigAction::from(old);
         match installed {

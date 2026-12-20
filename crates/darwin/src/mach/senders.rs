@@ -3,6 +3,9 @@ use std::sync::Mutex;
 
 use super::wire::Address;
 
+// A close in another thread may leave poll asleep on the old descriptor.
+const WAKE_CHECK_INTERVAL_MS: c_int = 1000;
+
 struct Request {
     notify: Address,
     sync: u32,
@@ -17,10 +20,57 @@ struct Entry {
     request: Option<Request>,
 }
 
+struct WakeFd {
+    fd: c_int,
+    identity: (libc::dev_t, libc::ino_t),
+    access: c_int,
+}
+
+impl WakeFd {
+    fn new(fd: c_int) -> Option<Self> {
+        let identity = Self::identity(fd)?;
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
+            return None;
+        }
+        Some(Self {
+            fd,
+            identity,
+            access: flags & libc::O_ACCMODE,
+        })
+    }
+
+    fn identity(fd: c_int) -> Option<(libc::dev_t, libc::ino_t)> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } < 0 {
+            return None;
+        }
+        let stat = unsafe { stat.assume_init() };
+        Some((stat.st_dev, stat.st_ino))
+    }
+
+    fn is_current(&self) -> bool {
+        let flags = unsafe { libc::fcntl(self.fd, libc::F_GETFL) };
+        flags >= 0
+            && flags & libc::O_ACCMODE == self.access
+            && Self::identity(self.fd) == Some(self.identity)
+    }
+
+    fn close_if_current(self) {
+        // The guest may have closed and reused either descriptor number.
+        if self.is_current() {
+            unsafe { libc::close(self.fd) };
+        }
+    }
+}
+
 struct Registry {
     entries: Vec<Entry>,
     owner: u32,
-    wake: Option<(c_int, c_int)>,
+    wake: Option<[WakeFd; 2]>,
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
@@ -38,12 +88,27 @@ fn prepare(registry: &mut Registry) -> bool {
     if registry.owner == me && registry.wake.is_some() {
         return true;
     }
-    // A fork child: close what the parent's thread was tracking. The listeners
-    // stay open - their `Receiver`s own them - but are no longer accepted from.
-    for entry in registry.entries.drain(..) {
-        for claim in entry.claims {
-            // SAFETY: a descriptor this registry accepted and still owns.
-            unsafe { libc::close(claim) };
+    if registry.owner != me {
+        // A fork child keeps the Receivers' listeners, but they are no longer watched.
+        for entry in registry.entries.drain(..) {
+            for claim in entry.claims {
+                // SAFETY: a descriptor this registry accepted and still owns.
+                unsafe { libc::close(claim) };
+            }
+        }
+        if let Some(wake) = registry.wake.take() {
+            for fd in wake {
+                fd.close_if_current();
+            }
+        }
+    } else {
+        // Discard closed descriptors before pipe() can reuse their numbers.
+        for entry in &mut registry.entries {
+            if entry.listener >= 0 && !is_open(entry.listener) {
+                entry.listener = -1;
+                entry.complete = false;
+            }
+            entry.claims.retain(|&fd| is_open(fd));
         }
     }
     let mut pipe = [0 as c_int; 2];
@@ -51,18 +116,16 @@ fn prepare(registry: &mut Registry) -> bool {
     if unsafe { libc::pipe(pipe.as_mut_ptr()) } < 0 {
         return false;
     }
-    for fd in pipe {
-        // SAFETY: descriptors just opened.
-        unsafe {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+    let [Some(read), Some(write)] = pipe.map(WakeFd::new) else {
+        for fd in pipe {
+            unsafe { libc::close(fd) };
         }
-    }
-    let read = pipe[0];
+        return false;
+    };
+    let wake_read = read.fd;
     let started = std::thread::Builder::new()
         .name("mach-senders".into())
-        .spawn(move || run(read, me))
+        .spawn(move || run(wake_read, me))
         .is_ok();
     if !started {
         for fd in pipe {
@@ -72,13 +135,17 @@ fn prepare(registry: &mut Registry) -> bool {
         return false;
     }
     registry.owner = me;
-    registry.wake = Some((pipe[0], pipe[1]));
+    registry.wake = Some([read, write]);
     true
 }
 
+fn is_open(fd: c_int) -> bool {
+    unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
+}
+
 fn wake(registry: &Registry) {
-    if let Some((_, write)) = registry.wake {
-        unsafe { libc::write(write, [0u8].as_ptr().cast(), 1) };
+    if let Some([_, write]) = &registry.wake {
+        unsafe { libc::write(write.fd, [0u8].as_ptr().cast(), 1) };
     }
 }
 
@@ -125,7 +192,7 @@ pub fn untrack(address: Address) -> Option<Taken> {
 pub fn request(address: Address, notify: Option<Address>, sync: u32) -> bool {
     let mut registry = lock();
     let me = std::process::id();
-    if registry.owner != me {
+    if registry.owner != me || !prepare(&mut registry) {
         return false;
     }
     let Some(entry) = registry.entries.iter_mut().find(|e| e.address == address) else {
@@ -175,9 +242,15 @@ fn run(wake_read: c_int, owner: u32) {
             }
         }
         // SAFETY: `polled` is exactly the live `pollfd`s the count names.
-        let rc = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, -1) };
-        if rc < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return;
+        let rc = unsafe {
+            libc::poll(
+                polled.as_mut_ptr(),
+                polled.len() as libc::nfds_t,
+                WAKE_CHECK_INTERVAL_MS,
+            )
+        };
+        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
         }
 
         let mut due = Vec::new();
@@ -185,6 +258,28 @@ fn run(wake_read: c_int, owner: u32) {
             let mut registry = lock();
             if registry.owner != owner {
                 return;
+            }
+            let wake_events = polled[0].revents;
+            let wake_broken = wake_events & (libc::POLLNVAL | libc::POLLHUP | libc::POLLERR) != 0
+                || (rc == 0 || wake_events != 0)
+                    && registry
+                        .wake
+                        .as_ref()
+                        .is_some_and(|wake| wake.iter().any(|fd| !fd.is_current()));
+            if rc < 0 || wake_broken {
+                if let Some(wake) = registry.wake.take() {
+                    for fd in wake {
+                        fd.close_if_current();
+                    }
+                }
+                // A registration may already have tried to wake this thread.
+                if wake_broken && prepare(&mut registry) {
+                    wake(&registry);
+                }
+                return;
+            }
+            if rc == 0 {
+                continue;
             }
             for (item, poll) in what.iter().zip(&polled) {
                 if poll.revents == 0 {
@@ -206,6 +301,11 @@ fn run(wake_read: c_int, owner: u32) {
                         else {
                             continue;
                         };
+                        if poll.revents & libc::POLLNVAL != 0 {
+                            entry.listener = -1;
+                            entry.complete = false;
+                            continue;
+                        }
                         loop {
                             // SAFETY: the registry's own listener; no peer
                             // address is wanted.
@@ -341,5 +441,129 @@ fn closed(fd: c_int) -> bool {
         }
         let error = std::io::Error::last_os_error().raw_os_error();
         return !matches!(error, Some(libc::EAGAIN) | Some(libc::EINTR));
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+    use crate::mach::wire;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::time::{Duration, Instant};
+
+    const CLOSED_ENDS: &str = "ROSEMARY_MACH_SENDERS_TEST_CLOSED_ENDS";
+
+    #[test]
+    fn notifications_resume_after_the_wake_pipe_closes() {
+        for ends in ["writer", "both"] {
+            // Closing the global wake pipe must not disrupt other Mach tests.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mach::senders::restart_tests::restart_child"])
+                .env(CLOSED_ENDS, ends)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{ends}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn restart_child() {
+        let Ok(ends) = std::env::var(CLOSED_ENDS) else {
+            return;
+        };
+        let existing = wire::Receiver::bind().unwrap();
+        let notify = wire::Receiver::bind().unwrap();
+        assert!(request(existing.address(), Some(notify.address()), 0));
+        let null = std::fs::File::options()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let reused = {
+            let registry = lock();
+            let [read, write] = registry.wake.as_ref().unwrap();
+            if ends == "both" {
+                assert_eq!(unsafe { libc::close(read.fd) }, 0);
+            }
+            // Replace the closed writer's number before the worker can retire it.
+            assert_eq!(unsafe { libc::dup2(null.as_raw_fd(), write.fd) }, write.fd);
+            unsafe { OwnedFd::from_raw_fd(write.fd) }
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lock()
+            .wake
+            .as_ref()
+            .is_some_and(|[_, write]| write.fd != reused.as_raw_fd())
+        {
+            assert!(Instant::now() < deadline, "the wake pipe was not replaced");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            WakeFd::identity(reused.as_raw_fd()),
+            WakeFd::identity(null.as_raw_fd()),
+            "the replacement descriptor was closed"
+        );
+
+        // The old request must survive, and the new worker must also watch new ports.
+        drop(wire::claim(existing.address()).expect("a claim on the existing port"));
+        assert!(
+            notify.receive(2000).unwrap().is_some(),
+            "the existing request was lost"
+        );
+        let new_port = wire::Receiver::bind().unwrap();
+        assert!(request(new_port.address(), Some(notify.address()), 0));
+        drop(wire::claim(new_port.address()).expect("a claim on the new port"));
+        assert!(
+            notify.receive(2000).unwrap().is_some(),
+            "the new request was not delivered"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn senders_ticks() -> u64 {
+        let read = |task: &std::path::Path, file| {
+            std::fs::read_to_string(task.join(file)).unwrap_or_default()
+        };
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .map(|task| task.path())
+            .filter(|task| read(task, "comm").trim() == "mach-senders")
+            .map(|task| cpu_ticks(&read(&task, "stat")))
+            .sum()
+    }
+
+    fn cpu_ticks(stat: &str) -> u64 {
+        let (_, fields) = stat.rsplit_once(')').unwrap();
+        let times = fields.split_whitespace().skip(11).take(2);
+        times.map(|time| time.parse::<u64>().unwrap()).sum()
+    }
+
+    #[test]
+    fn a_listener_closed_under_the_thread_does_not_spin_it() {
+        let mut pipe = [0 as c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        let address = 0x5eed_0000_0000_0001;
+        track(address, pipe[0], true, Vec::new());
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+        assert!(request(address, None, 0));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let before = senders_ticks();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let spent = senders_ticks() - before;
+        untrack(address);
+        assert!(spent < 10, "mach-senders used {spent} ticks in 500 ms");
     }
 }

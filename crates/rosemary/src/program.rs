@@ -830,6 +830,8 @@ pub fn lifter_config_base() -> LifterConfig {
         side_stack: crate::jit::side_stack(),
         // Or give each entry a function of its own. See [`crate::jit::direct_entries`].
         direct_entries: crate::jit::direct_entries(),
+        // A guest may handle the `SIGSEGV` of a load. See [`crate::recover`].
+        fault_states: crate::jit::fault_states(),
         // A guest may handle the `SIGFPE` of a divide error. See [`crate::siginfo::trap`].
         optimizations: Optimizations::all()
             .without(Optimization::UnsafeImpreciseDivisionExceptions),

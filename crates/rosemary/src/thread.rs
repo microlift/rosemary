@@ -227,6 +227,9 @@ pub struct ThreadState {
     /// [`crate::dispatch::IndirectCache`].
     indirect: crate::dispatch::IndirectCache,
     signals: crate::siginfo::ThreadSignals,
+    /// Where a fault in the innermost entry into translated code returns to. See
+    /// [`crate::recover`].
+    pub(crate) landing: Cell<*mut crate::recover::Landing>,
 }
 
 impl ThreadState {
@@ -259,6 +262,7 @@ impl ThreadState {
             code: CodeWindow::new(),
             indirect: crate::dispatch::IndirectCache::new(),
             signals: crate::siginfo::ThreadSignals::new(),
+            landing: Cell::new(std::ptr::null_mut()),
         }
     }
 

@@ -455,6 +455,16 @@ fn window_template(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
         // SAFETY: `-setTitleVisibility:` takes one `NSInteger`.
         unsafe { send_integer(window, "setTitleVisibility:", visibility as usize) };
     }
+    if let Some(name) = text(builder, uid, "NSFrameAutosaveName") {
+        let name = foundation::string::from_str(name);
+        // SAFETY: `-setFrameAutosaveName:` is `BOOL (id, SEL, NSString *)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, Id) -> u8 =
+                std::mem::transmute(objc::msg::entry());
+            f(window, objc::sel::get("setFrameAutosaveName:"), name);
+        }
+        objc::arc::release(name);
+    }
     Some(window)
 }
 

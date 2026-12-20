@@ -45,6 +45,11 @@ fn inserts_a_library_whose_path_has_spaces() {
 
 #[test]
 fn guest_variable_is_the_one_that_counts() {
+    // A Mac's own dyld reads the host's spelling, and stops on a library with
+    // no slice for Rosemary: see `host_dyld_keeps_its_inserted_libraries`.
+    if cfg!(target_os = "macos") {
+        return;
+    }
     let Some(lib) = common::build_x86_64("insert_lib", INSERTED, &["-dynamiclib"]) else {
         return;
     };
@@ -57,6 +62,37 @@ fn guest_variable_is_the_one_that_counts() {
     let line = format!("DYLD_INSERT_LIBRARIES={lib}");
     let (_, out, _) = common::run_guest_env(&[("ROSEMARY_ENVIRON", &line)], &main, &[]);
     assert_eq!(out, "inserted\nmain\n");
+}
+
+const INSERTED_IN_GUEST: &str = r#"
+extern int puts(const char *);
+#ifdef __x86_64__
+__attribute__((constructor)) static void init(void) { puts("inserted"); }
+#endif
+"#;
+
+/// Steam's overlay is universal: the host's dyld loads its own slice into
+/// Rosemary, and the guest must not get the other one as well.
+#[test]
+fn host_dyld_keeps_its_inserted_libraries() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let universal = ["-dynamiclib", "-arch", "arm64"];
+    let Some(lib) = common::build_x86_64("insert_universal_lib", INSERTED_IN_GUEST, &universal)
+    else {
+        return;
+    };
+    let Some(main) = common::build_x86_64("insert_universal_main", MAIN, &[]) else {
+        return;
+    };
+    // Unprefixed, as Steam's games run, so the guest sees the library's path.
+    let env = [
+        ("DYLD_INSERT_LIBRARIES", lib.as_str()),
+        ("ROSEMARY_PREFIX", "off"),
+    ];
+    let (status, out, err) = common::run_guest_env(&env, &main, &[]);
+    assert_eq!((status, out.as_str()), (Some(0), "main\n"), "stderr: {err}");
 }
 
 const LINKED: &str = r#"

@@ -276,6 +276,9 @@ struct Api {
     SDL_SetWindowSize: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_GetWindowSizeInPixels: Option<unsafe extern "C" fn(Window, *mut c_int, *mut c_int) -> bool>,
     SDL_GetWindowPosition: Option<unsafe extern "C" fn(Window, *mut c_int, *mut c_int) -> bool>,
+    SDL_GetWindowBordersSize: Option<
+        unsafe extern "C" fn(Window, *mut c_int, *mut c_int, *mut c_int, *mut c_int) -> bool,
+    >,
     SDL_SetWindowPosition: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_SetWindowOpacity: Option<unsafe extern "C" fn(Window, f32) -> bool>,
     SDL_GetWindowOpacity: Option<unsafe extern "C" fn(Window) -> f32>,
@@ -534,6 +537,7 @@ fn api() -> Option<&'static Api> {
             SDL_SetWindowSize,
             SDL_GetWindowSizeInPixels,
             SDL_GetWindowPosition,
+            SDL_GetWindowBordersSize,
             SDL_SetWindowPosition,
             SDL_SetWindowOpacity,
             SDL_GetWindowOpacity,
@@ -1903,6 +1907,18 @@ pub mod video {
         };
         // SAFETY: a window this crate created.
         unsafe { f(window) }
+    }
+
+    /// Cocoa can recognize a zoomed frame even without SDL's maximize flag.
+    pub fn window_is_zoomed(window: Window) -> bool {
+        if window_flags(window) & flags::MAXIMIZED != 0 {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if crate::cocoa::is_zoomed(window) {
+            return true;
+        }
+        false
     }
 
     /// `SDL_GLAttr`, in declaration order - the enum has no assigned values, so
@@ -4240,6 +4256,18 @@ pub mod video {
         let (mut w, mut h) = (0, 0);
         // SAFETY: a window and two writable ints.
         unsafe { f(window, &mut w, &mut h) }.then_some((w, h))
+    }
+
+    /// The host decoration insets, in top, left, bottom, right order.
+    pub fn window_borders(window: Window) -> Option<(i32, i32, i32, i32)> {
+        if crate::desktop::owns(window) {
+            return Some((0, 0, 0, 0));
+        }
+        let get = api()?.SDL_GetWindowBordersSize?;
+        let (mut top, mut left, mut bottom, mut right) = (0, 0, 0, 0);
+        // SAFETY: a window and four writable ints.
+        unsafe { get(window, &mut top, &mut left, &mut bottom, &mut right) }
+            .then_some((top, left, bottom, right))
     }
 
     pub fn set_window_size(window: Window, width: i32, height: i32) -> bool {

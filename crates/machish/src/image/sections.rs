@@ -113,6 +113,13 @@ impl<'a> Section<'a> {
         self.seg_name == "__DATA" && self.sect_name == "__dyld"
     }
 
+    /// `__DATA,__program_vars`: a `crt1`-linked executable's `ProgramVars`,
+    /// pointing at the `NXArgc`, `NXArgv`, `environ` and `__progname` it
+    /// defines itself, which dyld fills before the first initializer.
+    pub fn is_program_vars(&self) -> bool {
+        self.seg_name == "__DATA" && self.sect_name == "__program_vars"
+    }
+
     /// `__mod_term_func`: destructors, run at unload.
     pub fn is_mod_term(&self) -> bool {
         self.section_type() == constants::S_MOD_TERM_FUNC_POINTERS
