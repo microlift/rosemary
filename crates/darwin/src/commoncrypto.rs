@@ -445,28 +445,34 @@ digest_api!(
 );
 
 /// `CCRandomGenerateBytes`: fill the supplied buffer from the OS CSPRNG.
-unsafe extern "C" fn cc_random_generate_bytes(bytes: *mut u8, count: usize) -> i32 {
+unsafe extern "C" fn cc_random_generate_bytes(bytes: *mut c_void, count: usize) -> i32 {
     if count == 0 {
         return KCC_SUCCESS;
     }
     if bytes.is_null() {
         return KCC_PARAM_ERROR;
     }
-    let dest = unsafe { std::slice::from_raw_parts_mut(bytes, count) };
+    let dest = unsafe { std::slice::from_raw_parts_mut(bytes.cast::<u8>(), count) };
     match getrandom::fill(dest) {
         Ok(()) => KCC_SUCCESS,
         Err(_) => KCC_RNG_FAILURE,
     }
 }
 
-// CommonCrypto/CommonCryptor.h
+// CommonCrypto/CommonCryptoError.h
 const KCC_SUCCESS: i32 = 0;
 const KCC_PARAM_ERROR: i32 = -4300;
-const KCC_RNG_FAILURE: i32 = -4307;
 const KCC_BUFFER_TOO_SMALL: i32 = -4301;
+const KCC_MEMORY_FAILURE: i32 = -4302;
 const KCC_ALIGNMENT_ERROR: i32 = -4303;
 const KCC_DECODE_ERROR: i32 = -4304;
 const KCC_UNIMPLEMENTED: i32 = -4305;
+const KCC_OVERFLOW: i32 = -4306;
+const KCC_RNG_FAILURE: i32 = -4307;
+const KCC_UNSPECIFIED_ERROR: i32 = -4308;
+const KCC_CALL_SEQUENCE_ERROR: i32 = -4309;
+const KCC_KEY_SIZE_ERROR: i32 = -4310;
+const KCC_INVALID_KEY: i32 = -4311;
 const KCC_ENCRYPT: u32 = 0;
 const KCC_DECRYPT: u32 = 1;
 const KCC_OPTION_PKCS7_PADDING: u32 = 1;
@@ -1048,8 +1054,63 @@ exports::exports! {
         "CCCryptorGetOutputLength"=>cryptor_get_output_length,
         "CCCryptorReset"=>cryptor_reset,
         "CCCrypt"=>crypt,
-        "CCRandomGenerateBytes"=>cc_random_generate_bytes,
     }
+    groups { decl }
+}
+
+/// What the SDK's CommonCrypto headers declare.
+pub mod decl {
+    use exports::decl::{Api, Int, Ptr, ULong, Void};
+
+    use super::*;
+
+    exports::c_types! {
+        "CommonCrypto/CommonCryptoError.h" {
+            typedef CCStatus = Int;
+            typedef CCCryptorStatus = Int;
+        }
+        "CommonCrypto/CommonRandom.h" {
+            typedef CCRNGStatus = CCCryptorStatus;
+        }
+    }
+
+    exports::c_enums! {
+        "CommonCrypto/CommonCryptoError.h" {
+            CCStatus {
+                kCCSuccess = KCC_SUCCESS,
+                kCCParamError = KCC_PARAM_ERROR,
+                kCCBufferTooSmall = KCC_BUFFER_TOO_SMALL,
+                kCCMemoryFailure = KCC_MEMORY_FAILURE,
+                kCCAlignmentError = KCC_ALIGNMENT_ERROR,
+                kCCDecodeError = KCC_DECODE_ERROR,
+                kCCUnimplemented = KCC_UNIMPLEMENTED,
+                kCCOverflow = KCC_OVERFLOW,
+                kCCRNGFailure = KCC_RNG_FAILURE,
+                kCCUnspecifiedError = KCC_UNSPECIFIED_ERROR,
+                kCCCallSequenceError = KCC_CALL_SEQUENCE_ERROR,
+                kCCKeySizeError = KCC_KEY_SIZE_ERROR,
+                kCCInvalidKey = KCC_INVALID_KEY,
+            }
+        }
+    }
+
+    // `size_t` is `unsigned long` on Darwin, so `ULong` spells the same type.
+    exports::c_functions! {
+        in crate::library::COMMONCRYPTO;
+        "CommonCrypto/CommonRandom.h" {
+            fn CCRandomGenerateBytes(bytes: Ptr<Void>, count: ULong) -> CCRNGStatus =
+                cc_random_generate_bytes;
+        }
+    }
+
+    pub const API: Api = Api {
+        framework: "CommonCrypto",
+        types: TYPES,
+        functions: FUNCTIONS,
+        variables: &[],
+        enums: ENUMS,
+        fragments: &[],
+    };
 }
 
 #[cfg(test)]
@@ -1066,7 +1127,7 @@ mod tests {
         );
         let mut bytes = [0xA5u8; 32];
         assert_eq!(
-            unsafe { cc_random_generate_bytes(bytes.as_mut_ptr(), bytes.len()) },
+            unsafe { cc_random_generate_bytes(bytes.as_mut_ptr().cast(), bytes.len()) },
             KCC_SUCCESS
         );
         assert_ne!(bytes, [0xA5; 32]);

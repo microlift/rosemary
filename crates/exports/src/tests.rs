@@ -259,6 +259,32 @@ mod spanning {
     }
 }
 
+/// Only its `library` is under test.
+#[allow(dead_code)]
+mod declared_in {
+    use super::one;
+    use crate::decl::UInt;
+
+    pub const LIBRARY: &str = "/usr/lib/libdeclared.dylib";
+
+    crate::c_functions! {
+        in LIBRARY;
+        "Declared/Declared.h" {
+            fn declared_in_one() -> UInt = one;
+        }
+    }
+}
+
+#[test]
+fn declared_functions_record_their_library() {
+    assert_eq!(
+        declared_in::library("declared_in_one"),
+        Some(declared_in::LIBRARY)
+    );
+    assert_eq!(declared_in::library("declared_one"), None);
+    assert_eq!(declared::library("declared_one"), None);
+}
+
 #[test]
 fn each_block_records_the_library_its_names_live_in() {
     use spanning::{FIRST, SECOND};

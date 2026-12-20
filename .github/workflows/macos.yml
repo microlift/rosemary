@@ -1,6 +1,9 @@
 name: macos
 
-# Called by release.yml for tagged releases, or run by hand.
+# Called by release.yml for tagged releases, or run by hand. The archive is
+# cross-compiled on Linux against the Rosemary SDK (docs/sdk.md), so no macOS
+# runner takes part; nix/macos.nix checks the binaries' architecture,
+# signatures and linkage as it builds them.
 on:
   workflow_dispatch:
   workflow_call:
@@ -11,10 +14,8 @@ permissions:
 jobs:
   build:
     name: package (${{ matrix.arch }}-macos)
-    # Homebrew no longer supports Intel Macs, so x86-64 is cross-compiled on
-    # Apple silicon and smoke-tested under Rosetta.
-    runs-on: macos-15
-    timeout-minutes: 120
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
     permissions:
       contents: read
       id-token: write
@@ -22,100 +23,43 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: aarch64
-            target: aarch64-apple-darwin
-            apple-arch: arm64
-          - arch: x86_64
-            target: x86_64-apple-darwin
-            apple-arch: x86_64
-    env:
-      NAME_SUFFIX: ${{ matrix.arch }}-macos
-      OUT: target/${{ matrix.target }}/release
+        arch: [aarch64, x86_64]
     steps:
       - uses: actions/checkout@v7
 
-      # SDL3 for MojoAL's headers only: the binary loads SDL3 at run time.
-      - name: Install dependencies
-        run: brew install sdl3 pkgconf
-
-      # The runner image's Rust can trail the toolchain this tree needs.
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
-          rustup default stable
-          rustc --version
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: cachix/install-nix-action@v31
         with:
-          key: ${{ matrix.arch }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            access-tokens = github.com=${{ github.token }}
 
-      - name: Version
-        id: version
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          echo "name=Rosemary-${version}-${NAME_SUFFIX}" >> "$GITHUB_OUTPUT"
-          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      # See release.yml: crane's cargoArtifacts are what the cache saves.
+      - uses: cachix/cachix-action@v16
+        with:
+          name: rosemary
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - name: Build
+        run: nix build --print-build-logs -o result-macos .#rosemary-${{ matrix.arch }}-darwin-archive
+
+      # Not a compile: a difference means the download is not reproducible.
+      - name: Check determinism
+        run: nix build --print-build-logs --rebuild .#rosemary-${{ matrix.arch }}-darwin-archive
+
+      - name: Collect
+        id: collect
         run: |
           set -euo pipefail
-          cargo build --locked --release --target ${{ matrix.target }} --bin rosemary
-          # The Hypervisor.framework companion only exists for arm64.
-          if [ "${{ matrix.arch }}" = aarch64 ]; then
-            cargo build --locked --release --target ${{ matrix.target }} --bin rosemary-hv
-            codesign -f -s - --entitlements crates/hypervisor/hypervisor.entitlements "$OUT/rosemary-hv"
-          fi
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          name="Rosemary-${version}-${{ matrix.arch }}-macos"
+          mkdir dist
+          cp "result-macos/${name}.tar.gz" dist/
+          chmod u+w dist/*
+          (cd dist && sha256sum -- * | tee SHA256SUMS.${{ matrix.arch }}-macos)
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
 
-      # A Homebrew or other non-system library would tie the download to the
-      # build machine's setup.
-      - name: Check linkage
-        run: |
-          set -euo pipefail
-          for bin in "$OUT/rosemary" "$OUT/rosemary-hv"; do
-            [ -e "$bin" ] || continue
-            test "$(lipo -archs "$bin")" = "${{ matrix.apple-arch }}"
-            otool -L "$bin"
-            if otool -L "$bin" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)'; then
-              echo "::error::$bin links a library outside the system"
-              exit 1
-            fi
-          done
-
-      - name: Test
-        run: |
-          set -euo pipefail
-          export HOME="$RUNNER_TEMP/home" ROSEMARY_PREFIX_SETUP=none
-          mkdir -p "$HOME"
-          # Without Rosetta the x86-64 binary does not start, and the check fails.
-          out=$(arch -${{ matrix.apple-arch }} "$OUT/rosemary" run /nonexistent 2>&1 || true)
-          echo "$out"
-          grep -q "No such file" <<<"$out"
-
-      - name: Package
-        env:
-          NAME: ${{ steps.version.outputs.name }}
-        run: |
-          set -euo pipefail
-          mkdir -p stage/Rosemary/bin stage/Rosemary/share/doc/rosemary dist
-          install -m755 "$OUT/rosemary" stage/Rosemary/bin/rosemary
-          if [ -e "$OUT/rosemary-hv" ]; then
-            install -m755 "$OUT/rosemary-hv" stage/Rosemary/bin/rosemary-hv
-          fi
-          cp packaging/macos/README.txt stage/Rosemary/README.txt
-          cp LICENSE stage/Rosemary/share/doc/rosemary/LICENSE
-          # Sorted entries, fixed owners and the commit's time, as the other
-          # archives have.
-          stamp=$(date -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S)
-          cd stage
-          find Rosemary -exec touch -h -t "$stamp" {} +
-          find Rosemary | sort \
-            | tar -cf - -n --uid 0 --gid 0 --numeric-owner -T - \
-            | gzip -9n > "../dist/${NAME}.tar.gz"
-          cd ../dist
-          shasum -a 256 -- * | tee "SHA256SUMS.${NAME_SUFFIX}"
-
-      # Provenance for tagged releases, as the other archives have.
+      # Provenance for every push, as the other archives have. Pull requests
+      # get no OIDC token.
       - name: Attest
         id: attest
         if: github.event_name == 'push'
@@ -125,10 +69,10 @@ jobs:
 
       - name: Copy attestation to the correct directory
         if: github.event_name == 'push'
-        run: cp '${{ steps.attest.outputs.bundle-path }}' 'dist/${{ steps.version.outputs.name }}.intoto.jsonl'
+        run: cp '${{ steps.attest.outputs.bundle-path }}' 'dist/${{ steps.collect.outputs.name }}.intoto.jsonl'
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.version.outputs.name }}
+          name: ${{ steps.collect.outputs.name }}
           path: dist/
           if-no-files-found: error

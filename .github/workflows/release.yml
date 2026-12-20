@@ -231,21 +231,21 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  ## macOS archives; macos.yml can also be run on its own.
-  #build-macos:
-  #  name: package (macOS)
-  #  needs: launcher
-  #  uses: ./.github/workflows/macos.yml
-  #  permissions:
-  #    contents: read
-  #    id-token: write
-  #    attestations: write
+  # macOS archives; macos.yml can also be run on its own.
+  build-macos:
+    name: package (macOS)
+    needs: launcher
+    uses: ./.github/workflows/macos.yml
+    # For the Cachix token.
+    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
 
   release:
     name: release
-    # build-macos is temporarily disabled because github is having reliability issues with macos runners
-    # TODO: move to a linux runner that cross compiles to macos via our current nix system
-    needs: [build, build-freebsd]
+    needs: [build, build-freebsd, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

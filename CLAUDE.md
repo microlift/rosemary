@@ -21,6 +21,8 @@ Run the commands below with `nix develop --command ...` on NixOS hosts.
 cargo build --release --bin rosemary                                  # optimized driver
 cargo run --release --bin rosemary -- run --emulated <mach-o> [args]  # run a guest through the lifter explicitly
 cargo run --release --bin rosemary -- run --native <mach-o> [args]
+nix build .#rosemary-aarch64-darwin                                   # cross-compile for Apple silicon on Linux (docs/sdk.md)
+nix build .#rosemary-x86_64-darwin                                    # cross-compile for Intel Macs on Linux
 cargo test --release                                                  # full workspace test suite
 cargo test --release --test objc -- msgsend                           # one integration-test target + filter
 cargo check -p machish --no-default-features                          # verify the loader stays no_std
@@ -64,6 +66,9 @@ All members live in `crates/*` (see `Cargo.toml` for the full member/dependency 
   `coreaudio`, `corevideo`, `contacts`, `security`, `iokit`, `gamecontroller`, `forcefeedback`, `webkit` (WebKitGTK
   behind a private Wayland compositor). These are cross-platform reimplementations of Apple
   frameworks; platform-specific behavior belongs here, not scattered through the runtime crate.
+* **`sdk`** — the Rosemary SDK: headers and link stubs generated from the framework crates' declarations
+  (`exports::decl`) plus stub-only libraries, laid over MiniDarwin's SDK. Rosemary's macOS build links against it;
+  see `docs/sdk.md`.
 * **`server`** — the per-prefix process server (Rosemary's `wineserver`): which pids are guests, their
   executables and threads, answered over a private socket; started on demand as `rosemary server`. `darwin`'s
   `process` module and `mach::tasks` build Darwin's structures from it.

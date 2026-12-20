@@ -315,9 +315,12 @@ macro_rules! c_types {
 /// an [`exports!`](crate::exports) does, for the module above to list in its
 /// `groups`, so a declared function is never also listed in a `functions`
 /// section that could name a different implementation.
+///
+/// A leading `in <install name>;` says which library really exports every
+/// function declared, as an `exports!` section's `in` does.
 #[macro_export]
 macro_rules! c_functions {
-    ($($header:literal {
+    ($(in $library:path;)? $($header:literal {
         $(fn $name:ident($($param:ident: $pty:ty),* $(,)?) $(-> $ret:ty)? = $imp:path;)*
     })*) => {
         /// Every function declared here.
@@ -359,6 +362,13 @@ macro_rules! c_functions {
             }
         }
 
+        /// The install name of the library that exports the bare C name
+        /// `name`, if this module declares it and says.
+        pub fn library(name: &str) -> Option<&'static str> {
+            let library: Option<&'static str> = $crate::__library!($($library)?);
+            library.filter(|_| FUNCTIONS.iter().any(|f| f.name == name))
+        }
+
         /// This module as a row, for the table above it.
         pub const MODULE: $crate::Module = $crate::Module {
             path: module_path!(),
@@ -366,7 +376,7 @@ macro_rules! c_functions {
             symbol,
             null_data: $crate::Names::new,
             provide,
-            library: $crate::Module::unattributed,
+            library,
         };
     };
 }

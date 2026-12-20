@@ -99,6 +99,11 @@ On macOS, install the Xcode command-line tools and SDL3 before building:
 brew install sdl3 pkgconf
 ```
 
+Rosemary for Macs can also be cross-compiled on Linux with
+`nix build .#rosemary-aarch64-darwin` (Apple silicon) or
+`nix build .#rosemary-x86_64-darwin` (Intel), against the Rosemary SDK rather
+than Apple's; see [docs/sdk.md](docs/sdk.md).
+
 On Alpine Linux, install the following dependencies first:
 
 ```sh
