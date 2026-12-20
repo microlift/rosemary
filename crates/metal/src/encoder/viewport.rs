@@ -50,9 +50,10 @@ impl ViewportState {
         }
         let broadcast;
         let scissors = match &self.scissors {
+            Scissors::Broadcast(rect) if self.viewports.len() == 1 => std::slice::from_ref(rect),
             Scissors::Broadcast(rect) => {
-                broadcast = vec![*rect; self.viewports.len()];
-                &broadcast
+                broadcast = [*rect; MAX_VIEWPORTS as usize];
+                &broadcast[..self.viewports.len()]
             }
             Scissors::Array(rectangles) => rectangles,
         };
