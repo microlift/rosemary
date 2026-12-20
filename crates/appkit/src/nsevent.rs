@@ -901,10 +901,7 @@ mod tests {
         let event = make(Fields::default());
         let before = objc::arc::retain_count(event);
         // SAFETY: `-copy` is `id (id, SEL)`, inherited from `NSObject`.
-        let copy = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(event, objc::sel::get("copy"))
-        };
+        let copy = unsafe { objc::msg_send!(event, objc::sel::get("copy"); Id) };
         assert_eq!(copy, event);
         assert_eq!(objc::arc::retain_count(event), before + 1);
         objc::arc::release(copy);

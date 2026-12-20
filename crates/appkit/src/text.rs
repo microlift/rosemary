@@ -894,10 +894,7 @@ unsafe extern "C" fn key_down(receiver: Id, _sel: Sel, event: Id) {
     }
     let sel = objc::sel::get("characters");
     // SAFETY: `-characters` is `id (id, SEL)` on an event this crate made.
-    let characters = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(event, sel)
-    };
+    let characters = unsafe { objc::msg_send!(event, sel; Id) };
     // SAFETY: null or an `NSString`.
     let text =
         String::from_utf8_lossy(&unsafe { foundation::string::bytes(characters) }).into_owned();
@@ -1219,10 +1216,7 @@ unsafe extern "C" fn field_set_object_value(receiver: Id, sel: Sel, value: Id) {
     let text = match value.is_null() {
         true => std::ptr::null_mut(),
         // SAFETY: `-description` is `id (id, SEL)` on any object.
-        false => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(value, objc::sel::get("description"))
-        },
+        false => unsafe { objc::msg_send!(value, objc::sel::get("description"); Id) },
     };
     // SAFETY: the same receiver, and a string or nil.
     unsafe { field_set_string_value(receiver, sel, text) }
@@ -1250,10 +1244,7 @@ unsafe extern "C" fn field_set_attributed_string_value(receiver: Id, sel: Sel, v
     let copy = match value.is_null() {
         true => std::ptr::null_mut(),
         // SAFETY: `-copy` is `id (id, SEL)`.
-        false => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(value, objc::sel::get("copy"))
-        },
+        false => unsafe { objc::msg_send!(value, objc::sel::get("copy"); Id) },
     };
     // The field's text was just set from `value`, which is what keeps it.
     objc::arc::set_associated_with_policy(receiver, attributed_key(), copy, 1);
@@ -1354,10 +1345,7 @@ unsafe extern "C" fn current_editor(receiver: Id, _sel: Sel) -> Id {
         return std::ptr::null_mut();
     }
     // SAFETY: `-firstResponder` is `id (id, SEL)` on this window.
-    let first = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(window, objc::sel::get("firstResponder"))
-    };
+    let first = unsafe { objc::msg_send!(window, objc::sel::get("firstResponder"); Id) };
     if first == editor {
         editor
     } else {
@@ -1890,11 +1878,7 @@ mod tests {
         let view = objc::object::create_instance(class, 0);
         let send = |receiver: Id, name: &str| -> Id {
             // SAFETY: getters that are `id (id, SEL)`.
-            unsafe {
-                let f: unsafe extern "C" fn(Id, Sel) -> Id =
-                    std::mem::transmute(objc::msg::entry());
-                f(receiver, objc::sel::get(name))
-            }
+            unsafe { objc::msg_send!(receiver, objc::sel::get(name); Id) }
         };
         let container = send(view, "textContainer");
         assert!(!container.is_null());
@@ -2074,8 +2058,7 @@ mod tests {
     fn send_view(receiver: Id, sel: &str, argument: Id) {
         // SAFETY: `void (id, SEL, id)`, as each selector this is used with is.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(receiver, objc::sel::get(sel), argument);
+            objc::msg_send!(receiver, objc::sel::get(sel), argument => Id; ());
         }
     }
 
@@ -2097,10 +2080,7 @@ mod tests {
         });
         let catcher = objc::object::create_instance(class, 0);
         // SAFETY: `-init` is `id (id, SEL)`.
-        let catcher = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(catcher, objc::sel::get("init"))
-        };
+        let catcher = unsafe { objc::msg_send!(catcher, objc::sel::get("init"); Id) };
         // SAFETY: `-initWithFrame:` is `id (id, SEL, NSRect)`.
         let label = unsafe {
             let f: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
@@ -2245,10 +2225,8 @@ mod tests {
         let view = text_view();
         let board_class =
             objc::class::ptr(objc::class::lookup(c"NSPasteboard").expect("NSPasteboard")) as Id;
-        let general = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(board_class, objc::sel::get("generalPasteboard"))
-        };
+        let general =
+            unsafe { objc::msg_send!(board_class, objc::sel::get("generalPasteboard"); Id) };
         let text = foundation::string::from_str(" pasted ");
         let ty = foundation::string::from_str("public.utf8-plain-text");
         unsafe {

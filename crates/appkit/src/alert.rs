@@ -111,10 +111,7 @@ unsafe extern "C" fn alert_with_error(class: Id, sel: Sel, error: Id) -> Id {
         return receiver;
     }
     // SAFETY: both getters are `id (id, SEL)` on an `NSError`.
-    let text = |getter: &str| unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(error, objc::sel::get(getter))
-    };
+    let text = |getter: &str| unsafe { objc::msg_send!(error, objc::sel::get(getter); Id) };
     let alert = alert_of(receiver);
     set(&mut alert.message, text("localizedDescription"));
     set(&mut alert.informative, text("localizedRecoverySuggestion"));
@@ -463,17 +460,13 @@ unsafe extern "C" fn begin_sheet_modal(receiver: Id, sel: Sel, parent: Id, handl
 /// Send a getter that answers an object.
 fn send_id(receiver: Id, selector: &str) -> Id {
     // SAFETY: every selector this is used with is `id (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(selector); Id) }
 }
 
 fn send_object(receiver: Id, selector: &str, argument: Id) {
     // SAFETY: every selector this is used with is `void (id, SEL, id)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), argument);
+        objc::msg_send!(receiver, objc::sel::get(selector), argument => Id; ());
     }
 }
 

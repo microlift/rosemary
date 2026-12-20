@@ -87,10 +87,7 @@ fn node(receiver: Id) -> &'static mut TreeNode {
 
 pub(crate) fn send_id(receiver: Id, sel: &str) -> Id {
     // SAFETY: `id (id, SEL)`, as each selector this is used with is.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(sel))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(sel); Id) }
 }
 
 pub(crate) fn send_id_id(receiver: Id, sel: &str, argument: Id) -> Id {
@@ -115,8 +112,7 @@ pub(crate) fn announce(receiver: Id, sel: &str, key: &str) {
     let key = foundation::string::from_str(key);
     // SAFETY: `void (id, SEL, NSString *)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(sel), key);
+        objc::msg_send!(receiver, objc::sel::get(sel), key => Id; ());
     }
     objc::arc::release(key);
 }

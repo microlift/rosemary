@@ -50,10 +50,7 @@ fn text(string: Id) -> String {
 
 fn send_id(receiver: Id, sel: &str) -> Id {
     // SAFETY: `id (id, SEL)`, as each selector this is used with is.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(sel))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(sel); Id) }
 }
 
 fn send_id_id(receiver: Id, sel: &str, argument: Id) -> Id {
@@ -172,10 +169,7 @@ fn as_double(value: Id) -> f64 {
         return 0.0;
     }
     // SAFETY: `double (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-        f(value, objc::sel::get("doubleValue"))
-    }
+    unsafe { objc::msg_send!(value, objc::sel::get("doubleValue"); f64) }
 }
 
 /// A progress indicator's `animate` binding: it starts or stops.

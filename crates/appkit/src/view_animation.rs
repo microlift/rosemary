@@ -115,8 +115,7 @@ fn finish(dictionary: Id) {
     // SAFETY: `-orderFront:`/`-orderOut:` take an object and `-setHidden:` a
     // `BOOL`, both in the first argument register.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(target, objc::sel::get(selector), argument);
+        objc::msg_send!(target, objc::sel::get(selector), argument => Id; ());
     }
 }
 

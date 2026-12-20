@@ -579,10 +579,7 @@ fn installed(window: Id) -> Vec<Installed> {
     let key = crate::window::key_window() == window;
     let first = match key {
         // SAFETY: `-firstResponder` is `id (id, SEL)` on a window this crate made.
-        true => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(window, objc::sel::get("firstResponder"))
-        },
+        true => unsafe { objc::msg_send!(window, objc::sel::get("firstResponder"); Id) },
         false => std::ptr::null_mut(),
     };
     let mut out = Vec::new();

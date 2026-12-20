@@ -95,8 +95,7 @@ fn attached_to(parent: Id) -> Vec<Id> {
 fn send(receiver: Id, selector: &str, argument: Id) {
     // SAFETY: every selector this is used with is `void (id, SEL, id)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), argument);
+        objc::msg_send!(receiver, objc::sel::get(selector), argument => Id; ());
     }
 }
 
@@ -241,10 +240,7 @@ mod tests {
     fn ask(receiver: Id, selector: &str) -> Id {
         // SAFETY: every selector this is used with is `id (id, SEL)`, or a
         // BOOL, which comes back in the same register.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(receiver, objc::sel::get(selector))
-        }
+        unsafe { objc::msg_send!(receiver, objc::sel::get(selector); Id) }
     }
 
     #[test]

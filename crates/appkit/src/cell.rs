@@ -336,8 +336,7 @@ unsafe extern "C" fn init_image_cell(receiver: Id, _sel: Sel, image: Id) -> Id {
 unsafe fn send_object(receiver: Id, selector: &str, value: Id) {
     // SAFETY: the caller's obligation.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), value);
+        objc::msg_send!(receiver, objc::sel::get(selector), value => Id; ());
     }
 }
 

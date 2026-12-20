@@ -315,10 +315,7 @@ unsafe extern "C" fn set_attributed_title(receiver: Id, sel: Sel, title: Id) {
     let string = match title.is_null() {
         true => title,
         // SAFETY: `NSString * (id, SEL)` on an attributed string.
-        false => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(title, objc::sel::get("string"))
-        },
+        false => unsafe { objc::msg_send!(title, objc::sel::get("string"); Id) },
     };
     // SAFETY: as `-setTitle:`.
     unsafe { set_item_title(receiver, objc::sel::get("setTitle:"), string) };
@@ -997,10 +994,7 @@ pub(crate) fn main_menu() -> Id {
         return app;
     }
     // SAFETY: `-mainMenu` is `id (id, SEL)` on the application.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(app, objc::sel::get("mainMenu"))
-    }
+    unsafe { objc::msg_send!(app, objc::sel::get("mainMenu"); Id) }
 }
 
 fn is_menu_item(object: Id) -> bool {
@@ -1158,8 +1152,7 @@ fn tell_delegate(menu: Id, selector: &str) {
     }
     // SAFETY: each delegate message here is `void (id, SEL, NSMenu *)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(delegate, sel, menu);
+        objc::msg_send!(delegate, sel, menu => Id; ());
     }
 }
 
@@ -1237,10 +1230,7 @@ static FULL_SCREEN_MENU: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 /// `id (id, SEL)`, for the handful of getters read here.
 fn send_id(receiver: Id, selector: &str) -> Id {
     // SAFETY: every selector passed here is a getter of that shape.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(selector); Id) }
 }
 
 /// Whether any item under `menu` already sends `action`.
@@ -1563,8 +1553,7 @@ mod tests {
         let class = objc::class::ptr(objc::class::lookup(c"NSApplication").expect("NSApplication"));
         // SAFETY: `+sharedApplication` is `id (Class, SEL)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(class as Id, objc::sel::get("sharedApplication"));
+            objc::msg_send!(class as Id, objc::sel::get("sharedApplication"); Id);
         }
         let target_class = objc::class::allocate_pair(
             objc::class::lookup(c"NSObject"),

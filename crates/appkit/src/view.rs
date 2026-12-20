@@ -1887,10 +1887,7 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
         return;
     }
     // SAFETY: `-makeBackingLayer` is `CALayer *(id, SEL)`, answered at +0.
-    let layer = unsafe {
-        let make: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        make(receiver, objc::sel::get("makeBackingLayer"))
-    };
+    let layer = unsafe { objc::msg_send!(receiver, objc::sel::get("makeBackingLayer"); Id) };
     if layer.is_null() {
         return;
     }
@@ -1913,8 +1910,7 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
 fn send_object(receiver: Id, name: &str, object: Id) {
     // SAFETY: a `void (id, SEL, id)` method on a live view.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(name), object);
+        objc::msg_send!(receiver, objc::sel::get(name), object => Id; ());
     }
 }
 
@@ -1933,10 +1929,7 @@ unsafe extern "C" fn make_backing_layer(_receiver: Id, _sel: Sel) -> Id {
         return std::ptr::null_mut();
     };
     // SAFETY: `+layer` is `id (Class, SEL)`.
-    unsafe {
-        let make: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        make(objc::class::ptr(class) as Id, objc::sel::get("layer"))
-    }
+    unsafe { objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("layer"); Id) }
 }
 
 unsafe extern "C" fn wants_layer(receiver: Id, _sel: Sel) -> u8 {
@@ -3330,8 +3323,7 @@ fn tell_tree(view: Id, selector: &str, argument: Id) {
     let sel = objc::sel::get(selector);
     // SAFETY: `void (id, SEL, id)`, which the hierarchy hooks are.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(view, sel, argument);
+        objc::msg_send!(view, sel, argument => Id; ());
     }
     for child in subviews_of(view) {
         tell_tree(child, selector, argument);
@@ -3357,8 +3349,7 @@ fn tell_tree_bare(view: Id, selector: &str) {
 fn tell(view: Id, selector: &str, argument: Id) {
     // SAFETY: `void (id, SEL, id)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(view, objc::sel::get(selector), argument);
+        objc::msg_send!(view, objc::sel::get(selector), argument => Id; ());
     }
 }
 
@@ -3889,10 +3880,7 @@ unsafe extern "C" fn effective_appearance(receiver: Id, sel: Sel) -> Id {
 /// `-menuForEvent:`: the view's own menu.
 unsafe extern "C" fn menu_for_event(receiver: Id, _sel: Sel, _event: Id) -> Id {
     // SAFETY: `-menu` is `NSMenu *(id, SEL)`, sent so an override answers.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("menu"))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get("menu"); Id) }
 }
 
 /// `-rightMouseDown:`: the menu `-menuForEvent:` answers, as a context menu;
@@ -6096,9 +6084,7 @@ mod tests {
         let content = view(rect(0.0, 0.0, 320.0, 240.0));
         let set_content = objc::sel::get("setContentView:");
         unsafe {
-            let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                std::mem::transmute(objc::msg::entry());
-            f(window, set_content, content);
+            objc::msg_send!(window, set_content, content => Id; ());
         }
         let metal = objc::class::lookup(c"CAMetalLayer").expect("CAMetalLayer");
         let maker = objc::sel::get("layer");
@@ -6232,9 +6218,7 @@ mod tests {
             "removed-on-completion CA animation did not restore model alpha"
         );
         unsafe {
-            let remove: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                std::mem::transmute(objc::msg::entry());
-            remove(second, objc::sel::get("removeAnimationForKey:"), key);
+            objc::msg_send!(second, objc::sel::get("removeAnimationForKey:"), key => Id; ());
         }
         for value in [key, from, to] {
             objc::arc::release(value);
