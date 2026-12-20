@@ -1487,11 +1487,7 @@ unsafe extern "C" fn reset_cursor_rects(receiver: Id, _sel: Sel) {
     let class = objc::class::lookup(c"NSCursor").expect("registered by AppKit");
     // SAFETY: each cursor class method is `id (Class, SEL)`.
     let cursor = unsafe {
-        let send: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        send(
-            objc::class::ptr(class) as Id,
-            objc::sel::get(cursor_selector(name)),
-        )
+        objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get(cursor_selector(name)); Id)
     };
     appkit::cursor::add_rect(receiver, appkit::view::bounds_of(receiver), cursor);
 }
