@@ -1559,10 +1559,18 @@ const COMPARE_DIACRITIC_INSENSITIVE: u64 = 128;
 const COMPARE_WIDTH_INSENSITIVE: u64 = 256;
 /// `kCFCompareIgnoreNonAlphanumeric`, CoreFoundation's private flag.
 const COMPARE_IGNORE_NON_ALPHANUMERIC: u64 = 1 << 16;
-const FOLD_FLAGS: u64 = COMPARE_CASE_INSENSITIVE | COMPARE_NONLITERAL | COMPARE_WIDTH_INSENSITIVE;
+const COMPOSITION_FLAGS: u64 = COMPARE_NONLITERAL | COMPARE_DIACRITIC_INSENSITIVE;
+const FOLD_FLAGS: u64 = COMPARE_CASE_INSENSITIVE | COMPOSITION_FLAGS | COMPARE_WIDTH_INSENSITIVE;
 
 const HALFWIDTH_AND_FULLWIDTH_FORMS: std::ops::RangeInclusive<char> = '\u{FF00}'..='\u{FFEF}';
 const COMBINING_DOT_ABOVE: char = '\u{0307}';
+const COMBINING_IOTA_SUBSCRIPT: char = '\u{0345}';
+const GREEK_SMALL_IOTA: char = '\u{03B9}';
+// An iota subscript read from the input rather than produced by decomposition
+// can match either the combining mark or its case-folded form.
+const EXPLICIT_IOTA_SUBSCRIPT: u32 = char::MAX as u32 + 1;
+// CF strips diacritics from decomposed bases below this limit.
+const DIACRITIC_BASE_LIMIT: char = '\u{0510}';
 const COMBINING_GRAPHEME_JOINER: u16 = 0x034F;
 const ZERO_WIDTH_JOINER: u16 = 0x200D;
 const HANGUL_JAMO: std::ops::RangeInclusive<u16> = 0x1100..=0x11F9;
@@ -1582,13 +1590,43 @@ impl Comparison {
     }
 }
 
-/// The character at `at` as `__CFStringFoldCharacterClusterAtIndex` folds it,
-/// pushed onto `out`: narrowed, decomposed, its first character case folded,
-/// then the marks after it in canonical order. Answers the index past it.
+/// Append the comparison form of the cluster and return its UTF-16 end.
+#[inline]
 fn fold_cluster(out: &mut Vec<u32>, units: &[u16], at: usize, comparison: Comparison) -> usize {
+    let unit = units[at];
+    if !comparison.any(FOLD_FLAGS) {
+        out.push(unit.into());
+        return at + 1;
+    }
+    if unit < 0x80 {
+        let byte = unit as u8;
+        let turkic_i = comparison.turkic && byte == b'I';
+        if !turkic_i
+            && (!comparison.any(COMPOSITION_FLAGS)
+                || units.get(at + 1).is_none_or(|&next| next < 0x80))
+        {
+            let folded = if comparison.any(COMPARE_CASE_INSENSITIVE) {
+                byte.to_ascii_lowercase()
+            } else {
+                byte
+            };
+            out.push(folded.into());
+            return at + 1;
+        }
+    }
+    fold_unicode_cluster(out, units, at, comparison)
+}
+
+fn fold_unicode_cluster(
+    out: &mut Vec<u32>,
+    units: &[u16],
+    at: usize,
+    comparison: Comparison,
+) -> usize {
+    use icu_properties::props::GraphemeExtend;
     let mut chars = char::decode_utf16(units[at..].iter().copied()).peekable();
-    // A literal search compares units, and a lone surrogate is only itself.
-    let Some(Ok(mut c)) = chars.next().filter(|_| comparison.any(FOLD_FLAGS)) else {
+    // A lone surrogate is only itself.
+    let Some(Ok(mut c)) = chars.next() else {
         out.push(u32::from(units[at]));
         return at + 1;
     };
@@ -1609,14 +1647,27 @@ fn fold_cluster(out: &mut Vec<u32>, units: &[u16], at: usize, comparison: Compar
         }
     }
     let nonliteral = comparison.any(COMPARE_NONLITERAL);
-    let decomposed = match nonliteral {
-        true => nfd(c.encode_utf8(&mut [0; 4])),
-        false => c.to_string(),
+    let diacritic = comparison.any(COMPARE_DIACRITIC_INSENSITIVE);
+    let caseless = comparison.any(COMPARE_CASE_INSENSITIVE);
+    let mut buffer = [0; 4];
+    let original: &str = c.encode_utf8(&mut buffer);
+    let decomposed;
+    let normalized = if nonliteral || diacritic {
+        decomposed = nfd(original);
+        decomposed.as_str()
+    } else {
+        original
     };
-    let mut rest = decomposed.chars().peekable();
+    let strip_marks = diacritic && normalized.starts_with(|base| base < DIACRITIC_BASE_LIMIT);
+    let normalized = if nonliteral || strip_marks {
+        normalized
+    } else {
+        original
+    };
+    let mut rest = normalized.chars().peekable();
     let first = rest.next().unwrap_or(c);
     let mut folded = String::new();
-    if !comparison.any(COMPARE_CASE_INSENSITIVE) {
+    if !caseless {
         folded.push(first);
     } else if comparison.turkic
         && first == 'I'
@@ -1633,35 +1684,131 @@ fn fold_cluster(out: &mut Vec<u32>, units: &[u16], at: usize, comparison: Compar
             false => mapper.fold_string(first),
         });
     }
-    folded.extend(rest);
-    if nonliteral {
-        let extend =
-            icu_properties::CodePointSetData::new::<icu_properties::props::GraphemeExtend>();
-        while let Some(mark) = next_if(&|c| extend.contains(c)) {
-            folded.push(mark);
+    let extend = icu_properties::CodePointSetData::new::<GraphemeExtend>();
+    let mut explicit_iotas = 0;
+    if strip_marks {
+        folded.retain(|c| !extend.contains(c) || c == first);
+        while next_if(&|c| c.len_utf16() == 1 && extend.contains(c)).is_some() {}
+    } else {
+        folded.extend(rest);
+        if nonliteral {
+            while let Some(mark) = next_if(&|c| extend.contains(c)) {
+                explicit_iotas += usize::from(caseless && mark == COMBINING_IOTA_SUBSCRIPT);
+                folded.push(mark);
+            }
+            folded = nfd(&folded);
         }
-        folded = nfd(&folded);
     }
+    let start = out.len();
     out.extend(folded.chars().map(u32::from));
+    if explicit_iotas != 0 {
+        // Canonical ordering is stable for equal combining classes.
+        for mark in out[start..]
+            .iter_mut()
+            .rev()
+            .filter(|mark| **mark == u32::from(COMBINING_IOTA_SUBSCRIPT))
+            .take(explicit_iotas)
+        {
+            *mark = EXPLICIT_IOTA_SUBSCRIPT;
+        }
+    }
     end
 }
 
-/// Every character of a needle, folded.
-fn folded(units: &[u16], comparison: Comparison) -> Vec<u32> {
-    let mut out = Vec::with_capacity(units.len());
-    let mut at = 0;
-    while at < units.len() {
-        at = fold_cluster(&mut out, units, at, comparison);
-    }
-    out
+struct FoldedNeedle {
+    characters: Vec<u32>,
+    // Original cluster starts for the case-folded nonliteral comparison.
+    cluster_starts: Vec<u16>,
 }
 
-/// Whether CF lets a non-literal match end before `at`: no joiner, virama or
-/// Hangul jamo holds the unit there in the cluster of the one before it.
+fn folded(units: &[u16], comparison: Comparison) -> FoldedNeedle {
+    let track_starts =
+        comparison.any(COMPARE_CASE_INSENSITIVE) && comparison.any(COMPARE_NONLITERAL);
+    let mut characters = Vec::with_capacity(units.len());
+    let mut cluster_starts = Vec::new();
+    let mut at = 0;
+    while at < units.len() {
+        let previous_len = characters.len();
+        let end = fold_cluster(&mut characters, units, at, comparison);
+        if track_starts {
+            cluster_starts.extend(std::iter::repeat_n(
+                units[at],
+                characters.len() - previous_len,
+            ));
+        }
+        at = end;
+    }
+    FoldedNeedle {
+        characters,
+        cluster_starts,
+    }
+}
+
+/// Decode the scalar before a UTF-16 index, retaining its starting offset.
+fn previous_scalar(units: &[u16], end: usize) -> (usize, char) {
+    let last = units[end - 1];
+    let start = if (0xDC00..=0xDFFF).contains(&last)
+        && end >= 2
+        && (0xD800..=0xDBFF).contains(&units[end - 2])
+    {
+        end - 2
+    } else {
+        end - 1
+    };
+    let scalar = char::decode_utf16(units[start..end].iter().copied())
+        .next()
+        .unwrap()
+        .unwrap_or(char::REPLACEMENT_CHARACTER);
+    (start, scalar)
+}
+
+/// Start segmentation at a boundary that needs no earlier context.
+fn grapheme_restart(units: &[u16], mut offset: usize) -> usize {
+    use icu_properties::props::{GraphemeClusterBreak as Gcb, IndicConjunctBreak as InCb};
+    let breaks = icu_properties::CodePointMapData::<Gcb>::new();
+    let indic = icu_properties::CodePointMapData::<InCb>::new();
+    while offset > 0 {
+        let (left_offset, left) = previous_scalar(units, offset);
+        let right = char::decode_utf16(units[offset..].iter().copied())
+            .next()
+            .unwrap()
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
+        let (left_break, right_break) = (breaks.get(left), breaks.get(right));
+        // Use only breaks that can be established from the adjacent scalars.
+        let boundary = match (left_break, right_break) {
+            (Gcb::CR, Gcb::LF) => false,
+            (Gcb::Control | Gcb::CR | Gcb::LF, _) | (_, Gcb::Control | Gcb::CR | Gcb::LF) => true,
+            (Gcb::Prepend, _) => false,
+            (_, Gcb::Other) => {
+                left_break != Gcb::ZWJ
+                    && (indic.get(right) != InCb::Consonant
+                        || !matches!(indic.get(left), InCb::Extend | InCb::Linker))
+            }
+            (_, Gcb::L | Gcb::LV | Gcb::LVT) => left_break != Gcb::L,
+            (_, Gcb::V) => !matches!(left_break, Gcb::L | Gcb::LV | Gcb::V),
+            (_, Gcb::T) => !matches!(left_break, Gcb::LV | Gcb::V | Gcb::LVT | Gcb::T),
+            (_, Gcb::RegionalIndicator) => left_break != Gcb::RegionalIndicator,
+            _ => false,
+        };
+        if boundary {
+            break;
+        }
+        offset = left_offset;
+    }
+    offset
+}
+
+/// Whether CF lets a nonliteral match end before `at`.
 ///
-/// FIXME (ACCURACY): the cluster is UAX #29's, not CF's own.
+/// FIXME (ACCURACY): the fallback cluster is UAX #29's, not CF's own.
 fn ends_cluster(units: &[u16], at: usize) -> bool {
-    use icu_properties::props::CanonicalCombiningClass;
+    use icu_properties::props::{CanonicalCombiningClass, EmojiModifier};
+    let next = char::decode_utf16(units[at..].iter().copied())
+        .next()
+        .and_then(Result::ok);
+    if next.is_some_and(|c| icu_properties::CodePointSetData::new::<EmojiModifier>().contains(c)) {
+        return false;
+    }
     let previous = units[at - 1];
     let classes = icu_properties::CodePointMapData::<CanonicalCombiningClass>::new();
     let joined = units[at] == COMBINING_GRAPHEME_JOINER
@@ -1669,10 +1816,34 @@ fn ends_cluster(units: &[u16], at: usize) -> bool {
         || HANGUL_JAMO.contains(&previous)
         || char::from_u32(previous.into())
             .is_some_and(|c| classes.get(c) == CanonicalCombiningClass::Virama);
-    !joined
-        || icu_segmenter::GraphemeClusterSegmenter::new()
-            .segment_utf16(units)
-            .any(|boundary| boundary == at)
+    if !joined {
+        return true;
+    }
+    let restart = grapheme_restart(units, previous_scalar(units, at).0);
+    icu_segmenter::GraphemeClusterSegmenter::new()
+        .segment_utf16(&units[restart..])
+        .find(|boundary| restart + boundary >= at)
+        .is_some_and(|boundary| restart + boundary == at)
+}
+
+#[inline]
+fn folded_prefix(needle: &FoldedNeedle, matched: usize, cluster: &[u32], base: u16) -> bool {
+    let Some(prefix) = needle.characters[matched..].get(..cluster.len()) else {
+        return false;
+    };
+    prefix.iter().zip(cluster).all(|(&wanted, &actual)| {
+        wanted == actual || {
+            let mark = u32::from(COMBINING_IOTA_SUBSCRIPT);
+            let iota = u32::from(GREEK_SMALL_IOTA);
+            wanted == EXPLICIT_IOTA_SUBSCRIPT && (actual == mark || actual == iota)
+                || actual == EXPLICIT_IOTA_SUBSCRIPT
+                    && (wanted == mark
+                        || wanted == iota
+                            // An equal non-ASCII base leaves the following
+                            // mark to be case folded on its own.
+                            && (base < 0x80 || needle.cluster_starts[matched] == base))
+        }
+    })
 }
 
 /// The first match of the folded `needle` in the search's direction inside
@@ -1684,25 +1855,27 @@ fn ends_cluster(units: &[u16], at: usize) -> bool {
 fn search(
     units: &[u16],
     range: std::ops::Range<usize>,
-    needle: &[u32],
+    needle: &FoldedNeedle,
     comparison: Comparison,
 ) -> Option<std::ops::Range<usize>> {
+    let check_end =
+        comparison.any(COMPARE_NONLITERAL) && !comparison.any(COMPARE_DIACRITIC_INSENSITIVE);
     let mut character = Vec::new();
     let mut at = |from: usize| {
         let (mut to, mut matched) = (from, 0);
-        while matched < needle.len() {
+        while matched < needle.characters.len() {
             if to == range.end {
                 return None;
             }
             character.clear();
+            let base = units[to];
             to = fold_cluster(&mut character, &units[..range.end], to, comparison);
-            if !needle[matched..].starts_with(&character) {
+            if !folded_prefix(needle, matched, &character, base) {
                 return None;
             }
             matched += character.len();
         }
-        let whole =
-            !comparison.any(COMPARE_NONLITERAL) || to == range.end || ends_cluster(units, to);
+        let whole = !check_end || to == range.end || ends_cluster(&units[..range.end], to);
         whole.then_some(from..to)
     };
     let starts = range.clone();
@@ -1727,12 +1900,8 @@ fn search(
 ///
 /// `locale` is null or a live `CFLocale`.
 unsafe fn comparison(locale: CFTypeRef, options: u64) -> Comparison {
-    let unsupported = options & (COMPARE_DIACRITIC_INSENSITIVE | COMPARE_IGNORE_NON_ALPHANUMERIC);
-    if unsupported != 0 {
-        objc::fail!(
-            "CFString search: comparison flags {unsupported:#x} (diacritic insensitive, \
-             ignore non-alphanumeric) are not implemented"
-        );
+    if options & COMPARE_IGNORE_NON_ALPHANUMERIC != 0 {
+        objc::fail!("CFString search: ignore non-alphanumeric is not implemented");
     }
     let mut comparison = Comparison {
         options,
@@ -1795,12 +1964,16 @@ pub unsafe extern "C" fn CFStringGetRangeOfComposedCharactersAtIndex(
     }
     // SAFETY: a wide string's `str` holds `length` code units.
     let units = unsafe { std::slice::from_raw_parts(characters, text.length() as usize) };
-    let mut start = 0;
+    let index = index as usize;
+    // Including the indexed unit backs up to the high surrogate when needed.
+    let restart = grapheme_restart(units, previous_scalar(units, index + 1).0);
+    let mut start = restart;
     for end in icu_segmenter::GraphemeClusterSegmenter::new()
-        .segment_utf16(units)
+        .segment_utf16(&units[restart..])
         .skip(1)
+        .map(|offset| restart + offset)
     {
-        if end as CFIndex > index {
+        if end > index {
             return CFRange {
                 location: start as CFIndex,
                 length: (end - start) as CFIndex,
@@ -4781,11 +4954,12 @@ mod tests {
             options: 0,
             turkic: false,
         };
-        let found = search(&[0xD83D, 0xDE00], 0..2, &[0xD83D], literal);
+        let needle = folded(&[0xD83D], literal);
+        let found = search(&[0xD83D, 0xDE00], 0..2, &needle, literal);
         assert_eq!(found, Some(0..1));
     }
 
-    /// What `CFStringFindWithOptionsAndLocale` finds with no locale.
+    /// Find through the public entry point that supplies no locale.
     fn found(haystack: &str, needle: &str, options: u64) -> Option<(CFIndex, CFIndex)> {
         crate::bootstrap();
         let new = |s: &str| string::from_utf16(&s.encode_utf16().collect::<Vec<_>>());
@@ -4796,9 +4970,11 @@ mod tests {
         };
         // SAFETY: live strings and storage for one range.
         let matched = unsafe {
-            let none = std::ptr::null();
             let (haystack, needle) = (new(haystack), new(needle));
-            CFStringFindWithOptionsAndLocale(haystack, needle, 0, length, options, none, &mut range)
+            let matched = CFStringFindWithOptions(haystack, needle, 0, length, options, &mut range);
+            CFRelease(needle);
+            CFRelease(haystack);
+            matched
         };
         (matched != 0).then_some((range.location, range.length))
     }
@@ -4813,6 +4989,49 @@ mod tests {
         assert_eq!(found(haystack, "WÖＲLD", options), None);
         let folding = options | COMPARE_CASE_INSENSITIVE;
         assert_eq!(found(haystack, "WÖＲLD", folding), Some((6, 6)));
+    }
+
+    #[test]
+    fn diacritic_insensitive_search_preserves_the_original_range() {
+        let options = COMPARE_DIACRITIC_INSENSITIVE;
+        assert_eq!(found("test", "t", options), Some((0, 1)));
+        assert_eq!(found("café", "cafe", options), Some((0, 4)));
+        assert_eq!(found("cafe\u{301}", "cafe", options), Some((0, 5)));
+        assert_eq!(found("CAFÉ", "cafe", options), None);
+        assert_eq!(
+            found("CAFÉ", "cafe", options | COMPARE_CASE_INSENSITIVE),
+            Some((0, 4))
+        );
+        assert_eq!(found("が", "か", options), None);
+    }
+
+    #[test]
+    fn nonliteral_search_and_replace_keep_emoji_modifiers_attached() {
+        assert_eq!(found("👍🏽", "👍", COMPARE_NONLITERAL), None);
+        assert_eq!(found("👍🏽", "👍🏽", COMPARE_NONLITERAL), Some((0, 4)));
+        // SAFETY: the constructor and the mutable copy supply live strings.
+        unsafe {
+            let original = string::from_utf16(&[0xD83D, 0xDC4D, 0xD83C, 0xDFFD]);
+            let target = CFStringCreateMutableCopy(std::ptr::null(), 0, original);
+            let thumb = string::from_utf16(&[0xD83D, 0xDC4D]);
+            let replaced =
+                CFStringFindAndReplace(target, thumb, text(c"-"), 0, 4, COMPARE_NONLITERAL as u32);
+            assert_eq!(replaced, 0);
+            assert_eq!(string::as_string(target).unwrap().utf8(), "👍🏽".as_bytes());
+            CFRelease(thumb);
+            CFRelease(target);
+            CFRelease(original);
+        }
+    }
+
+    #[test]
+    fn case_insensitive_nonliteral_search_matches_an_explicit_iota_subscript() {
+        let options = COMPARE_CASE_INSENSITIVE | COMPARE_NONLITERAL;
+        assert_eq!(found("α\u{345}", "αι", options), Some((0, 2)));
+        assert_eq!(found("αι", "α\u{345}", options), Some((0, 2)));
+        assert_eq!(found("α\u{345}", "ᾳ", options), Some((0, 2)));
+        assert_eq!(found("ᾳ", "αι", options), None);
+        assert_eq!(found("α\u{345}", "ΑΙ", options), None);
     }
 
     #[test]
@@ -4872,6 +5091,7 @@ mod tests {
         let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
         let cases = [
             ("ae\u{301}b", 2, (1, 2)),
+            ("aéa👩\u{200D}💻e\u{301}b", 7, (3, 5)),
             // A surrogate pair, from either half.
             ("a\u{1F600}", 2, (1, 2)),
             // Two flags are two characters, not one run of four indicators.
