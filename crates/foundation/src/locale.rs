@@ -618,6 +618,29 @@ mod tests {
         );
     }
 
+    /// A search folds case by the locale's collator: Turkish pairs `I` with a
+    /// dotless i (U+0131), and nothing else does.
+    #[test]
+    fn a_turkish_locale_folds_a_search_the_turkish_way() {
+        use corefoundation::api::CFStringFindWithOptionsAndLocale as find;
+        crate::bootstrap();
+        const CASE_INSENSITIVE: u64 = 1;
+        let haystack = crate::string::from_str("I") as corefoundation::base::CFTypeRef;
+        let dotless = crate::string::from_str("\u{131}") as corefoundation::base::CFTypeRef;
+        let turkish = new_named(crate::string::from_str("tr_TR"));
+        let turkish_upper = new_named(crate::string::from_str("TR_TR"));
+        let english = new_named(crate::string::from_str("en_US"));
+        // SAFETY: live strings and locales; no result is asked for.
+        unsafe {
+            let none = std::ptr::null_mut();
+            let in_locale =
+                |locale: Id| find(haystack, dotless, 0, 1, CASE_INSENSITIVE, locale as _, none);
+            assert_eq!(in_locale(turkish), 1);
+            assert_eq!(in_locale(turkish_upper), 1);
+            assert_eq!(in_locale(english), 0);
+        }
+    }
+
     #[test]
     fn a_named_locale_answers_its_own_components() {
         let posix = Locale::named("en_US_POSIX");
