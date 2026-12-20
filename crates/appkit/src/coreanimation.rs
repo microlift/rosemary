@@ -4404,6 +4404,8 @@ pub(crate) fn install() {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::status::send_rect_stret;
+
     use super::*;
 
     #[test]
@@ -7239,7 +7241,7 @@ pub(crate) mod tests {
         send::<NSPoint, ()>(child, "setPosition:", NSPoint { x: 3.0, y: 2.0 });
 
         assert_eq!(red_columns(&render_sublayers(view, 10, 4)), [1, 2, 3, 4]);
-        let frame: NSRect = send(child, "frame", ());
+        let frame: NSRect = send_rect_stret(child, "frame");
         assert_eq!((frame.origin.x, frame.size.width), (1.0, 4.0));
         objc::arc::pool_pop(pool);
     }

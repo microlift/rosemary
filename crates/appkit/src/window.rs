@@ -5,7 +5,10 @@ use foundation::geometry::{CGFloat, NSPoint, NSRect, NSSize};
 use objc::object::Id;
 use objc::sel::Sel;
 
-use crate::define::{class_methods, methods};
+use crate::{
+    define::{class_methods, methods},
+    status::send_rect_stret,
+};
 
 #[repr(C)]
 pub struct Window {
@@ -4081,7 +4084,7 @@ unsafe extern "C" fn zoom(receiver: Id, _sel: Sel, _sender: Id) {
 }
 
 fn fills_visible_frame(receiver: Id) -> bool {
-    let mut frame = host_for_frame(receiver, send_rect(receiver, "frame"));
+    let mut frame = host_for_frame(receiver, send_rect_stret(receiver, "frame"));
     if let Some((top, left, bottom, right)) = sdl3::video::window_borders(window_of(receiver).sdl) {
         frame.origin.x -= f64::from(left);
         frame.origin.y -= f64::from(bottom);
@@ -4465,19 +4468,6 @@ unsafe extern "C" fn effective_appearance(receiver: Id, sel: Sel) -> Id {
     crate::appearance::effective_of(crate::application::shared())
 }
 
-/// Send a getter answering an `NSRect`, which returns through `_stret`.
-fn send_rect(receiver: Id, selector: &str) -> NSRect {
-    if receiver.is_null() {
-        return NSRect::default();
-    }
-    // SAFETY: `NSRect (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSRect =
-            std::mem::transmute(objc::msg::entry_stret());
-        f(receiver, objc::sel::get(selector))
-    }
-}
-
 /// `-stringWithSavedFrame`: the frame and its screen's visible frame, as
 /// AppKit spells them: eight numbers, each followed by a space.
 unsafe extern "C" fn string_with_saved_frame(receiver: Id, _sel: Sel) -> Id {
@@ -4485,17 +4475,20 @@ unsafe extern "C" fn string_with_saved_frame(receiver: Id, _sel: Sel) -> Id {
 }
 
 fn saved_frame_string(receiver: Id) -> String {
-    [send_rect(receiver, "frame"), visible_frame_of(receiver)]
-        .iter()
-        .flat_map(|r| [r.origin.x, r.origin.y, r.size.width, r.size.height])
-        .map(|n| format!("{} ", n.round() as i64))
-        .collect()
+    [
+        send_rect_stret(receiver, "frame"),
+        visible_frame_of(receiver),
+    ]
+    .iter()
+    .flat_map(|r| [r.origin.x, r.origin.y, r.size.width, r.size.height])
+    .map(|n| format!("{} ", n.round() as i64))
+    .collect()
 }
 
 fn visible_frame_of(receiver: Id) -> NSRect {
     // SAFETY: `NSScreen * (id, SEL)`.
     let screen = unsafe { objc::msg_send!(receiver, objc::sel::get("screen"); Id) };
-    send_rect(screen, "visibleFrame")
+    send_rect_stret(screen, "visibleFrame")
 }
 
 fn read_saved_rect(fields: &mut std::str::SplitWhitespace<'_>) -> Option<NSRect> {
@@ -4608,7 +4601,7 @@ fn restore_frame(receiver: Id, key: &str, force: bool) -> bool {
             ),
         }
     } else {
-        send_rect(receiver, "frame").size
+        send_rect_stret(receiver, "frame").size
     };
     frame.origin.y += frame.size.height - size.height;
     frame.size = size;
