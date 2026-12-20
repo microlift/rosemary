@@ -95,7 +95,8 @@ unsafe extern "C" fn is_vertical(_receiver: Id, _sel: Sel) -> u8 {
     0
 }
 
-fn send_rect(receiver: Id, selector: &str) -> NSRect {
+/// Send a getter answering an `NSRect`, which returns through `_stret`.
+pub fn send_rect_stret(receiver: Id, selector: &str) -> NSRect {
     if receiver.is_null() {
         return NSRect::default();
     }
@@ -156,7 +157,7 @@ fn width_of(item: &StatusItem) -> CGFloat {
 fn lay_out() {
     let items = ITEMS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let screen = send_id(objc::class::ptr(class(c"NSScreen")) as Id, "mainScreen");
-    let bounds = send_rect(screen, "frame");
+    let bounds = send_rect_stret(screen, "frame");
     let mut right = bounds.origin.x + bounds.size.width - THICKNESS * 4.0;
     for item in items {
         let item = item_of(item as Id);
