@@ -974,20 +974,6 @@ pub fn function_starts_in(range: std::ops::Range<u64>) -> Vec<u64> {
     .unwrap_or_default()
 }
 
-/// The region to lift in order to execute `va`, if it is in a loaded image.
-pub fn lift_region(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
-    find(|image| {
-        let (base, bytes) = region_of(image, va)?;
-        // A loaded image, so not memory the guest writes; see [`crate::region`].
-        let region = crate::region::region_for(bytes, base, va, false)?;
-        let start = usize::try_from(region.range.start - base).ok()?;
-        let end = usize::try_from(region.range.end - base)
-            .ok()?
-            .min(bytes.len());
-        Some((region, bytes.get(start..end)?.to_vec()))
-    })
-}
-
 fn region_of(image: &'static Image, va: u64) -> Option<(u64, &'static [u8])> {
     let &(base, len) = image
         .regions
@@ -1134,10 +1120,6 @@ fn image_path(addr: u64) -> Option<String> {
     }
     if let Some(path) = find(|i| region_of(i, addr).map(|_| i.path.clone())) {
         return Some(path);
-    }
-    let vm = crate::thunk::current()?;
-    if !vm.program.is_guest_address(addr) {
-        return None;
     }
     EXECUTABLE
         .lock()
@@ -1327,26 +1309,9 @@ fn link<S: MachSpec + 'static>(
     let (dylibs, reexported_dylibs) = (dylibs_of(false), dylibs_of(true));
     // Everything mapped: this image, the ones loaded before it, and the program
     // that started it all.
-    let vm = crate::thunk::current();
-    let is_guest = |va: u64| {
-        memory.region_at(va).is_some()
-            || contains(va)
-            || vm.is_some_and(|vm| vm.program.is_guest_address(va))
-    };
+    let is_guest = |va: u64| memory.region_at(va).is_some() || contains(va);
     let (mut imports, imports_by_target) = collect_imports(&report, is_guest);
 
-    // The same substitution the program's own slots get - see
-    // [`crate::trampoline`] - and a `dlopen`ed plugin is where it pays most.
-    let eligible: Vec<(u64, ImportSite)> = imports
-        .iter()
-        .filter(|(_, site)| !site.is_stub && !is_guest(site.resolved))
-        .map(|(&va, site)| (va, site.clone()))
-        .collect();
-    crate::trampoline::install(
-        eligible.iter().map(|(va, site)| (*va, site)),
-        &|_| false,
-        &mut memory,
-    );
     crate::program::seal_import_slots(imports.values_mut(), &memory);
 
     let regions = memory
@@ -2019,14 +1984,7 @@ impl Scope {
                 .enumerate()
                 .find(|(_, i)| i.segments.iter().any(|(lo, hi)| addr >= *lo && addr < *hi))
                 .map(|(index, i)| (index, i.name.clone()))?,
-            None => crate::thunk::current()?
-                .program
-                .report
-                .images
-                .iter()
-                .enumerate()
-                .find(|(_, i)| in_image(i))
-                .map(|(index, i)| (index, i.name.clone()))?,
+            None => return None,
         };
         if index == 0 {
             return main_exports().map(Scope::Main);
@@ -2439,7 +2397,7 @@ pub(crate) fn describe_host_function(addr: u64, name: &str) {
 fn remember_native_symbol(addr: u64, name: &str, library: Option<String>) -> u64 {
     let mut map = NATIVE_SYMBOLS.lock().unwrap_or_else(|e| e.into_inner());
     let before = map.len();
-    let site = *map.entry(addr).or_insert_with(|| {
+    let _ = map.entry(addr).or_insert_with(|| {
         Box::leak(Box::new(ImportSite {
             // The Mach-O spelling, because that is what the signature table is
             // keyed by - `dlsym` takes the C identifier and drops the underscore.
@@ -2461,8 +2419,7 @@ fn remember_native_symbol(addr: u64, name: &str, library: Option<String>) -> u64
     }
     drop(map);
 
-    // And the whole reason this passthrough is worth optimising at all.
-    crate::trampoline::for_site(site).unwrap_or(addr)
+    addr
 }
 
 /// The published, immutable half of [`NATIVE_SYMBOLS`]: a leaked, sorted slice of
@@ -2747,8 +2704,7 @@ fn with_guest_image_at<R>(va: u64, f: impl FnOnce(u64, u64, &str) -> R) -> Optio
     }) {
         return Some(f(found.header, found.slide, &found.path));
     }
-    let vm = crate::thunk::current()?;
-    containing(&vm.program.report, va).map(|i| f(i.base, i.slide, &i.path))
+    None
 }
 
 /// `(unslid addr, size)` of a section in the guest image at `header`.
@@ -2986,24 +2942,7 @@ fn describe(addr: u64) -> Option<Described> {
             saddr,
         });
     }
-    // The main executable, which is a guest image with no `Image` record.
-    let vm = crate::thunk::current()?;
-    if !vm.program.is_guest_address(addr) {
-        return None;
-    }
-    let (path, slide) = EXECUTABLE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()?;
-    let (sname, saddr) = main_exports()
-        .map(|m| nearest_export(&m.linked.exports, slide, addr))
-        .unwrap_or((0, 0));
-    Some(Described {
-        fname: path_cstr(&path),
-        fbase: slide,
-        sname,
-        saddr,
-    })
+    None
 }
 
 /// The export at or below `addr`, as `(name, address)`, or `(0, 0)`.

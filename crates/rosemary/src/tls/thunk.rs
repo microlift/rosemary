@@ -235,13 +235,6 @@ pub(super) mod guest {
         code(va).is_some()
     }
 
-    /// The region to lift in order to execute `va`.
-    pub fn lift_region(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
-        let page = code(va)?;
-        let region = crate::region::region_for(&CODE, page, va, false)?;
-        Some((region, CODE.to_vec()))
-    }
-
     /// `va` as a name, for a diagnostic.
     pub fn locate(va: u64) -> Option<String> {
         let page = code(va)?;
@@ -333,7 +326,6 @@ pub(super) mod guest {
             let (slot, site) = import_site().unwrap();
             assert!(!contains(slot), "the slot is data, not code");
             assert_eq!(import_at(slot).map(|s| s.symbol.as_str()), Some(SYMBOL));
-            assert!(lift_region(at).is_some());
             assert_eq!(
                 site.resolved,
                 super::super::super::block::tlv_allocate as *const () as usize as u64

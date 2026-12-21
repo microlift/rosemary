@@ -25,7 +25,6 @@ pub fn in_child() -> bool {
 /// What the forking thread holds from just before the fork to just after it.
 struct Held {
     cache: Option<crate::cache::ForkHold>,
-    fault: crate::fault::ForkHold,
 }
 
 thread_local! {
@@ -34,15 +33,13 @@ thread_local! {
 
 extern "C" fn before_fork() {
     let cache = crate::thunk::published().map(|vm| vm.hold_cache_for_fork());
-    let fault = crate::fault::hold_for_fork();
-    HELD.with(|held| *held.borrow_mut() = Some(Held { cache, fault }));
+    HELD.with(|held| *held.borrow_mut() = Some(Held { cache }));
 }
 
 fn release(in_child: bool) {
     let Some(held) = HELD.with(|held| held.borrow_mut().take()) else {
         return;
     };
-    drop(held.fault);
     if let Some(cache) = held.cache {
         cache.release(in_child);
     }

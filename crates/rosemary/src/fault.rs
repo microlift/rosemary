@@ -1,284 +1,7 @@
-use microlift::core::fault::{FaultStates, HostState, Recovered};
-use microlift::core::srcloc::{GuestCodeMap, GuestCodeRange};
 use static_init::dynamic;
 
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
-
-/// One compiled translation, as a fault needs to see it.
-struct Placed {
-    /// Lowest host address of the compiled blob, and the key this vector is sorted
-    /// by.
-    code: u64,
-    /// The address [`map`](Self::map)'s offsets are relative to, which is
-    /// `link_target` and not necessarily [`code`](Self::code).
-    map_base: u64,
-    /// The host-callable entry thunk: the prologue and the `rip` dispatch every
-    /// run-loop entry goes through.
-    stub: u64,
-    /// Guest addresses the region covers.
-    guest: (u64, u64),
-    /// The guest `rip` the region was lifted to be entered at.
-    lifted_for: u64,
-    /// Host offset -> guest instruction, from microlift's own source locations.
-    map: Vec<GuestCodeRange>,
-    /// Where the guest's registers are at each instruction that can fault.
-    ///
-    /// Outside [`map_budget`]: a guest that handles its own faults depends on it.
-    faults: FaultStates,
-}
-
-impl Placed {
-    /// One past the last host byte any guest instruction was lifted into.
-    fn attributed_end(&self) -> u64 {
-        self.map
-            .last()
-            .map_or(self.code, |r| self.map_base + u64::from(r.end))
-    }
-}
-
-/// How far past a blob's start a `pc` may be and still be believed to be in it, when
-/// nothing follows it to say otherwise.
-const MAX_BLOB: u64 = 1 << 20;
-
-/// Compiled translations by the host address of their entry point.
-///
-/// Global rather than per-thread even though the caches are per-thread. A map and
-/// not a sorted vector: code lands in the JIT's arena and in cache files mapped far
-/// from it, so translations do not arrive in address order, and an insert into a
-/// vector of hundreds of thousands moved megabytes with this lock held.
-static PLACED: Mutex<BTreeMap<u64, Placed>> = Mutex::new(BTreeMap::new());
-
-/// How many host-to-guest ranges to keep across the whole process.
-const MAP_BUDGET_MIB: usize = 64;
-
-/// Bytes per kept range, which is what turns the environment's MiB into a count.
-const RANGE_BYTES: usize = 16;
-
-/// The ceiling this run uses.
-fn map_budget() -> usize {
-    #[dynamic]
-    static BUDGET: usize = {
-        let mib = std::env::var("ROSEMARY_MAP_BUDGET")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(MAP_BUDGET_MIB);
-        mib.saturating_mul(1024 * 1024) / RANGE_BYTES
-    };
-    *BUDGET
-}
-
-/// Ranges kept so far, against [`map_budget`].
-static MAPPED: AtomicUsize = AtomicUsize::new(0);
-
-/// The map of placed translations, held across a fork; see [`crate::fork`].
-pub(crate) struct ForkHold(
-    #[allow(dead_code)] std::sync::MutexGuard<'static, BTreeMap<u64, Placed>>,
-);
-
-pub(crate) fn hold_for_fork() -> ForkHold {
-    ForkHold(PLACED.lock().unwrap_or_else(|e| e.into_inner()))
-}
-
-/// Note where a translation's compiled code went, and what it came from.
-pub fn placed(
-    entry_point: u64,
-    link_target: u64,
-    guest_start: u64,
-    guest_end: u64,
-    lifted_for: u64,
-    map: &GuestCodeMap,
-) -> usize {
-    let code = entry_point.min(link_target);
-    // Keyed low, but the thunk's own address is kept so a sample in it can be
-    // named as what it is rather than as whichever side of the body it fell on.
-    let stub = entry_point;
-    let ranges = map.ranges();
-    let keep = MAPPED.fetch_add(ranges.len(), Ordering::Relaxed) + ranges.len() <= map_budget();
-    let entry = Placed {
-        code,
-        map_base: link_target,
-        stub,
-        guest: (guest_start, guest_end),
-        lifted_for,
-        map: match keep {
-            true => ranges.to_vec(),
-            false => Vec::new(),
-        },
-        faults: map.faults().clone(),
-    };
-    let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
-    placed.insert(code, entry);
-    placed.len()
-}
-
-/// What a host `pc` turned out to be, as far as the placed translations can say.
-///
-/// The crash path answers this question with [`say_region`], inside a signal handler,
-/// into a fixed buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Attribution {
-    /// The `pc` is inside a translation, and microlift's source locations name the
-    /// guest instruction it was lifted from.
-    Instruction {
-        /// The guest address of the instruction.
-        guest_va: u64,
-        /// The first guest address of the region it belongs to, which is the
-        /// key a per-region rollup aggregates on.
-        region: u64,
-    },
-    /// Inside a translation, in code no guest instruction was attributed to.
-    Translated { region: u64, why: Unnamed },
-    /// In no translation this process placed.
-    Elsewhere,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unnamed {
-    /// The host-callable entry thunk: the prologue and the `rip` dispatch that
-    /// begins every run-loop entry. Region entry overhead, not guest work.
-    Prologue,
-    /// This region kept no map, because [`map_budget`] was spent before it was
-    /// compiled. The `pc` could be any instruction in it.
-    Budget,
-    /// The region has a map and the `pc` is inside its span, in a range no guest
-    /// instruction claimed.
-    Gap,
-    /// Past everything the map attributed - most likely the epilogue.
-    Beyond,
-}
-
-/// The translation a host `pc` falls in.
-///
-/// The upper bound matters as much as the lower one: without it every host
-/// address above the last translation - a libc frame, most of them - is
-/// attributed to whichever translation happens to sit highest.
-fn covering(placed: &BTreeMap<u64, Placed>, pc: u64) -> Option<&Placed> {
-    let (_, entry) = placed.range(..=pc).next_back()?;
-    let end = placed
-        .range(pc.saturating_add(1)..)
-        .next()
-        .map_or(u64::MAX, |(&next, _)| next)
-        .min(entry.code.saturating_add(MAX_BLOB));
-    (pc < end).then_some(entry)
-}
-
-/// How often [`recover_guest`] asks for [`PLACED`] before giving up on a thread
-/// that holds it. Bounded because the caller is a signal handler.
-const RECOVERY_TRIES: u32 = 100_000;
-
-/// Write into `ctx` the guest registers of the translated code a host fault at
-/// `pc` interrupted, as they were before the faulting guest instruction began.
-/// `None` when `pc` is no instruction a table describes. Async-signal-safe: the
-/// faulting thread never holds [`PLACED`] while it runs translated code.
-///
-/// # Safety
-///
-/// `ctx` is the context the faulting translation was entered with.
-pub(crate) unsafe fn recover_guest(
-    pc: u64,
-    host: &impl HostState,
-    ctx: *mut microlift::arch::x86_64::context::RegisterContext,
-) -> Option<u32> {
-    use microlift::arch::x86_64::context::RegisterContext;
-
-    let mut tries = 0;
-    let placed = loop {
-        if let Ok(placed) = PLACED.try_lock() {
-            break placed;
-        }
-        tries += 1;
-        if tries == RECOVERY_TRIES {
-            return None;
-        }
-        std::thread::yield_now();
-    };
-    let entry = covering(&placed, pc)?;
-    let offset = u32::try_from(pc.checked_sub(entry.map_base)?).ok()?;
-    let base = ctx.cast::<u8>();
-    let mut unknown = 0;
-    let guest_va = entry.faults.recover(offset, host, |field, value| {
-        let (start, len) = (field.offset as usize, usize::from(field.bytes));
-        match value {
-            Recovered::Value(value) if start + len <= size_of::<RegisterContext>() => {
-                let bytes = value.to_le_bytes();
-                // SAFETY: inside the context, which the caller says is live.
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(start), len) };
-            }
-            Recovered::Context => {}
-            _ => unknown += 1,
-        }
-    })?;
-    // SAFETY: as above.
-    unsafe { (*ctx).rip = guest_va };
-    Some(unknown)
-}
-
-/// Which guest code a host `pc` is, if it is any.
-pub fn attribute(pc: u64) -> Attribution {
-    let placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(entry) = covering(&placed, pc) else {
-        return Attribution::Elsewhere;
-    };
-    let region = entry.guest.0;
-    let in_stub = match entry.stub >= entry.map_base {
-        true => pc >= entry.stub && entry.stub != entry.map_base,
-        false => pc < entry.map_base,
-    };
-    if in_stub {
-        return Attribution::Translated {
-            region,
-            why: Unnamed::Prologue,
-        };
-    }
-    // Instruction-level, when the map for this one survived the budget.
-    if let Ok(offset) = u32::try_from(pc.wrapping_sub(entry.map_base))
-        && let Some(guest_va) = lookup(&entry.map, offset)
-    {
-        return Attribution::Instruction { guest_va, region };
-    }
-    Attribution::Translated {
-        region,
-        why: match () {
-            _ if entry.map.is_empty() => Unnamed::Budget,
-            _ if pc >= entry.attributed_end() => Unnamed::Beyond,
-            _ => Unnamed::Gap,
-        },
-    }
-}
-
-/// One placed translation, as anything outside this module may see it.
-///
-/// A view rather than a borrow of [`Placed`] because the vector is behind a mutex that
-/// must not escape.
-pub struct PlacedRegion {
-    /// Host address the compiled code begins at.
-    pub code: u64,
-    /// One past the last host byte attributed to a guest instruction - see
-    /// [`Placed::attributed_end`] for why this is not the code's length.
-    pub code_end: u64,
-    /// Guest addresses the region covers.
-    pub guest: (u64, u64),
-    /// The guest `rip` the region was lifted to be entered at.
-    pub lifted_for: u64,
-}
-
-/// Walk every translation placed so far, newest layout order (by host address).
-///
-/// The lock is held for the whole walk, so `f` must not compile anything.
-pub fn for_each_placed(mut f: impl FnMut(&PlacedRegion, &[GuestCodeRange])) {
-    let placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
-    for entry in placed.values() {
-        let view = PlacedRegion {
-            code: entry.code,
-            code_end: entry.attributed_end(),
-            guest: entry.guest,
-            lifted_for: entry.lifted_for,
-        };
-        f(&view, &entry.map);
-    }
-}
 
 /// Whether [`install`] has run. Handlers are process-wide.
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -827,12 +550,10 @@ extern "C" fn report(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
         // Host code that called a guest address directly: under the emulated
         // backend guest pages are not executable, so this is the callee's first
         // instruction and the word at `sp` names the host caller.
-        else if in_image(pc) && !in_translation(pc) {
+        else if in_image(pc) {
             say_host_call_into_guest(out, context);
         }
-        if !in_translation(pc) {
-            say_caller(out, context);
-        }
+        say_caller(out, context);
     }
     // An abort has no interesting pc of its own - it is always inside the C
     // library - so the frame walk is the whole report.
@@ -859,13 +580,6 @@ extern "C" fn report(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
 #[cfg(target_os = "macos")]
 const UC_MCONTEXT: usize = 48;
 
-/// Whether a host `pc` is inside a translation at all.
-fn in_translation(pc: u64) -> bool {
-    PLACED
-        .try_lock()
-        .is_ok_and(|placed| covering(&placed, pc).is_some())
-}
-
 /// Name the guest instruction the fault was reached *from*, when the faulting
 /// `pc` is host code.
 ///
@@ -886,24 +600,15 @@ fn say_caller(out: &mut Buffer, context: *mut libc::c_void) {
         fp = next;
         Some(ret)
     }));
-    // A translation under the emulated backend, and an image the loader mapped
-    // under the native one - where there are no translations at all, so looking
-    // only for those answers "nothing" for every fault the program has.
-    let found = candidates
-        .take(FRAMES)
-        .find(|&ret| in_translation(ret) || in_image(ret));
+    let found = candidates.take(FRAMES).find(|&ret| in_image(ret));
     let Some(ret) = found else {
         out.str("\n  reached from: no host frame returns into guest code");
         return;
     };
     out.str("\n  reached from host pc ");
     out.hex(ret);
-    if in_translation(ret) {
-        say_region(out, ret);
-    } else {
-        out.str(" in");
-        let _ = say_image(out, ret);
-    }
+    out.str(" in");
+    let _ = say_image(out, ret);
 }
 
 /// Name the unbound import a jump to zero went through.
@@ -1127,77 +832,15 @@ fn host_frame(context: *mut libc::c_void) -> Option<(u64, u64, Option<u64>)> {
     Some((gp.gp_x[29] as u64, gp.gp_sp as u64, Some(gp.gp_lr as u64)))
 }
 
-/// Name the translation the faulting `pc` fell in, and the guest instruction
-/// inside it when microlift's source locations reach that far.
+/// Name the guest image the faulting `pc` fell in.
 fn say_region(out: &mut Buffer, pc: u64) {
-    let Ok(placed) = PLACED.try_lock() else {
-        out.str("\n  guest region: unavailable (a thread holds the map)");
-        return;
-    };
-    let Some(entry) = covering(&placed, pc) else {
-        // The native backend has no translations at all, so "no translation" is
-        // not the same statement there that it is under emulation: the image is
-        // host code the loader mapped, and the guest's own frames are exactly
-        // the ones worth naming.
-        out.str("\n  in");
-        if !say_image(out, pc) {
-            out.str(
-                " no guest image - the pc is in no translation either, so this fault is in this \
-                 runtime or in a host library",
-            );
-            say_host_mapping(out, pc);
-        }
-        return;
-    };
-
-    out.str("\n  guest region ");
-    out.hex(entry.guest.0);
-    out.str("..");
-    out.hex(entry.guest.1);
-    let _ = say_image(out, entry.guest.0);
-    out.str(", entered at ");
-    out.hex(entry.lifted_for);
-
-    // The exact instruction, when the map has it. This is the whole point of
-    // carrying microlift's source locations. Relative to `map_base`, which is what
-    // the offsets were recorded against - not to `code`, which may be the entry
-    // stub below it.
-    let offset = pc.wrapping_sub(entry.map_base);
-    if let Ok(offset) = u32::try_from(offset) {
-        if let Some(va) = lookup(&entry.map, offset) {
-            out.str("\n  guest instruction ");
-            out.hex(va);
-            let _ = say_image(out, va);
-            return;
-        }
-    }
-
-    out.str("\n  host offset +");
-    out.hex(offset);
-    out.str(" into its compiled code");
-    // A `pc` outside everything the map attributed is not necessarily inside
-    // this translation at all.
-    if entry.map.is_empty() {
-        out.str(" - no source map was kept for this region (map budget spent)");
-    } else if pc >= entry.attributed_end() {
+    out.str("\n  in");
+    if !say_image(out, pc) {
         out.str(
-            " - past every range this translation attributed to a guest \
-                 instruction, so the fault is probably not in it",
+            " no guest image, so this fault is in this runtime or in a host library",
         );
-    } else {
-        out.str(
-            " - inside it, but in code with no guest origin: a prologue, \
-                 an epilogue, or the entry dispatch",
-        );
+        say_host_mapping(out, pc);
     }
-}
-
-/// The guest instruction covering a host offset, over microlift's own sorted,
-/// non-overlapping ranges.
-fn lookup(map: &[GuestCodeRange], offset: u32) -> Option<u64> {
-    let i = map.partition_point(|r| r.start <= offset);
-    let range = map.get(i.checked_sub(1)?)?;
-    range.contains(offset).then_some(range.guest_va)
 }
 
 /// Name the image a guest address is in, as `name+offset`. Whether it named one.
@@ -1222,23 +865,7 @@ fn say_image(out: &mut Buffer, addr: u64) -> bool {
 /// What this runtime knows about the faulting thread.
 fn say_thread(out: &mut Buffer) {
     out.str("\n  thread ");
-    out.hex(u64::from(crate::thread::key()));
-    let Some(state) = crate::thread::current() else {
-        out.str(" - not a guest thread; the fault is in this runtime or in a host library");
-        return;
-    };
-    out.str(", guest rsp ");
-    out.hex(state.live_rsp());
-    out.str(", entry ");
-    out.hex(state.entry());
-    let stack = state.stack_range();
-    out.str(", stack ");
-    out.hex(stack.start);
-    out.str("..");
-    out.hex(stack.end);
-    if !stack.contains(&state.live_rsp()) {
-        out.str(" - rsp is outside it");
-    }
+    out.hex(thread_id() as u32 as u64);
 }
 
 /// Put the disposition that was in place before [`install`] back, so the second
@@ -1725,207 +1352,6 @@ mod tests {
         assert_eq!(ascii_word(0x70536573556e6143), Some(*b"CanUseSp"));
         assert_eq!(ascii_word(0x1383bf610), None);
         assert_eq!(ascii_word(0), None);
-    }
-
-    /// A map with one range per guest instruction, laid out back to back.
-    fn map(guest_start: u64, instructions: u32) -> GuestCodeMap {
-        GuestCodeMap::from_ranges(
-            (0..instructions)
-                .map(|i| GuestCodeRange {
-                    start: i * 16,
-                    end: (i + 1) * 16,
-                    guest_va: guest_start + u64::from(i),
-                })
-                .collect(),
-        )
-    }
-
-    #[test]
-    fn a_host_pc_resolves_to_the_guest_instruction_it_came_from() {
-        // The claim the whole module turns on.
-        placed(
-            0x40_0000,
-            0x40_0000,
-            0x1_0000,
-            0x1_0010,
-            0x1_0000,
-            &map(0x1_0000, 16),
-        );
-        let placed = PLACED.lock().unwrap();
-        let entry = &placed[&0x40_0000];
-
-        assert_eq!(lookup(&entry.map, 0), Some(0x1_0000));
-        assert_eq!(lookup(&entry.map, 15), Some(0x1_0000));
-        assert_eq!(lookup(&entry.map, 16), Some(0x1_0001));
-        assert_eq!(lookup(&entry.map, 0x57), Some(0x1_0005));
-        // Past everything attributed: a prologue, an epilogue, or another
-        // translation altogether.
-        assert_eq!(lookup(&entry.map, 16 * 16), None);
-    }
-
-    #[test]
-    fn the_nearest_translation_below_the_pc_is_the_one_reported() {
-        placed(
-            0x4000,
-            0x4000,
-            0x1_0000,
-            0x1_0100,
-            0x1_0000,
-            &map(0x1_0000, 4),
-        );
-        placed(
-            0x8000,
-            0x8000,
-            0x2_0000,
-            0x2_0080,
-            0x2_0040,
-            &map(0x2_0000, 4),
-        );
-        let placed = PLACED.lock().unwrap();
-        let find = |pc: u64| placed.range(..=pc).next_back().map(|(_, p)| p.guest);
-        assert_eq!(find(0x3fff), None);
-        assert_eq!(find(0x4000), Some((0x1_0000, 0x1_0100)));
-        assert_eq!(find(0x4010), Some((0x1_0000, 0x1_0100)));
-        assert_eq!(find(0x9000), Some((0x2_0000, 0x2_0080)));
-    }
-
-    #[test]
-    fn a_pc_past_everything_a_translation_covers_is_not_claimed_for_it() {
-        // The misattribution this replaced: `+0x57c` into a sixty-two-byte
-        // region was reported as if it were inside it.
-        placed(
-            0x10_0000,
-            0x10_0000,
-            0x3_0000,
-            0x3_0004,
-            0x3_0000,
-            &map(0x3_0000, 4),
-        );
-        let placed = PLACED.lock().unwrap();
-        let entry = &placed[&0x10_0000];
-        assert_eq!(entry.attributed_end(), 0x10_0040);
-        assert_eq!(lookup(&entry.map, 0x3f), Some(0x3_0003));
-        assert_eq!(lookup(&entry.map, 0x40), None);
-    }
-
-    /// The run loop enters through the thunk on every host dispatch, so a profile
-    /// that cannot name it cannot see the busiest code in the process. Cranelift
-    /// emits the thunk *above* the body, which is why it read as an epilogue.
-    #[test]
-    fn the_entry_stub_is_named_when_it_sits_above_the_body() {
-        let (link_target, entry_point) = (0x50_0000, 0x50_0100);
-        placed(
-            entry_point,
-            link_target,
-            0x5_0000,
-            0x5_0010,
-            0x5_0000,
-            &map(0x5_0000, 4),
-        );
-        assert_eq!(
-            attribute(entry_point + 8),
-            Attribution::Translated {
-                region: 0x5_0000,
-                why: Unnamed::Prologue,
-            }
-        );
-        assert_eq!(
-            attribute(link_target),
-            Attribution::Instruction {
-                guest_va: 0x5_0000,
-                region: 0x5_0000,
-            }
-        );
-    }
-
-    /// And the other layout, which is what a region with no separate thunk has.
-    #[test]
-    fn the_entry_stub_below_the_link_target_belongs_to_its_region() {
-        // Its own host address: `placed` keys on `min(entry_point, link_target)`, so
-        // a pair sharing that minimum with another test overwrites the other's row.
-        let (entry_point, link_target) = (0x51_0000, 0x51_0100);
-        placed(
-            entry_point,
-            link_target,
-            0x5_0000,
-            0x5_0010,
-            0x5_0000,
-            &map(0x5_0000, 4),
-        );
-        // In the stub, below the address a link row names.
-        assert_eq!(
-            attribute(entry_point + 8),
-            Attribution::Translated {
-                region: 0x5_0000,
-                why: Unnamed::Prologue,
-            }
-        );
-        // And the map still reads against the body, not against the stub.
-        assert_eq!(
-            attribute(link_target),
-            Attribution::Instruction {
-                guest_va: 0x5_0000,
-                region: 0x5_0000,
-            }
-        );
-    }
-
-    /// A translation whose map the budget discarded still owns its addresses.
-    /// Reporting it as `Elsewhere` is what put 70% of a real profile in the
-    /// unaccounted bucket.
-    #[test]
-    fn a_region_with_no_map_still_owns_its_code() {
-        let code = 0x60_0000;
-        placed(code, code, 0x6_0000, 0x6_0010, 0x6_0000, &map(0x6_0000, 0));
-        assert_eq!(
-            attribute(code + 0x40),
-            Attribution::Translated {
-                region: 0x6_0000,
-                // Nothing was attributed, so this is the budget and not an epilogue.
-                why: Unnamed::Budget,
-            }
-        );
-    }
-
-    /// The bound is the next blob, so an address between two translations belongs
-    /// to the lower one and an address past the last is still refused.
-    #[test]
-    fn a_blob_ends_where_the_next_one_starts() {
-        placed(
-            0x70_0000,
-            0x70_0000,
-            0x7_0000,
-            0x7_0010,
-            0x7_0000,
-            &map(0x7_0000, 1),
-        );
-        placed(
-            0x70_1000,
-            0x70_1000,
-            0x7_1000,
-            0x7_1010,
-            0x7_1000,
-            &map(0x7_1000, 1),
-        );
-
-        // Past its map but before its neighbour: still the first region's.
-        assert_eq!(
-            attribute(0x70_0800),
-            Attribution::Translated {
-                region: 0x7_0000,
-                why: Unnamed::Beyond,
-            }
-        );
-        // The neighbour's first byte is the neighbour's.
-        assert!(matches!(
-            attribute(0x70_1000),
-            Attribution::Instruction {
-                region: 0x7_1000,
-                ..
-            }
-        ));
-        // And nothing is claimed a megabyte past the last one.
-        assert_eq!(attribute(0x70_1000 + MAX_BLOB), Attribution::Elsewhere);
     }
 
     #[test]

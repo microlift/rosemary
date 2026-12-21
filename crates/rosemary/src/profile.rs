@@ -7,8 +7,6 @@ use std::time::{Duration, Instant};
 
 use static_init::dynamic;
 
-use crate::fault::{Attribution, Unnamed};
-
 /// Samples per second per guest thread, when `ROSEMARY_PROFILE` names no rate.
 const DEFAULT_HZ: u32 = 1000;
 
@@ -193,9 +191,6 @@ struct Counts {
     /// First guest address of a region -> samples anywhere in its translation, including
     /// the parts no guest instruction was attributed to.
     region: HashMap<u64, u64>,
-    /// Samples inside a translation that no guest instruction covered, by the
-    /// reason they went unnamed. See [`Unnamed`].
-    unnamed: [u64; 4],
     /// Samples in executable memory belonging to neither a loaded image nor a
     /// translation.
     unknown: u64,
@@ -258,17 +253,6 @@ fn name(raw: *const libc::c_char) -> &'static str {
     unsafe { CStr::from_ptr(raw) }.to_str().unwrap_or("")
 }
 
-/// The slot in [`Counts::unnamed`] a reason is counted in. One function so the
-/// order the array is written in and the order it is reported in cannot drift.
-fn unnamed_index(why: Unnamed) -> usize {
-    match why {
-        Unnamed::Prologue => 0,
-        Unnamed::Budget => 1,
-        Unnamed::Gap => 2,
-        Unnamed::Beyond => 3,
-    }
-}
-
 /// Fold one `pc` into the counts.
 fn attribute(counts: &mut Counts, pc: u64) {
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
@@ -306,19 +290,8 @@ fn attribute(counts: &mut Counts, pc: u64) {
         return;
     }
 
-    // No image: an anonymous mapping, which in this process means JIT code.
-    match crate::fault::attribute(pc) {
-        Attribution::Instruction { guest_va, region } => {
-            *counts.guest.entry(guest_va).or_default() += 1;
-            *counts.region.entry(region).or_default() += 1;
-        }
-        Attribution::Translated { region, why } => {
-            counts.unnamed[unnamed_index(why)] += 1;
-            *counts.region.entry(region).or_default() += 1;
-        }
-        // Executable memory belonging to neither an image nor a translation.
-        Attribution::Elsewhere => counts.unknown += 1,
-    }
+    // No image: executable memory belonging to neither an image nor a translation.
+    counts.unknown += 1;
 }
 
 /// Start sampling, if `ROSEMARY_PROFILE` asked for it. Idempotent.
@@ -576,7 +549,7 @@ pub fn report() {
         .unwrap_or_default();
     let share = |n: u64| 100.0 * n as f64 / counts.running.max(1) as f64;
 
-    let translated = counts.guest.values().sum::<u64>() + counts.unnamed.iter().sum::<u64>();
+    let translated = counts.guest.values().sum::<u64>();
     // The *achieved* rate, not the configured one.
     let sweeps = SWEEPS.load(Relaxed);
     let achieved = sweeps as f64 / wall.as_secs_f64().max(f64::EPSILON);
@@ -659,33 +632,6 @@ pub fn report() {
             site.symbol,
         );
     }
-    for (n, what) in [
-        (
-            counts.unnamed[unnamed_index(Unnamed::Prologue)],
-            "[translated] the entry stub and `rip` dispatch - runtime cost per host \
-             entry, not guest work",
-        ),
-        (
-            counts.unnamed[unnamed_index(Unnamed::Budget)],
-            "[translated] in a region whose source map the budget discarded - raise \
-             ROSEMARY_MAP_BUDGET (MiB) to name these",
-        ),
-        (
-            counts.unnamed[unnamed_index(Unnamed::Gap)],
-            "[translated] inside a mapped region, in a range no guest instruction \
-             claimed",
-        ),
-        (
-            counts.unnamed[unnamed_index(Unnamed::Beyond)],
-            "[translated] past every range a region attributed, so the region \
-             is an inference (probably its epilogue)",
-        ),
-    ] {
-        if n > 0 {
-            eprintln!("rosemary: profile    {:>6.2}%  {what}", share(n));
-        }
-    }
-
     if let Ok(path) = std::env::var("ROSEMARY_PROFILE_OUT") {
         if let Err(e) = write_histogram(&path, &instructions, &regions, share) {
             eprintln!("rosemary: profile  could not write {path}: {e}");
@@ -772,7 +718,7 @@ pub fn snapshot(top: usize) -> Option<Snapshot> {
         .map(|t| t.elapsed())
         .unwrap_or_default();
     let share = |n: u64| 100.0 * n as f64 / counts.running.max(1) as f64;
-    let translated = counts.guest.values().sum::<u64>() + counts.unnamed.iter().sum::<u64>();
+    let translated = counts.guest.values().sum::<u64>();
     let sweeps = SWEEPS.load(Relaxed);
     let in_sweep = Duration::from_nanos(SWEEP_NS.load(Relaxed));
 
@@ -873,13 +819,6 @@ fn write_histogram(
 /// I 0x10a4c0000 0x10a4c018 0x100002340 Mac_Runner+0x2340
 /// ```
 pub fn write_map(path: &str) -> std::io::Result<()> {
-    let instructions = number("ROSEMARY_PROFILE_MAP_INSTRUCTIONS", 0) != 0;
-    let vm = crate::thunk::current();
-    let locate = |va: u64| {
-        vm.and_then(|vm| vm.program.locate(va))
-            .unwrap_or_else(|| "-".to_string())
-    };
-
     let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
     writeln!(out, "# rosemary jit map, pid {}", std::process::id())?;
     writeln!(
@@ -887,42 +826,7 @@ pub fn write_map(path: &str) -> std::io::Result<()> {
         "# R host_start host_end guest_start guest_end image+offset"
     )?;
     writeln!(out, "# I host_start host_end guest_va image+offset")?;
-
-    let mut error = None;
-    crate::fault::for_each_placed(|region, ranges| {
-        if error.is_some() {
-            return;
-        }
-        let mut write = || -> std::io::Result<()> {
-            writeln!(
-                out,
-                "R {:#x} {:#x} {:#x} {:#x} {}",
-                region.code,
-                region.code_end,
-                region.guest.0,
-                region.guest.1,
-                locate(region.guest.0),
-            )?;
-            if instructions {
-                for r in ranges {
-                    writeln!(
-                        out,
-                        "I {:#x} {:#x} {:#x} {}",
-                        region.code + u64::from(r.start),
-                        region.code + u64::from(r.end),
-                        r.guest_va,
-                        locate(r.guest_va),
-                    )?;
-                }
-            }
-            Ok(())
-        };
-        error = write().err();
-    });
-    match error {
-        Some(e) => Err(e),
-        None => out.flush(),
-    }
+    out.flush()
 }
 
 #[cfg(test)]
