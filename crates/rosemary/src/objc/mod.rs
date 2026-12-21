@@ -15,8 +15,8 @@ use machish::extensions::objc::{ObjcCategory, ObjcClass, ObjcImage, ObjcMethod, 
 use machish::report::LinkReport;
 
 use crate::abi::GuestMemory;
+use crate::error::VmError;
 use crate::program::AddrMap;
-use crate::vm::VmError;
 
 /// What realizing a guest's Objective-C metadata needs from the backend running it.
 ///

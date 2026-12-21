@@ -7,9 +7,9 @@ use machish::spec::constants::{CPU_SUBTYPE_ARM64E, subtype_of};
 use machish::spec::{MachSpec, NativelyExecutable};
 
 use crate::cxxlib;
+use crate::error::VmError;
 use crate::exec::Execution;
 use crate::stack::GuestStack;
-use crate::vm::VmError;
 
 #[derive(Copy, Clone, Debug)]
 pub struct HostRunnable<S>(pub S);
@@ -141,14 +141,6 @@ unsafe impl Sync for Native {}
 impl Native {
     /// Load and link `path`, with `args` laid out for its entry point.
     pub fn load(path: &str, args: &[std::ffi::OsString]) -> Result<Self, VmError> {
-        // Before anything can hand the program a symbol. A trampoline is five
-        // bytes of x86-64 that turn a call back into an import for the lifter to
-        // intercept, and the native backend intercepts nothing: a `dlsym` result
-        // here has to be the host function itself. The program is this host's
-        // own architecture, so on aarch64 it would `blr` into x86-64 bytes and
-        // on x86-64 it would call a bridge with no run loop behind it.
-        crate::trampoline::disarm();
-
         let bytes = machish::Bytes::map(path).map_err(|e| VmError::Load {
             path: path.to_string(),
             reason: e.to_string(),
@@ -309,7 +301,7 @@ impl Execution for Native {
 
     fn call(&self, entry: u64, args: &[u64]) -> Result<u64, VmError> {
         if entry == 0 {
-            return Err(VmError::NoCode { pc: 0, from: None });
+            return Err(VmError::NoCode { pc: 0 });
         }
         let mut a = [0u64; 6];
         for (slot, &arg) in a.iter_mut().zip(args) {
@@ -363,11 +355,8 @@ impl Execution for Native {
     }
 
     fn enter_main(&self) -> Result<u64, VmError> {
-        let root = self
-            .report
-            .root()
-            .ok_or(VmError::NoCode { pc: 0, from: None })?;
-        let entry = root.entry.ok_or(VmError::NoCode { pc: 0, from: None })?;
+        let root = self.report.root().ok_or(VmError::NoCode { pc: 0 })?;
+        let entry = root.entry.ok_or(VmError::NoCode { pc: 0 })?;
         if let Some(EntryPoint::UnixThread { .. }) = root.entry_command {
             let sp = self.stack.kernel_sp().expect(
                 "an LC_UNIXTHREAD program starts on the stack its arguments were laid out on",

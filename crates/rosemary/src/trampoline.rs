@@ -63,9 +63,11 @@ pub fn disarm() {
 }
 
 /// Whether guest calls use the host instruction set.
+///
+/// This fork only runs native guests, so every call does.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn running_natively() -> bool {
-    !ARMED.load(Ordering::Relaxed)
+    true
 }
 
 /// Whether trampolines are in use.

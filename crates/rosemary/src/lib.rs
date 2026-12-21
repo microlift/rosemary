@@ -26,6 +26,7 @@ pub mod cache;
 pub mod cxxlib;
 pub mod dispatch;
 pub mod dyld;
+pub mod error;
 pub mod exec;
 pub mod fault;
 pub mod fork;
@@ -99,6 +100,7 @@ pub mod profile;
 
 pub use abi::{AbiError, Classification, call_import};
 pub use audit::{CallTargetAudit, UnresolvedCall, audit_call_targets};
+pub use error::VmError;
 pub use exec::{Engine, Execution, Native};
 pub use program::{ImportPolicy, Program, ProgramError};
-pub use vm::{Vm, VmError};
+pub use vm::Vm;

@@ -206,6 +206,17 @@ impl fmt::Display for VmError {
 
 impl std::error::Error for VmError {}
 
+impl From<crate::error::VmError> for VmError {
+    fn from(err: crate::error::VmError) -> Self {
+        match err {
+            crate::error::VmError::Load { path, reason } => VmError::Load { path, reason },
+            crate::error::VmError::NoCode { pc } => VmError::NoCode { pc, from: None },
+            crate::error::VmError::Abi(e) => VmError::Abi(e),
+            crate::error::VmError::Stack { source } => VmError::Stack { source },
+        }
+    }
+}
+
 /// An exit, as [`crate::stats`] counts them.
 pub(crate) fn classify(exit: ExitReason, code: u32) -> crate::stats::Exit {
     use crate::stats::Exit;
@@ -637,7 +648,9 @@ impl Vm {
         report: &machish::report::LinkReport,
     ) -> Result<usize, VmError> {
         match self.objc() {
-            Some(rt) => crate::objc::call_loaded_load_methods(self, rt, report),
+            Some(rt) => {
+                crate::objc::call_loaded_load_methods(self, rt, report).map_err(Into::into)
+            }
             None => Ok(0),
         }
     }
@@ -1779,55 +1792,6 @@ impl Vm {
 //     }
 // }
 
-impl crate::objc::Realizer for Vm {
-    fn report(&self) -> &machish::report::LinkReport {
-        &self.program.report
-    }
-
-    fn memory(&self) -> Box<dyn crate::abi::GuestMemory + '_> {
-        Box::new(&self.view)
-    }
-
-    fn is_guest_address(&self, va: u64) -> bool {
-        self.program.is_guest_address(va)
-    }
-
-    fn call(&self, f: u64, args: &[u64]) -> Result<u64, VmError> {
-        Vm::call(self, f, args)
-    }
-
-    /// A trampoline built from the method's own type encoding, which is what
-    /// makes this callback different from every other one: a host caller enters
-    /// guest code through it. The untyped thunk is the fallback, and what it
-    /// cannot carry is reported rather than silently dropped.
-    fn imp_for(
-        &self,
-        m: &machish::extensions::objc::ObjcMethod,
-    ) -> Result<(u64, Option<&'static str>), &'static str> {
-        let typed = crate::objc::thunk_signature(m).and_then(|signature| {
-            self.typed_thunk(m.imp, signature)
-                .map_err(|_| "a host->guest thunk could not be built")
-        });
-        let imp = match typed {
-            Ok(imp) => (imp, None),
-            Err(reason) => (
-                self.thunk(m.imp)
-                    .map_err(|_| "a host->guest thunk could not be built")?,
-                Some(reason),
-            ),
-        };
-        // Realization only hands the method out; its first call needs it lifted.
-        self.lift_soon(m.imp);
-        Ok(imp)
-    }
-
-    /// The guest's own `objc_class`: a send to it is intercepted, and
-    /// `crate::objc::dispatch` is what turns it into the registered one.
-    fn class_value(&self, _rt: &crate::objc::ObjcRuntime, guest_va: u64) -> u64 {
-        guest_va
-    }
-}
-
 /// What a guest-held function pointer is on its way out to host code.
 enum Outbound {
     /// Already callable by the host, and passed as it is.
@@ -1937,5 +1901,52 @@ mod tests {
         // And a span may not bridge two regions, however close they look in a
         // sorted list.
         assert!(!fits(0x10ff, 0x2f02));
+    }
+}
+
+impl crate::objc::Realizer for Vm {
+    fn report(&self) -> &machish::report::LinkReport {
+        &self.program.report
+    }
+
+    fn memory(&self) -> Box<dyn crate::abi::GuestMemory + '_> {
+        Box::new(&self.view)
+    }
+
+    fn is_guest_address(&self, va: u64) -> bool {
+        self.program.is_guest_address(va)
+    }
+
+    fn call(&self, f: u64, args: &[u64]) -> Result<u64, crate::error::VmError> {
+        Vm::call(self, f, args).map_err(|e| crate::error::VmError::Abi(
+            crate::abi::AbiError::Nested {
+                symbol: "guest call".to_string(),
+                reason: e.to_string(),
+            },
+        ))
+    }
+
+    fn imp_for(
+        &self,
+        m: &machish::extensions::objc::ObjcMethod,
+    ) -> Result<(u64, Option<&'static str>), &'static str> {
+        let typed = crate::objc::thunk_signature(m).and_then(|signature| {
+            self.typed_thunk(m.imp, signature)
+                .map_err(|_| "a host->guest thunk could not be built")
+        });
+        let imp = match typed {
+            Ok(imp) => (imp, None),
+            Err(reason) => (
+                self.thunk(m.imp)
+                    .map_err(|_| "a host->guest thunk could not be built")?,
+                Some(reason),
+            ),
+        };
+        self.lift_soon(m.imp);
+        Ok(imp)
+    }
+
+    fn class_value(&self, _rt: &crate::objc::ObjcRuntime, guest_va: u64) -> u64 {
+        guest_va
     }
 }

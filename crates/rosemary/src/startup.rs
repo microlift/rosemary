@@ -1,5 +1,5 @@
+use crate::error::VmError;
 use crate::exec::Execution;
-use crate::vm::VmError;
 
 /// Run every initializer, in order.
 pub fn run_initializers(exec: &dyn Execution) -> Result<usize, VmError> {
@@ -112,7 +112,7 @@ pub fn run(exec: &dyn Execution) -> Result<i32, VmError> {
     // the loader leaves `EPERM` here and `NSUserDefaults` leaves `EINVAL`. A real
     // process reaches its first initializer with a clean one, so the guest gets
     // a clean one - after this line every write to it is the guest's own.
-    crate::thread::clear_errno();
+    darwin::errno::set(0);
     fill_dyld_sections(exec);
     fill_program_vars(exec);
     run_initializers(exec)?;

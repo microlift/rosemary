@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use machish::report::LinkReport;
 
-use crate::vm::VmError;
+use crate::error::VmError;
 
 pub use native::Native;
 

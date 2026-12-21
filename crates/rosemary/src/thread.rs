@@ -845,8 +845,8 @@ impl StackRequest {
             // [`GuestStack::bare`], so the two have to name the same quantity -
             // and the default is a size the guest asked for by not asking, so it
             // is reserved the same way rather than one guard page short.
-            StackRequest::Default => GuestStack::bare(THREAD_STACK + crate::stack::guard()),
-            StackRequest::Sized(bytes) => GuestStack::bare(bytes + crate::stack::guard()),
+            StackRequest::Default => Ok(GuestStack::bare(THREAD_STACK + crate::stack::guard())?),
+            StackRequest::Sized(bytes) => Ok(GuestStack::bare(bytes + crate::stack::guard())?),
             StackRequest::Supplied { top, size } => Ok(GuestStack::supplied(top, size)),
         }
     }

@@ -4,7 +4,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use machish::memory::{AddressSpace, MmapSpace, Placement, Prot, Regions};
 
-use crate::vm::VmError;
+use crate::error::VmError;
 
 /// Default guest stack, matching the 8 MiB macOS gives a main thread.
 pub const DEFAULT_STACK: usize = 8 * 1024 * 1024;
