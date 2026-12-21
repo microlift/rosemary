@@ -490,7 +490,7 @@ pub fn trap(k: &mut Kernel, x: &[u64; 8]) -> u64 {
         for output in bounce.iter().flat_map(|b| b.outputs()) {
             crate::watch::check_addresses_in(output);
         }
-        crate::vm::retire_stale_host(k);
+        crate::vm::retire_stale_host_now(k);
     }
     if let Some(bounce) = bounce
         && !is_send_error(kr)

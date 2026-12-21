@@ -131,6 +131,11 @@ took a median of 185 ms before and 182 ms after. The checksum did not change.
   material reflections in Subnautica Below Zero. With the reply check fixed, x86-64
   runs through Rosemary under HV went from 7,127 failures in 30 seconds to none, and
   the game rendered correctly through demanding areas.
+  A rarer form of the same corruption remained: a region found stale was briefly
+  neither watched nor queued, so another thread's reply check missed it. The fixture
+  shows it only with that window held open (397 failures in 9 seconds with 300 us,
+  none once fixed). A test in [`watch.rs`](../../crates/hypervisor/src/watch.rs)
+  shows it with no delay.
 * **Subnautica Below Zero.** Replay a fixed save and camera path with identical graphics
   settings under Rosetta, Rosemary and HV. Separate loading, menus and gameplay. Capture
   `ROSEMARY_FPS=1`, frame-time percentiles, RSS, GPU errors and `Player.log`. Use separate
