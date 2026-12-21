@@ -215,6 +215,7 @@ pub fn bootstrap() {
             "maxThreadgroupMemoryLength" => max_threadgroup_memory, c"Q16@0:8";
             "supportsFeatureSet:" => supports_feature_set, c"B24@0:8Q16";
             "supportsFamily:" => supports_family, c"B24@0:8Q16";
+            "newArgumentEncoderWithArguments:" => crate::device::new_argument_encoder, c"@24@0:8@16";
             "argumentBuffersSupport" => argument_buffers_tier, c"Q16@0:8";
             "argumentBuffersTier" => argument_buffers_tier, c"Q16@0:8";
             "supportsShaderBarycentricCoordinates" => no, c"B16@0:8";

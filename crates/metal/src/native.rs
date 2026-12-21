@@ -350,6 +350,7 @@ fn bootstrap() {
             "supportsFamily:" => device_supports_family, c"B24@0:8Q16";
             "supportsFeatureSet:" => device_supports_feature_set, c"B24@0:8Q16";
             "supportsTextureSampleCount:" => device_supports_texture_sample_count, c"B24@0:8Q16";
+            "newArgumentEncoderWithArguments:" => crate::device::new_argument_encoder, c"@24@0:8@16";
             "argumentBuffersSupport" => device_argument_buffers_support, c"Q16@0:8";
             "currentAllocatedSize" => current_allocated_size, c"Q16@0:8";
             "isDepth24Stencil8PixelFormatSupported" => device_depth24_stencil8_supported, c"B16@0:8";

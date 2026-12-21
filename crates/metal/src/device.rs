@@ -290,6 +290,19 @@ pub(super) unsafe extern "C" fn supports_bc(receiver: Id, _sel: Sel) -> bool {
     gpu_of(receiver).is_some()
 }
 
+// Creation is nullable. Neither backend can encode guest argument descriptors yet.
+pub(super) unsafe extern "C" fn new_argument_encoder(
+    _receiver: Id,
+    _sel: Sel,
+    _arguments: Id,
+) -> Id {
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| {
+        eprintln!("rosemary: metal: newArgumentEncoderWithArguments: unsupported, returning nil");
+    });
+    std::ptr::null_mut()
+}
+
 /// `-argumentBuffersSupport`: `MTLArgumentBuffersTier1`, which is the tier
 /// whose argument buffers this runtime could lower to descriptor sets.
 pub(super) unsafe extern "C" fn argument_buffers_tier(_receiver: Id, _sel: Sel) -> u64 {
