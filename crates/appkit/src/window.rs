@@ -1930,6 +1930,12 @@ pub fn rebuild_for_opengl(receiver: Id) -> bool {
     remake(receiver, Api::OpenGl, want)
 }
 
+/// A direct GL window has no backing store for compositing partial views.
+pub(crate) fn rebuild_for_compositing(receiver: Id) -> bool {
+    let window = window_of(receiver);
+    !draws_with_opengl(window.sdl) || remake(receiver, Api::Undecided, presentation(window))
+}
+
 /// Replace `receiver`'s SDL window with one made for `api` and `want`, keeping
 /// the `NSWindow`.
 ///

@@ -126,16 +126,74 @@ fn blank_directives(source: &str, extension: &str) -> String {
     out
 }
 
-/// The rewrite: drop a `require` for an extension the shader never uses.
+/// Drop a `require` for an extension the shader never uses.
 ///
 /// Only when it is unused, so a shader that really does want the feature is
 /// still refused by the driver, naming the extension - which is a far better
 /// report than one about a `bindable` keyword nothing explained.
-fn rewrite(source: &str) -> String {
-    if !source.contains(BINDABLE_UNIFORM) || declares_a_bindable_uniform(source) {
-        return source.to_string();
+fn drop_unused_bindable_uniform(source: String) -> String {
+    if !source.contains(BINDABLE_UNIFORM) || declares_a_bindable_uniform(&source) {
+        return source;
     }
-    blank_directives(source, BINDABLE_UNIFORM)
+    blank_directives(&source, BINDABLE_UNIFORM)
+}
+
+/// What gives GLSL before 4.00 the implicit `int` to `uint` conversion.
+const GPU_SHADER5: &str = "GL_ARB_gpu_shader5";
+
+/// The first version with `uint`, the first whose `#line` names the line after
+/// it rather than its own, and the first with the conversion built in.
+const UINT_VERSION: u32 = 130;
+const LINE_NAMES_NEXT_VERSION: u32 = 330;
+const CONVERTS_INT_VERSION: u32 = 400;
+
+/// The names [`GPU_SHADER5`] takes for itself, which a shader may be using.
+const GPU_SHADER5_KEYWORDS: [&str; 2] = ["sample", "precise"];
+
+fn words(source: &str) -> impl Iterator<Item = &str> {
+    source.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// Let `int` operands meet `uint` ones, as Apple's compiler does in every
+/// version and the GLSL specification only from 4.00.
+fn convert_int_to_uint(source: String) -> String {
+    let Some((at, line)) = source
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.trim_start().starts_with("#version"))
+    else {
+        return source;
+    };
+    let mut version = line.split_whitespace().skip(1);
+    let number = version.next().and_then(|number| number.parse().ok());
+    let embedded = version.next() == Some("es");
+    let Some(number) =
+        number.filter(|number| !embedded && (UINT_VERSION..CONVERTS_INT_VERSION).contains(number))
+    else {
+        return source;
+    };
+    if source.contains(GPU_SHADER5)
+        || !words(&source).any(|word| word == "uint" || word.starts_with("uvec"))
+        || words(&source).any(|word| GPU_SHADER5_KEYWORDS.contains(&word))
+    {
+        return source;
+    }
+    // Numbered so that the driver's messages still point at the guest's lines.
+    let next = at + 1 + usize::from(number >= LINE_NAMES_NEXT_VERSION);
+    let mut out = String::with_capacity(source.len());
+    for (i, line) in source.split_inclusive('\n').enumerate() {
+        out.push_str(line);
+        if i == at {
+            out.push_str(&format!(
+                "\n#extension {GPU_SHADER5} : enable\n#line {next}\n"
+            ));
+        }
+    }
+    out
+}
+
+fn rewrite(source: &str) -> String {
+    convert_int_to_uint(drop_unused_bindable_uniform(source.to_string()))
 }
 
 #[cfg(test)]
@@ -171,6 +229,47 @@ mod tests {
     fn a_shader_that_uses_the_feature_is_left_alone() {
         let source = "#extension GL_EXT_bindable_uniform : require\n\
                       bindable uniform vec4 PConstFloat[224];\n";
+        assert_eq!(rewrite(source), source);
+    }
+
+    #[test]
+    fn an_int_operand_converts_to_uint_before_glsl_400() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        use sdl3::video;
+        const VERTEX_SHADER: u32 = 0x8B31;
+        const COMPILE_STATUS: u32 = 0x8B81;
+        if !video::gl_load_library() {
+            return;
+        }
+        let flags = video::flags::OPENGL | video::flags::HIDDEN;
+        let window = video::create_window(c"test", 1, 1, flags).expect("GL window");
+        let context = video::gl_create_context(window).expect("GL context");
+        assert!(video::gl_make_current(window, context));
+        fn get<T>(name: &CStr) -> T {
+            let found = video::gl_proc_address(name).unwrap();
+            // SAFETY: each caller names the prototype GL declares.
+            unsafe { std::mem::transmute_copy(&found) }
+        }
+        let create: unsafe extern "C" fn(u32) -> u32 = get(c"glCreateShader");
+        let compile: unsafe extern "C" fn(u32) = get(c"glCompileShader");
+        let status: unsafe extern "C" fn(u32, u32, *mut i32) = get(c"glGetShaderiv");
+        let source = c"#version 150\nin vec4 p;\nuniform vec4 c[8];\n\
+                       void main() { gl_Position = c[(uint(p.w) & 7u) * 1 + 0]; }\n";
+        let mut compiled = 0;
+        unsafe {
+            let shader = create(VERTEX_SHADER);
+            shader_source(shader, 1, &source.as_ptr(), std::ptr::null());
+            compile(shader);
+            status(shader, COMPILE_STATUS, &mut compiled);
+        }
+        assert_eq!(compiled, 1);
+    }
+
+    #[test]
+    fn a_shader_that_names_something_sample_is_left_alone() {
+        let source = "#version 150\nuniform uint a;\nvec4 sample;\n";
         assert_eq!(rewrite(source), source);
     }
 
