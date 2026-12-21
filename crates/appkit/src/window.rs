@@ -4139,6 +4139,44 @@ mod window_button {
     pub const ZOOM: usize = 2;
 }
 
+fn new_window_button(frame: NSRect) -> Id {
+    let Some(class) = objc::class::lookup(c"NSButton") else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `-initWithFrame:` is `id (id, SEL, NSRect)`.
+    unsafe {
+        let init: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
+            std::mem::transmute(objc::msg::entry());
+        init(
+            objc::object::create_instance(class, 0),
+            objc::sel::get("initWithFrame:"),
+            frame,
+        )
+    }
+}
+
+// Detached buttons have an intrinsic size even for a borderless style.
+unsafe extern "C" fn standard_button_for_style(
+    _receiver: Id,
+    _sel: Sel,
+    which: usize,
+    _style: usize,
+) -> Id {
+    const BUTTON_SIZE: CGFloat = 14.0;
+    match which {
+        window_button::CLOSE | window_button::MINIATURIZE | window_button::ZOOM => {
+            objc::arc::autorelease(new_window_button(NSRect {
+                origin: NSPoint::default(),
+                size: NSSize {
+                    width: BUTTON_SIZE,
+                    height: BUTTON_SIZE,
+                },
+            }))
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
 /// `-standardWindowButton:`: the close, minimize and zoom buttons, framed
 /// where the titlebar shows them; nil for a window without them. Gecko sizes
 /// the room it leaves for them from their frames.
@@ -4174,19 +4212,7 @@ unsafe extern "C" fn standard_window_button(receiver: Id, _sel: Sel, which: usiz
     let window = window_of(receiver);
     let button = &mut window.buttons[which];
     if button.is_null() {
-        let Some(class) = objc::class::lookup(c"NSButton") else {
-            return std::ptr::null_mut();
-        };
-        // SAFETY: `-initWithFrame:` is `id (id, SEL, NSRect)`.
-        *button = unsafe {
-            let init: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
-                std::mem::transmute(objc::msg::entry());
-            init(
-                objc::object::create_instance(class, 0),
-                objc::sel::get("initWithFrame:"),
-                frame,
-            )
-        };
+        *button = new_window_button(frame);
     } else {
         send_frame(*button, frame);
     }
@@ -4649,6 +4675,7 @@ pub(crate) fn install() {
     });
     let class = objc::class::lookup(c"NSWindow").expect("declared before its methods");
     class_methods!(class, {
+        "standardWindowButton:forStyleMask:" => standard_button_for_style, c"@32@0:8Q16Q24";
         "windowNumberAtPoint:belowWindowWithWindowNumber:" => window_number_at_point,
             c"q40@0:8{CGPoint=dd}16q32";
         "contentRectForFrameRect:styleMask:" => content_rect_for_frame_style,
@@ -6337,6 +6364,28 @@ mod tests {
         // SAFETY: `-setContentView:` is `void (id, SEL, id)`.
         unsafe { set_content_view(object, objc::sel::get("setContentView:"), view) };
         assert_eq!(crate::view::frame_of(view).size.height, 300.0);
+    }
+
+    #[test]
+    fn standard_buttons_have_a_size_without_a_window() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSWindow").unwrap();
+        let sel = objc::sel::get("standardWindowButton:forStyleMask:");
+        // SAFETY: the class method takes a button kind and style mask.
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel, usize, usize) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            for kind in [
+                window_button::CLOSE,
+                window_button::MINIATURIZE,
+                window_button::ZOOM,
+            ] {
+                let button = send(objc::class::ptr(class) as Id, sel, kind, 0);
+                assert!(!button.is_null());
+                let frame = crate::view::frame_of(button);
+                assert_eq!((frame.size.width, frame.size.height), (14.0, 14.0));
+            }
+        }
     }
 
     /// A full-size content window's content fills its frame, so the frame

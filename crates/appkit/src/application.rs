@@ -1496,6 +1496,9 @@ pub(crate) fn install() {
         // has none of. Gecko drops a hidden popup from it.
         "_removeWindowFromCache:" => ignored_sender, c"v24@0:8@16";
         // Private but SDL 1.2's SDLMain calls it for the application menu.
+        // FIXME (ACCURACY): the Help menu has no search field yet.
+        "registerUserInterfaceItemSearchHandler:" => ignored_sender, c"v24@0:8@16";
+        "unregisterUserInterfaceItemSearchHandler:" => ignored_sender, c"v24@0:8@16";
         "setAppleMenu:" => ignored_sender, c"v24@0:8@16";
         "hide:" => ignored_sender, c"v24@0:8@16";
         "hideOtherApplications:" => ignored_sender, c"v24@0:8@16";
