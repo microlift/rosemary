@@ -976,13 +976,14 @@ fn ensure(receiver: Id, sent: &str) -> sdl3::Window {
         // hands a core request 3.2 instead.
         let shared = (!context.share.is_null()).then(|| {
             let share = context_of(context.share).sdl;
-            sdl3::video::egl::create_shared(share, version_for_sharing(context.share, core))
+            let version = version_for_sharing(context.share, core);
+            sdl3::video::gl_create_shared_context(window, share, version)
         });
         let created = match shared {
             Some(Ok(sdl)) => Some(sdl),
             Some(Err(why)) => {
                 // Said rather than refused: an unshared context still draws
-                // what it made itself, which on a GLX host is all there was.
+                // what it made itself.
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
                     eprintln!(
@@ -3284,7 +3285,11 @@ mod tests {
     }
 
     fn panels() -> Option<(Id, impl Fn(NSRect, Id) -> Id)> {
-        if !sdl3::isolated::run_here() {
+        panels_with_env(&[])
+    }
+
+    fn panels_with_env(vars: &[(&str, &str)]) -> Option<(Id, impl Fn(NSRect, Id) -> Id + use<>)> {
+        if !sdl3::isolated::run_here_with_env(vars) {
             return None;
         }
         crate::bootstrap();
@@ -3412,6 +3417,84 @@ mod tests {
             GREEN
         );
         assert_eq!(crate::backing::shown_pixel_for_tests(window, 160, 120), RED);
+    }
+
+    /// Asserts that a buffer made through one context is one through another
+    /// that shares with it.
+    #[cfg(target_os = "linux")]
+    fn assert_buffers_are_shared(vars: &[(&str, &str)]) {
+        const ARRAY_BUFFER: u32 = 0x8892;
+        let Some((_, panel)) = panels_with_env(vars) else {
+            return;
+        };
+        let current = objc::sel::get("makeCurrentContext");
+        let main = panel(rect(0.0, 0.0, 320.0, 240.0), std::ptr::null_mut());
+        let inset = panel(rect(0.0, 0.0, 80.0, 80.0), main);
+        let mut buffer = 0;
+        // SAFETY: each entry point is given the prototype GL declares.
+        let is_buffer = unsafe {
+            make_current_context(main, current);
+            let address = |name| sdl3::video::gl_proc_address(name).unwrap();
+            let gen_buffers: unsafe extern "C" fn(i32, *mut u32) =
+                std::mem::transmute(address(c"glGenBuffers"));
+            let bind_buffer: unsafe extern "C" fn(u32, u32) =
+                std::mem::transmute(address(c"glBindBuffer"));
+            let is_buffer: unsafe extern "C" fn(u32) -> u8 =
+                std::mem::transmute(address(c"glIsBuffer"));
+            gen_buffers(1, &mut buffer);
+            bind_buffer(ARRAY_BUFFER, buffer);
+            make_current_context(inset, current);
+            is_buffer
+        };
+        assert_eq!(unsafe { is_buffer(buffer) }, 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn contexts_share_buffers() {
+        assert_buffers_are_shared(&[]);
+    }
+
+    /// SDL's X11 backend makes GLX contexts unless told otherwise.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn contexts_share_buffers_on_glx() {
+        assert_buffers_are_shared(&[("SDL_VIDEO_DRIVER", "x11")]);
+    }
+
+    /// GLX binds a context only to windows of its own visual, and a view's
+    /// context moves from a hidden surface to the window itself.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_context_follows_its_view_into_a_translucent_window_on_glx() {
+        let Some((window, panel)) = panels_with_env(&[("SDL_VIDEO_DRIVER", "x11")]) else {
+            return;
+        };
+        let sel = objc::sel::get;
+        let context = panel(rect(0.0, 0.0, 80.0, 80.0), std::ptr::null_mut());
+        // SAFETY: each message is sent with its method's signature.
+        unsafe {
+            let send_bool: unsafe extern "C" fn(Id, Sel, u8) =
+                std::mem::transmute(objc::msg::entry());
+            let send_rect: unsafe extern "C" fn(Id, Sel, NSRect) =
+                std::mem::transmute(objc::msg::entry());
+            send_bool(window, sel("setOpaque:"), 0);
+            let send_id: unsafe extern "C" fn(Id, Sel, Id) =
+                std::mem::transmute(objc::msg::entry());
+            let clear = crate::color::named_color("clearColor").unwrap();
+            send_id(window, sel("setBackgroundColor:"), clear);
+            make_current_context(context, sel("makeCurrentContext"));
+            assert!(!context_of(context).surface.is_null());
+            send_rect(
+                context_of(context).view,
+                sel("setFrame:"),
+                rect(0.0, 0.0, 320.0, 240.0),
+            );
+            make_current_context(context, sel("makeCurrentContext"));
+            let shown = crate::window::sdl_window(window);
+            assert!(crate::window::draws_with_opengl(shown));
+            assert_eq!(sdl3::video::gl_current_window(), shown);
+        }
     }
 
     #[test]

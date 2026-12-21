@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 mod cocoa;
 pub mod compositor;
 pub mod desktop;
+mod glx;
 #[cfg(any(test, feature = "test-support"))]
 pub mod isolated;
 pub mod keycodes;
@@ -4542,6 +4543,19 @@ pub mod video {
         (!context.is_null()).then_some(context)
     }
 
+    /// A context sharing every object with `share` that can be made current on
+    /// `window`, at the given version and profile; see [`egl::create_shared`].
+    pub fn gl_create_shared_context(
+        window: Window,
+        share: GlContext,
+        version: Option<(i32, i32, i32)>,
+    ) -> Result<GlContext, String> {
+        match host_is_x11() && !egl::in_use() {
+            true => crate::glx::create_shared(window, share, version),
+            false => egl::create_shared(share, version),
+        }
+    }
+
     pub fn gl_destroy_context(context: GlContext) {
         let Some(f) = api().and_then(|a| a.SDL_GL_DestroyContext) else {
             return;
@@ -4756,6 +4770,11 @@ pub mod video {
             // SAFETY: no arguments; both answer null before a GL window exists.
             let (display, config) = unsafe { (display(), config()) };
             (!display.is_null()).then_some((display, config))
+        }
+
+        /// Whether SDL's GL is EGL-backed, once it has made a GL window.
+        pub(super) fn in_use() -> bool {
+            display_and_config().is_some()
         }
 
         /// Whether `current` - the SDL context current on this thread - is an
@@ -5955,7 +5974,13 @@ pub mod video {
     /// X11's live display and native window handle. Borrowed from SDL; do
     /// not close the display, and finish host requests before destroying SDL.
     pub(crate) fn x11_native_window(window: Window) -> Option<(*mut c_void, u64)> {
-        if !is_x11() {
+        is_x11().then(|| host_x11_window(window)).flatten()
+    }
+
+    /// As [`x11_native_window`], also for the host windows a virtual desktop
+    /// leaves to SDL.
+    pub(crate) fn host_x11_window(window: Window) -> Option<(*mut c_void, u64)> {
+        if !host_is_x11() || crate::desktop::owns(window) {
             return None;
         }
         let api = api()?;
