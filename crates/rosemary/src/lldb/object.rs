@@ -10,6 +10,7 @@ pub enum Kind {
     /// Mapped, non-executable data.
     Data,
     /// A DWARF section, named without its format's prefix: `info`, `line`.
+    #[allow(dead_code)]
     Debug(&'static str),
 }
 
@@ -41,6 +42,7 @@ pub struct Section {
 
 impl Section {
     /// A section whose bytes travel with the object.
+    #[allow(dead_code)]
     pub fn resident(kind: Kind, addr: u64, align: u32, data: Vec<u8>) -> Self {
         Section {
             kind,

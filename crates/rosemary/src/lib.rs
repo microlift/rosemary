@@ -19,7 +19,6 @@ pub mod abi;
 /// Resolve guest `.app` bundles and their executables on any host.
 pub mod bundle;
 pub mod cxxlib;
-pub mod dispatch;
 pub mod dyld;
 pub mod error;
 pub mod exec;

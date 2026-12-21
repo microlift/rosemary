@@ -836,9 +836,7 @@ fn host_frame(context: *mut libc::c_void) -> Option<(u64, u64, Option<u64>)> {
 fn say_region(out: &mut Buffer, pc: u64) {
     out.str("\n  in");
     if !say_image(out, pc) {
-        out.str(
-            " no guest image, so this fault is in this runtime or in a host library",
-        );
+        out.str(" no guest image, so this fault is in this runtime or in a host library");
         say_host_mapping(out, pc);
     }
 }

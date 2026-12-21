@@ -198,6 +198,7 @@ pub(super) mod guest {
 
     /// Where `slow:` begins - the whole of `tlv_get_addr` where keys cannot be read
     /// off the thread pointer.
+    #[cfg(test)]
     const SLOW: u64 = 23;
 
     /// The import address the slow path jumps to. Never executed: an import's
@@ -216,6 +217,7 @@ pub(super) mod guest {
     }
 
     /// The thunk an emulated descriptor points at.
+    #[cfg(test)]
     pub fn entry() -> u64 {
         let page = page().expect("rosemary: could not map tlv_get_addr");
         match darwin::tls::key::addressable() {

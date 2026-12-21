@@ -75,8 +75,6 @@ fn run(path: &str, guest: &str, args: Vec<OsString>) -> ExitCode {
     }
 }
 
-
-
 /// The program to open, for a path that may be spelled either way.
 ///
 /// Usually a person typed a host path. But this runtime also re-executes

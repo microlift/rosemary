@@ -8,121 +8,347 @@ pub(super) struct Runtime {
 
 /// The runtime surface a guest reaches, **sorted by name**.
 pub(super) static RUNTIME: &[Runtime] = &[
-    Runtime { name: "_objc_realizeClassFromSwift" },
-    Runtime { name: "_objc_rootAutorelease" },
-    Runtime { name: "class_addIvar" },
-    Runtime { name: "class_addMethod" },
-    Runtime { name: "class_addProperty" },
-    Runtime { name: "class_addProtocol" },
-    Runtime { name: "class_conformsToProtocol" },
-    Runtime { name: "class_copyIvarList" },
-    Runtime { name: "class_copyMethodList" },
-    Runtime { name: "class_copyPropertyList" },
-    Runtime { name: "class_copyProtocolList" },
-    Runtime { name: "class_createInstance" },
-    Runtime { name: "class_getClassMethod" },
-    Runtime { name: "class_getImageName" },
-    Runtime { name: "class_getInstanceMethod" },
-    Runtime { name: "class_getInstanceSize" },
-    Runtime { name: "class_getInstanceVariable" },
-    Runtime { name: "class_getIvarLayout" },
-    Runtime { name: "class_getMethodImplementation" },
-    Runtime { name: "class_getName" },
-    Runtime { name: "class_getProperty" },
-    Runtime { name: "class_getSuperclass" },
-    Runtime { name: "class_getVersion" },
-    Runtime { name: "class_isMetaClass" },
-    Runtime { name: "class_replaceMethod" },
-    Runtime { name: "class_replaceProperty" },
-    Runtime { name: "class_respondsToSelector" },
-    Runtime { name: "class_setSuperclass" },
-    Runtime { name: "class_setVersion" },
-    Runtime { name: "ivar_getName" },
-    Runtime { name: "ivar_getOffset" },
-    Runtime { name: "method_exchangeImplementations" },
-    Runtime { name: "method_getImplementation" },
-    Runtime { name: "method_getTypeEncoding" },
-    Runtime { name: "method_setImplementation" },
+    Runtime {
+        name: "_objc_realizeClassFromSwift",
+    },
+    Runtime {
+        name: "_objc_rootAutorelease",
+    },
+    Runtime {
+        name: "class_addIvar",
+    },
+    Runtime {
+        name: "class_addMethod",
+    },
+    Runtime {
+        name: "class_addProperty",
+    },
+    Runtime {
+        name: "class_addProtocol",
+    },
+    Runtime {
+        name: "class_conformsToProtocol",
+    },
+    Runtime {
+        name: "class_copyIvarList",
+    },
+    Runtime {
+        name: "class_copyMethodList",
+    },
+    Runtime {
+        name: "class_copyPropertyList",
+    },
+    Runtime {
+        name: "class_copyProtocolList",
+    },
+    Runtime {
+        name: "class_createInstance",
+    },
+    Runtime {
+        name: "class_getClassMethod",
+    },
+    Runtime {
+        name: "class_getImageName",
+    },
+    Runtime {
+        name: "class_getInstanceMethod",
+    },
+    Runtime {
+        name: "class_getInstanceSize",
+    },
+    Runtime {
+        name: "class_getInstanceVariable",
+    },
+    Runtime {
+        name: "class_getIvarLayout",
+    },
+    Runtime {
+        name: "class_getMethodImplementation",
+    },
+    Runtime {
+        name: "class_getName",
+    },
+    Runtime {
+        name: "class_getProperty",
+    },
+    Runtime {
+        name: "class_getSuperclass",
+    },
+    Runtime {
+        name: "class_getVersion",
+    },
+    Runtime {
+        name: "class_isMetaClass",
+    },
+    Runtime {
+        name: "class_replaceMethod",
+    },
+    Runtime {
+        name: "class_replaceProperty",
+    },
+    Runtime {
+        name: "class_respondsToSelector",
+    },
+    Runtime {
+        name: "class_setSuperclass",
+    },
+    Runtime {
+        name: "class_setVersion",
+    },
+    Runtime {
+        name: "ivar_getName",
+    },
+    Runtime {
+        name: "ivar_getOffset",
+    },
+    Runtime {
+        name: "method_exchangeImplementations",
+    },
+    Runtime {
+        name: "method_getImplementation",
+    },
+    Runtime {
+        name: "method_getTypeEncoding",
+    },
+    Runtime {
+        name: "method_setImplementation",
+    },
     Runtime { name: "objc_alloc" },
-    Runtime { name: "objc_allocWithZone" },
-    Runtime { name: "objc_alloc_init" },
-    Runtime { name: "objc_allocateClassPair" },
-    Runtime { name: "objc_allocateProtocol" },
-    Runtime { name: "objc_autorelease" },
-    Runtime { name: "objc_autoreleasePoolPop" },
-    Runtime { name: "objc_autoreleasePoolPush" },
-    Runtime { name: "objc_autoreleaseReturnValue" },
-    Runtime { name: "objc_constructInstance" },
-    Runtime { name: "objc_copyClassNamesForImage" },
-    Runtime { name: "objc_copyProtocolList" },
-    Runtime { name: "objc_copyStruct" },
-    Runtime { name: "objc_copyWeak" },
-    Runtime { name: "objc_destroyWeak" },
-    Runtime { name: "objc_destructInstance" },
-    Runtime { name: "objc_disposeClassPair" },
-    Runtime { name: "objc_enumerationMutation" },
-    Runtime { name: "objc_getClass" },
-    Runtime { name: "objc_getClassList" },
-    Runtime { name: "objc_getMetaClass" },
-    Runtime { name: "objc_getProperty" },
-    Runtime { name: "objc_getProtocol" },
-    Runtime { name: "objc_getRequiredClass" },
-    Runtime { name: "objc_initWeak" },
-    Runtime { name: "objc_loadClassref" },
-    Runtime { name: "objc_loadWeak" },
-    Runtime { name: "objc_loadWeakRetained" },
-    Runtime { name: "objc_lookUpClass" },
-    Runtime { name: "objc_moveWeak" },
-    Runtime { name: "objc_opt_class" },
-    Runtime { name: "objc_opt_isKindOfClass" },
-    Runtime { name: "objc_opt_new" },
-    Runtime { name: "objc_opt_respondsToSelector" },
-    Runtime { name: "objc_opt_self" },
-    Runtime { name: "objc_readClassPair" },
-    Runtime { name: "objc_registerClassPair" },
-    Runtime { name: "objc_registerProtocol" },
-    Runtime { name: "objc_release" },
-    Runtime { name: "objc_retain" },
-    Runtime { name: "objc_retainAutorelease" },
-    Runtime { name: "objc_retainAutoreleaseReturnValue" },
-    Runtime { name: "objc_retainAutoreleasedReturnValue" },
-    Runtime { name: "objc_retainBlock" },
-    Runtime { name: "objc_setHook_getClass" },
-    Runtime { name: "objc_setHook_getImageName" },
-    Runtime { name: "objc_setHook_lazyClassNamer" },
-    Runtime { name: "objc_setProperty" },
-    Runtime { name: "objc_setProperty_atomic" },
-    Runtime { name: "objc_setProperty_atomic_copy" },
-    Runtime { name: "objc_setProperty_nonatomic" },
-    Runtime { name: "objc_setProperty_nonatomic_copy" },
-    Runtime { name: "objc_storeStrong" },
-    Runtime { name: "objc_storeWeak" },
-    Runtime { name: "objc_sync_enter" },
-    Runtime { name: "objc_sync_exit" },
-    Runtime { name: "objc_terminate" },
-    Runtime { name: "objc_unsafeClaimAutoreleasedReturnValue" },
-    Runtime { name: "object_dispose" },
-    Runtime { name: "object_getClass" },
-    Runtime { name: "object_getClassName" },
-    Runtime { name: "object_getIndexedIvars" },
-    Runtime { name: "object_getInstanceVariable" },
-    Runtime { name: "object_getIvar" },
-    Runtime { name: "object_setClass" },
-    Runtime { name: "object_setIvar" },
-    Runtime { name: "property_copyAttributeList" },
-    Runtime { name: "property_copyAttributeValue" },
-    Runtime { name: "property_getAttributes" },
-    Runtime { name: "property_getName" },
-    Runtime { name: "protocol_addMethodDescription" },
-    Runtime { name: "protocol_addProtocol" },
-    Runtime { name: "protocol_conformsToProtocol" },
-    Runtime { name: "protocol_copyMethodDescriptionList" },
-    Runtime { name: "protocol_getMethodDescription" },
-    Runtime { name: "protocol_getName" },
-    Runtime { name: "sel_getName" },
+    Runtime {
+        name: "objc_allocWithZone",
+    },
+    Runtime {
+        name: "objc_alloc_init",
+    },
+    Runtime {
+        name: "objc_allocateClassPair",
+    },
+    Runtime {
+        name: "objc_allocateProtocol",
+    },
+    Runtime {
+        name: "objc_autorelease",
+    },
+    Runtime {
+        name: "objc_autoreleasePoolPop",
+    },
+    Runtime {
+        name: "objc_autoreleasePoolPush",
+    },
+    Runtime {
+        name: "objc_autoreleaseReturnValue",
+    },
+    Runtime {
+        name: "objc_constructInstance",
+    },
+    Runtime {
+        name: "objc_copyClassNamesForImage",
+    },
+    Runtime {
+        name: "objc_copyProtocolList",
+    },
+    Runtime {
+        name: "objc_copyStruct",
+    },
+    Runtime {
+        name: "objc_copyWeak",
+    },
+    Runtime {
+        name: "objc_destroyWeak",
+    },
+    Runtime {
+        name: "objc_destructInstance",
+    },
+    Runtime {
+        name: "objc_disposeClassPair",
+    },
+    Runtime {
+        name: "objc_enumerationMutation",
+    },
+    Runtime {
+        name: "objc_getClass",
+    },
+    Runtime {
+        name: "objc_getClassList",
+    },
+    Runtime {
+        name: "objc_getMetaClass",
+    },
+    Runtime {
+        name: "objc_getProperty",
+    },
+    Runtime {
+        name: "objc_getProtocol",
+    },
+    Runtime {
+        name: "objc_getRequiredClass",
+    },
+    Runtime {
+        name: "objc_initWeak",
+    },
+    Runtime {
+        name: "objc_loadClassref",
+    },
+    Runtime {
+        name: "objc_loadWeak",
+    },
+    Runtime {
+        name: "objc_loadWeakRetained",
+    },
+    Runtime {
+        name: "objc_lookUpClass",
+    },
+    Runtime {
+        name: "objc_moveWeak",
+    },
+    Runtime {
+        name: "objc_opt_class",
+    },
+    Runtime {
+        name: "objc_opt_isKindOfClass",
+    },
+    Runtime {
+        name: "objc_opt_new",
+    },
+    Runtime {
+        name: "objc_opt_respondsToSelector",
+    },
+    Runtime {
+        name: "objc_opt_self",
+    },
+    Runtime {
+        name: "objc_readClassPair",
+    },
+    Runtime {
+        name: "objc_registerClassPair",
+    },
+    Runtime {
+        name: "objc_registerProtocol",
+    },
+    Runtime {
+        name: "objc_release",
+    },
+    Runtime {
+        name: "objc_retain",
+    },
+    Runtime {
+        name: "objc_retainAutorelease",
+    },
+    Runtime {
+        name: "objc_retainAutoreleaseReturnValue",
+    },
+    Runtime {
+        name: "objc_retainAutoreleasedReturnValue",
+    },
+    Runtime {
+        name: "objc_retainBlock",
+    },
+    Runtime {
+        name: "objc_setHook_getClass",
+    },
+    Runtime {
+        name: "objc_setHook_getImageName",
+    },
+    Runtime {
+        name: "objc_setHook_lazyClassNamer",
+    },
+    Runtime {
+        name: "objc_setProperty",
+    },
+    Runtime {
+        name: "objc_setProperty_atomic",
+    },
+    Runtime {
+        name: "objc_setProperty_atomic_copy",
+    },
+    Runtime {
+        name: "objc_setProperty_nonatomic",
+    },
+    Runtime {
+        name: "objc_setProperty_nonatomic_copy",
+    },
+    Runtime {
+        name: "objc_storeStrong",
+    },
+    Runtime {
+        name: "objc_storeWeak",
+    },
+    Runtime {
+        name: "objc_sync_enter",
+    },
+    Runtime {
+        name: "objc_sync_exit",
+    },
+    Runtime {
+        name: "objc_terminate",
+    },
+    Runtime {
+        name: "objc_unsafeClaimAutoreleasedReturnValue",
+    },
+    Runtime {
+        name: "object_dispose",
+    },
+    Runtime {
+        name: "object_getClass",
+    },
+    Runtime {
+        name: "object_getClassName",
+    },
+    Runtime {
+        name: "object_getIndexedIvars",
+    },
+    Runtime {
+        name: "object_getInstanceVariable",
+    },
+    Runtime {
+        name: "object_getIvar",
+    },
+    Runtime {
+        name: "object_setClass",
+    },
+    Runtime {
+        name: "object_setIvar",
+    },
+    Runtime {
+        name: "property_copyAttributeList",
+    },
+    Runtime {
+        name: "property_copyAttributeValue",
+    },
+    Runtime {
+        name: "property_getAttributes",
+    },
+    Runtime {
+        name: "property_getName",
+    },
+    Runtime {
+        name: "protocol_addMethodDescription",
+    },
+    Runtime {
+        name: "protocol_addProtocol",
+    },
+    Runtime {
+        name: "protocol_conformsToProtocol",
+    },
+    Runtime {
+        name: "protocol_copyMethodDescriptionList",
+    },
+    Runtime {
+        name: "protocol_getMethodDescription",
+    },
+    Runtime {
+        name: "protocol_getName",
+    },
+    Runtime {
+        name: "sel_getName",
+    },
     Runtime { name: "sel_getUid" },
-    Runtime { name: "sel_isEqual" },
-    Runtime { name: "sel_registerName" },
+    Runtime {
+        name: "sel_isEqual",
+    },
+    Runtime {
+        name: "sel_registerName",
+    },
 ];
 
 /// The `objc_msgSend` family.

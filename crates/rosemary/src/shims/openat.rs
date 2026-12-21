@@ -257,27 +257,12 @@ pub(crate) fn host_substitute(name: &str) -> Option<u64> {
     }
 }
 
-/// The one implementation of `fcntl`, shared with the native backend.
-///
-/// Under emulation the guest cannot be handed an address, so this shim reads the
-/// registers - but what it then does has to be what an image linked against
-/// `darwin::fcntl::entry` gets, or a command or a flag word means one thing on one
-/// backend and another on the other.
-///
-/// # Safety
-///
-/// As the caller of [`fcntl`].
-#[cfg(not(target_os = "macos"))]
-unsafe fn host_fcntl(fd: i32, cmd: i32, arg: usize) -> i32 {
-    unsafe { darwin::fcntl::entry::fcntl(fd, cmd, arg) }
-}
-
 /// Builtin libc translates descriptor paths; native libc uses the host call.
 ///
 /// # Safety
 ///
 /// As the caller of [`fcntl`].
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 unsafe fn host_fcntl(fd: i32, cmd: i32, arg: usize) -> i32 {
     if darwin::libc_backend::using_builtin() {
         return unsafe { darwin::fcntl::entry::fcntl(fd, cmd, arg) };
@@ -302,6 +287,7 @@ fn mode_for(flags: i32, register: u64) -> libc::c_int {
 ///
 /// A question about the guest's call, so it is asked of the guest's own command
 /// numbers - which past `F_SETFL` are not this host's. See [`darwin::fcntl`].
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 fn takes_third_argument(cmd: i32) -> bool {
     darwin::fcntl::takes_third_argument(cmd)
 }

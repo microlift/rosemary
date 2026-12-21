@@ -105,9 +105,10 @@ pub fn show(window: Window, picture: &Picture) -> bool {
                 {
                     let start = (top + row) * stride + left;
                     let to = &mut pixels[start..start + picture.width];
-                    for (pixel, bgra) in to.iter_mut().zip(line.chunks_exact(4)) {
+                    let (pixels4, _) = line.as_chunks::<4>();
+                    for (pixel, bgra) in to.iter_mut().zip(pixels4) {
                         // Little-endian ARGB8888 is B, G, R, A in memory.
-                        *pixel = u32::from_le_bytes([bgra[0], bgra[1], bgra[2], bgra[3]]);
+                        *pixel = u32::from_le_bytes(*bgra);
                     }
                 }
             })

@@ -61,10 +61,10 @@
 #![cfg(not(target_os = "macos"))]
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
+use std::sync::Once;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicUsize, Ordering,
 };
-use std::sync::{Once, OnceLock};
 
 use libmimalloc_sys as mi;
 

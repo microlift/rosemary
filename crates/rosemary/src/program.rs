@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::ops::Range;
 
 use crate::cxxlib::Flavor;
 use machish::loader::Loader;
@@ -775,28 +774,6 @@ impl<M: Regions> Program<M> {
         })
     }
 
-    /// Every VA range the guest may store to, merged and in address order.
-    fn writable_ranges(&self) -> Vec<Range<u64>> {
-        let mut ranges: Vec<Range<u64>> = self
-            .report
-            .images
-            .iter()
-            .flat_map(|image| &image.segments)
-            .filter(|seg| seg.writable)
-            .map(|seg| seg.vmaddr..seg.vmaddr.wrapping_add(seg.vmsize))
-            .filter(|r| r.start < r.end)
-            .collect();
-        ranges.sort_by_key(|r| r.start);
-        let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
-        for r in ranges {
-            match merged.last_mut() {
-                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
-                _ => merged.push(r),
-            }
-        }
-        merged
-    }
-
     /// The recorded function starts inside `range`, ascending.
     ///
     /// Two binary searches and a slice, not a scan: `functions` comes out of
@@ -842,8 +819,7 @@ impl<M: Regions> Program<M> {
                 }
             }
         }
-        crate::dyld::locate(va)
-            .or_else(|| crate::tls::locate(va))
+        crate::dyld::locate(va).or_else(|| crate::tls::locate(va))
     }
 
     /// Record what each import slot holds once the link has finished writing

@@ -85,9 +85,7 @@ pub fn enabled() -> bool {
                 }
                 false => "",
             };
-            eprintln!(
-                "rosemary: publishing symbols to LLDB.\n{setting}"
-            );
+            eprintln!("rosemary: publishing symbols to LLDB.\n{setting}");
         }
         on
     };
@@ -138,4 +136,3 @@ fn publish(file: Vec<u8>) {
         (*descriptor).relevant_entry = std::ptr::null_mut();
     }
 }
-

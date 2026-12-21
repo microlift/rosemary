@@ -86,4 +86,3 @@ unsafe fn published(found: *mut c_void, name: *const c_char) -> *mut c_void {
     crate::dyld::describe_host_function(address, name);
     address as usize as *mut c_void
 }
-
