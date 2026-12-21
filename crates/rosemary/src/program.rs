@@ -9,10 +9,6 @@ use machish::report::LinkReport;
 use machish::resolve::{NativeDylibProvider, SymbolProvider, eager_binding_shims};
 use machish::spec::arch::X86_64;
 
-use microlift::arch::x86_64::context::RegisterContext;
-
-use crate::abi::AbiError;
-
 /// Whether an import with a known signature is inlined by the lifter or left to
 /// a VM exit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -196,8 +192,6 @@ pub struct ImportSite {
     pub is_stub: bool,
     /// The pointer slot behind the site, and what the link left in it.
     pub binding: SlotBinding,
-    /// How a call through this site is serviced, once it has been.
-    pub(crate) plan: PlanCell,
 }
 
 /// The pointer slot a call through an import goes by, and what the link left
@@ -214,74 +208,6 @@ pub struct SlotBinding {
 impl SlotBinding {
     pub fn at(slot: u64) -> Self {
         SlotBinding { slot, bound: None }
-    }
-}
-
-impl ImportSite {
-    /// How a call through this site is serviced, worked out on the first call
-    /// and kept: none of the fields it is derived from change after linking,
-    /// and every question it answers is a string lookup or a region search.
-    ///
-    /// `is_guest` decides whether `resolved` is guest code.
-    pub(crate) fn plan(&self, is_guest: impl FnOnce(u64) -> bool) -> SitePlan {
-        *self.plan.call.get_or_init(|| SitePlan {
-            resolves_to_guest: self.resolved != 0 && is_guest(self.resolved),
-            call: crate::abi::plan(&self.symbol, self.tag, self.resolved),
-        })
-    }
-
-    /// Whether the guest may patch the function this import was linked to, in place.
-    pub(crate) fn patchable(&self) -> bool {
-        self.binding.bound.is_some_and(crate::trampoline::is_open)
-    }
-
-    /// What the guest rebound this import to, if its slot no longer holds what
-    /// the link left there, or what is there is now the guest's own code.
-    pub(crate) fn rebound(&self) -> Option<u64> {
-        let bound = self.binding.bound?;
-        // SAFETY: a sealed slot is an aligned pointer in a writable segment of
-        // the program's own link, mapped for as long as the program runs, and
-        // guest addresses are host addresses. Another guest thread may be
-        // storing to it, hence the atomic load.
-        let now = unsafe {
-            (*(self.binding.slot as usize as *const std::sync::atomic::AtomicU64))
-                .load(std::sync::atomic::Ordering::Relaxed)
-        };
-        (now != bound || crate::trampoline::patched(now)).then_some(now)
-    }
-}
-
-/// What [`ImportSite::plan`] decided.
-#[derive(Clone, Copy)]
-pub(crate) struct SitePlan {
-    /// The import resolved into another guest image, so servicing it is a
-    /// transfer of control rather than a host call.
-    pub resolves_to_guest: bool,
-    pub call: crate::abi::Plan,
-}
-
-/// [`ImportSite::plan`]'s memo. A cache rather than part of the site, so two
-/// sites compare equal whether or not either has been called.
-#[derive(Clone, Default)]
-pub(crate) struct PlanCell {
-    call: std::sync::OnceLock<SitePlan>,
-}
-
-impl PartialEq for PlanCell {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for PlanCell {}
-
-impl fmt::Debug for PlanCell {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(if self.call.get().is_some() {
-            "planned"
-        } else {
-            "unplanned"
-        })
     }
 }
 
@@ -619,8 +545,6 @@ pub(crate) struct HostProviders {
     /// OpenAL, as MojoAL over SDL3. See [`crate::openal`].
     openal: machish::resolve::LazyDylib,
     eager: machish::resolve::SyntheticDylib,
-    /// What only lifted code is given. See [`crate::shims::ldt`].
-    emulation: machish::resolve::SyntheticDylib,
     native: NativeDylibProvider,
 }
 
@@ -666,7 +590,6 @@ impl HostProviders {
             openal: crate::openal::provider(),
             opengl: crate::gl::provider(),
             eager: eager_binding_shims(),
-            emulation: crate::shims::ldt::emulation_provider(),
             native,
         }
     }
@@ -692,7 +615,6 @@ impl HostProviders {
         providers.push(&self.opengl);
         providers.push(&self.openal);
         providers.push(&self.eager);
-        providers.push(&self.emulation);
         // Last, and only when the host's own libraries are allowed to answer at
         // all: under `darwin::strict` an import this tree does not implement goes
         // unbound and is named by `announce_unbound_imports` instead.
@@ -700,29 +622,6 @@ impl HostProviders {
             providers.push(&self.native);
         }
         providers
-    }
-}
-
-/// Whether XMM registers are lifted as one vector value rather than two halves.
-///
-/// Host-specific, so it is the half of the optimisation setting that belongs to
-/// the lift rather than to the lowering - see [`crate::jit`]. Separate from
-/// [`lifter_config_base`] because the pinned ABI, which that config holds,
-/// depends on it.
-pub fn use_vector_xmm() -> bool {
-    crate::jit::opt_level().host_specific() && {
-        #[cfg(target_arch = "aarch64")]
-        {
-            std::arch::is_aarch64_feature_detected!("neon")
-        }
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            std::arch::is_x86_feature_detected!("sse2")
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
-        {
-            false
-        }
     }
 }
 
@@ -808,7 +707,6 @@ impl<M: Regions> Program<M> {
                 tag: b.tag,
                 is_stub: false,
                 binding: SlotBinding::at(b.slot_va),
-                plan: Default::default(),
             };
             imports.insert(b.slot_va, site.clone());
             if let Some(stub) = b.stub_va {
@@ -833,7 +731,6 @@ impl<M: Regions> Program<M> {
                     tag: 0,
                     is_stub: false,
                     binding: SlotBinding::at(m.slot_va),
-                    plan: Default::default(),
                 };
                 imports.insert(m.slot_va, site.clone());
                 if let Some(stub) = m.stub_va {
@@ -900,18 +797,6 @@ impl<M: Regions> Program<M> {
         merged
     }
 
-    /// Service an `ExitReason::ImportedFunctionCall`.
-    pub fn service_import_call(&mut self, ctx: &mut RegisterContext) -> Result<(), AbiError> {
-        let va = ctx.imported_function_va;
-        let Some(site) = self.imports.get(&va) else {
-            return Err(AbiError::NoSignature {
-                symbol: format!("<unregistered {va:#x}>"),
-            });
-        };
-        let (symbol, tag, resolved) = (site.symbol.clone(), site.tag, site.resolved);
-        crate::abi::call_import(&symbol, tag, resolved, ctx, &mut self.memory)
-    }
-
     /// The recorded function starts inside `range`, ascending.
     ///
     /// Two binary searches and a slice, not a scan: `functions` comes out of
@@ -933,12 +818,6 @@ impl<M: Regions> Program<M> {
     pub fn is_guest_address(&self, va: u64) -> bool {
         self.memory.region_at(va).is_some()
             || crate::dyld::contains(va)
-            // Or memory the guest *generated* code into, which is in no image
-            // at all.
-            || crate::shims::vmmap::contains(va)
-            // Or one of this runtime's own five-byte stubs, which is guest code
-            // by construction: it exists to be lifted. See [`crate::trampoline`].
-            || crate::trampoline::contains(va)
             // Or `tlv_get_addr`, which every thread-local read calls.
             || crate::tls::contains(va)
     }
@@ -964,7 +843,6 @@ impl<M: Regions> Program<M> {
             }
         }
         crate::dyld::locate(va)
-            .or_else(|| crate::trampoline::locate(va))
             .or_else(|| crate::tls::locate(va))
     }
 
@@ -973,33 +851,6 @@ impl<M: Regions> Program<M> {
     /// [`SlotBinding`].
     pub fn seal_import_slots(&mut self) {
         seal_import_slots(self.imports.values_mut(), &self.memory);
-    }
-
-    /// Point this program's import slots at [trampolines](crate::trampoline).
-    pub fn install_trampolines(&mut self) -> usize {
-        // Collected first, because deciding needs `&self` (for
-        // `is_guest_address`) and writing needs `&mut self.memory`.
-        let mut eligible: Vec<(u64, ImportSite)> = self
-            .imports
-            .iter()
-            // A descriptor's bootstrap is replaced by `tls::register`, which runs
-            // after this.
-            .filter(|(_, site)| {
-                !site.is_stub
-                    && !crate::tls::is_bootstrap(&site.symbol)
-                    && !self.is_guest_address(site.resolved)
-            })
-            .map(|(&va, site)| (va, site.clone()))
-            .collect();
-        // In address order, so trampoline slots are handed out the same way on
-        // every run.
-        eligible.sort_unstable_by_key(|(va, _)| *va);
-        crate::trampoline::install(
-            eligible.iter().map(|(va, site)| (*va, site)),
-            // Already filtered above, where the borrow was available.
-            &|_| false,
-            &mut self.memory,
-        )
     }
 
     /// The extent of `__text`, which is what counts as "inside the guest" when
@@ -1035,8 +886,6 @@ impl<M: Regions> Program<M> {
             return Some(site);
         }
         crate::dyld::import_at(va)
-            // And the synthetic addresses a trampoline jumps to.
-            .or_else(|| crate::trampoline::import_at(va))
             // And the address `tlv_get_addr`'s slow path jumps to.
             .or_else(|| crate::tls::import_at(va))
     }

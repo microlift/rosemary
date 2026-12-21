@@ -1,7 +1,5 @@
 pub mod cxxivars;
 pub mod dispatch;
-pub mod encoding;
-pub mod fast;
 pub mod host;
 /// Only where there is a host runtime for a host-architecture image to be given to.
 #[cfg(target_os = "macos")]
@@ -867,31 +865,6 @@ fn add_method(
     } else {
         Err("the class already responds to that selector")
     }
-}
-
-/// A method's own type encoding, as the signature a thunk into it needs.
-///
-/// `Err` is a `&'static str` in the register the rest of this project uses for
-/// refusals - it names what about *this* method could not be carried, so the
-/// listing says "returns an aggregate by value" rather than "unsupported".
-///
-/// - **An aggregate return too large for AAPCS64's registers.** The callee fills a
-/// buffer through `x8`, and a trampoline has no way to declare that register.
-pub(crate) fn thunk_signature(
-    m: &ObjcMethod,
-) -> Result<crate::thunk::ThunkSignature, &'static str> {
-    let signature = encoding::signature(&m.types)?;
-    let (returns, params) = signature
-        .shapes
-        .split_first()
-        .ok_or("the type encoding describes no return value")?;
-    // `Scalar(None)` is how the decoder spells `void`; a thunk returning
-    // nothing declares no return rather than an ignored zero.
-    let returns = match returns {
-        crate::abi::aggregate::Shape::Scalar(crate::abi::ArgType::None) => None,
-        other => Some(other.clone()),
-    };
-    crate::thunk::ThunkSignature::new(params.to_vec(), returns)
 }
 
 /// Recreate a protocol the guest declares.

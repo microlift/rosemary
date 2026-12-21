@@ -1,13 +1,7 @@
 //! The calls through which the kernel fills a guest's buffer.
 //!
-//! A page [`crate::smc`] guards refuses the kernel's write with `EFAULT`, where a
-//! store of the guest's would fault and go through. Data can share such a page with
-//! code. Unguarding it first is not enough, as another thread may guard it again
-//! while the call waits. So a buffer there is filled through memory of the host's,
-//! and the copy out of it is a store like any other.
-//!
-//! FIXME (ACCURACY): only the buffers of the calls below are covered, not a small
-//! structure the kernel writes, such as a `struct stat`.
+//! Native guests are identity-mapped into this process, so the kernel writes
+//! straight into the guest's own memory.
 
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,37 +11,10 @@ use machish::resolve::SyntheticDylib;
 /// `IOV_MAX`. Past it the call fails, whatever the buffers are.
 const IOV_MAX: usize = 1024;
 
-/// Host memory standing in for a guest buffer on a guarded page.
-struct Bounce {
-    guest: *mut u8,
-    bytes: Vec<u8>,
-}
-
-impl Bounce {
-    fn new(guest: *mut c_void, len: usize) -> Option<Self> {
-        let _ = (guest, len);
-        None
-    }
-
-    /// Copy out the first `filled` bytes, or all of them if it is more.
-    fn deliver(&self, filled: usize) {
-        let len = filled.min(self.bytes.len());
-        // SAFETY: the guest's buffer, on pages it has writable; a guarded one
-        // faults and is made so.
-        unsafe { std::ptr::copy_nonoverlapping(self.bytes.as_ptr(), self.guest, len) };
-    }
-}
-
-/// Run `call` on `buffer`, or on a [`Bounce`] for it.
+/// Run `call` on `buffer`.
 fn fill(buffer: *mut c_void, len: usize, call: impl FnOnce(*mut c_void) -> isize) -> isize {
-    let Some(mut bounce) = Bounce::new(buffer, len) else {
-        return crate::siginfo::during_host_call(|| call(buffer));
-    };
-    let filled = crate::siginfo::during_host_call(|| call(bounce.bytes.as_mut_ptr().cast()));
-    if filled > 0 {
-        bounce.deliver(filled as usize);
-    }
-    filled
+    let _ = len;
+    call(buffer)
 }
 
 /// [`fill`] for a list of buffers, filled in order.
@@ -61,34 +28,12 @@ unsafe fn fill_vector(
     call: impl FnOnce(*const libc::iovec) -> isize,
 ) -> isize {
     let Some(count) = usize::try_from(count).ok().filter(|n| *n <= IOV_MAX) else {
-        return crate::siginfo::during_host_call(|| call(iov));
+        return call(iov);
     };
     if iov.is_null() || count == 0 {
-        return crate::siginfo::during_host_call(|| call(iov));
+        return call(iov);
     }
-    // SAFETY: the caller's guarantee.
-    let mut buffers = unsafe { std::slice::from_raw_parts(iov, count) }.to_vec();
-    let mut bounces: Vec<Option<Bounce>> = buffers
-        .iter()
-        .map(|b| Bounce::new(b.iov_base, b.iov_len))
-        .collect();
-    if bounces.iter().all(Option::is_none) {
-        return crate::siginfo::during_host_call(|| call(iov));
-    }
-    for (buffer, bounce) in buffers.iter_mut().zip(&mut bounces) {
-        if let Some(bounce) = bounce {
-            buffer.iov_base = bounce.bytes.as_mut_ptr().cast();
-        }
-    }
-    let filled = crate::siginfo::during_host_call(|| call(buffers.as_ptr()));
-    let mut left = usize::try_from(filled).unwrap_or(0);
-    for (buffer, bounce) in buffers.iter().zip(&bounces) {
-        if let Some(bounce) = bounce {
-            bounce.deliver(left);
-        }
-        left = left.saturating_sub(buffer.iov_len);
-    }
-    filled
+    call(iov)
 }
 
 /// Darwin's `struct msghdr`.
@@ -128,8 +73,8 @@ macro_rules! wrappers {
         /// Claim these calls for an emulated guest, the only kind whose pages are
         /// guarded.
         pub(crate) fn provide(lib: &mut SyntheticDylib) {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if crate::trampoline::running_natively() {
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                let _ = lib;
                 return;
             }
             $(
@@ -179,7 +124,7 @@ mod calls {
         }
         "_recvmsg" => fn recvmsg(fd: c_int, message: *mut MsgHdr, flags: c_int) via next {
             if message.is_null() {
-                return crate::siginfo::during_host_call(|| unsafe { next(fd, message, flags) });
+                return unsafe { next(fd, message, flags) };
             }
             // SAFETY: the guest's own `struct msghdr`.
             let original = unsafe { *message };

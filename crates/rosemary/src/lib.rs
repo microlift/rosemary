@@ -16,10 +16,8 @@
 )]
 
 pub mod abi;
-pub mod bridge;
 /// Resolve guest `.app` bundles and their executables on any host.
 pub mod bundle;
-pub mod cache;
 pub mod cxxlib;
 pub mod dispatch;
 pub mod dyld;
@@ -30,26 +28,16 @@ pub mod fork;
 pub mod heapcheck;
 pub mod host;
 pub mod interpose;
-pub mod jit;
-pub mod jmpbuf;
 pub mod lldb;
 pub mod program;
-pub mod region;
 pub mod shims;
-mod siginfo;
-pub mod signal;
 pub mod stack;
 pub mod startup;
 /// The Steam bridge, which puts a guest's Steamworks calls on the host's own
 /// Steam client instead of a macOS one that does not exist here.
 pub mod steam;
-pub mod thread;
-pub mod thunk;
 pub mod tls;
-pub mod trampoline;
-pub mod unwind;
 pub mod userland;
-pub mod vm;
 
 pub fn darwin_name(symbol: &str) -> &str {
     symbol.strip_prefix('_').unwrap_or(symbol)
@@ -85,8 +73,7 @@ pub mod gui;
 #[cfg(target_os = "macos")]
 pub mod profile;
 
-pub use abi::{AbiError, Classification, call_import};
+pub use abi::AbiError;
 pub use error::VmError;
 pub use exec::{Engine, Execution, Native};
 pub use program::{ImportPolicy, Program, ProgramError};
-pub use vm::Vm;

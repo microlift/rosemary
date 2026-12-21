@@ -87,15 +87,3 @@ unsafe fn published(found: *mut c_void, name: *const c_char) -> *mut c_void {
     address as usize as *mut c_void
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::abi::{Lookup, table::lookup};
-
-    #[test]
-    fn every_entry_point_has_a_signature() {
-        for name in ::openal::NAMES {
-            let symbol = format!("_{name}");
-            assert!(matches!(lookup(0, &symbol), Lookup::Known(_)), "{name}");
-        }
-    }
-}

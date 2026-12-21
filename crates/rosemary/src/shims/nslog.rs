@@ -1,8 +1,6 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::OnceLock;
 
-use microlift::arch::x86_64::context::RegisterContext;
-
 /// CoreFoundation, from whichever one this process is using.
 ///
 /// Not `dlsym`: under `ROSEMARY_OBJC=builtin` the strings this module reads are
@@ -30,9 +28,6 @@ fn dlsym(name: &str) -> Option<*mut c_void> {
 use crate::abi::{GuestMemory, Result};
 use crate::objc::send::{Id, class, responds, sel, send0, send1};
 
-use super::printf::{VarArgs, render};
-use super::set_int_return;
-
 /// `kCFStringEncodingUTF8`. A constant rather than an import: it is part of the
 /// CoreFoundation *interface*, and one that has never changed.
 const UTF8: u32 = 0x0800_0100;
@@ -42,133 +37,6 @@ const UTF8: u32 = 0x0800_0100;
 ///
 /// Totality, in the same spirit as [`crate::abi::MAX_CSTR`].
 const MAX_TEXT: usize = 64 * 1024;
-
-/// Service `NSLog`.
-pub fn nslog(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let Some(out) = render_format(symbol, ctx, &*mem, ctx.rdi, 1)? else {
-        // A null or unreadable format is the guest's error to have, and the
-        // host's `NSLog` treats one as nothing to print.
-        set_int_return(ctx, 0);
-        return Ok(());
-    };
-    emit(&out);
-    Ok(())
-}
-
-/// Service `NSRunAlertPanel`.
-///
-/// `NSInteger NSRunAlertPanel(NSString *title, NSString *msgFormat, NSString
-/// *defaultButton, NSString *alternateButton, NSString *otherButton, ...)` - the same
-/// two complications as `NSLog` (variadic, `NSString` format) with the format in the
-/// *second* position rather than the first, so five integer registers are named rather
-/// than one.
-pub fn run_alert_panel(
-    symbol: &str,
-    ctx: &mut RegisterContext,
-    mem: &mut dyn GuestMemory,
-) -> Result<()> {
-    // Five named parameters, and the format is the second. Everything after
-    // `otherButton` is the variadic tail the format consumes.
-    let out = render_format(symbol, ctx, &*mem, ctx.rsi, 5)?.unwrap_or_default();
-    let title = cf_string_bytes(ctx.rdi).unwrap_or_default();
-    eprintln!(
-        "rosemary: guest alert: {}: {}",
-        String::from_utf8_lossy(&title),
-        String::from_utf8_lossy(&out)
-    );
-
-    if crate::frameworks::using_builtin() {
-        let [default, alternate, other] = [ctx.rdx, ctx.rcx, ctx.r8].map(cf_string_bytes);
-        ctx.rax = appkit::alert::run_alert_panel(
-            &title,
-            &out,
-            default.as_deref(),
-            alternate.as_deref(),
-            other.as_deref(),
-        ) as u64;
-        return Ok(());
-    }
-
-    // With the host Objective-C runtime in use, its AppKit understands the
-    // guest's NSString button objects and can provide the full three-button UI.
-    let host = dlsym(symbol);
-    let (Some(host), Some(message)) = (host, escaped_string(&out)) else {
-        // Nothing to show it with, so nobody answered: the guest's caller sees
-        // the alternate button rather than the default, because a panel this
-        // runtime never displayed cannot be reported as one the user agreed to.
-        ctx.rax = NS_ALERT_ALTERNATE_RETURN;
-        return Ok(());
-    };
-    // SAFETY: `symbol` resolved in an AppKit this process has loaded - the
-    // guest's own window brought it in - and its declaration is the one above.
-    // Called through a *variadic* prototype with no variadic arguments, which
-    // is what the rendered format standing in for the guest's makes correct:
-    // there is nothing left for it to convert. The buttons are the guest's own
-    // `NSString`s, which outlive a modal call it is blocked in.
-    let n = unsafe {
-        let f: unsafe extern "C" fn(u64, u64, u64, u64, u64) -> i64 =
-            core::mem::transmute(host as usize);
-        f(ctx.rdi, message, ctx.rdx, ctx.rcx, ctx.r8)
-    };
-    // Which button the panel came back with is part of the diagnostic.
-    eprintln!("rosemary: guest alert: answered {n}");
-    // `NSInteger` is sixty-four bits wide, so the whole of `rax` carries it
-    // rather than [`super::set_int_return`]'s `int`.
-    ctx.rax = n as u64;
-    Ok(())
-}
-
-/// `NSAlertAlternateReturn`, the panel's second button - conventionally the one
-/// that declines whatever the default would have agreed to.
-const NS_ALERT_ALTERNATE_RETURN: u64 = 0;
-
-/// Render the `NSString` format at `fmt_obj` against the guest's variadic tail.
-///
-/// `fixed_int` is how many integer argument registers the *named* parameters have
-/// already used, exactly as [`VarArgs::new`] means it:
-///
-/// `Ok(None)` means the format was not a readable string, which is the guest's error
-/// and not this runtime's - a logging or formatting call must not be the thing that
-/// stops a program.
-pub fn render_format(
-    symbol: &str,
-    ctx: &RegisterContext,
-    mem: &dyn GuestMemory,
-    fmt_obj: u64,
-    fixed_int: usize,
-) -> Result<Option<Vec<u8>>> {
-    let Some(fmt) = cf_string_bytes(fmt_obj) else {
-        return Ok(None);
-    };
-    let describe = |obj: u64| description_bytes(obj).unwrap_or_default();
-    let mut args = VarArgs::with_objects(symbol, ctx, mem, fixed_int, &describe);
-    render(&fmt, &mut args).map(Some)
-}
-
-/// Service `CFStringCreateWithFormat(allocator, formatOptions, format, ...)`.
-///
-/// FIXME (ACCURACY): the options' locale is not consulted, as `NSLog`'s is not.
-pub fn cfstring_create_with_format(
-    symbol: &str,
-    ctx: &mut RegisterContext,
-    mem: &mut dyn GuestMemory,
-) -> Result<()> {
-    let allocator = ctx.rdi;
-    let text = render_format(symbol, ctx, &*mem, ctx.rdx, 3)?;
-    ctx.rax = match (text, dlsym("CFStringCreateWithBytes")) {
-        (Some(text), Some(create)) => {
-            // SAFETY: CoreFoundation's own, called with its declared signature;
-            // it copies the bytes.
-            unsafe {
-                let f: unsafe extern "C" fn(u64, *const u8, isize, u32, u8) -> u64 =
-                    core::mem::transmute(create);
-                f(allocator, text.as_ptr(), text.len() as isize, UTF8, 0)
-            }
-        }
-        _ => 0,
-    };
-    Ok(())
-}
 
 /// `bytes` as an autoreleased `NSString`, with every `%` doubled.
 pub fn escaped_string(bytes: &[u8]) -> Option<u64> {
@@ -431,6 +299,678 @@ mod tests {
     }
 }
 
+/// Bytes of `va_list` register save area holding the six integer registers.
+const GP_SAVE_END: u32 = 48;
+/// ...and the end of the eight 16-byte vector slots that follow them.
+const FP_SAVE_END: u32 = GP_SAVE_END + 8 * 16;
+/// One stack argument slot.
+const SLOT: u64 = 8;
+
+/// A walk over the variadic tail of a native call.
+#[derive(Clone)]
+pub struct VarArgs<'a> {
+    symbol: &'a str,
+    mem: &'a dyn GuestMemory,
+    source: Source,
+    /// How to render `%@`, for a format string that is an `NSString`.
+    object: Option<&'a dyn Fn(u64) -> Vec<u8>>,
+}
+
+/// Where the arguments are.
+#[derive(Clone)]
+enum Source {
+    /// A SysV `va_list` - this process's own under the native backend.
+    List(VaList),
+    /// AArch64's variadic tail, which Darwin puts entirely on the stack: a
+    /// pointer, and every argument one eight-byte slot.
+    Stack(u64),
+}
+
+impl<'a> VarArgs<'a> {
+    /// Read arguments from the SysV `va_list` at `addr`.
+    pub fn from_va_list(symbol: &'a str, mem: &'a dyn GuestMemory, addr: u64) -> Result<Self> {
+        Ok(VarArgs {
+            symbol,
+            mem,
+            source: Source::List(VaList::read(symbol, mem, addr)?),
+            object: None,
+        })
+    }
+
+    /// Read arguments from an AAPCS64 variadic tail: a pointer to the first of
+    /// them, which is all Darwin's `va_list` is.
+    pub fn from_stack(symbol: &'a str, mem: &'a dyn GuestMemory, ap: u64) -> Self {
+        VarArgs {
+            symbol,
+            mem,
+            source: Source::Stack(ap),
+            object: None,
+        }
+    }
+
+    /// Render `%@` as an object's description, which is what an `NSString`
+    /// format adds to the C ones.
+    pub fn describing(mut self, object: &'a dyn Fn(u64) -> Vec<u8>) -> Self {
+        self.object = Some(object);
+        self
+    }
+
+    /// The next integer or pointer argument.
+    pub fn next_int(&mut self) -> Result<u64> {
+        let at = match &mut self.source {
+            Source::List(list) => {
+                let in_regs = list.gp_offset < GP_SAVE_END;
+                let at = match in_regs {
+                    true => list.reg_save.wrapping_add(u64::from(list.gp_offset)),
+                    false => list.overflow,
+                };
+                match in_regs {
+                    true => list.gp_offset += 8,
+                    false => list.overflow = list.overflow.wrapping_add(SLOT),
+                }
+                at
+            }
+            Source::Stack(ap) => {
+                let at = *ap;
+                *ap = ap.wrapping_add(SLOT);
+                at
+            }
+        };
+        self.mem.read_u64(at, self.symbol)
+    }
+
+    /// The next floating-point argument. C promotes a variadic `float` to
+    /// `double`, so the slot always holds a `double`.
+    pub fn next_fp(&mut self) -> Result<f64> {
+        let at = match &mut self.source {
+            Source::List(list) => {
+                // A vector slot in the save area is sixteen bytes wide and
+                // holds a `double` in its low half; a spilled one is eight.
+                let in_regs = list.fp_offset < FP_SAVE_END;
+                let at = match in_regs {
+                    true => list.reg_save.wrapping_add(u64::from(list.fp_offset)),
+                    false => list.overflow,
+                };
+                match in_regs {
+                    true => list.fp_offset += 16,
+                    false => list.overflow = list.overflow.wrapping_add(SLOT),
+                }
+                at
+            }
+            Source::Stack(ap) => {
+                let at = *ap;
+                *ap = ap.wrapping_add(SLOT);
+                at
+            }
+        };
+        Ok(f64::from_bits(self.mem.read_u64(at, self.symbol)?))
+    }
+}
+
+/// The guest's `va_list`, as SysV AMD64 defines it.
+#[derive(Clone, Copy)]
+struct VaList {
+    /// Bytes of the integer half of the save area already consumed.
+    gp_offset: u32,
+    /// ...and of the vector half, which begins at [`GP_SAVE_END`].
+    fp_offset: u32,
+    /// The next argument that did not fit in a register.
+    overflow: u64,
+    /// The 176-byte block the callee's prologue spilled its registers into.
+    reg_save: u64,
+}
+
+impl VaList {
+    fn read(symbol: &str, mem: &dyn GuestMemory, addr: u64) -> Result<Self> {
+        if addr == 0 {
+            return Err(crate::abi::AbiError::Memory {
+                symbol: symbol.to_string(),
+                addr: 0,
+            });
+        }
+        let head = mem.read_u64(addr, symbol)?;
+        Ok(VaList {
+            gp_offset: head as u32,
+            fp_offset: (head >> 32) as u32,
+            overflow: mem.read_u64(addr.wrapping_add(8), symbol)?,
+            reg_save: mem.read_u64(addr.wrapping_add(16), symbol)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Len {
+    Char,
+    Short,
+    Int,
+    Long,
+    LongLong,
+    Size,
+}
+
+#[derive(Default)]
+struct Spec {
+    minus: bool,
+    plus: bool,
+    space: bool,
+    hash: bool,
+    zero: bool,
+    width: usize,
+    prec: Option<usize>,
+}
+
+/// An argument a numbered format read ahead of rendering.
+#[derive(Clone, Copy)]
+enum Fetched {
+    Int(u64),
+    Fp(f64),
+}
+
+/// `n` in a `%n$` or `*n$` at `fmt[i..]`, and the index past the `$`.
+fn position_at(fmt: &[u8], i: usize) -> Option<(usize, usize)> {
+    let digits = fmt[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let n = std::str::from_utf8(&fmt[i..i + digits])
+        .ok()?
+        .parse()
+        .ok()?;
+    (digits > 0 && n > 0 && fmt.get(i + digits) == Some(&b'$')).then_some((n, i + digits + 1))
+}
+
+/// Whether each argument a numbered format names is floating-point, by
+/// position, or `None` for a format that numbers none.
+///
+/// The arguments are fetched in position order before anything is rendered,
+/// because what kind each one is decides where the next one is.
+fn numbered_kinds(fmt: &[u8]) -> Option<Vec<bool>> {
+    let mut kinds: Vec<Option<bool>> = Vec::new();
+    let mut note = |position: usize, fp: bool| {
+        if kinds.len() < position {
+            kinds.resize(position, None);
+        }
+        kinds[position - 1] = Some(fp);
+    };
+    let mut i = 0;
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if fmt.get(i) == Some(&b'%') {
+            i += 1;
+            continue;
+        }
+        let position = position_at(fmt, i).map(|(n, after)| {
+            i = after;
+            n
+        });
+        while i < fmt.len() && b"-+ #0'".contains(&fmt[i]) {
+            i += 1;
+        }
+        for _ in 0..2 {
+            if fmt.get(i) == Some(&b'*') {
+                if let Some((n, after)) = position_at(fmt, i + 1) {
+                    note(n, false);
+                    i = after;
+                } else {
+                    i += 1;
+                }
+            }
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                i += 1;
+            }
+            if fmt.get(i) == Some(&b'.') {
+                i += 1;
+            }
+        }
+        while i < fmt.len() && b"hlLqjzt".contains(&fmt[i]) {
+            i += 1;
+        }
+        let Some(&conv) = fmt.get(i) else {
+            break;
+        };
+        i += 1;
+        if let Some(n) = position {
+            note(n, b"fFeEgGaA".contains(&conv));
+        }
+    }
+    // An argument no conversion names is still in the list, and its kind is
+    // unknown; an integer slot is the guess C's own `va_arg` walk would make.
+    (!kinds.is_empty()).then(|| kinds.into_iter().map(|k| k.unwrap_or(false)).collect())
+}
+
+/// The integer argument a conversion takes: its numbered one, or the next.
+fn take_int(args: &mut VarArgs<'_>, numbered: &[Fetched], position: Option<usize>) -> Result<u64> {
+    match position.and_then(|n| numbered.get(n - 1)) {
+        Some(Fetched::Int(v)) => Ok(*v),
+        Some(Fetched::Fp(v)) => Ok(v.to_bits()),
+        None => args.next_int(),
+    }
+}
+
+/// The floating-point argument a conversion takes: its numbered one, or the next.
+fn take_fp(args: &mut VarArgs<'_>, numbered: &[Fetched], position: Option<usize>) -> Result<f64> {
+    match position.and_then(|n| numbered.get(n - 1)) {
+        Some(Fetched::Fp(v)) => Ok(*v),
+        Some(Fetched::Int(v)) => Ok(f64::from_bits(*v)),
+        None => args.next_fp(),
+    }
+}
+
+/// Format `fmt` against `args`, exactly as C would print it - numbered
+/// arguments (`%2$d`) included, which a localized format reorders.
+pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
+    let mut numbered = Vec::new();
+    for fp in numbered_kinds(fmt).unwrap_or_default() {
+        numbered.push(match fp {
+            true => Fetched::Fp(args.next_fp()?),
+            false => Fetched::Int(args.next_int()?),
+        });
+    }
+    let numbered = numbered.as_slice();
+    let mut out = Vec::with_capacity(fmt.len());
+    let mut i = 0usize;
+
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            out.push(fmt[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let position = match fmt.get(i) {
+            Some(b'%') => None,
+            _ => position_at(fmt, i).map(|(n, after)| {
+                i = after;
+                n
+            }),
+        };
+
+        let mut spec = Spec::default();
+        while i < fmt.len() {
+            match fmt[i] {
+                b'-' => spec.minus = true,
+                b'+' => spec.plus = true,
+                b' ' => spec.space = true,
+                b'#' => spec.hash = true,
+                b'0' => spec.zero = true,
+                _ => break,
+            }
+            i += 1;
+        }
+
+        if i < fmt.len() && fmt[i] == b'*' {
+            i += 1;
+            let at = position_at(fmt, i).map(|(n, after)| {
+                i = after;
+                n
+            });
+            let w = take_int(args, numbered, at)? as u32 as i32;
+            if w < 0 {
+                spec.minus = true;
+                spec.width = w.unsigned_abs() as usize;
+            } else {
+                spec.width = w as usize;
+            }
+        } else {
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                spec.width = spec.width.saturating_mul(10) + usize::from(fmt[i] - b'0');
+                i += 1;
+            }
+        }
+
+        if i < fmt.len() && fmt[i] == b'.' {
+            i += 1;
+            if i < fmt.len() && fmt[i] == b'*' {
+                i += 1;
+                let at = position_at(fmt, i).map(|(n, after)| {
+                    i = after;
+                    n
+                });
+                let p = take_int(args, numbered, at)? as u32 as i32;
+                // A negative `*` precision is as if it were omitted.
+                spec.prec = (p >= 0).then_some(p as usize);
+            } else {
+                let mut p = 0usize;
+                while i < fmt.len() && fmt[i].is_ascii_digit() {
+                    p = p.saturating_mul(10) + usize::from(fmt[i] - b'0');
+                    i += 1;
+                }
+                spec.prec = Some(p);
+            }
+        }
+
+        let mut len = Len::Int;
+        loop {
+            match fmt.get(i) {
+                Some(b'h') => {
+                    len = if len == Len::Short {
+                        Len::Char
+                    } else {
+                        Len::Short
+                    };
+                    i += 1;
+                }
+                Some(b'l') => {
+                    len = if len == Len::Long {
+                        Len::LongLong
+                    } else {
+                        Len::Long
+                    };
+                    i += 1;
+                }
+                // `z`, `j`, `t` are all 64-bit here, and so is BSD's `q`
+                // ("quad") - which is not a historical curiosity to skip.
+                Some(b'z') | Some(b'j') | Some(b't') | Some(b'q') => {
+                    len = Len::Size;
+                    i += 1;
+                }
+                Some(b'L') => i += 1,
+                _ => break,
+            }
+        }
+
+        let Some(&conv) = fmt.get(i) else {
+            // A format string ending mid-conversion: emit what was there.
+            out.extend_from_slice(&fmt[start..]);
+            break;
+        };
+        i += 1;
+
+        match conv {
+            b'%' => out.push(b'%'),
+            // Cocoa's object conversion.
+            b'@' if args.object.is_some() => {
+                let obj = take_int(args, numbered, position)?;
+                let text = args.object.expect("checked")(obj);
+                pad_bytes(&mut out, &text, &spec);
+            }
+            b'd' | b'i' => {
+                let v = sign_extend(take_int(args, numbered, position)?, len);
+                let neg = v < 0;
+                let body = digits_with_precision(v.unsigned_abs(), 10, false, spec.prec);
+                pad_number(&mut out, &body, neg, &spec, "", spec.prec);
+            }
+            b'u' | b'o' | b'x' | b'X' => {
+                let v = zero_extend(take_int(args, numbered, position)?, len);
+                let (base, upper) = match conv {
+                    b'o' => (8, false),
+                    b'x' => (16, false),
+                    b'X' => (16, true),
+                    _ => (10, false),
+                };
+                let prefix = match (spec.hash, conv, v) {
+                    (true, _, 0) => "",
+                    (true, b'o', _) => "0",
+                    (true, b'x', _) => "0x",
+                    (true, b'X', _) => "0X",
+                    _ => "",
+                };
+                let body = digits_with_precision(v, base, upper, spec.prec);
+                pad_number(&mut out, &body, false, &spec, prefix, spec.prec);
+            }
+            // `%lc` and `%C` are a `wint_t` - a whole `wchar_t` rather than a
+            // byte - and come out as UTF-8 because that is what this renderer's
+            // output is.
+            b'C' | b'c' if len == Len::Long || conv == b'C' => {
+                let v = take_int(args, numbered, position)? as u32;
+                let body = char::from_u32(v).map(String::from).unwrap_or_default();
+                pad_bytes(&mut out, body.as_bytes(), &spec);
+            }
+            b'c' => {
+                let v = take_int(args, numbered, position)? as u8;
+                pad_bytes(&mut out, &[v], &spec);
+            }
+            // `%ls` and `%S` are a `wchar_t *`.
+            b'S' | b's' if len == Len::Long || conv == b'S' => {
+                let ptr = take_int(args, numbered, position)?;
+                let mut s = read_wide_string(args, ptr)?;
+                // A wide string's precision counts *characters*, so it is
+                // applied before the UTF-8 encoding rather than after.
+                if let Some(p) = spec.prec {
+                    s.truncate(p);
+                }
+                let body: String = s.into_iter().collect();
+                pad_bytes(&mut out, body.as_bytes(), &spec);
+            }
+            b's' => {
+                let ptr = take_int(args, numbered, position)?;
+                // Read to the NUL first and truncate after.
+                let mut s = read_string(args, ptr)?;
+                if let Some(p) = spec.prec {
+                    s.truncate(p);
+                }
+                pad_bytes(&mut out, &s, &spec);
+            }
+            b'p' => {
+                let v = take_int(args, numbered, position)?;
+                // Apple's libc prints `0x0` for null and lower-case hex
+                // otherwise, with no padding of its own.
+                let body = format!("0x{}", String::from_utf8_lossy(&digits(v, 16, false)));
+                let mut spec = Spec { prec: None, ..spec };
+                spec.zero = false;
+                pad_bytes(&mut out, body.as_bytes(), &spec);
+            }
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+                let v = take_fp(args, numbered, position)?;
+                let body = format_float(v, conv, &spec);
+                // Darwin prints a NaN with no sign at all, and pads neither a
+                // NaN nor an infinity with zeros.
+                let spec = Spec {
+                    plus: spec.plus && !v.is_nan(),
+                    space: spec.space && !v.is_nan(),
+                    zero: spec.zero && v.is_finite(),
+                    ..spec
+                };
+                let negative = v.is_sign_negative() && !v.is_nan();
+                pad_number(&mut out, body.as_bytes(), negative, &spec, "", None);
+            }
+            // Everything unhandled - `%n` included - comes out verbatim and
+            // fetches no argument of its own, so the rest of the format still
+            // lines up with the rest of the arguments.
+            _ => out.extend_from_slice(&fmt[start..i]),
+        }
+    }
+    Ok(out)
+}
+
+/// Follow a `%s` pointer into guest memory.
+fn read_string(args: &VarArgs<'_>, ptr: u64) -> Result<Vec<u8>> {
+    if ptr == 0 {
+        // What both glibc and Apple's libc do rather than fault.
+        return Ok(b"(null)".to_vec());
+    }
+    args.mem.read_cstr(ptr, args.symbol)
+}
+
+/// Follow a `%ls` pointer into guest memory.
+fn read_wide_string(args: &VarArgs<'_>, ptr: u64) -> Result<Vec<char>> {
+    if ptr == 0 {
+        return Ok("(null)".chars().collect());
+    }
+    let mut out = Vec::new();
+    for i in 0..MAX_WIDE {
+        let unit = args
+            .mem
+            .read_u32(ptr.wrapping_add(i as u64 * 4), args.symbol)?;
+        if unit == 0 {
+            break;
+        }
+        out.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
+    }
+    Ok(out)
+}
+
+/// How many `wchar_t` a wide string or format is followed for.
+const MAX_WIDE: usize = 64 * 1024;
+
+fn sign_extend(raw: u64, len: Len) -> i64 {
+    match len {
+        Len::Char => raw as u8 as i8 as i64,
+        Len::Short => raw as u16 as i16 as i64,
+        Len::Int => raw as u32 as i32 as i64,
+        Len::Long | Len::LongLong | Len::Size => raw as i64,
+    }
+}
+
+fn zero_extend(raw: u64, len: Len) -> u64 {
+    match len {
+        Len::Char => u64::from(raw as u8),
+        Len::Short => u64::from(raw as u16),
+        Len::Int => u64::from(raw as u32),
+        Len::Long | Len::LongLong | Len::Size => raw,
+    }
+}
+
+/// As [`digits`], except that zero with an explicit precision of zero prints *nothing*
+/// - the one place C's integer precision changes the digits rather than padding them.
+fn digits_with_precision(v: u64, base: u64, upper: bool, prec: Option<usize>) -> Vec<u8> {
+    if v == 0 && prec == Some(0) {
+        return Vec::new();
+    }
+    digits(v, base, upper)
+}
+
+fn digits(mut v: u64, base: u64, upper: bool) -> Vec<u8> {
+    if v == 0 {
+        return vec![b'0'];
+    }
+    let alphabet: &[u8] = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    let mut out = Vec::new();
+    while v > 0 {
+        out.push(alphabet[(v % base) as usize]);
+        v /= base;
+    }
+    out.reverse();
+    out
+}
+
+/// Render a float's magnitude, C-style; the sign is the caller's.
+fn format_float(v: f64, conv: u8, spec: &Spec) -> String {
+    let upper = conv.is_ascii_uppercase();
+    let mag = v.abs();
+
+    if mag.is_nan() {
+        return if upper { "NAN".into() } else { "nan".into() };
+    }
+    if mag.is_infinite() {
+        return if upper { "INF".into() } else { "inf".into() };
+    }
+
+    let prec = spec.prec.unwrap_or(6);
+    match conv {
+        b'f' | b'F' => format!("{mag:.prec$}"),
+        b'e' | b'E' => exponential(mag, prec, upper),
+        _ => {
+            // %g: C chooses %e when the exponent is < -4 or >= the precision,
+            // and strips trailing zeros unless `#` was given.
+            let p = prec.max(1);
+            let exp = decimal_exponent(mag, p);
+            let s = if exp < -4 || exp >= p as i32 {
+                exponential(mag, p - 1, upper)
+            } else {
+                let decimals = (p as i32 - 1 - exp).max(0) as usize;
+                format!("{mag:.decimals$}")
+            };
+            match spec.hash {
+                true => s,
+                false => strip_trailing_zeros(&s),
+            }
+        }
+    }
+}
+
+/// `%e`, from Rust's exact `{:e}` digits: C wants a signed exponent of at
+/// least two digits where Rust writes the fewest.
+fn exponential(mag: f64, prec: usize, upper: bool) -> String {
+    let exact = format!("{mag:.prec$e}");
+    let (mantissa, exp) = exact.split_once('e').expect("`{:e}` writes an exponent");
+    let exp: i32 = exp.parse().expect("`{:e}` writes a decimal exponent");
+    let e = if upper { 'E' } else { 'e' };
+    let sign = if exp < 0 { '-' } else { '+' };
+    format!("{mantissa}{e}{sign}{:02}", exp.unsigned_abs())
+}
+
+/// The base-10 exponent of `mag` rounded to `sig` significant digits.
+fn decimal_exponent(mag: f64, sig: usize) -> i32 {
+    if mag == 0.0 || !mag.is_finite() {
+        return 0;
+    }
+    let s = format!("{:.*e}", sig.saturating_sub(1), mag);
+    s.split('e')
+        .nth(1)
+        .and_then(|e| e.parse::<i32>().ok())
+        .unwrap_or(0)
+}
+
+fn strip_trailing_zeros(s: &str) -> String {
+    let (mantissa, exp) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], &s[i..]),
+        None => (s, ""),
+    };
+    if !mantissa.contains('.') {
+        return s.to_string();
+    }
+    let trimmed = mantissa.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed}{exp}")
+}
+
+/// Place sign, prefix, precision zeros and field padding around a number.
+fn pad_number(
+    out: &mut Vec<u8>,
+    body: &[u8],
+    negative: bool,
+    spec: &Spec,
+    prefix: &str,
+    min_digits: Option<usize>,
+) {
+    let sign: &[u8] = if negative {
+        b"-"
+    } else if spec.plus {
+        b"+"
+    } else if spec.space {
+        b" "
+    } else {
+        b""
+    };
+
+    let zeros = min_digits.map_or(0, |p| p.saturating_sub(body.len()));
+    let zero_pad = spec.zero && min_digits.is_none();
+    let fixed = sign.len() + prefix.len() + zeros + body.len();
+    let pad = spec.width.saturating_sub(fixed);
+
+    if !spec.minus && !zero_pad {
+        out.extend(core::iter::repeat_n(b' ', pad));
+    }
+    out.extend_from_slice(sign);
+    out.extend_from_slice(prefix.as_bytes());
+    if !spec.minus && zero_pad {
+        out.extend(core::iter::repeat_n(b'0', pad));
+    }
+    out.extend(core::iter::repeat_n(b'0', zeros));
+    out.extend_from_slice(body);
+    if spec.minus {
+        out.extend(core::iter::repeat_n(b' ', pad));
+    }
+}
+
+/// Field padding for `%c`, `%s` and `%p`, which never take a sign or zeros.
+fn pad_bytes(out: &mut Vec<u8>, body: &[u8], spec: &Spec) {
+    let pad = spec.width.saturating_sub(body.len());
+    if !spec.minus {
+        out.extend(core::iter::repeat_n(b' ', pad));
+    }
+    out.extend_from_slice(body);
+    if spec.minus {
+        out.extend(core::iter::repeat_n(b' ', pad));
+    }
+}
+
 /// `NSLog` for the native backend, which calls it rather than intercepting it.
 ///
 /// The rendering is the same; only the argument source differs. There is no
@@ -441,7 +981,7 @@ pub mod native {
 
     use crate::abi::GuestMemory;
 
-    use super::super::printf::{VarArgs, render};
+    use super::{VarArgs, render};
     use super::{cf_string_bytes, description_bytes, emit};
 
     /// The address `_NSLog` is bound to.

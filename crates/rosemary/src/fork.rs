@@ -11,7 +11,6 @@
 //! contended lock there would trap in libdispatch for the same reason, so it starts
 //! no workers of its own.
 
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set in the child of a fork.
@@ -22,28 +21,9 @@ pub fn in_child() -> bool {
     IN_CHILD.load(Ordering::Relaxed)
 }
 
-/// What the forking thread holds from just before the fork to just after it.
-struct Held {
-    cache: Option<crate::cache::ForkHold>,
-}
+extern "C" fn before_fork() {}
 
-thread_local! {
-    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
-}
-
-extern "C" fn before_fork() {
-    let cache = crate::thunk::published().map(|vm| vm.hold_cache_for_fork());
-    HELD.with(|held| *held.borrow_mut() = Some(Held { cache }));
-}
-
-fn release(in_child: bool) {
-    let Some(held) = HELD.with(|held| held.borrow_mut().take()) else {
-        return;
-    };
-    if let Some(cache) = held.cache {
-        cache.release(in_child);
-    }
-}
+fn release(_in_child: bool) {}
 
 extern "C" fn after_fork_in_parent() {
     release(false);

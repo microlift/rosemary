@@ -1,11 +1,5 @@
 use machish::resolve::SyntheticDylib;
 
-use microlift::arch::x86_64::context::RegisterContext;
-
-use crate::abi::{GuestMemory, Result};
-
-use super::set_int_return;
-
 /// `int open(const char *path, int flags, unsigned mode)`, as the guest's own `open`
 /// with the ellipsis spelled out.
 ///
@@ -216,14 +210,6 @@ darwin::stack_args! {
 /// `_shm_open` for this module's wrappers.
 pub(crate) fn provide(lib: &mut SyntheticDylib) {
     for name in ["open", "openat", "sem_open", "shm_open", "fcntl"] {
-        // The fcntl wrapper only exists for Apple arm64's variadic ABI.
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let skip = name == "fcntl" && !crate::trampoline::running_natively();
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let skip = name == "fcntl";
-        if skip {
-            continue;
-        }
         let Some(substitute) = host_substitute(name) else {
             continue;
         };
@@ -238,7 +224,7 @@ pub(crate) fn host_substitute(name: &str) -> Option<u64> {
     // Apple arm64 places variadic arguments on the stack. Native calls must
     // retain that ABI; the fixed-arity wrappers below serve x86-64 imports.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if crate::trampoline::running_natively() {
+    {
         return match name {
             "open" => Some(native_open as *const () as u64),
             "openat" => Some(native_openat as *const () as u64),
@@ -253,7 +239,7 @@ pub(crate) fn host_substitute(name: &str) -> Option<u64> {
     // An AAPCS64 host passes optional arguments in registers, so a native
     // Darwin caller's are read off the stack into the ones these take.
     #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
-    if crate::trampoline::running_natively() {
+    {
         return match name {
             "open" => Some(native_open as *const () as u64),
             "openat" => Some(native_openat as *const () as u64),
@@ -262,31 +248,13 @@ pub(crate) fn host_substitute(name: &str) -> Option<u64> {
             _ => None,
         };
     }
+    #[cfg(not(target_arch = "aarch64"))]
     match name {
         "open" => Some(open_with_mode as *const () as u64),
         "openat" => Some(openat_with_mode as *const () as u64),
         "sem_open" => Some(sem_open_with_mode as *const () as u64),
         _ => None,
     }
-}
-
-/// `int fcntl(int fd, int cmd, ...)`
-pub fn fcntl(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
-    let fd = ctx.rdi as i32;
-    let cmd = ctx.rsi as i32;
-    let arg = if takes_third_argument(cmd) {
-        ctx.rdx
-    } else {
-        0
-    };
-
-    // SAFETY: the third parameter is a word-sized scalar or a pointer into the
-    // guest, which is identity-mapped and so is a pointer here. Commands that
-    // take no third argument are passed a zero rather than whatever the guest
-    // last left in `rdx`, which is the same care `ioctl` takes for `IOC_VOID`.
-    let rc = unsafe { host_fcntl(fd, cmd, arg as usize) };
-    set_int_return(ctx, rc);
-    Ok(())
 }
 
 /// The one implementation of `fcntl`, shared with the native backend.
@@ -484,20 +452,6 @@ mod tests {
             libc::sem_close(again);
             libc::sem_close(sem);
             libc::sem_unlink(name.as_ptr());
-        }
-    }
-
-    /// None is a shim, and `sem_open`, which never waits, is an inlined call. The
-    /// other two can, so a signal handler may have to run during one.
-    #[test]
-    fn opens_classify_by_whether_they_can_be_interrupted() {
-        use crate::abi::Classification::{Fast, Slow};
-        for (name, expected) in [("_open", Slow), ("_openat", Slow), ("_sem_open", Fast)] {
-            assert_eq!(crate::abi::classify(0, name), expected, "{name}");
-            assert!(
-                !super::super::is_shimmed(name),
-                "{name} is no longer a shim"
-            );
         }
     }
 

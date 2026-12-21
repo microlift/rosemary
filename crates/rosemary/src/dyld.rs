@@ -1520,7 +1520,6 @@ fn collect_imports(
             tag: b.tag,
             is_stub: false,
             binding: crate::program::SlotBinding::at(b.slot_va),
-            plan: Default::default(),
         };
         imports.insert(b.slot_va, site.clone());
         if let Some(stub) = b.stub_va {
@@ -1542,7 +1541,6 @@ fn collect_imports(
                 tag: 0,
                 is_stub: false,
                 binding: crate::program::SlotBinding::at(m.slot_va),
-                plan: Default::default(),
             };
             imports.insert(m.slot_va, site.clone());
             if let Some(stub) = m.stub_va {
@@ -2407,7 +2405,6 @@ fn remember_native_symbol(addr: u64, name: &str, library: Option<String>) -> u64
             tag: 0,
             is_stub: false,
             binding: Default::default(),
-            plan: Default::default(),
         }))
     });
     if map.len() != before {
@@ -3895,7 +3892,6 @@ pub fn library_of(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::abi::{Classification, Lookup};
 
     #[test]
     fn native_library_handles_cannot_bypass_builtin_gl() {
@@ -4014,43 +4010,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_entry_has_a_signature_the_emulated_backend_can_call() {
-        let mut claimed = Vec::new();
-        machish::resolve::SymbolProvider::enumerate(&provider(), &mut |name, _| {
-            claimed.push(name.to_string())
-        });
-        assert_eq!(claimed.len(), entries().len());
-        for name in claimed
-            .iter()
-            .map(String::as_str)
-            .chain(["__dyld_find_unwind_sections"])
-        {
-            assert!(
-                matches!(crate::abi::table::lookup(0, name), Lookup::Known(_)),
-                "{name} has no signature"
-            );
-            assert!(!crate::shims::is_shimmed(name), "{name} is still shimmed");
-        }
-    }
-
-    #[test]
-    fn calls_that_run_guest_code_are_never_inlined() {
-        for name in [
-            "_dlopen",
-            "_dlclose",
-            "_NSAddImage",
-            "__dyld_register_func_for_add_image",
-            "__dyld_register_func_for_remove_image",
-        ] {
-            assert_eq!(
-                crate::abi::classify(0, name),
-                Classification::Slow,
-                "{name}"
-            );
-        }
-    }
-
     /// Roblox calls `dlsym(RTLD_NEXT, "objc_autoreleasePoolPush")` from a static
     /// initializer and calls the answer without checking it.
     #[test]
@@ -4149,12 +4108,6 @@ mod tests {
         assert!(lookup_from(RTLD_NEXT, "inner", caller).is_some());
         let caller = Some(Scope::of_handle(base).unwrap());
         assert!(lookup_from(RTLD_NEXT, "kit", caller).is_none());
-    }
-
-    /// Only an exit puts the guest's return address in its context.
-    #[test]
-    fn dlsym_is_never_inlined() {
-        assert_eq!(crate::abi::classify(0, "_dlsym"), Classification::Slow);
     }
 
     #[test]
