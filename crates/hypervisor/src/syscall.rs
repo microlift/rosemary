@@ -135,12 +135,18 @@ pub fn dispatch(k: &mut Kernel) -> Option<Stop> {
     let stop = dispatch_inner(k, number, args);
     crate::stacks::note(k, None);
     crate::stats::syscall(number, timer);
-    if delivers_messages(number, args.x[1]) {
-        let timer = crate::stats::start();
-        k.space().drop_host_copies();
-        crate::stats::event(crate::stats::Event::DropHostCopies, timer);
+    if may_deliver(number, &args) {
+        refresh_host_copies(k);
     }
     stop
+}
+
+/// Have the guest read afresh whatever shared memory a service may have
+/// updated before it sent the message or event now being delivered.
+pub(crate) fn refresh_host_copies(k: &Kernel) {
+    let timer = crate::stats::start();
+    k.space().drop_host_copies();
+    crate::stats::event(crate::stats::Event::DropHostCopies, timer);
 }
 
 /// The size of the `svc` a call is made with.
@@ -154,19 +160,18 @@ const PTHREAD_CANCEL_DISABLE: i32 = 2;
 /// xnu's `MADV_ZERO`: zero the range, as libmalloc does before reusing it.
 const MADV_ZERO: i32 = 11;
 
-/// Whether call `number`, with `x1` as its second argument, can hand the
-/// guest a Mach message or event, after which shared memory its sender
-/// updated must be read afresh. A `mach_msg2_trap` that only sends cannot.
-fn delivers_messages(number: u64, x1: u64) -> bool {
+/// Whether call `number` can hand its caller a Mach message or event. One
+/// that only sends, or only takes back errors, cannot. A workqueue thread's
+/// come with its upcall instead.
+fn may_deliver(number: u64, args: &Args) -> bool {
     let signed = number as i32;
     if signed < 0 {
         return signed.unsigned_abs() == mach::mach_msg2_trap
-            && x1 & crate::mach_msg::MACH_RCV_MSG != 0;
+            && args.x[1] & crate::mach_msg::MACH_RCV_MSG != 0;
     }
-    matches!(
-        signed as u32,
-        bsd::SYS_kevent_qos | bsd::SYS_kevent_id | bsd::SYS_workq_kernreturn
-    )
+    signed as u32 == bsd::SYS_kevent_qos
+        && args.x[4] != 0
+        && args.x[7] as u32 & crate::kevent::KEVENT_FLAG_ERROR_EVENTS == 0
 }
 
 fn dispatch_inner(k: &mut Kernel, number: u64, mut a: Args) -> Option<Stop> {

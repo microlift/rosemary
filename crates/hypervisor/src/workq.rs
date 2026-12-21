@@ -358,6 +358,9 @@ fn start_item(k: &mut Kernel, request: Request) -> bool {
     } else {
         flags |= WQ_FLAG_THREAD_PRIO_QOS | request.qos;
     }
+    if nkevents != 0 {
+        crate::syscall::refresh_host_copies(k);
+    }
     thread.item = Some(request);
     thread.qos = request.qos;
     k.workq = Some(thread);

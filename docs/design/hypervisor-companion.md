@@ -93,7 +93,7 @@ lets stage 2 take device-mapped pages is unknown.
 
 Hypervisor.framework refuses read-only host memory (`HV_ERROR`), even when mapped read-only. Such memory is
 `Backing::HostCopy`: pool pages copied from the host on touch and invalidated whenever a Mach message or event
-reaches the guest, since that is when a service tells a client it has changed. A one-time copy is not
+reaches the guest (from a receive, a `kevent_qos` that can return events, or a workqueue upcall that carries some), since that is when a service tells a client it has changed. A one-time copy is not
 enough: CarbonCore's lookups in the `coreservicesd` universe missed entries added after the copy, and fell
 back to an unbounded parent walk.
 
