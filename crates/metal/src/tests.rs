@@ -21,6 +21,7 @@ macro_rules! isolate_metal_fixture {
     };
 }
 
+mod arguments;
 mod control_flow;
 mod depth_stencil;
 mod geometry;

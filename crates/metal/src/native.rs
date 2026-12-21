@@ -3,6 +3,7 @@
 
 use super::*;
 
+pub(super) mod argument;
 mod blit;
 mod callback;
 mod compute;
@@ -123,6 +124,7 @@ native_send!(host_send_bool() -> bool);
 native_send!(host_send_bool_u64(value: u64) -> bool);
 native_send!(host_send_bool_sel(value: HostSel) -> bool);
 native_send!(host_send_ptr() -> *mut c_void);
+native_send!(host_constant(index: u64) -> *mut u8);
 native_send!(host_send_void() -> ());
 native_send!(host_send_void_u64(value: u64) -> ());
 native_send!(host_send_void_f32(value: f32) -> ());
@@ -350,7 +352,7 @@ fn bootstrap() {
             "supportsFamily:" => device_supports_family, c"B24@0:8Q16";
             "supportsFeatureSet:" => device_supports_feature_set, c"B24@0:8Q16";
             "supportsTextureSampleCount:" => device_supports_texture_sample_count, c"B24@0:8Q16";
-            "newArgumentEncoderWithArguments:" => crate::device::new_argument_encoder, c"@24@0:8@16";
+            "newArgumentEncoderWithArguments:" => crate::argument::new_encoder, c"@24@0:8@16";
             "argumentBuffersSupport" => device_argument_buffers_support, c"Q16@0:8";
             "currentAllocatedSize" => current_allocated_size, c"Q16@0:8";
             "isDepth24Stencil8PixelFormatSupported" => device_depth24_stencil8_supported, c"B16@0:8";
