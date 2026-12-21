@@ -1,8 +1,49 @@
 //! Device-created argument encoders. Keep one entry per descriptor, even
 //! for large arrays. Argument IDs can have gaps and are not byte offsets.
 use super::*;
-use ash::vk::Handle;
+use metal_translate::ir::{ARGUMENT_HANDLE_SIZE, ARGUMENT_POINTER_SIZE};
+use std::collections::HashMap;
 use std::ptr::null_mut;
+
+// Argument bytes are guest-writable and may be copied. Never interpret a
+// word supplied by the guest as an object pointer or a Vulkan handle.
+#[derive(Default)]
+pub(crate) struct Token(OnceLock<u64>);
+
+#[static_init::dynamic]
+static RESOURCES: Mutex<HashMap<u64, (usize, Kind, usize)>> = Mutex::new(HashMap::new());
+
+impl Token {
+    fn register(&self, id: Id, kind: Kind, gpu: &Gpu) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self.0.get_or_init(|| {
+            let token = NEXT.fetch_add(1, Ordering::Relaxed);
+            RESOURCES
+                .lock()
+                .unwrap()
+                .insert(token, (id as usize, kind, std::ptr::from_ref(gpu) as usize));
+            token
+        })
+    }
+
+    pub(crate) fn unregister(&self) {
+        if let Some(token) = self.0.get() {
+            RESOURCES.lock().unwrap().remove(token);
+        }
+    }
+}
+
+/// A +1 reference, held until the command buffer takes ownership.
+pub(crate) fn resolve(token: u64, kind: Kind, gpu: &Gpu) -> Option<Id> {
+    let resources = RESOURCES.lock().unwrap();
+    let &(address, actual, owner) = resources.get(&token)?;
+    if actual != kind || owner != std::ptr::from_ref(gpu) as usize {
+        return None;
+    }
+    let id = address as Id;
+    // SAFETY: every resource unregisters under this lock before freeing storage.
+    unsafe { objc::arc::try_retain_inline(id) }.then_some(id)
+}
 
 const DESCRIPTOR: &std::ffi::CStr = c"MTLArgumentDescriptor";
 const ENCODER: &std::ffi::CStr = c"RosemaryMTLArgumentEncoder";
@@ -122,12 +163,11 @@ struct Layout {
 
 fn field_layout(ty: u64) -> Option<(Kind, u64, u64)> {
     use metal_translate::{MTL_DATA_TYPE_FLOAT, MTL_DATA_TYPE_HALF};
-    // Vulkan buffer descriptors need both a VkBuffer and a byte offset.
-    // The shader translator still rejects indirect resource access.
+    let handle = u64::from(ARGUMENT_HANDLE_SIZE);
     match ty {
-        POINTER => return Some((Kind::Buffer, 16, 8)),
-        TEXTURE => return Some((Kind::Texture, 8, 8)),
-        SAMPLER => return Some((Kind::Sampler, 8, 8)),
+        POINTER => return Some((Kind::Buffer, u64::from(ARGUMENT_POINTER_SIZE), handle)),
+        TEXTURE => return Some((Kind::Texture, handle, handle)),
+        SAMPLER => return Some((Kind::Sampler, handle, handle)),
         _ => {}
     }
     // Matrix enums are column-major groups of 2, 3 and 4 row vectors.
@@ -368,25 +408,21 @@ impl Encoder {
                     if offset >= b.inner.length {
                         return None;
                     }
-                    b.device_buffer().as_raw()
+                    b.argument.register(id, kind, gpu)
                 }
                 Kind::Texture if object::is_kind(id, c"RosemaryMTLTexture") => {
                     let t = unsafe { object::body_ref::<resource::Texture>(id) };
                     if !std::ptr::eq(t.gpu, gpu) {
                         return None;
                     }
-                    if t.texel_view.is_null() {
-                        t.image.view.as_raw()
-                    } else {
-                        t.texel_view.as_raw()
-                    }
+                    t.argument.register(id, kind, gpu)
                 }
                 Kind::Sampler if object::is_kind(id, c"RosemaryMTLSamplerState") => {
                     let s = unsafe { object::body_ref::<resource::SamplerState>(id) };
                     if !std::ptr::eq(s.gpu, gpu) {
                         return None;
                     }
-                    s.sampler.as_raw()
+                    s.argument.register(id, kind, gpu)
                 }
                 _ => return None,
             }

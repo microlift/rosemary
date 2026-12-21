@@ -6,6 +6,7 @@
 //! field, because a structure type carries Metal's buffer layout and a
 //! Vulkan function variable may not.
 
+mod argument;
 mod expr;
 mod globals;
 mod handle;
@@ -503,6 +504,7 @@ pub(super) enum LValue {
     /// A texture, sampler or pointer member of a structure, and its type:
     /// the resource it was initialized with. See `handle`.
     Handle(Box<Binding>, Ty),
+    Handles(Vec<LValue>, Ty),
 }
 
 impl LValue {
@@ -514,7 +516,7 @@ impl LValue {
             LValue::Lanes(_, _, ty) | LValue::Dynamic(_, _, ty) => ty.clone(),
             LValue::Fields(index, _) => Ty::Struct(*index),
             LValue::Bytes(bytes) => bytes.ty.unpacked(),
-            LValue::Handle(_, ty) => ty.clone(),
+            LValue::Handle(_, ty) | LValue::Handles(_, ty) => ty.clone(),
         }
     }
 
@@ -525,7 +527,9 @@ impl LValue {
             LValue::Memory(place) => Some(place.space),
             LValue::Bytes(bytes) => Some(bytes.space),
             LValue::Fields(..) => Some(AddressSpace::Thread),
-            LValue::Lanes(..) | LValue::Dynamic(..) | LValue::Handle(..) => None,
+            LValue::Lanes(..) | LValue::Dynamic(..) | LValue::Handle(..) | LValue::Handles(..) => {
+                None
+            }
         }
     }
 }
@@ -538,6 +542,8 @@ pub(super) enum Binding {
     Value(Value),
     /// A pointer, which indexing or `*` turns into a place.
     Pointer(pointer::Pointer),
+    /// A pointer to the argument record at the bound buffer offset.
+    ArgumentPointer(LValue),
 }
 
 /// What `break` leaves.
@@ -1387,7 +1393,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 };
                 let element = param.ty.in_memory();
                 if self.context.has_handles(&element) {
-                    return Err(syntax_error(line, handle::IN_MEMORY));
+                    return self.argument_buffer(param, index, parameters, entry);
                 }
                 let pointee = match element {
                     // A `void` buffer is bytes, reached through a cast.
@@ -1414,6 +1420,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     ty,
                     name: Some(param.name.clone()),
                     inline_sampler: None,
+                    argument_offset: None,
                 });
                 let place = Place {
                     root,
@@ -1451,6 +1458,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     ty,
                     name: Some(param.name.clone()),
                     inline_sampler: Some(sampler),
+                    argument_offset: None,
                 });
                 self.bind(
                     &param.name,
@@ -1484,6 +1492,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     ty,
                     name: Some(param.name.clone()),
                     inline_sampler: None,
+                    argument_offset: None,
                 });
                 self.bind(
                     &param.name,

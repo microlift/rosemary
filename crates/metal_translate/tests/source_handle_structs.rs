@@ -60,9 +60,53 @@ fn a_handle_member_cannot_be_reassigned_or_left_unset() {
 }
 
 #[test]
-fn a_buffer_of_handle_structures_is_refused_as_an_argument_buffer() {
+fn a_dynamically_indexed_argument_buffer_is_refused() {
     let source = "struct P { texture2d<half> tex; };
-        fragment half4 probe(constant P& p [[buffer(0)]]) { return half4(0.0); }";
+        fragment half4 probe(constant P* p [[buffer(0)]], uint i [[sample_id]]) { return p[i].tex.read(uint2(0)); }";
     let error = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap_err();
     assert!(error.to_string().contains("argument buffer"), "{error}");
+}
+
+#[test]
+fn argument_buffers_use_indirect_descriptors_and_inline_data() {
+    let source="struct Args { device uint *src [[id(1)]]; texture2d<float> tex [[id(3)]]; sampler s [[id(4)]]; uint bias [[id(5)]]; };
+kernel void run(constant Args &a [[buffer(0)]], device uint *dst [[buffer(1)]], uint i [[thread_position_in_grid]]) { dst[i]=a.src[i]+a.bias+uint(a.tex.sample(a.s,float2(0.5),level(0.0)).x*255.0); }";
+    let library = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap();
+    let entry = &library.entries[0];
+    assert_eq!(
+        entry
+            .resources
+            .iter()
+            .filter_map(|r| r.argument_offset)
+            .collect::<Vec<_>>(),
+        [0, 16, 24]
+    );
+    let mut bindings = std::collections::HashSet::new();
+    for r in &entry.resources {
+        assert!(bindings.insert((r.descriptor_set, r.binding)))
+    }
+}
+
+#[test]
+fn argument_pointer_and_reference_access_the_same_fields() {
+    let source = "struct P { device uint *in[2] [[id(2)]]; uint bias [[id(4)]]; };
+        kernel void read_args(constant P& p [[buffer(1)]], device uint* out [[buffer(0)]]) {
+            out[0] = p.in[1][0] + p.bias;
+        }";
+    let pointer = source
+        .replace("P&", "P*")
+        .replace("p.in", "p->in")
+        .replace("p.bias", "p[0].bias");
+    assert_eq!(words(source), words(&pointer));
+}
+
+#[test]
+fn dynamic_resource_selection_is_diagnosed() {
+    let source="struct P { texture2d<float> tex[2]; };
+        kernel void probe(constant P& p [[buffer(0)]], device float* out [[buffer(1)]], uint i [[thread_position_in_grid]]) { out[i]=p.tex[i].read(uint2(0)).x; }";
+    let error = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap_err();
+    assert!(
+        error.to_string().contains("dynamic argument buffer"),
+        "{error}"
+    );
 }

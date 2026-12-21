@@ -271,6 +271,23 @@ impl BodyLowering<'_> {
                 decoded.push(value);
             }
             let target = self.types.iter().position(|ty| matches!(ty, DecodedType::Pointer { pointee: p, address_space: a } if *p == pointee && *a == address_space)).ok_or_else(|| semantic("LLVM GEP result pointer type is missing"))?;
+            if let Operand::Value(root) = &pointer
+                && let Some(argument) = self.arguments.member(root.0, &decoded)?
+            {
+                // This GEP may only be loaded. Other uses have no address
+                // to materialize in SPIR-V's logical addressing model.
+                if !matches!(self.types[pointee], DecodedType::Pointer { .. }) {
+                    return Err(semantic("aggregate access to an AIR argument resource"));
+                }
+                let value = self.function.parameters[argument as usize].value;
+                self.indirect_loads
+                    .insert(self.table.values.len(), Operand::Value(value));
+                self.table.values.push(Value {
+                    ty: target,
+                    constant: None,
+                });
+                return Ok(Lowered::Done);
+            }
             (
                 target,
                 InstructionKind::BufferAddress {
@@ -332,6 +349,30 @@ impl BodyLowering<'_> {
         fields: &[u64],
     ) -> Result<Lowered, TranslateError> {
         let pointer_id = self.table.operand_id(*pointer)?;
+        if let Some(value) = self.indirect_loads.get(&pointer_id) {
+            let DecodedType::Pointer { pointee, .. } = self.types[self.table.values[pointer_id].ty]
+            else {
+                return Err(semantic("invalid argument field pointer"));
+            };
+            if let Some(result) = result
+                && type_reference(Some(result), self.types.len())? != pointee
+            {
+                return Err(semantic("wrong argument buffer load type"));
+            }
+            define(
+                &mut self.forward,
+                self.table.values.len(),
+                value.clone(),
+                &mut self.operands,
+                &self.function,
+                &mut self.instructions,
+            )?;
+            self.table.values.push(Value {
+                ty: pointee,
+                constant: None,
+            });
+            return Ok(Lowered::Done);
+        }
         let (ty, pointer) = self.operand(*pointer, None, record, fields)?;
         let DecodedType::Pointer { pointee, .. } = self.types[ty] else {
             return Err(semantic("LLVM load requires pointer"));

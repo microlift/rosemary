@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) struct SamplerState {
+    pub argument: crate::argument::Token,
     pub gpu: &'static Gpu,
     pub sampler: vk::Sampler,
 }
@@ -61,7 +62,14 @@ pub(crate) fn compare_op(metal: u64) -> vk::CompareOp {
 
 pub(crate) fn new_sampler(gpu: &'static Gpu, descriptor: &SamplerDescriptor) -> Id {
     match create(gpu, descriptor) {
-        Some(sampler) => object::make(c"RosemaryMTLSamplerState", SamplerState { gpu, sampler }),
+        Some(sampler) => object::make(
+            c"RosemaryMTLSamplerState",
+            SamplerState {
+                gpu,
+                sampler,
+                argument: Default::default(),
+            },
+        ),
         None => std::ptr::null_mut(),
     }
 }
@@ -197,6 +205,9 @@ pub(super) unsafe extern "C" fn set_sampler_clamp(receiver: Id, sel: Sel, value:
 /// still reading.
 pub(super) unsafe extern "C" fn sampler_state_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a sampler state of this crate's.
+    unsafe { object::body_ref::<SamplerState>(receiver) }
+        .argument
+        .unregister();
     let state = unsafe { object::body::<SamplerState>(receiver) };
     if !leaking() {
         // SAFETY: the last reference is gone, so nothing can bind it again.

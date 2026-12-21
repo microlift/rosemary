@@ -182,3 +182,203 @@ fn check_texture_and_sampler(device: Id) {
         objc::arc::pool_pop(pool);
     }
 }
+
+fn encode(device: Id, fields: &[(u64, u64, u64)], offset: u64) -> (Id, Id) {
+    let pool = objc::arc::pool_push();
+    unsafe {
+        let class = objc::class::ptr(objc::class::lookup(c"MTLArgumentDescriptor").unwrap()) as Id;
+        let descriptors = fields
+            .iter()
+            .map(|&(index, ty, count)| {
+                let desc = send(class, "argumentDescriptor");
+                send_number(desc, "setDataType:", ty);
+                send_number(desc, "setIndex:", index);
+                send_number(desc, "setArrayLength:", count);
+                desc as CFTypeRef
+            })
+            .collect::<Vec<_>>();
+        let array = corefoundation::collections::new_array(
+            &descriptors,
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        ) as Id;
+        let encoder = argument::new_encoder(device, std::ptr::null(), array);
+        assert!(!encoder.is_null());
+        objc::arc::release(array);
+        objc::arc::pool_pop(pool);
+        let length = send_number_result(encoder, "encodedLength");
+        let target = new_buffer(device, std::ptr::null(), (offset + length) as usize, 0);
+        let (bind, sel) =
+            method::<unsafe extern "C" fn(Id, Sel, Id, u64)>(encoder, "setArgumentBuffer:offset:");
+        bind(encoder, sel, target, offset);
+        (encoder, target)
+    }
+}
+
+#[test]
+fn argument_buffer_pointers_follow_reencoding_and_offsets() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else { return };
+    let kernel=kernel_from_source(device,"
+        struct Args { device uint* src [[id(1)]]; device uint* dst [[id(4)]]; uint bias [[id(7)]]; };
+        kernel void indirect(constant Args& args [[buffer(2)]]) {
+            args.dst[0] = args.src[0] + args.bias;
+        }","indirect");
+    let (writer, args) = encode(
+        device,
+        &[
+            (1, argument::POINTER, 0),
+            (4, argument::POINTER, 0),
+            (7, metal_translate::MTL_DATA_TYPE_UINT, 0),
+        ],
+        256,
+    );
+    unsafe {
+        let source = new_buffer(device, std::ptr::null(), 512, 0);
+        let target = new_buffer(device, std::ptr::null(), 512, 0);
+        let input = object::body_ref::<resource::Buffer>(source).inner.contents;
+        input.cast::<u32>().write(10);
+        input.add(256).cast::<u32>().write(30);
+        let (constant, sel) = method::<unsafe extern "C" fn(Id, Sel, u64) -> *mut u32>(
+            writer,
+            "constantDataAtIndex:",
+        );
+        constant(writer, sel, 7).write(12);
+        let queue = new_command_queue(device, std::ptr::null());
+        let command = send(queue, "commandBuffer");
+        let encoder = send(command, "computeCommandEncoder");
+        send_with_object(encoder, "setComputePipelineState:", kernel);
+        set_buffer_at(encoder, args, 256, 2);
+        for offset in [0, 256] {
+            set_buffer_at(writer, source, offset, 1);
+            set_buffer_at(writer, target, offset, 4);
+            dispatch(encoder, 1);
+        }
+        objc::arc::release(source);
+        send_void(encoder, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        let output = object::body_ref::<resource::Buffer>(target).inner.contents;
+        assert_eq!(output.cast::<u32>().read(), 22);
+        assert_eq!(output.add(256).cast::<u32>().read(), 42);
+    }
+}
+
+#[test]
+fn argument_buffer_texture_array_samples_with_indirect_sampler() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else { return };
+    let (writer, args) = encode(
+        device,
+        &[(0, argument::TEXTURE, 2), (3, argument::SAMPLER, 0)],
+        0,
+    );
+    unsafe {
+        for i in 0..2 {
+            let texture = readable_texture(
+                device,
+                MTL_TEXTURE_TYPE_2D,
+                MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                [1, 1, 1],
+            );
+            replace_region(
+                texture,
+                [0, 0, 1, 1],
+                &[if i == 0 { 0 } else { 255 }, 0, 0, 255],
+                4,
+            );
+            let (set, sel) =
+                method::<unsafe extern "C" fn(Id, Sel, Id, u64)>(writer, "setTexture:atIndex:");
+            set(writer, sel, texture, i);
+        }
+        let sampler = resource::new_sampler(
+            gpu_of(device).unwrap(),
+            &resource::SamplerDescriptor {
+                support_argument_buffers: true,
+                ..Default::default()
+            },
+        );
+        let (set, sel) =
+            method::<unsafe extern "C" fn(Id, Sel, Id, u64)>(writer, "setSamplerState:atIndex:");
+        set(writer, sel, sampler, 3);
+        let output = new_buffer(device, std::ptr::null(), 16, 0);
+        run_source_kernel(device,"
+            struct Args { array<texture2d<float>,2> tex [[id(0)]]; sampler s [[id(3)]]; };
+            kernel void indirect(constant Args& args [[buffer(0)]], device uint* dst [[buffer(1)]]) {
+                dst[0]=uint(args.tex[1].sample(args.s,float2(0.5),level(0.0)).x*255.0);
+            }","indirect",&[args,output],1);
+        assert_eq!(
+            object::body_ref::<resource::Buffer>(output)
+                .inner
+                .contents
+                .cast::<u32>()
+                .read(),
+            255
+        );
+    }
+}
+
+#[test]
+fn argument_buffer_tokens_expire_with_their_resources() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else { return };
+    let gpu = gpu_of(device).unwrap();
+    let (writer, args) = encode(device, &[(0, argument::POINTER, 0)], 0);
+    unsafe {
+        let source = new_buffer(device, std::ptr::null(), 16, 0);
+        set_buffer_at(writer, source, 0, 0);
+        let token = object::body_ref::<resource::Buffer>(args)
+            .inner
+            .contents
+            .cast::<u64>()
+            .read();
+        assert_ne!(token, 0);
+        assert!(argument::resolve(token, argument::Kind::Texture, gpu).is_none());
+        objc::arc::release(source);
+        assert!(argument::resolve(token, argument::Kind::Buffer, gpu).is_none());
+        objc::arc::release(writer);
+        objc::arc::release(args);
+    }
+}
+
+#[test]
+fn fragment_argument_buffer_reads_the_preceding_pass() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else { return };
+    let fixture = SamplingDraw::new(device);
+    let pipeline = resource_draw_pipeline_from(
+        device,
+        "
+        struct In { float4 position [[attribute(0)]]; };
+        vertex float4 resource_vertex(In v [[stage_in]]) { return v.position; }
+        struct Args { texture2d<float> source [[id(1)]]; };
+        fragment float4 resource_fragment(constant Args& a [[buffer(2)]]) {
+            return a.source.read(uint2(0));
+        }",
+    );
+    let (writer, args) = encode(device, &[(1, argument::TEXTURE, 0)], 0);
+    let source = fixture.target();
+    let target = fixture.target();
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let clear = render_encoder(command, single_target_pass(source, LOAD_CLEAR, RED));
+        send_void(clear, "endEncoding");
+        let (set, sel) =
+            method::<unsafe extern "C" fn(Id, Sel, Id, u64)>(writer, "setTexture:atIndex:");
+        set(writer, sel, source, 1);
+        let pass = render_encoder(command, single_target_pass(target, LOAD_CLEAR, BLUE));
+        send_with_object(pass, "setRenderPipelineState:", pipeline);
+        set_buffer_named(
+            pass,
+            "setVertexBuffer:offset:atIndex:",
+            fixture.vertices,
+            0,
+            0,
+        );
+        set_buffer_named(pass, "setFragmentBuffer:offset:atIndex:", args, 0, 2);
+        draw(pass, 3);
+        send_void(pass, "endEncoding");
+        let pixels = fixture.read(command, &[target]);
+        assert_all(&pixels[0], RED_PIXEL, "indirect fragment read");
+    }
+}

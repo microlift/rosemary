@@ -33,6 +33,8 @@ struct BodyLowering<'a> {
     /// The module's value numbering, which LLVM's relative references resolve
     /// against.
     table: ValueTable,
+    arguments: &'a Arguments,
+    indirect_loads: HashMap<usize, Operand>,
     types: &'a [DecodedType],
     /// The function's LLVM result type index.
     result_type: usize,
@@ -83,6 +85,16 @@ impl ValueTable {
         body: &BitcodeBlock,
         types: &[DecodedType],
         signature: &Signature<'_>,
+    ) -> Result<Function, TranslateError> {
+        self.lower_entry(body, types, signature, &Arguments::default())
+    }
+
+    pub(in crate::air) fn lower_entry(
+        self,
+        body: &BitcodeBlock,
+        types: &[DecodedType],
+        signature: &Signature<'_>,
+        arguments: &Arguments,
     ) -> Result<Function, TranslateError> {
         let &Signature {
             names,
@@ -165,7 +177,10 @@ impl ValueTable {
                         "AIR opaque argument has no interface metadata type",
                     ));
                 }
-                (false, _) => ir_type(ty, types)?,
+                (false, _) => match arguments.parents.get(&(index as u32)) {
+                    Some(parent) => parent.clone(),
+                    None => ir_type(ty, types)?,
+                },
             };
             let value = ValueId(function.values.len() as u32);
             function.values.push(ty.clone());
@@ -186,6 +201,15 @@ impl ValueTable {
             });
             operands.insert(state, Operand::Value(value));
         }
+        for resource in &arguments.resources {
+            let value = ValueId(function.values.len() as u32);
+            function.values.push(resource.ty.clone());
+            function.parameters.push(Parameter {
+                value,
+                name: resource.name.clone().unwrap_or_default(),
+                ty: resource.ty.clone(),
+            });
+        }
         // Composite constants need instructions. They are emitted at the head
         // of the entry block so every later use is dominated by them.
         let mut constants = Vec::new();
@@ -193,6 +217,8 @@ impl ValueTable {
         let first_result = self.values.len();
         let mut lowering = BodyLowering {
             table: self,
+            arguments,
+            indirect_loads: HashMap::new(),
             types,
             result_type,
             names,

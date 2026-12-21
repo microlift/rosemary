@@ -559,6 +559,7 @@ impl MetadataResource {
             ty: parameter.ty.clone(),
             name: self.name,
             inline_sampler: None,
+            argument_offset: None,
         })
     }
 }

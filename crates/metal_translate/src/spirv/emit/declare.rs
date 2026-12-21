@@ -7,6 +7,20 @@ impl Emitter {
         function: &Function,
     ) -> Result<Vec<ResourceBinding>, TranslateError> {
         let mut reflected = Vec::new();
+        use crate::ir::BINDINGS_PER_STAGE;
+        let mut used = std::collections::BTreeSet::new();
+        for direct in entry
+            .resources
+            .iter()
+            .filter(|r| r.argument_offset.is_none())
+        {
+            if direct.index >= BINDINGS_PER_STAGE {
+                return Err(emission(
+                    "Metal binding exceeds the per-stage descriptor range",
+                ));
+            }
+            used.insert((descriptor_set(direct.kind), direct.index));
+        }
         for resource in &entry.resources {
             let parameter = function
                 .parameters
@@ -53,7 +67,18 @@ impl Emitter {
                 }
             };
             let descriptor_set = descriptor_set(resource.kind);
-            let binding = entry.stage.ordinal() * 256 + resource.index;
+            // Indirect fields share their parent's Metal slot. Allocate free
+            // Vulkan bindings in this stage without moving direct resources.
+            let index = if resource.argument_offset.is_some() {
+                (0..BINDINGS_PER_STAGE)
+                    .find(|&index| used.insert((descriptor_set, index)))
+                    .ok_or_else(|| {
+                        emission("too many argument buffer resources in one shader stage")
+                    })?
+            } else {
+                resource.index
+            };
+            let binding = entry.stage.ordinal() * BINDINGS_PER_STAGE + index;
             self.builder.decorate(
                 variable,
                 Decoration::DescriptorSet,
@@ -104,6 +129,7 @@ impl Emitter {
                     Type::Texture(texture) if texture.dimension == TextureDimension::Buffer
                 ),
                 inline_sampler: resource.inline_sampler,
+                argument_offset: resource.argument_offset,
             });
         }
         Ok(reflected)
@@ -183,6 +209,16 @@ impl Emitter {
                 .parameters
                 .get(input.argument as usize)
                 .ok_or_else(|| emission("stage input names a missing argument"))?;
+            // AIR can expose only x of the grid position; Vulkan always
+            // declares GlobalInvocationId as a three-component vector.
+            if input.binding == StageBinding::Builtin(Builtin::ThreadPositionInGrid)
+                && parameter.ty == Type::u32()
+            {
+                self.declare_global_invocation_id()?;
+                self.stage_inputs
+                    .insert(parameter.value, self.global_invocation_id.unwrap());
+                continue;
+            }
             self.storage_type(&parameter.ty, StorageClass::Input)?;
             let ty = match parameter.ty.signed_integer().filter(|_| input.signed) {
                 Some(signed) => {
@@ -496,6 +532,20 @@ impl Emitter {
             };
             let ty = self.type_id(&parameter.ty)?;
             let result = values[&parameter.value];
+            if Some(variable) == self.global_invocation_id && parameter.ty == Type::u32() {
+                let vector = self.type_id(&Type::Vector {
+                    element: Box::new(Type::u32()),
+                    lanes: 3,
+                })?;
+                let position = self
+                    .builder
+                    .load(vector, None, variable, None, [])
+                    .map_err(build_error)?;
+                self.builder
+                    .composite_extract(ty, Some(result), position, [0])
+                    .map_err(build_error)?;
+                continue;
+            }
             match self.signed_inputs.get(&parameter.value).copied() {
                 // The body reads the signless parameter it was written against.
                 Some(signed) => {

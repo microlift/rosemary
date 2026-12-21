@@ -40,6 +40,7 @@ pub(crate) use vertex::{
 };
 
 pub(crate) struct Buffer {
+    pub argument: crate::argument::Token,
     pub gpu: &'static Gpu,
     /// For a buffer with host pages, `buffer` is null: the device reaches
     /// the bytes through [`Buffer::device_buffer`] and [`Buffer::device_range`].

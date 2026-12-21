@@ -181,6 +181,7 @@ impl<'p> Lowerer<'_, 'p> {
                 .all(|(param, binding)| {
                     let (same_type, space) = match binding {
                         Binding::Value(value) => (param.ty == value.ty, None),
+                        Binding::ArgumentPointer(_) => return false,
                         Binding::LValue(place) => (param.ty == place.ty(), place.space()),
                         // Pointees compare as memory holds them, as `argument` does.
                         Binding::Pointer(pointer) => (

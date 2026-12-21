@@ -3107,8 +3107,12 @@ fragment float4 resource_fragment(VertexOut in [[stage_in]],
 /// The pipeline of [`RESOURCE_DRAW_SOURCE`]: a float4 vertex stream at index
 /// 0, drawing into one `BGRA8Unorm` attachment.
 fn resource_draw_pipeline(device: Id) -> Id {
+    resource_draw_pipeline_from(device, RESOURCE_DRAW_SOURCE)
+}
+
+fn resource_draw_pipeline_from(device: Id, source: &str) -> Id {
     const FLOAT4: u64 = 31; // MTLVertexFormatFloat4
-    let library = source_library(device, RESOURCE_DRAW_SOURCE);
+    let library = source_library(device, source);
     assert!(!library.is_null(), "the benchmark shaders must translate");
     // SAFETY: objects this test made, sent the selectors they implement.
     unsafe {

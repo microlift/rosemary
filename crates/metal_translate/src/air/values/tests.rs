@@ -882,3 +882,97 @@ fn integer_constants_preserve_signed_bits() {
     );
     assert!(decode_constant(4, &[2, 4], &DecodedType::Integer(32)).is_err());
 }
+
+#[test]
+fn argument_buffer_load_uses_a_descriptor_instead_of_a_pointer_in_memory() {
+    use crate::air::metadata::{IndirectResource, MetadataResource};
+    let types = [
+        DecodedType::Integer(32),
+        DecodedType::Pointer {
+            pointee: 0,
+            address_space: 1,
+        },
+        DecodedType::Struct {
+            fields: vec![1, 0],
+            packed: false,
+        },
+        DecodedType::Pointer {
+            pointee: 2,
+            address_space: 2,
+        },
+        DecodedType::Pointer {
+            pointee: 1,
+            address_space: 2,
+        },
+    ];
+    let parent = MetadataResource {
+        argument: 0,
+        index: 3,
+        kind: ResourceKind::ArgumentBuffer,
+        count: 1,
+        access: Access::Read,
+        name: None,
+        ty: None,
+        fields: vec![
+            Some(IndirectResource {
+                kind: ResourceKind::Buffer,
+                count: 1,
+                access: Access::ReadWrite,
+                name: None,
+                ty: None,
+            }),
+            None,
+        ],
+    };
+    let args = Arguments::new(&[parent], &[3], &types, 1).unwrap();
+    assert_eq!(args.resources[0].argument_offset, Some(0));
+    let table = ValueTable {
+        relative: false,
+        globals: Vec::new(),
+        argument_start: 0,
+        values: vec![
+            Value {
+                ty: 3,
+                constant: None,
+            },
+            Value {
+                ty: 0,
+                constant: Some(Constant::Integer(0)),
+            },
+        ],
+    };
+    // GEP to field zero, load the device pointer, load its first word.
+    let body = records_block(
+        12,
+        &[
+            (1, &[1]),
+            (30, &[0, 1, 1]),
+            (20, &[2, 4, 0]),
+            (20, &[3, 3, 0]),
+            (10, &[4]),
+        ],
+    );
+    let f = table
+        .lower_entry(
+            &body,
+            &types,
+            &Signature {
+                names: &HashMap::new(),
+                name: "indirect".into(),
+                parameter_types: &[3],
+                result_type: 0,
+                opaque_types: &HashMap::new(),
+                callees: None,
+                inline_samplers: &[],
+            },
+            &args,
+        )
+        .unwrap();
+    assert_eq!(f.blocks[0].instructions.len(), 1);
+    assert_eq!(
+        f.blocks[0].instructions[0].kind,
+        InstructionKind::Load {
+            pointer: Operand::Value(f.parameters[1].value)
+        }
+    );
+}

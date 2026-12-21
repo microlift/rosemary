@@ -7,7 +7,8 @@
 //! a local and every texture, sampler or pointer one the resource it was
 //! initialized with. That binding is fixed where the structure is declared,
 //! which is what lets it be resolved while lowering; assigning one later is
-//! refused.
+//! refused. Entry-point argument buffers use this same field representation
+//! with their handles resolved through reflected descriptors.
 
 use super::*;
 
@@ -27,7 +28,8 @@ impl Context<'_> {
 }
 
 /// Why a structure holding a texture, sampler or pointer cannot be in memory.
-pub(super) const IN_MEMORY: &str = "a structure with a texture, sampler or pointer member in memory is an argument buffer, which is not supported";
+pub(super) const IN_MEMORY: &str =
+    "nested or dynamically addressed argument buffer structures are not supported";
 
 impl Lowerer<'_, '_> {
     /// A local of the handle-holding structure `index`, initialized from
@@ -119,7 +121,7 @@ impl Lowerer<'_, '_> {
     /// into new locals, its texture, sampler and pointer members shared.
     pub(super) fn copy_handles(&mut self, source: &LValue, line: usize) -> Result<LValue> {
         match source {
-            LValue::Handle(..) => Ok(source.clone()),
+            LValue::Handle(..) | LValue::Handles(..) => Ok(source.clone()),
             LValue::Fields(index, fields) if self.context.has_handles(&Ty::Struct(*index)) => {
                 let mut copied = Vec::new();
                 for field in fields {
@@ -157,10 +159,42 @@ impl Lowerer<'_, '_> {
         }
     }
 
+    pub(super) fn argument_deref(&self, expr: &Expr) -> Result<Option<LValue>> {
+        let (base, index) = match &expr.kind {
+            ExprKind::Index(base, index) => (base, Some(index)),
+            ExprKind::Unary("*", base) => (base, None),
+            _ => return Ok(None),
+        };
+        let ExprKind::Ident(name) = &base.kind else {
+            return Ok(None);
+        };
+        let Some(Binding::ArgumentPointer(fields)) = self.lookup(name) else {
+            return Ok(None);
+        };
+        if let Some(index) = index
+            && self.context.const_index(index).ok() != Some(0)
+        {
+            return Err(syntax_error(
+                expr.line,
+                "indexing an array of argument buffer records is unsupported",
+            ));
+        }
+        Ok(Some(fields))
+    }
+
     fn handle_path(&self, expr: &Expr) -> Option<LValue> {
+        if let Some(fields) = self.argument_deref(expr).ok()? {
+            return Some(fields);
+        }
         match &expr.kind {
             ExprKind::Ident(name) => match self.lookup(name)? {
                 Binding::LValue(lvalue @ LValue::Fields(..)) => Some(lvalue),
+                _ => None,
+            },
+            ExprKind::Index(object, index) => match self.handle_path(object)? {
+                LValue::Handles(items, _) => items
+                    .into_iter()
+                    .nth(self.context.const_index(index).ok()? as usize),
                 _ => None,
             },
             ExprKind::Member(object, member) => match self.handle_path(object)? {

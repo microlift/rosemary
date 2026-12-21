@@ -47,6 +47,7 @@ pub(crate) struct Layouts {
     pub dynamic: Vec<u32>,
     /// The binding slots each set's resources are read from.
     pub reads: [SlotSet; SETS],
+    pub indirect: [bool; SETS],
 }
 
 /// Metal's per-stage binding tables: compute, vertex and fragment.
@@ -103,6 +104,7 @@ fn slot_reads(resources: &[&[ResourceBinding]]) -> [SlotSet; SETS] {
     let mut reads = [SlotSet::default(); SETS];
     for binding in resources.iter().copied().flatten() {
         let table = match binding.kind {
+            _ if binding.argument_offset.is_some() => Table::Buffers,
             ResourceKind::Buffer => Table::Buffers,
             ResourceKind::Texture => Table::Textures,
             ResourceKind::Sampler if binding.inline_sampler.is_none() => Table::Samplers,
@@ -180,6 +182,7 @@ fn stage_flags(stage: Stage) -> vk::ShaderStageFlags {
 /// Build the four descriptor-set layouts and the pipeline layout for the
 /// resources of one or two entry points.
 pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result<Layouts, String> {
+    let mut indirect = [false; SETS];
     let mut per_set: [Vec<(u32, vk::DescriptorType)>; SETS] = Default::default();
     let mut stages = vk::ShaderStageFlags::empty();
     for group in resources {
@@ -195,6 +198,7 @@ pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result
             if set >= SETS {
                 return Err(format!("descriptor set {set} is outside the Metal ABI"));
             }
+            indirect[set] |= binding.argument_offset.is_some();
             per_set[set].push((binding.binding, kind));
         }
     }
@@ -223,6 +227,7 @@ pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result
         push_set,
         dynamic,
         reads: slot_reads(resources),
+        indirect,
     })
 }
 
@@ -630,6 +635,7 @@ mod tests {
             sampled: true,
             texel_buffer: false,
             inline_sampler: None,
+            argument_offset: None,
         }
     }
 

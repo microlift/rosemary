@@ -266,16 +266,16 @@ fn record_ascii(record: &llvm_bitcode::bitcode::Record) -> Option<String> {
     .ok()
 }
 
-/// One operand of an interface descriptor node, resolved to the two shapes AIR
-/// uses: a literal string key or an integer constant.
+/// A literal, integer constant or nested node in an AIR interface descriptor.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Item<'a> {
     Text(&'a str),
     Number(u64),
+    Node(usize),
 }
 
 impl Metadata {
-    /// Flatten a descriptor node into strings and integers, resolving module
+    /// Decode a descriptor node, resolving module
     /// constants through the value table.
     pub(super) fn items<'a>(
         &'a self,
@@ -289,13 +289,13 @@ impl Metadata {
         let mut items = Vec::new();
         for operand in operands {
             match operand {
-                // A nested node, such as `air.struct_type_info`, carries
-                // reflection this translator does not need.
                 Some(MetadataOperand::Metadata(index)) => {
                     if let Some(text) = self.string(*index) {
                         items.push(Item::Text(text));
                     } else if let Some(MetadataValue::Value(id)) = self.values.get(*index) {
                         items.push(Item::Number(values.integer(*id, types)?));
+                    } else if self.node(*index).is_some() {
+                        items.push(Item::Node(*index));
                     }
                 }
                 Some(MetadataOperand::Value(id)) => {
@@ -320,6 +320,17 @@ pub(super) struct MetadataResource {
     pub name: Option<String>,
     /// The Metal type spelled by `air.arg_type_name`, for arguments whose
     /// LLVM type is opaque. A buffer's type comes from LLVM instead.
+    pub ty: Option<Type>,
+    /// One entry per structure field. Inline data has no descriptor.
+    pub fields: Vec<Option<IndirectResource>>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct IndirectResource {
+    pub kind: ResourceKind,
+    pub count: u32,
+    pub access: Access,
+    pub name: Option<String>,
     pub ty: Option<Type>,
 }
 
@@ -441,6 +452,11 @@ impl Metadata {
                     let access = access(rest);
                     interface.resources.push(MetadataResource {
                         argument,
+                        fields: if kind == ResourceKind::ArgumentBuffer {
+                            self.argument_fields(rest, values, types)?
+                        } else {
+                            Vec::new()
+                        },
                         kind,
                         index: location_index(rest)?,
                         count: location_count(rest)?,
@@ -462,6 +478,49 @@ impl Metadata {
             }
         }
         Ok(interface)
+    }
+
+    fn argument_fields(
+        &self,
+        items: &[Item<'_>],
+        values: &ValueTable,
+        types: &[DecodedType],
+    ) -> Result<Vec<Option<IndirectResource>>, TranslateError> {
+        let [Item::Node(node), ..] = keyed(items, "air.struct_type_info") else {
+            return Err(semantic("AIR argument buffer has no structure metadata"));
+        };
+        let members = self.items(*node, values, types)?;
+        let mut result = Vec::new();
+        for pair in members.windows(2) {
+            let [Item::Text("air.indirect_argument"), Item::Node(node)] = pair else {
+                continue;
+            };
+            let items = self.items(*node, values, types)?;
+            let [Item::Number(_), Item::Text(tag), ..] = items.as_slice() else {
+                return Err(semantic("invalid AIR indirect argument"));
+            };
+            if *tag == "air.indirect_constant" {
+                result.push(None);
+                continue;
+            }
+            let kind = resource_kind(tag)
+                .ok_or_else(|| semantic(format!("unsupported AIR indirect argument {tag}")))?;
+            let access = access(&items);
+            let ty = match kind {
+                ResourceKind::Texture => Some(texture_type(&items, access)?),
+                ResourceKind::Sampler => Some(Type::Sampler),
+                ResourceKind::Buffer => None,
+                _ => return Err(semantic("nested AIR argument buffer")),
+            };
+            result.push(Some(IndirectResource {
+                kind,
+                count: location_count(&items)?,
+                access,
+                name: argument_name(&items),
+                ty,
+            }));
+        }
+        Ok(result)
     }
 
     /// Read a metadata node whose operands are all metadata references.

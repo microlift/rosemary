@@ -425,7 +425,7 @@ impl Parser<'_> {
                 let pointer = self.eat("*");
                 self.skip_qualifiers();
                 let name = self.ident()?;
-                let ty = self.array_suffix(base.clone())?.in_memory();
+                let ty = base.in_memory();
                 let ty = match (pointer, space) {
                     (false, _) => ty,
                     (true, Some(space)) => Ty::Pointer(space, Box::new(ty)),
@@ -433,6 +433,7 @@ impl Parser<'_> {
                         return Err(syntax_error(line, "a pointer member with no address space"));
                     }
                 };
+                let ty = self.array_suffix(ty)?;
                 let attributes = self.attributes()?;
                 fields.push(Field {
                     name,

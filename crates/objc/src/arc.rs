@@ -70,6 +70,19 @@ fn retain_inline(object: Id, word: &AtomicUsize) {
     }
 }
 
+/// Acquire a reference from a non-owning registry. The last release changes
+/// the extra-reference count from zero to usize::MAX before invoking dealloc.
+///
+/// # Safety
+/// The caller keeps the inline-counted object's storage allocated and its
+/// class stable through this call, even if deallocation has already begun.
+pub unsafe fn try_retain_inline(object: Id) -> bool {
+    inline_count(object).is_some_and(|word| {
+        word.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .is_ok()
+    })
+}
+
 /// Drop a reference from an object counted in `word`, saying whether it was
 /// the last. Zero extra references is a count of one, as in the table.
 #[inline]
@@ -731,6 +744,8 @@ mod lifetime_tests {
     static INLINE_FREED: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "C" fn inline_dealloc(object: Id, _sel: crate::sel::Sel) {
+        // SAFETY: the inline word lives until finalize, even on the last release.
+        assert!(!unsafe { try_retain_inline(object) });
         INLINE_FREED.fetch_add(1, Ordering::SeqCst);
         finalize(object);
     }
@@ -764,7 +779,8 @@ mod lifetime_tests {
         let word = inline_count(object).expect("counted inline");
 
         retain(object);
-        retain(object);
+        // SAFETY: the caller holds the object alive.
+        assert!(unsafe { try_retain_inline(object) });
         assert_eq!(word.load(Ordering::SeqCst), 2);
         assert_eq!(retain_count(object), 3);
         assert!(!counts(object).contains_key(&(object as usize)));

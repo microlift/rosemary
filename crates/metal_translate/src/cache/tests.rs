@@ -65,6 +65,7 @@ fn library() -> TranslatedLibrary {
                         sampled: false,
                         texel_buffer: false,
                         inline_sampler: None,
+                        argument_offset: Some(16),
                     },
                     ResourceBinding {
                         stage: Stage::Fragment,
@@ -77,6 +78,7 @@ fn library() -> TranslatedLibrary {
                         sampled: true,
                         texel_buffer: false,
                         inline_sampler: None,
+                        argument_offset: None,
                     },
                 ],
                 required: RequiredFeatures {

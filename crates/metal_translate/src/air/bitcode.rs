@@ -178,6 +178,7 @@ pub(super) fn parse_minimal_store_bitcode(bitcode: &Bitcode) -> Result<Module, T
                 ty: pointer,
                 name: Some(parameter_name),
                 inline_sampler: None,
+                argument_offset: None,
             }],
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -283,6 +284,7 @@ fn parse_packed_air(
             ty: Type::Sampler,
             name: names.get(&state).cloned(),
             inline_sampler: Some(super::sampler_state::decode(word)?),
+            argument_offset: None,
         });
     }
     let opaque_types = interface
@@ -302,7 +304,13 @@ fn parse_packed_air(
         entry,
         prefix,
     )?;
-    let function = value_table.lower_body(
+    let arguments = values::Arguments::new(
+        &interface.resources,
+        parameters,
+        &types,
+        parameters.len() + inline_samplers.len(),
+    )?;
+    let function = value_table.lower_entry(
         body,
         &types,
         &values::Signature {
@@ -314,6 +322,7 @@ fn parse_packed_air(
             callees: Some(&callees),
             inline_samplers: &inline_samplers,
         },
+        &arguments,
     )?;
     let resources = interface
         .resources
@@ -325,16 +334,22 @@ fn parse_packed_air(
                 .ok_or_else(|| semantic("AIR resource names a missing argument"))?;
             Ok(Resource {
                 argument: resource.argument,
-                kind: resource.kind,
+                kind: if resource.kind == ResourceKind::ArgumentBuffer {
+                    ResourceKind::Buffer
+                } else {
+                    resource.kind
+                },
                 index: resource.index,
                 count: resource.count,
                 access: resource.access,
                 ty: parameter.ty.clone(),
                 name: resource.name.clone(),
                 inline_sampler: None,
+                argument_offset: None,
             })
         })
         .chain(inline_resources.into_iter().map(Ok))
+        .chain(arguments.resources.into_iter().map(Ok))
         .collect::<Result<Vec<_>, TranslateError>>()?;
     // The metadata numbers outputs by position whatever the function returns;
     // an entry returning one unwrapped value has no field to name.

@@ -77,7 +77,7 @@ impl Lowerer<'_, '_> {
                 Some(Binding::Pointer(pointer)) => pointer,
                 _ => return Ok(None),
             },
-            ExprKind::Member(..) => match self.handle_member(expr) {
+            ExprKind::Member(..) | ExprKind::Index(..) => match self.handle_member(expr) {
                 Some(Binding::Pointer(pointer)) => pointer,
                 _ => return Ok(None),
             },

@@ -317,7 +317,8 @@ impl Encoder {
         // A set whose slots are as the last draw with this pipeline left them
         // is already bound or pushed with what this one needs.
         let stale = if std::ptr::eq(self.resolved, layouts) {
-            layouts.reads.map(|reads| reads.intersects(&self.dirty))
+            // The guest can re-encode a resource without rebinding its parent.
+            std::array::from_fn(|i| layouts.indirect[i] || layouts.reads[i].intersects(&self.dirty))
         } else {
             [true; SETS]
         };
@@ -327,7 +328,12 @@ impl Encoder {
         // Until every stale set is bound, the bind point holds no pipeline's
         // resources in full.
         self.resolved = std::ptr::null();
-        let used = self.collect_writes(resources, inline_samplers, layouts, &stale);
+        let Some(used) = self.collect_writes(resources, inline_samplers, layouts, &stale) else {
+            gpu::trace_once(
+                "invalid or unavailable argument buffer resource; draw or dispatch rejected",
+            );
+            return false;
+        };
         let push_compatible = self.bound[bind_point_slot(bind_point)].layouts == layouts.sets;
         let Some(sets) = self.materialize_sets(&layouts.sets, &used, &stale, layouts.push_set)
         else {
@@ -355,6 +361,61 @@ impl Encoder {
         true
     }
 
+    fn indirect_resource(
+        &mut self,
+        parent: BufferBinding,
+        at: u32,
+        resource: ResourceKind,
+    ) -> Option<(Id, u64)> {
+        use crate::argument::{self, Kind};
+        use metal_translate::ir::{ARGUMENT_HANDLE_SIZE, ARGUMENT_POINTER_SIZE};
+        let kind = match resource {
+            ResourceKind::Buffer => Kind::Buffer,
+            ResourceKind::Texture => Kind::Texture,
+            ResourceKind::Sampler => Kind::Sampler,
+            _ => return None,
+        };
+        let width = if kind == Kind::Buffer {
+            ARGUMENT_POINTER_SIZE
+        } else {
+            ARGUMENT_HANDLE_SIZE
+        };
+        let start = parent.offset.checked_add(u64::from(at))?;
+        if parent.object.is_null() || start.checked_add(u64::from(width))? > parent.end {
+            return None;
+        }
+        let buffer = unsafe { object::body_ref::<Buffer>(parent.object) };
+        if buffer.inner.contents.is_null() || buffer.inner.private {
+            return None;
+        }
+        // SAFETY: the bound buffer is retained and both words are in range.
+        let record = unsafe { buffer.inner.contents.add(start as usize).cast::<u64>() };
+        let token = unsafe { record.read_unaligned() };
+        let gpu = self.command().gpu;
+        if token == 0 {
+            return gpu.null_descriptors.then_some((std::ptr::null_mut(), 0));
+        }
+        let id = argument::resolve(token, kind, gpu)?;
+        self.command().retain(id);
+        objc::arc::release(id);
+        let offset = if kind == Kind::Buffer {
+            let offset = unsafe { record.add(1).read_unaligned() };
+            let target = unsafe { object::body_ref::<Buffer>(id) };
+            if offset >= target.inner.length
+                || !offset.is_multiple_of(gpu.limits.min_storage_buffer_offset_alignment.max(1))
+            {
+                return None;
+            }
+            offset
+        } else {
+            0
+        };
+        if kind == Kind::Texture {
+            self.note_read(id);
+        }
+        Some((id, offset))
+    }
+
     /// Gather each binding of a `stale` set into the descriptor writes that
     /// set wants, and report which sets the pipeline actually uses.
     ///
@@ -370,7 +431,7 @@ impl Encoder {
         inline_samplers: &[vk::Sampler],
         layouts: &Layouts,
         stale: &[bool; SETS],
-    ) -> [bool; SETS] {
+    ) -> Option<[bool; SETS]> {
         let gpu = self.command().gpu;
         let (null_descriptors, null_sampler) = (gpu.null_descriptors, gpu.null_sampler);
         let mut used = [false; SETS];
@@ -399,11 +460,32 @@ impl Encoder {
             let Some(kind) = binding_type(binding, layouts) else {
                 continue;
             };
+            let indirect = match binding.argument_offset {
+                Some(at) => Some(self.indirect_resource(
+                    self.buffers[slot].get(index).copied()?,
+                    at,
+                    binding.kind,
+                )?),
+                None => None,
+            };
             let dynamic = kind == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC;
             let mut dynamic_offset = 0;
             let (handle, offset, range) = match binding.kind {
                 ResourceKind::Buffer => {
-                    let bound = self.buffers[slot].get(index).copied().unwrap_or_default();
+                    let bound = match indirect {
+                        Some((id, offset)) if !id.is_null() => {
+                            let body = unsafe { object::body_ref::<Buffer>(id) };
+                            BufferBinding {
+                                buffer: body.device_buffer(),
+                                offset,
+                                end: body.inner.length,
+                                object: id,
+                                ..Default::default()
+                            }
+                        }
+                        Some(_) => BufferBinding::default(),
+                        None => self.buffers[slot].get(index).copied().unwrap_or_default(),
+                    };
                     if bound.buffer == vk::Buffer::null() {
                         let what = if index < SLOTS {
                             "has no buffer bound to it"
@@ -433,10 +515,12 @@ impl Encoder {
                     }
                 }
                 ResourceKind::Texture => {
-                    let bound = self.textures[slot]
-                        .get(index)
-                        .copied()
-                        .unwrap_or(std::ptr::null_mut());
+                    let bound = indirect.map(|(id, _)| id).unwrap_or_else(|| {
+                        self.textures[slot]
+                            .get(index)
+                            .copied()
+                            .unwrap_or(std::ptr::null_mut())
+                    });
                     if bound.is_null() {
                         let what = if index < SLOTS {
                             "has no texture bound to it"
@@ -488,10 +572,12 @@ impl Encoder {
                     }
                 }
                 ResourceKind::Sampler => {
-                    let bound = self.samplers[slot]
-                        .get(index)
-                        .copied()
-                        .unwrap_or(std::ptr::null_mut());
+                    let bound = indirect.map(|(id, _)| id).unwrap_or_else(|| {
+                        self.samplers[slot]
+                            .get(index)
+                            .copied()
+                            .unwrap_or(std::ptr::null_mut())
+                    });
                     if bound.is_null() {
                         let what = if index < SLOTS {
                             "has no sampler bound to it"
@@ -535,7 +621,7 @@ impl Encoder {
                 self.dynamic_offsets.push(offset);
             }
         }
-        used
+        Some(used)
     }
 
     /// Allocate or reuse a descriptor set per used set index, writing it only

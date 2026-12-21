@@ -228,6 +228,8 @@ pub struct ResourceBinding {
     pub texel_buffer: bool,
     /// Set for a sampler the shader describes itself, which the runtime binds.
     pub inline_sampler: Option<crate::ir::InlineSampler>,
+    /// Byte offset of an indirect resource in the Metal buffer at this index.
+    pub argument_offset: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

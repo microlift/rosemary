@@ -75,6 +75,9 @@ impl Lowerer<'_, '_> {
 
     /// The place an expression names, where it names one.
     pub fn lvalue(&mut self, expr: &Expr) -> Result<Option<LValue>> {
+        if let Some(fields) = self.argument_deref(expr)? {
+            return Ok(Some(fields));
+        }
         let line = expr.line;
         Ok(Some(match &expr.kind {
             ExprKind::Ident(name) => match self.lookup(name) {
@@ -159,6 +162,15 @@ impl Lowerer<'_, '_> {
     }
 
     fn index_place(&mut self, object: LValue, index: &Expr, line: usize) -> Result<LValue> {
+        if let LValue::Handles(items, _) = object {
+            let i = self
+                .context
+                .const_index(index)
+                .map_err(|_| syntax_error(line, "dynamic argument buffer resource array index"))?;
+            return items.into_iter().nth(i as usize).ok_or_else(|| {
+                syntax_error(line, "argument buffer resource array index out of bounds")
+            });
+        }
         let ty = object.ty();
         let element = match &ty {
             Ty::Array(element, _) => Some((**element).clone()),
@@ -297,6 +309,10 @@ impl Lowerer<'_, '_> {
                 );
                 Ok(Value { op, ty: ty.clone() })
             }
+            LValue::Handles(..) => Err(syntax_error(
+                line,
+                "an argument buffer resource array used without an index",
+            )),
             LValue::Handle(binding, _) => match &**binding {
                 Binding::Value(value) => Ok(value.clone()),
                 _ => Err(syntax_error(line, "a pointer member used as a value")),
@@ -399,7 +415,7 @@ impl Lowerer<'_, '_> {
                 let ty = old.ty;
                 self.store(base, Value { op, ty }, line)
             }
-            LValue::Handle(..) => Err(syntax_error(
+            LValue::Handle(..) | LValue::Handles(..) => Err(syntax_error(
                 line,
                 "a texture, sampler or pointer member assigned after its declaration",
             )),
@@ -557,7 +573,7 @@ impl Lowerer<'_, '_> {
             ExprKind::Ident(name) => match self.lookup(name) {
                 Some(Binding::Value(value)) => Ok(value),
                 Some(Binding::LValue(lvalue)) => self.load(&lvalue, line),
-                Some(Binding::Pointer(_)) => {
+                Some(Binding::Pointer(_) | Binding::ArgumentPointer(_)) => {
                     Err(syntax_error(line, "a buffer pointer used as a value"))
                 }
                 None => Err(self.unknown_name(name, line)),

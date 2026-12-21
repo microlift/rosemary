@@ -14,6 +14,12 @@ pub(crate) use operands::{
 };
 use verify::verify_function;
 
+pub(crate) const BINDINGS_PER_STAGE: u32 = 256;
+
+/// Vulkan argument records contain a resource token and, for a pointer, a byte offset.
+pub const ARGUMENT_HANDLE_SIZE: u32 = 8;
+pub const ARGUMENT_POINTER_SIZE: u32 = 2 * ARGUMENT_HANDLE_SIZE;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ValueId(pub u32);
 
@@ -238,6 +244,8 @@ pub struct Resource {
     /// A sampler the shader describes itself (`constexpr sampler`), which the
     /// runtime makes and binds rather than taking one from the encoder.
     pub inline_sampler: Option<InlineSampler>,
+    /// Byte offset of an indirect resource in the Metal buffer at this index.
+    pub argument_offset: Option<u32>,
 }
 
 /// A `constexpr sampler`, in the values of the `MTLSampler*` enumerations the
@@ -951,7 +959,11 @@ impl Module {
                         format!("{} has an empty resource array", function.name),
                     ));
                 }
-                if !bindings.insert((resource_namespace(resource.kind), resource.index)) {
+                if !bindings.insert((
+                    resource_namespace(resource.kind),
+                    resource.index,
+                    resource.argument_offset,
+                )) {
                     diagnostics.push(Diagnostic::new(
                         Phase::IrVerification,
                         format!("{} has a duplicate Metal resource index", function.name),

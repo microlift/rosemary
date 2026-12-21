@@ -1,3 +1,5 @@
+mod argument;
+pub(super) use argument::Arguments;
 mod body;
 mod convert;
 mod intrinsic;
@@ -109,6 +111,18 @@ impl ValueTable {
                     let index = if *version == 2 { 2 } else { 0 };
                     let declared = type_reference(fields.get(index), types.len())?;
                     let flags = fields.get(index + 1).copied().unwrap_or(0);
+                    // Empty appending arrays (notably llvm.global_ctors) have
+                    // a value ID but no storage or initializers to lower.
+                    const APPENDING: u64 = 2;
+                    if fields.get(index + 3) == Some(&APPENDING)
+                        && matches!(types[declared], DecodedType::Array { count: 0, .. })
+                    {
+                        table.values.push(Value {
+                            ty: declared,
+                            constant: None,
+                        });
+                        continue;
+                    }
                     // With the explicit-type bit the record names the value
                     // type and its own address space; without it the type
                     // field is the pointer.
