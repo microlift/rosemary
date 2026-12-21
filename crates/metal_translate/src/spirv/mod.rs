@@ -1,3 +1,4 @@
+mod address;
 mod cfg;
 mod emit;
 mod structurize;
@@ -307,6 +308,15 @@ pub fn emit_spirv(
             "the module's static initializers have not been run; specialize it first",
         ));
     }
+    let narrowed;
+    let module = match address::narrow(module, target)? {
+        Some(module) => {
+            module.verify()?;
+            narrowed = module;
+            &narrowed
+        }
+        None => module,
+    };
     let widened;
     let module = match widen::widen(module, target) {
         Some(module) => {

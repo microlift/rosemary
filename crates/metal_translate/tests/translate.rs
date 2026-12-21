@@ -5,8 +5,8 @@ use metal_translate::ir::{
     StageBinding, StageInput, Terminator, TextureDimension, TextureType, Type, ValueId,
 };
 use metal_translate::{
-    AirInput, Phase, TargetProfile, emit_spirv, metallib_air, parse_air, parse_msl, translate,
-    translate_msl,
+    AirInput, Phase, TargetProfile, TranslateError, TranslatedLibrary, emit_spirv, metallib_air,
+    parse_air, parse_msl, translate, translate_msl,
 };
 use rspirv::spirv::{MemorySemantics, Op, Scope};
 
@@ -3319,4 +3319,101 @@ fn source_msl_prefers_its_own_declaration_of_a_standard_structure() {
         }";
     let library = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap();
     assert!(library.rejected.is_empty());
+}
+
+/// `values[index] = values[0]`, indexed in 64 bits as LLVM writes it. `index`
+/// may use the loaded `u32`, value 2, and its zero-extension, value 3.
+fn emit_wide_index(
+    index: InstructionKind,
+    shader_int64: bool,
+) -> Result<TranslatedLibrary, TranslateError> {
+    let wide = Type::Int {
+        bits: 64,
+        signed: false,
+    };
+    let pointer = Type::Pointer {
+        space: AddressSpace::Device,
+        pointee: Box::new(Type::u32()),
+    };
+    let address = |index| InstructionKind::BufferAddress {
+        pointer: Operand::Value(ValueId(0)),
+        indices: vec![index],
+    };
+    let zero = Operand::Integer {
+        ty: wide.clone(),
+        value: 0,
+    };
+    let kinds = [
+        address(zero),
+        InstructionKind::Load {
+            pointer: Operand::Value(ValueId(1)),
+        },
+        InstructionKind::Convert {
+            op: ConvertOp::ZeroExtend,
+            value: Operand::Value(ValueId(2)),
+        },
+        index,
+        address(Operand::Value(ValueId(4))),
+    ];
+    let mut instructions: Vec<_> = (1..)
+        .zip(kinds)
+        .map(|(result, kind)| Instruction {
+            result: Some(ValueId(result)),
+            kind,
+        })
+        .collect();
+    instructions.push(Instruction {
+        result: None,
+        kind: InstructionKind::Store {
+            pointer: Operand::Value(ValueId(5)),
+            value: Operand::Value(ValueId(2)),
+        },
+    });
+    let values = vec![pointer.clone(), Type::u32(), wide.clone(), wide, pointer];
+    let target = TargetProfile {
+        shader_int64,
+        ..TargetProfile::vulkan_1_3()
+    };
+    emit_spirv(
+        &typed_buffer_kernel(Type::u32(), values, instructions),
+        &target,
+    )
+}
+
+#[test]
+fn a_64bit_index_does_not_need_shader_int64() {
+    let sign_extended = InstructionKind::Convert {
+        op: ConvertOp::SignExtend,
+        value: Operand::Value(ValueId(2)),
+    };
+    let selected = InstructionKind::Select {
+        condition: Operand::Bool(true),
+        on_true: Operand::Value(ValueId(3)),
+        on_false: Operand::Integer {
+            ty: Type::Int {
+                bits: 64,
+                signed: false,
+            },
+            value: -1_i64 as u64,
+        },
+    };
+    for index in [sign_extended, selected] {
+        let capabilities = |shader_int64| {
+            let library = emit_wide_index(index.clone(), shader_int64).unwrap();
+            library.entries[0].required.capabilities.clone()
+        };
+        assert_eq!(capabilities(false), ["Shader"]);
+        assert_eq!(capabilities(true), ["Shader", "Int64"]);
+    }
+}
+
+#[test]
+fn an_index_computed_in_64_bits_still_needs_shader_int64() {
+    let sum = InstructionKind::IntegerBinary {
+        op: IntegerBinaryOp::Add,
+        lhs: Operand::Value(ValueId(3)),
+        rhs: Operand::Value(ValueId(3)),
+    };
+    let error = emit_wide_index(sum, false).unwrap_err();
+    assert!(error.to_string().contains("Int64"));
 }
