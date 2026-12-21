@@ -140,10 +140,12 @@ pub unsafe extern "C" fn feed(
         return;
     }
 
+    // A client may allocate just the device buffer size for each callback.
+    let limit = crate::hal::output_buffer_frames().min(FRAMES_PER_PULL_MAX) as usize;
     let mut wanted = additional as usize;
-    let mut scratch = vec![0u8; FRAMES_PER_PULL * frame_bytes];
+    let mut scratch = vec![0u8; limit * frame_bytes];
     while wanted > 0 {
-        let frames = (wanted / frame_bytes).clamp(1, FRAMES_PER_PULL);
+        let frames = (wanted / frame_bytes).clamp(1, limit);
         let filled = &mut scratch[..frames * frame_bytes];
         filled.fill(0);
         // A graph connects a unit to this one's input; a program without one

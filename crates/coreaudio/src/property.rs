@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 
+use crate::hal::selector::BUFFER_FRAME_SIZE;
 use crate::render::{Callback, Proc};
 use crate::status::*;
 use crate::stream::Format;
@@ -59,8 +60,26 @@ const ENABLE_IO: u32 = 2003;
 
 /// `AudioUnitScope`.
 mod scope {
+    pub const GLOBAL: u32 = 0;
     pub const INPUT: u32 = 1;
     pub const OUTPUT: u32 = 2;
+}
+
+fn buffer_device(
+    unit: &crate::Unit,
+    scope: u32,
+    element: u32,
+) -> Result<&'static crate::hal::Device, i32> {
+    if unit.kind != crate::Kind::Output {
+        return Err(INVALID_PROPERTY);
+    }
+    if scope != scope::GLOBAL {
+        return Err(INVALID_SCOPE);
+    }
+    if element != 0 {
+        return Err(INVALID_ELEMENT);
+    }
+    crate::hal::device(unit.device).ok_or(INVALID_PROPERTY_VALUE)
 }
 
 /// The most input elements a mixer may have.
@@ -430,6 +449,19 @@ unsafe fn set(
             });
             SUCCESS
         }
+        BUFFER_FRAME_SIZE => {
+            let device = match buffer_device(&unit, scope, element) {
+                Ok(device) => device,
+                Err(status) => return status,
+            };
+            if size != size_of::<u32>() as u32 {
+                return INVALID_PROPERTY_VALUE;
+            }
+            // SAFETY: the caller supplied a UInt32.
+            let frames = unsafe { data.cast::<u32>().read_unaligned() };
+            device.set_buffer_frames(frames);
+            SUCCESS
+        }
         CURRENT_DEVICE => {
             if size < 4 {
                 return INVALID_PROPERTY_VALUE;
@@ -530,8 +562,12 @@ pub unsafe extern "C" fn AudioUnitGetProperty(
             SUCCESS
         }
         // Read back so that a program can confirm what it set.
-        ENABLE_IO | CURRENT_DEVICE | HAS_IO => {
+        ENABLE_IO | CURRENT_DEVICE | HAS_IO | BUFFER_FRAME_SIZE => {
             let value = match (id, scope) {
+                (BUFFER_FRAME_SIZE, _) => match buffer_device(&unit, scope, element) {
+                    Ok(device) => device.buffer_frames(),
+                    Err(status) => return status,
+                },
                 (CURRENT_DEVICE, _) => unit.device,
                 (ENABLE_IO, scope::INPUT) => u32::from(unit.recording),
                 (ENABLE_IO, _) => u32::from(unit.playback),
@@ -563,6 +599,7 @@ fn writable(unit: &crate::Unit, id: u32) -> bool {
         | CURRENT_DEVICE
         | OUTPUT_SET_INPUT_CALLBACK => true,
         id if carries_a_callback(id) => true,
+        BUFFER_FRAME_SIZE => unit.kind == crate::Kind::Output,
         ELEMENT_COUNT => unit.kind == crate::Kind::Mixer,
         MATRIX_LEVELS => unit.matrix,
         id => unit.kind == crate::Kind::Mixer && SPATIALIZATION.contains(&id),
@@ -745,6 +782,59 @@ mod tests {
                 AudioUnitSetProperty(handle, 9999, 0, 0, (&value as *const u32).cast(), 4),
                 INVALID_PROPERTY
             );
+            crate::AudioComponentInstanceDispose(handle);
+        }
+    }
+
+    #[test]
+    fn an_output_unit_sets_the_device_buffer_frame_size() {
+        // The HAL device is shared with every other unit in the process.
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        let handle = unit();
+        let frames = 128u32;
+        let mut size = 0;
+        let mut writable = 0;
+        let mut readback = 0u32;
+        // SAFETY: all values are live UInt32s except the Boolean writable flag.
+        unsafe {
+            assert_eq!(
+                AudioUnitGetPropertyInfo(
+                    handle,
+                    BUFFER_FRAME_SIZE,
+                    scope::GLOBAL,
+                    0,
+                    &mut size,
+                    &mut writable
+                ),
+                SUCCESS
+            );
+            assert_eq!((size, writable), (4, 1));
+            assert_eq!(
+                AudioUnitSetProperty(
+                    handle,
+                    BUFFER_FRAME_SIZE,
+                    scope::GLOBAL,
+                    0,
+                    std::ptr::from_ref(&frames).cast(),
+                    size
+                ),
+                SUCCESS
+            );
+            assert_eq!(crate::hal::output_buffer_frames(), frames);
+            assert_eq!(
+                AudioUnitGetProperty(
+                    handle,
+                    BUFFER_FRAME_SIZE,
+                    scope::GLOBAL,
+                    0,
+                    std::ptr::from_mut(&mut readback).cast(),
+                    &mut size
+                ),
+                SUCCESS
+            );
+            assert_eq!(readback, frames);
             crate::AudioComponentInstanceDispose(handle);
         }
     }

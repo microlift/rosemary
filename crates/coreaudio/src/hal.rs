@@ -33,7 +33,7 @@ const fn fourcc(s: &[u8; 4]) -> u32 {
 
 /// The property selectors this HAL answers. Every one is a four-character code
 /// and the codes are the interface - a guest passes the number, never a name.
-mod selector {
+pub(crate) mod selector {
     use super::fourcc;
 
     // On the system object.
@@ -106,7 +106,7 @@ struct ValueRange {
 /// Read once: SDL's default devices do not change under this process, and a
 /// program that asked twice and got two answers would have no way to tell which
 /// one its buffers were sized for.
-struct Device {
+pub(crate) struct Device {
     id: ObjectId,
     /// The scope this device has its one stream on.
     side: u32,
@@ -118,7 +118,6 @@ struct Device {
     ///
     /// Settable, because `kAudioDevicePropertyBufferFrameSize` is settable on a
     /// real device and a program that sets it sizes its own buffers to match.
-    /// Nothing else reads it until the next `AudioDeviceStart`.
     buffer_frames: AtomicU32,
 }
 
@@ -141,7 +140,7 @@ impl Device {
             channels: spec.map_or(2, |s| s.channels.max(1) as u32),
             name: name.unwrap_or_else(|| fallback.to_string()),
             uid,
-            buffer_frames: AtomicU32::new(512),
+            buffer_frames: AtomicU32::new(DEFAULT_FRAMES),
         }
     }
 
@@ -149,8 +148,15 @@ impl Device {
         4 * self.channels as usize
     }
 
-    fn buffer_frames(&self) -> u32 {
+    pub(crate) fn buffer_frames(&self) -> u32 {
         self.buffer_frames.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_buffer_frames(&self, frames: u32) {
+        self.buffer_frames.store(
+            frames.clamp(MINIMUM_FRAMES, MAXIMUM_FRAMES),
+            Ordering::Relaxed,
+        );
     }
 
     fn spec(&self) -> sdl3::AudioSpec {
@@ -162,9 +168,10 @@ impl Device {
     }
 }
 
+static OUTPUT: std::sync::OnceLock<Device> = std::sync::OnceLock::new();
+
 fn output() -> &'static Device {
-    static DEVICE: std::sync::OnceLock<Device> = std::sync::OnceLock::new();
-    DEVICE.get_or_init(|| {
+    OUTPUT.get_or_init(|| {
         Device::new(
             OUTPUT_DEVICE,
             scope::OUTPUT,
@@ -210,10 +217,15 @@ pub(crate) fn input_format() -> Option<crate::stream::Format> {
 }
 
 pub(crate) fn input_buffer_frames() -> u32 {
-    input().map_or(512, Device::buffer_frames)
+    input().map_or(DEFAULT_FRAMES, Device::buffer_frames)
 }
 
-fn device(object: ObjectId) -> Option<&'static Device> {
+// Never perform SDL device discovery from the playback callback.
+pub(crate) fn output_buffer_frames() -> u32 {
+    OUTPUT.get().map_or(DEFAULT_FRAMES, Device::buffer_frames)
+}
+
+pub(crate) fn device(object: ObjectId) -> Option<&'static Device> {
     match object {
         OUTPUT_DEVICE => Some(output()),
         INPUT_DEVICE => input(),
@@ -222,6 +234,7 @@ fn device(object: ObjectId) -> Option<&'static Device> {
 }
 
 /// The buffer sizes a device accepts, in frames.
+const DEFAULT_FRAMES: u32 = 512;
 const MINIMUM_FRAMES: u32 = 64;
 const MAXIMUM_FRAMES: u32 = 4096;
 
@@ -729,10 +742,7 @@ pub unsafe extern "C" fn AudioObjectSetPropertyData(
         selector::BUFFER_SIZE => value / device.frame_bytes() as u32,
         _ => value,
     };
-    device.buffer_frames.store(
-        frames.clamp(MINIMUM_FRAMES, MAXIMUM_FRAMES),
-        Ordering::Relaxed,
-    );
+    device.set_buffer_frames(frames);
     SUCCESS
 }
 
