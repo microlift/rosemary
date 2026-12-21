@@ -462,13 +462,10 @@ fn configure_host(layer: HostId, guest: Id, device: Id) {
             sel(c"setFramebufferOnly:"),
             crate::present::send_bool(guest, "framebufferOnly"),
         );
-        #[static_init::dynamic]
-        static IMMEDIATE: bool =
-            std::env::var("ROSEMARY_METAL_PRESENTATION_MODE").as_deref() == Ok("immediate");
         host_send_void_bool(
             layer,
             sel(c"setDisplaySyncEnabled:"),
-            !*IMMEDIATE && crate::present::send_bool(guest, "displaySyncEnabled"),
+            !immediate_presentation() && crate::present::send_bool(guest, "displaySyncEnabled"),
         );
     }
 }
@@ -553,6 +550,13 @@ pub(super) unsafe extern "C" fn present_drawable(receiver: Id, _sel: Sel, guest:
     });
 }
 
+fn immediate_presentation() -> bool {
+    #[static_init::dynamic]
+    static IMMEDIATE: bool =
+        std::env::var("ROSEMARY_METAL_PRESENTATION_MODE").as_deref() == Ok("immediate");
+    *IMMEDIATE
+}
+
 pub(super) unsafe extern "C" fn present_drawable_at_time(
     receiver: Id,
     _sel: Sel,
@@ -560,8 +564,12 @@ pub(super) unsafe extern "C" fn present_drawable_at_time(
     time: f64,
 ) {
     with_present_drawable(receiver, guest, |command, drawable| unsafe {
-        // Guest media time on macOS is already in Mach uptime seconds.
-        host_send_void_id_f64(command, sel(c"presentDrawable:atTime:"), drawable, time)
+        if immediate_presentation() {
+            host_send_void_id(command, sel(c"presentDrawable:"), drawable);
+        } else {
+            // Guest media time on macOS is already in Mach uptime seconds.
+            host_send_void_id_f64(command, sel(c"presentDrawable:atTime:"), drawable, time);
+        }
     });
 }
 
@@ -572,12 +580,16 @@ pub(super) unsafe extern "C" fn present_drawable_after_minimum_duration(
     duration: f64,
 ) {
     with_present_drawable(receiver, guest, |command, drawable| unsafe {
-        host_send_void_id_f64(
-            command,
-            sel(c"presentDrawable:afterMinimumDuration:"),
-            drawable,
-            duration,
-        )
+        if immediate_presentation() {
+            host_send_void_id(command, sel(c"presentDrawable:"), drawable);
+        } else {
+            host_send_void_id_f64(
+                command,
+                sel(c"presentDrawable:afterMinimumDuration:"),
+                drawable,
+                duration,
+            );
+        }
     });
 }
 
