@@ -23,6 +23,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ("_NSURLLocalizedNameKey", LOCALIZED_NAME),
     ("_kCFURLIsHiddenKey", IS_HIDDEN),
     ("_NSURLIsHiddenKey", IS_HIDDEN),
+    ("_kCFURLIsSystemImmutableKey", IS_SYSTEM_IMMUTABLE),
+    ("_NSURLIsSystemImmutableKey", IS_SYSTEM_IMMUTABLE),
     ("_kCFURLIsPackageKey", IS_PACKAGE),
     ("_NSURLIsPackageKey", IS_PACKAGE),
     ("_kCFURLIsAliasFileKey", IS_ALIAS_FILE),
@@ -137,6 +139,7 @@ pub const KEYS: &[(&str, &str)] = &[
 
 const NAME: &str = "NSURLNameKey";
 const LOCALIZED_NAME: &str = "NSURLLocalizedNameKey";
+const IS_SYSTEM_IMMUTABLE: &str = "NSURLIsSystemImmutableKey";
 const IS_HIDDEN: &str = "NSURLIsHiddenKey";
 const IS_PACKAGE: &str = "NSURLIsPackageKey";
 const IS_ALIAS_FILE: &str = "NSURLIsAliasFileKey";
@@ -368,6 +371,15 @@ pub fn property(guest: &str, key: &str) -> Option<CFTypeRef> {
         // on this host writes one - so this is false rather than absent: the
         // answer is known, and it is no.
         IS_ALIAS_FILE => crate::collections::boolean(false),
+        IS_SYSTEM_IMMUTABLE => {
+            let name = std::ffi::CString::new(guest).ok()?;
+            let mut stat = darwin::stat::Stat::default();
+            // SAFETY: the guest name is terminated and stat is writable.
+            if unsafe { darwin::stat::lstat(name.as_ptr(), &mut stat) } != 0 {
+                return None;
+            }
+            crate::collections::boolean(u64::from(stat.flags) & darwin::modes::SF_IMMUTABLE != 0)
+        }
         IS_DIRECTORY => crate::collections::boolean(metadata()?.is_dir()),
         IS_REGULAR_FILE => crate::collections::boolean(metadata()?.is_file()),
         IS_SYMBOLIC_LINK => crate::collections::boolean(metadata()?.is_symlink()),
@@ -1075,8 +1087,24 @@ mod tests {
             // SAFETY: a cell this crate leaked, holding one pointer.
             unsafe { *(*cell as *const u64) }
         };
+        assert_eq!(
+            at("_kCFURLIsSystemImmutableKey"),
+            at("_NSURLIsSystemImmutableKey")
+        );
         assert_eq!(at("_kCFURLIsHiddenKey"), at("_NSURLIsHiddenKey"));
         assert_ne!(at("_kCFURLIsHiddenKey"), at("_kCFURLIsPackageKey"));
+    }
+
+    #[test]
+    fn system_immutability_distinguishes_an_ordinary_file_from_a_missing_one() {
+        crate::bootstrap();
+        let exe = std::env::current_exe().unwrap();
+        let path = exe.to_str().unwrap();
+        assert_eq!(
+            property(path, IS_SYSTEM_IMMUTABLE),
+            Some(crate::collections::boolean(false))
+        );
+        assert!(property(&format!("{path}/missing"), IS_SYSTEM_IMMUTABLE).is_none());
     }
 
     #[test]
