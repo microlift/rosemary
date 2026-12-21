@@ -4805,8 +4805,7 @@ fn touch_window_of(view: Id) -> bool {
 }
 
 fn place_of(view: Id) -> Option<(sdl3::Window, Rect)> {
-    // SAFETY: a live view, which every caller is passed.
-    let frame = unsafe { crate::view::presentation_frame(view) }?;
+    let frame = crate::view::overlay_frame(view)?;
     let rect = Rect {
         x: i64::from(frame.x),
         y: i64::from(frame.y),
@@ -4860,7 +4859,7 @@ fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverla
         if !crate::window::is_shown(shown) || crate::view::is_hidden_or_has_hidden_ancestor(view) {
             continue;
         }
-        let Some(frame) = (unsafe { crate::view::presentation_frame(view) }) else {
+        let Some(frame) = crate::view::overlay_frame(view) else {
             continue;
         };
         if frame.window != window {

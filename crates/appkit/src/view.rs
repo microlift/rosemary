@@ -2383,6 +2383,19 @@ pub fn holds(view: Id, rect: NSRect, point: NSPoint) -> bool {
 ///
 /// `view` is null or a view of this crate's.
 pub unsafe fn presentation_frame(view: Id) -> Option<Frame> {
+    mapped_frame(view, true)
+}
+
+/// Overlays must not inherit the whole-window fallback of an unsized layer.
+pub(crate) fn overlay_frame(view: Id) -> Option<Frame> {
+    let size = frame_of(view).size;
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return None;
+    }
+    mapped_frame(view, false)
+}
+
+fn mapped_frame(view: Id, fallback_to_content: bool) -> Option<Frame> {
     if !is_view(view) {
         return None;
     }
@@ -2405,6 +2418,9 @@ pub unsafe fn presentation_frame(view: Id) -> Option<Frame> {
     // edges as the destination clip; the *unclipped* rectangle is needed for
     // Metal's destination-to-source mapping when views overhang the window.
     if rounded.w == 0 || rounded.h == 0 {
+        if !fallback_to_content {
+            return None;
+        }
         let surface = crate::window::surface_frame(window)?;
         let inset = crate::window::content_inset(window).min(surface.size.height);
         rounded = crate::window::pixel_rect_from_surface(

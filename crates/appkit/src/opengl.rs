@@ -754,13 +754,10 @@ fn shared_with_other_surfaces(receiver: Id, window: Id) -> bool {
 
 /// The size in pixels of the surface a Mac would give `view`.
 fn surface_size(view: Id) -> (i32, i32) {
-    let empty = crate::view::frame_of(view).size;
-    let empty = empty.width <= 0.0 || empty.height <= 0.0;
-    // SAFETY: a view this context retains.
-    match unsafe { crate::view::presentation_frame(view) } {
-        Some(frame) if !empty => (frame.width.max(1) as i32, frame.height.max(1) as i32),
-        _ => (1, 1),
-    }
+    // SDL requires a nonempty drawable even while the panel is collapsed.
+    crate::view::overlay_frame(view)
+        .map(|frame| (frame.width as i32, frame.height as i32))
+        .unwrap_or((1, 1))
 }
 
 /// Whether what `receiver` draws into still suits its view.
@@ -2265,7 +2262,11 @@ fn present_own_surface(receiver: Id) {
     let Some((width, height)) = sdl3::video::window_size_in_pixels(context.surface) else {
         return;
     };
-    let (view_width, view_height) = surface_size(context.view);
+    let Some(frame) = crate::view::overlay_frame(context.view) else {
+        crate::backing::remove_overlay(context.view);
+        return;
+    };
+    let (view_width, view_height) = (frame.width as i32, frame.height as i32);
     // GL's origin is the surface's bottom left, and so the view's.
     let (width, height) = (view_width.min(width), view_height.min(height));
     let Some(pixels) = chrome_blit::read(width, height) else {
@@ -3411,6 +3412,28 @@ mod tests {
             GREEN
         );
         assert_eq!(crate::backing::shown_pixel_for_tests(window, 160, 120), RED);
+    }
+
+    #[test]
+    fn a_collapsed_gl_view_never_covers_its_window() {
+        let Some((window, panel)) = panels() else {
+            return;
+        };
+        let context = panel(rect(0.0, 0.0, 80.0, 80.0), std::ptr::null_mut());
+        unsafe {
+            make_current_context(context, objc::sel::get("makeCurrentContext"));
+            fill(1.0, 0.0);
+            flush_buffer(context, objc::sel::get("flushBuffer"));
+        }
+        show(window);
+        let center = || crate::backing::shown_pixel_for_tests(window, 160, 120);
+        let background = center();
+        assert_eq!(crate::backing::shown_pixel_for_tests(window, 40, 200), RED);
+        resize(context, NSRect::default());
+        assert_eq!(center(), background);
+        fill(0.0, 1.0);
+        unsafe { flush_buffer(context, objc::sel::get("flushBuffer")) };
+        assert_eq!(center(), background);
     }
 
     #[test]
