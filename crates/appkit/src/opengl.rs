@@ -842,6 +842,7 @@ fn destroy_surface(receiver: Id) {
     if sdl3::video::gl_current_window() == surface {
         unbind_here();
     }
+    protect_remade_family(surface);
     sdl3::video::destroy_window(surface);
 }
 
@@ -1491,9 +1492,6 @@ unsafe extern "C" fn make_current_context(receiver: Id, _sel: Sel) {
     // Serialize lazy creation as well as subsequent ownership changes.
     let cell = shared_of(context_of(receiver));
     let mut state = cell.state.lock().unwrap_or_else(|e| e.into_inner());
-    let window = ensure(receiver, "makeCurrentContext");
-    let context = context_of(receiver);
-    let primary = context.sdl;
     let thread = std::thread::current().id();
 
     // Another thread holds it, on a GL where that is a refusal rather than the
@@ -1518,6 +1516,10 @@ unsafe extern "C" fn make_current_context(receiver: Id, _sel: Sel) {
         }
     }
 
+    // Replacing a surface must give its owner a chance to unbind first.
+    let window = ensure(receiver, "makeCurrentContext");
+    let context = context_of(receiver);
+    let primary = context.sdl;
     let holds_primary = state.owner.is_none_or(|owner| owner == thread);
     let sdl = match holds_primary {
         true => primary,
@@ -3409,6 +3411,42 @@ mod tests {
             GREEN
         );
         assert_eq!(crate::backing::shown_pixel_for_tests(window, 160, 120), RED);
+    }
+
+    #[test]
+    fn replacing_a_gl_surface_waits_for_the_render_thread_to_unbind() {
+        let Some((_, panel)) = panels() else { return };
+        let context = panel(rect(0.0, 0.0, 80.0, 80.0), std::ptr::null_mut());
+        let old = ensure(context, "makeCurrentContext");
+        let old_id = sdl3::video::window_id(old);
+        unbind_here();
+        let (bound, ready) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let id = context as usize;
+        let worker = std::thread::spawn(move || {
+            unsafe { make_current_context(id as Id, objc::sel::get("makeCurrentContext")) };
+            bound
+                .send(sdl3::video::gl_current_window() as usize)
+                .unwrap();
+            let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
+            let_go(id as Id);
+        });
+        assert_eq!(
+            ready
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap(),
+            old as usize
+        );
+        resize(context, rect(0.0, 0.0, 160.0, 160.0));
+        let new = ensure(context, "makeCurrentContext");
+        assert_ne!(new, old);
+        sdl3::video::vulkan::service_surface_requests();
+        let held = sdl3::video::window_from_id(old_id);
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(held, old);
+        sdl3::video::vulkan::service_surface_requests();
+        assert!(sdl3::video::window_from_id(old_id).is_null());
     }
 
     /// Flushed the way a program with one renderer for many panels does: the
