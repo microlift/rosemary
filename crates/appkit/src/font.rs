@@ -84,8 +84,9 @@ unsafe extern "C" fn font_with_name(_class: Id, _sel: Sel, name: Id, size: f64) 
     unsafe { autorelease(font) }
 }
 
-/// `+systemFontOfSize:`, and its bold twin, which is the same face here: the
-/// fallback family is the only one there is to pick from.
+/// `+systemFontOfSize:`.
+///
+/// FIXME (ACCURACY): Bold and title bar fonts use the regular system face.
 unsafe extern "C" fn system_font_of_size(_class: Id, _sel: Sel, size: f64) -> Id {
     // SAFETY: `kCTFontUIFontSystem` with no language.
     let font = unsafe { coretext::CTFontCreateUIFontForLanguage(2, size, std::ptr::null()) };
@@ -418,6 +419,7 @@ pub(crate) fn install() {
         "systemFontOfSize:" => system_font_of_size, c"@24@0:8d16";
         "systemFontOfSize:weight:" => system_font_of_size_weight, c"@32@0:8d16d24";
         "boldSystemFontOfSize:" => system_font_of_size, c"@24@0:8d16";
+        "titleBarFontOfSize:" => system_font_of_size, c"@24@0:8d16";
         "userFontOfSize:" => system_font_of_size, c"@24@0:8d16";
         "messageFontOfSize:" => system_font_of_size, c"@24@0:8d16";
         "menuFontOfSize:" => system_font_of_size, c"@24@0:8d16";
@@ -500,6 +502,24 @@ mod tests {
             corefoundation::api::CFRelease(family.cast());
             corefoundation::api::CFRelease(face.cast());
         }
+    }
+
+    #[test]
+    fn title_bar_font_uses_requested_or_default_size() {
+        crate::bootstrap();
+        let class = objc::class::ptr(objc::class::lookup(c"NSFont").unwrap()).cast();
+        let selector = objc::sel::get("titleBarFontOfSize:");
+        let pool = objc::arc::pool_push();
+        // SAFETY: the registered selector takes a CGFloat and returns an NSFont.
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel, f64) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            for (requested, expected) in [(17.5, 17.5), (0.0, 13.0), (-1.0, 13.0)] {
+                let font = send(class, selector, requested);
+                assert_eq!(coretext::font_size(font.cast()), expected);
+            }
+        }
+        objc::arc::pool_pop(pool);
     }
 
     #[test]
