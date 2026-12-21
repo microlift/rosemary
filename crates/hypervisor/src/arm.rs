@@ -5,10 +5,9 @@
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Granule {
     shift: u32,
-    /// Virtual address bits for each of TTBR0 and TTBR1.
+    /// Virtual address bits TTBR0 translates.
     va_bits: u32,
     tg0: u64,
-    tg1: u64,
 }
 
 /// 4 KiB pages over a 48-bit space, four levels: x86-64's own protection
@@ -17,7 +16,6 @@ pub const GRANULE_4K: Granule = Granule {
     shift: 12,
     va_bits: 48,
     tg0: tcr::TG0_4K,
-    tg1: tcr::TG1_4K,
 };
 
 /// 16 KiB pages over a 47-bit space, three levels: the host's own pages, with
@@ -27,7 +25,6 @@ pub const GRANULE_16K: Granule = Granule {
     shift: 14,
     va_bits: 47,
     tg0: tcr::TG0_16K,
-    tg1: tcr::TG1_16K,
 };
 
 /// The largest page any granule has, for buffers sized before one is chosen.
@@ -63,7 +60,7 @@ pub fn va_bits() -> u32 {
 
 impl Granule {
     pub fn tg(self) -> u64 {
-        self.tg0 | self.tg1
+        self.tg0
     }
 
     /// The VA shift each table level indexes by, from the first level the
@@ -73,6 +70,16 @@ impl Granule {
         let levels = (self.va_bits - self.shift).div_ceil(per_level);
         (0..levels).rev().map(move |l| self.shift + l * per_level)
     }
+}
+
+/// The kernel half, whatever the guest's granule: 25 bits of 16 KiB pages,
+/// which one table translates. Every exit goes through it, so walks stay short.
+pub mod kernel_half {
+    pub const VA_BITS: u32 = 25;
+    pub const PAGE_SIZE: u64 = 0x4000;
+    pub const ENTRIES: u64 = (1 << VA_BITS) / PAGE_SIZE;
+    /// Lowest address TTBR1 translates.
+    pub const BASE: u64 = u64::MAX << VA_BITS;
 }
 
 /// `tlbi` by VA takes VA[55:12] whatever the granule.
@@ -92,6 +99,8 @@ pub mod pte {
     pub const AP_EL1_RW: u64 = 0b00 << 6;
     /// AP[2:1] = 0b01: EL1 and EL0 read/write.
     pub const AP_RW: u64 = 0b01 << 6;
+    /// AP[2:1] = 0b10: EL1 read-only, EL0 none.
+    pub const AP_EL1_RO: u64 = 0b10 << 6;
     /// AP[2:1] = 0b11: EL1 and EL0 read-only.
     pub const AP_RO: u64 = 0b11 << 6;
     pub const SH_INNER: u64 = 0b11 << 8;
@@ -130,7 +139,6 @@ pub mod tcr {
     pub const IRGN1_WBWA: u64 = 1 << 24;
     pub const ORGN1_WBWA: u64 = 1 << 26;
     pub const SH1_INNER: u64 = 0b11 << 28;
-    pub const TG1_4K: u64 = 0b10 << 30;
     pub const TG1_16K: u64 = 0b01 << 30;
     pub const IPS_SHIFT: u32 = 32;
     /// Top byte ignored for EL0 addresses, as xnu configures user space.

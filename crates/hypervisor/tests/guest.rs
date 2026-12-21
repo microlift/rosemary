@@ -50,6 +50,16 @@ fn waitpid_reports_the_signal_of_an_unhandled_memory_fault() {
 }
 
 #[test]
+fn a_page_stops_changing_once_mprotect_returns() {
+    run_guest_on_vcpus("tlb_shootdown.c", &[], 8);
+}
+
+#[test]
+fn a_page_stops_changing_once_mprotect_returns_with_too_few_vcpus() {
+    run_guest_on_vcpus("tlb_shootdown.c", &[], 3);
+}
+
+#[test]
 fn threads_receiving_out_of_line_memory_at_once_get_separate_regions() {
     run_guest_on_vcpus("ool_receive.c", &[], 5);
 }

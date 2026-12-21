@@ -104,9 +104,11 @@ took a median of 185 ms before and 182 ms after. The checksum did not change.
    `munmap` calls and 231,735 TLB broadcasts (228 ms cumulative). Split page and
    full invalidations, local and remote work, protection changes and retirement.
    [GuestSpace](../../crates/hypervisor/src/space.rs) already batches pages.
-   Start with redundant broadcasts where no peer holds a translation. Require a
-   stale-translation test across vCPUs for unmap/remap, permission downgrade and
-   JIT code reuse before deferring any flush. Compare both page sizes.
+   Start with redundant broadcasts where no peer holds a translation. EL1 now does
+   them on the way back to EL0, without an exit of their own.
+   [`tlb_shootdown.c`](../../crates/hypervisor/tests/fixtures/tlb_shootdown.c) looks
+   for stale translations across vCPUs after unmap/remap and permission downgrade.
+   Cover JIT code reuse too before eliding any. Compare both page sizes.
 3. **Profile short-lived processes and shell loops separately.** Time VM creation,
    dyld and shared-cache setup, the first lifted block and shutdown. One second of
    `bash_arith` included 194,909 `__pthread_sigmask` calls. Measure copy-in/out and

@@ -29,7 +29,10 @@ pub enum Event {
     RetireSweep,
     RetireFound,
     DropHostCopies,
-    TlbInvalidate,
+    /// Left to EL1 on a thread's way back to guest code.
+    TlbDeferred,
+    /// Every translation, at once.
+    TlbFlush,
     /// A guest thread created a vCPU to run again.
     VcpuAttach,
     /// A guest thread gave its vCPU back before a wait.
@@ -40,7 +43,7 @@ pub enum Event {
     VcpuPreempt,
 }
 
-const EVENTS: [&str; 19] = [
+const EVENTS: [&str; 20] = [
     "guest run",
     "other exit",
     "fault anon",
@@ -55,7 +58,8 @@ const EVENTS: [&str; 19] = [
     "retire: sweep",
     "retire: found stale",
     "drop host copies",
-    "TLB invalidation broadcast",
+    "TLB invalidation on return",
+    "TLB flush",
     "vcpu attach",
     "vcpu detach",
     "vcpu wait",

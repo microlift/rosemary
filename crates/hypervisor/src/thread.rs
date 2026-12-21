@@ -211,9 +211,8 @@ pub fn terminate(k: &mut Kernel, a: &Args) -> Stop {
             space.insert(stack, free_size, Prot::NONE, Backing::Anon);
         }
     }
-    if let Err(why) = k.flush_tlb_now() {
-        return Stop::Crashed(why);
-    }
+    // The joiner, or any other thread, broadcasts the invalidation this owes
+    // before it runs guest code again.
     let joiner = sem_or_ulock & PORT_NAME_LOW_BITS != PORT_NAME_LOW_BITS;
     if sem_or_ulock != 0 && joiner {
         if let Ok(word) = crate::sync::host_address(k, sem_or_ulock) {

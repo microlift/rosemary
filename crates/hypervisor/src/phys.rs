@@ -136,6 +136,20 @@ impl PhysMemory {
         Ok(ipa)
     }
 
+    /// Zeroed pool memory of one host page, aligned to it, which is never freed.
+    pub fn alloc_host_page(&mut self) -> Result<HvIpa, PhysError> {
+        while !self.pool_used.is_multiple_of(HOST_PAGE) {
+            self.free_pages.push(self.pool.ipa + self.pool_used);
+            self.pool_used += page_size();
+        }
+        if self.pool_used + HOST_PAGE > self.pool.size {
+            return Err(PhysError::OutOfMemory);
+        }
+        let ipa = self.pool.ipa + self.pool_used;
+        self.pool_used += HOST_PAGE;
+        Ok(ipa)
+    }
+
     /// Drop one leaf's reference to a pool page, returning it to the pool
     /// with the last. Pages of host regions are not pool pages and are
     /// released with their region.

@@ -97,22 +97,6 @@ unsafe extern "C" {
     pub fn hv_vcpu_get_simd_fp_reg(vcpu: HvVcpu, reg: u32, value: *mut [u8; 16]) -> HvReturn;
 }
 
-// `hv_vcpu_set_simd_fp_reg` takes its vector by value, in q0, which Rust's
-// stable FFI cannot pass; this loads it from memory and tail-calls.
-core::arch::global_asm!(
-    ".section __TEXT,__text,regular,pure_instructions",
-    ".p2align 2",
-    ".globl _rosemary_hv_set_simd_fp_reg",
-    "_rosemary_hv_set_simd_fp_reg:",
-    "ldr q0, [x2]",
-    "b _hv_vcpu_set_simd_fp_reg",
-);
-
-unsafe extern "C" {
-    #[link_name = "rosemary_hv_set_simd_fp_reg"]
-    pub fn hv_vcpu_set_simd_fp_reg(vcpu: HvVcpu, reg: u32, value: *const [u8; 16]) -> HvReturn;
-}
-
 unsafe extern "C" {
     fn os_release(object: *mut c_void);
 }

@@ -154,15 +154,17 @@ pub fn contended() -> bool {
     POOL.waiters.load(Ordering::Acquire) != 0 || POOL.free.load(Ordering::Acquire) < RESERVE
 }
 
-/// Whether a thread entering a wait expected to last `expected` should give
-/// its vCPU back. Until threads outnumber what the reserve leaves, every one
+/// Whether threads outnumber what the reserve leaves. Until then every one
 /// can hold a vCPU and none is ever queued.
-pub fn release_for_wait(expected: Duration) -> bool {
+pub fn crowded() -> bool {
     let pool = &*POOL;
-    if pool.threads.load(Ordering::Acquire) + RESERVE <= pool.capacity {
-        return false;
-    }
-    contended() || expected >= LONG_WAIT
+    pool.threads.load(Ordering::Acquire) + RESERVE > pool.capacity
+}
+
+/// Whether a thread entering a wait expected to last `expected` should give
+/// its vCPU back.
+pub fn release_for_wait(expected: Duration) -> bool {
+    crowded() && (contended() || expected >= LONG_WAIT)
 }
 
 /// Wait for the right to create a vCPU, in arrival order.
