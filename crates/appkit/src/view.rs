@@ -2440,17 +2440,16 @@ pub(crate) fn fills_window(view: Id) -> bool {
     if size.width <= 0.0 || size.height <= 0.0 {
         return false;
     }
-    // SAFETY: a view of this crate's, whose window's content view is another.
-    let (view, content) = unsafe {
-        let content = crate::window::content_view_of(window_of(view));
-        (presentation_frame(view), presentation_frame(content))
-    };
-    view.zip(content).is_some_and(|(view, content)| {
-        view.x <= content.x
-            && view.y <= content.y
-            && view.x + view.width as i32 >= content.x + content.width as i32
-            && view.y + view.height as i32 >= content.y + content.height as i32
-    })
+    // A render thread can bind a remade popup before SDL publishes its pixel size.
+    let content = unsafe { crate::window::content_view_of(window_of(view)) };
+    let view = rect_in_window(view);
+    let content = rect_in_window(content);
+    content.size.width > 0.0
+        && content.size.height > 0.0
+        && view.origin.x <= content.origin.x
+        && view.origin.y <= content.origin.y
+        && view.origin.x + view.size.width >= content.origin.x + content.size.width
+        && view.origin.y + view.size.height >= content.origin.y + content.size.height
 }
 
 /// Where `layer`, the layer of `view`, shows contents of `size` pixels, in the

@@ -769,8 +769,11 @@ fn surface_fits(receiver: Id) -> bool {
     let object = drawable_window(context);
     // SAFETY: null or a window this crate made.
     let window = unsafe { crate::window::sdl_window(object) };
-    if window.is_null() || crate::window::draws_with_opengl(window) {
+    if window.is_null() {
         return true;
+    }
+    if crate::window::draws_with_opengl(window) {
+        return takes_window(receiver, object);
     }
     if takes_window(receiver, object) {
         return false;
@@ -934,9 +937,13 @@ fn ensure(receiver: Id, sent: &str) -> sdl3::Window {
             }
             holding
         }
-        false
-            if !crate::window::draws_with_opengl(sdl_window) && !takes_window(receiver, object) =>
-        {
+        false if !takes_window(receiver, object) => {
+            if !crate::window::rebuild_for_compositing(object) {
+                objc::fail!(
+                    "-[NSOpenGLContext {sent}]: cannot restore window compositing: {}",
+                    sdl3::error()
+                );
+            }
             let surface = own_surface(receiver);
             if surface.is_null() {
                 objc::fail!(
@@ -1250,7 +1257,12 @@ fn restore_current_drawable(receiver: Id) {
     }
     let context = context_of(receiver);
     let window = drawable(context);
-    if window.is_null() || sdl3::video::gl_current_window() == window {
+    if window.is_null() {
+        // Another panel may have converted a direct window to compositing.
+        refit_surface(receiver);
+        return;
+    }
+    if sdl3::video::gl_current_window() == window {
         return;
     }
     let cell = shared_of(context);
@@ -2189,7 +2201,7 @@ unsafe extern "C" fn flush_buffer(receiver: Id, _sel: Sel) {
         return;
     }
     let context = context_of(receiver);
-    if context.sdl.is_null() || drawable(context).is_null() {
+    if context.sdl.is_null() || drawable_window(context).is_null() {
         return;
     }
     let owner = shared_of(context)
@@ -3253,24 +3265,29 @@ mod tests {
         LINGERING.set(std::ptr::null_mut());
     }
 
-    /// Flushed the way a program with one renderer for many panels does: the
-    /// context drawn last stays current while every panel's is flushed.
-    #[test]
-    fn views_sharing_a_window_show_their_own_frames_in_place() {
-        const COLOR_BUFFER_BIT: u32 = 0x4000;
-        const RED: [u8; 4] = [0, 0, 255, 255];
-        const GREEN: [u8; 4] = [0, 255, 0, 255];
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+        NSRect {
+            origin: foundation::geometry::NSPoint { x, y },
+            size: foundation::geometry::NSSize { width, height },
+        }
+    }
+
+    fn resize(context: Id, frame: NSRect) {
+        unsafe {
+            let set_frame: unsafe extern "C" fn(Id, Sel, NSRect) =
+                std::mem::transmute(objc::msg::entry());
+            set_frame(context_of(context).view, objc::sel::get("setFrame:"), frame);
+        }
+    }
+
+    fn panels() -> Option<(Id, impl Fn(NSRect, Id) -> Id)> {
         if !sdl3::isolated::run_here() {
-            return;
+            return None;
         }
         crate::bootstrap();
         if !sdl3::may_pump() || !sdl3::video::gl_load_library() {
-            return;
+            return None;
         }
-        let rect = |x, y, width, height| NSRect {
-            origin: foundation::geometry::NSPoint { x, y },
-            size: foundation::geometry::NSSize { width, height },
-        };
         let make = |class: &std::ffi::CStr| {
             objc::object::create_instance(objc::class::lookup(class).unwrap(), 0)
         };
@@ -3289,7 +3306,7 @@ mod tests {
                 0,
             )
         };
-        let view = |frame| unsafe {
+        let view = move |frame| unsafe {
             crate::view::init_with_frame(make(c"NSView"), sel("initWithFrame:"), frame)
         };
         let content = view(rect(0.0, 0.0, 320.0, 240.0));
@@ -3302,7 +3319,7 @@ mod tests {
                 attributes.as_ptr(),
             )
         };
-        let panel = |frame, share| {
+        let panel = move |frame, share| {
             let panel = view(frame);
             unsafe {
                 send(content, sel("addSubview:"), panel);
@@ -3316,18 +3333,96 @@ mod tests {
                 context
             }
         };
-        let left = panel(rect(0.0, 0.0, 100.0, 80.0), std::ptr::null_mut());
-        let right = panel(rect(200.0, 120.0, 60.0, 40.0), left);
+        Some((window, panel))
+    }
 
-        let current = sel("makeCurrentContext");
-        let fill = |red, green| unsafe {
+    fn show(window: Id) {
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            send(window, objc::sel::get("orderFront:"), std::ptr::null_mut());
+        }
+    }
+
+    fn fill(red: f32, green: f32) {
+        const COLOR_BUFFER_BIT: u32 = 0x4000;
+        unsafe {
             let color: unsafe extern "C" fn(f32, f32, f32, f32) =
                 std::mem::transmute(sdl3::video::gl_proc_address(c"glClearColor").unwrap());
             let clear: unsafe extern "C" fn(u32) =
                 std::mem::transmute(sdl3::video::gl_proc_address(c"glClear").unwrap());
             color(red, green, 0.0, 1.0);
             clear(COLOR_BUFFER_BIT);
+        }
+    }
+
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+    #[test]
+    fn shrinking_a_full_window_gl_view_restores_compositing() {
+        let Some((window, panel)) = panels() else {
+            return;
         };
+        let context = panel(rect(0.0, 0.0, 320.0, 240.0), std::ptr::null_mut());
+        unsafe {
+            make_current_context(context, objc::sel::get("makeCurrentContext"));
+            assert!(crate::window::draws_with_opengl(crate::window::sdl_window(
+                window
+            )));
+            resize(context, rect(0.0, 0.0, 80.0, 80.0));
+            update(context, objc::sel::get("update"));
+            assert!(!crate::window::draws_with_opengl(
+                crate::window::sdl_window(window)
+            ));
+            fill(1.0, 0.0);
+            flush_buffer(context, objc::sel::get("flushBuffer"));
+        }
+        show(window);
+        assert_eq!(crate::backing::shown_pixel_for_tests(window, 40, 200), RED);
+        assert_ne!(crate::backing::shown_pixel_for_tests(window, 160, 120), RED);
+    }
+
+    #[test]
+    fn a_second_gl_panel_moves_the_full_window_view_to_its_own_surface() {
+        let Some((window, panel)) = panels() else {
+            return;
+        };
+        let full = panel(rect(0.0, 0.0, 320.0, 240.0), std::ptr::null_mut());
+        let current = objc::sel::get("makeCurrentContext");
+        unsafe { make_current_context(full, current) };
+        let inset = panel(rect(0.0, 0.0, 80.0, 80.0), full);
+        unsafe {
+            make_current_context(inset, current);
+            assert_ne!(
+                sdl3::video::gl_current_window(),
+                crate::window::sdl_window(window)
+            );
+            fill(0.0, 1.0);
+            flush_buffer(inset, objc::sel::get("flushBuffer"));
+            make_current_context(full, current);
+            fill(1.0, 0.0);
+            flush_buffer(full, objc::sel::get("flushBuffer"));
+        }
+        show(window);
+        assert_eq!(
+            crate::backing::shown_pixel_for_tests(window, 40, 200),
+            GREEN
+        );
+        assert_eq!(crate::backing::shown_pixel_for_tests(window, 160, 120), RED);
+    }
+
+    /// Flushed the way a program with one renderer for many panels does: the
+    /// context drawn last stays current while every panel's is flushed.
+    #[test]
+    fn views_sharing_a_window_show_their_own_frames_in_place() {
+        let Some((window, panel)) = panels() else {
+            return;
+        };
+        let sel = objc::sel::get;
+        let left = panel(rect(0.0, 0.0, 100.0, 80.0), std::ptr::null_mut());
+        let right = panel(rect(200.0, 120.0, 60.0, 40.0), left);
+
+        let current = sel("makeCurrentContext");
         unsafe {
             make_current_context(right, current);
             fill(1.0, 0.0);
@@ -3338,18 +3433,15 @@ mod tests {
             flush_buffer(left, sel("flushBuffer"));
         }
 
-        unsafe { send(window, sel("orderFront:"), std::ptr::null_mut()) };
+        show(window);
         let at = |x, y| crate::backing::shown_pixel_for_tests(window, x, y);
         assert_eq!(at(50, 200), GREEN, "the left panel");
         assert_eq!(at(230, 100), RED, "the right panel");
         let empty = at(150, 40);
         assert!(empty != GREEN && empty != RED, "outside both panels");
 
+        resize(left, rect(0.0, 0.0, 150.0, 160.0));
         unsafe {
-            let set_frame: unsafe extern "C" fn(Id, Sel, NSRect) =
-                std::mem::transmute(objc::msg::entry());
-            let grown = rect(0.0, 0.0, 150.0, 160.0);
-            set_frame(context_of(left).view, sel("setFrame:"), grown);
             update(left, sel("update"));
             assert_eq!(at(140, 100), GREEN, "the old frame, until the next");
             fill(1.0, 0.0);
