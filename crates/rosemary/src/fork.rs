@@ -24,11 +24,8 @@ pub fn in_child() -> bool {
 
 /// What the forking thread holds from just before the fork to just after it.
 struct Held {
-    prelift: crate::prelift::ForkHold,
     cache: Option<crate::cache::ForkHold>,
     fault: crate::fault::ForkHold,
-    mapping: std::sync::RwLockWriteGuard<'static, ()>,
-    profile: crate::aot::profile::ForkHold,
 }
 
 thread_local! {
@@ -36,34 +33,19 @@ thread_local! {
 }
 
 extern "C" fn before_fork() {
-    // Workers first: a job they finish may need the cache's locks.
-    let prelift = crate::prelift::hold_for_fork();
     let cache = crate::thunk::published().map(|vm| vm.hold_cache_for_fork());
     let fault = crate::fault::hold_for_fork();
-    let mapping = crate::aot::hold_for_fork();
-    let profile = crate::aot::profile::hold_for_fork();
-    HELD.with(|held| {
-        *held.borrow_mut() = Some(Held {
-            prelift,
-            cache,
-            fault,
-            mapping,
-            profile,
-        })
-    });
+    HELD.with(|held| *held.borrow_mut() = Some(Held { cache, fault }));
 }
 
 fn release(in_child: bool) {
     let Some(held) = HELD.with(|held| held.borrow_mut().take()) else {
         return;
     };
-    drop(held.profile);
-    drop(held.mapping);
     drop(held.fault);
     if let Some(cache) = held.cache {
         cache.release(in_child);
     }
-    held.prelift.release(in_child);
 }
 
 extern "C" fn after_fork_in_parent() {

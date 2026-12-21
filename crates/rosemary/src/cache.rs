@@ -31,14 +31,10 @@ pub fn enter(translation: &Translation, ctx: &mut RegisterContext) -> ExitReason
     // of the process - see [`Published::retained`]. That is microlift's trust model,
     // and past the address compare lifted code checks none of it.
     let entered = unsafe {
-        microlift::runtime::enter_with(translation, ctx, |exit, ctx| {
+        microlift::runtime::enter_with(translation, ctx, |_exit, _ctx| {
             // Once per hop, with the exit of the region that resolved it. Both
             // counters, so that the entry *rate* and the exit *mix* keep counting
             // what they always did.
-            if crate::stats::enabled() {
-                crate::stats::record_exit(crate::vm::classify(exit, ctx.exit_code));
-                crate::stats::record_linked_entry();
-            }
         })
     };
     // The shared cache's counter, taken from the count rather than bumped inside the
@@ -252,13 +248,6 @@ pub struct CodeCache {
     /// answered after that many. See `len`.
     inserts: AtomicU64,
     counted: std::sync::Mutex<(u64, usize)>,
-    /// Image mappings whose cached code has been looked for, by path and slide: each
-    /// is looked for once, at its first miss, and a miss meanwhile waits for it. An
-    /// image a program maps twice is two mappings, each with code bound to its slide.
-    adopted: std::sync::Mutex<HashMap<(String, u64), Arc<std::sync::OnceLock<()>>>>,
-    /// The cache files of those images, mapped; their regions are published as the
-    /// run first reaches them.
-    cached: RwLock<Vec<Arc<crate::aot::Cached>>>,
     /// Everything microlift needs to know before it lifts anything: the registered
     /// import addresses and the read-only segment hints. Immutable, so a lift reads it
     /// without taking anything.
@@ -275,8 +264,6 @@ pub struct CodeCache {
 
 /// A [`CodeCache`]'s locks, held across a fork.
 pub(crate) struct ForkHold {
-    adopted: std::sync::MutexGuard<'static, HashMap<(String, u64), Arc<std::sync::OnceLock<()>>>>,
-    cached: std::sync::RwLockWriteGuard<'static, Vec<Arc<crate::aot::Cached>>>,
     counted: std::sync::MutexGuard<'static, (u64, usize)>,
     published: std::sync::RwLockWriteGuard<'static, Published>,
     in_flight: std::sync::MutexGuard<'static, HashMap<u64, Arc<InFlight>>>,
@@ -290,18 +277,15 @@ impl ForkHold {
     pub(crate) fn release(mut self, in_child: bool) {
         if in_child {
             self.in_flight.clear();
-            self.adopted.retain(|_, once| once.get().is_some());
             self.tiered.store(false, Ordering::Relaxed);
         }
         let ForkHold {
-            adopted,
-            cached,
             counted,
             published,
             in_flight,
             tiered: _,
         } = self;
-        drop((in_flight, published, counted, cached, adopted));
+        drop((in_flight, published, counted));
     }
 }
 
@@ -381,9 +365,6 @@ struct Published {
     /// So nothing is unmapped for the life of the process. That was already true before
     /// the switch; what is new is that it is now the *only* thing keeping it true.
     retained: Vec<Arc<Translation>>,
-    /// The bytes each translation of guest-generated code was lifted from, by host
-    /// page: what a drain compares a written page against. See [`crate::smc`].
-    snapshots: HashMap<u64, Vec<(Arc<Translation>, Arc<crate::smc::Snapshot>)>>,
     /// Addresses whose published translation is [`Tier::Provisional`], waiting for
     /// [`CodeCache::upgrade`].
     provisional: HashSet<u64>,
@@ -438,14 +419,11 @@ impl CodeCache {
             published: RwLock::new(Published {
                 cache: microlift::runtime::CodeCache::new(),
                 retained: Vec::new(),
-                snapshots: HashMap::new(),
                 provisional: HashSet::new(),
             }),
             index: EntryIndex::new(),
             inserts: AtomicU64::new(0),
             counted: std::sync::Mutex::new((0, 0)),
-            adopted: std::sync::Mutex::default(),
-            cached: RwLock::default(),
             config,
             in_flight: Mutex::default(),
             tiered: AtomicBool::new(false),
@@ -521,7 +499,6 @@ impl CodeCache {
         if let Some(hit) = self.lookup(pc) {
             return Ok((hit, None));
         }
-        self.adopt_cached(program, pc);
         loop {
             match self.turn(pc) {
                 Turn::Lift(claim) => {
@@ -550,7 +527,6 @@ impl CodeCache {
         if self.lookup(pc).is_some() {
             return None;
         }
-        self.adopt_cached(program, pc);
         match self.turn(pc) {
             Turn::Lift(claim) => self.lift_claimed(program, &claim).ok(),
             Turn::Wait(_) => None,
@@ -596,12 +572,6 @@ impl CodeCache {
         if let Some(hit) = self.lookup(claim.pc) {
             return Ok((hit, Fresh::default()));
         }
-        if let Some(cached) = self.publish_cached(program, claim.pc) {
-            return Ok((cached, Fresh::default()));
-        }
-        // Recorded for the AOT profile, lifted ahead or not: code the JIT compiles is
-        // code a later run's cache can hold instead.
-        crate::aot::profile::note_miss(program, claim.pc);
         let tier = match self.tiered.load(Ordering::Relaxed) {
             true => Tier::Provisional,
             false => Tier::Final,
@@ -659,8 +629,6 @@ impl CodeCache {
     /// rest of the cache takes them; see [`crate::fork`].
     pub(crate) fn hold_for_fork(&'static self) -> ForkHold {
         ForkHold {
-            adopted: self.adopted.lock().unwrap_or_else(|e| e.into_inner()),
-            cached: self.cached.write().unwrap_or_else(|e| e.into_inner()),
             counted: self.counted.lock().unwrap_or_else(|e| e.into_inner()),
             published: self.write(),
             in_flight: self.in_flight.lock().unwrap_or_else(|e| e.into_inner()),
@@ -673,423 +641,14 @@ impl CodeCache {
         &self.config
     }
 
-    /// Map the cache files of the image holding `pc`, the first time one of its
-    /// addresses misses. A thread that misses in an image another is adopting waits
-    /// for it: what it would compile meanwhile is likely in the cache.
-    fn adopt_cached<M: Regions>(&self, program: &Program<M>, pc: u64) {
-        let Some(layout) = crate::aot::Layout::current() else {
-            return;
-        };
-        let Some((path, slide)) = program.code_image(pc) else {
-            return;
-        };
-        let once = {
-            let mut adopted = self.adopted.lock().unwrap_or_else(|e| e.into_inner());
-            Arc::clone(
-                adopted
-                    .entry((path.clone(), slide))
-                    .or_insert_with(|| Arc::new(std::sync::OnceLock::new())),
-            )
-        };
-        once.get_or_init(|| self.adopt_image(layout, program, pc, &path, slide));
-    }
-
-    fn adopt_image<M: Regions>(
-        &self,
-        layout: &'static crate::aot::Layout,
-        program: &Program<M>,
-        pc: u64,
-        path: &str,
-        slide: u64,
-    ) {
-        let Ok(bytes) = std::fs::read(crate::aot::image_file(path)) else {
-            return;
-        };
-        let id = crate::aot::ImageId::of(&bytes);
-        crate::aot::profile::remember_id(path, id);
-        // Linked with the program, or brought in by a `dlopen`.
-        let matches = match program.report.images.iter().find(|r| r.path == path) {
-            Some(report) => crate::aot::matches_file(&program.memory, report, &bytes),
-            None => crate::dyld::image_holding(pc).is_some_and(|image| {
-                image.report.images.iter().any(|report| {
-                    report.path == path
-                        && image
-                            .with_memory(|memory| crate::aot::matches_file(memory, report, &bytes))
-                            .unwrap_or(false)
-                })
-            }),
-        };
-        drop(bytes);
-        let tracing = crate::shims::vmmap::tracing();
-        if !matches {
-            if tracing {
-                eprintln!("rosemary: aot: {path}: the code loaded is not the code in its file");
-            }
-            return;
-        }
-        let parts: Vec<Arc<crate::aot::Cached>> =
-            match crate::aot::open(layout, &id, &self.config, slide) {
-                Ok(parts) => parts.into_iter().map(Arc::new).collect(),
-                Err(e) => {
-                    eprintln!("rosemary: aot: {path}: the cached code was not used: {e}");
-                    return;
-                }
-            };
-        let Some((hot, cold)) = parts.split_first() else {
-            return;
-        };
-        // What start-up needs is mapped now, however long that takes, since the JIT
-        // would take far longer; the rest on a thread of its own, the JIT standing in
-        // for it until it is ready.
-        if let Err(e) = hot.map_code() {
-            eprintln!("rosemary: aot: {path}: the cached code was not used: {e}");
-            return;
-        }
-        if tracing {
-            let regions: u32 = parts.iter().map(|part| part.region_count()).sum();
-            eprintln!(
-                "rosemary: aot: {path}: {regions} region(s) in {} file(s){}",
-                parts.len(),
-                if hot.in_place() {
-                    ", mapped in place"
-                } else {
-                    ", copied"
-                }
-            );
-        }
-        let cold: Vec<Arc<crate::aot::Cached>> = cold.iter().map(Arc::clone).collect();
-        self.cached
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(parts);
-        if crate::fork::in_child() {
-            // No thread of this runtime's own in a fork's child; see `crate::fork`.
-            cold.iter().for_each(|part| drop(part.map_code()));
-        } else if !cold.is_empty() {
-            let mapped = std::thread::Builder::new()
-                .name("rosemary-aot-map".into())
-                .spawn(move || {
-                    for part in cold {
-                        let _ = part.map_code();
-                    }
-                });
-            if let Err(e) = mapped {
-                eprintln!("rosemary: aot: could not map cached code in the background: {e}");
-            }
-        }
-    }
-
-    /// Publish the cached region that can be entered at `pc`, if a cache file has one
-    /// this process may run and it was never published before.
-    fn publish_cached<M: Regions>(
-        &self,
-        program: &Program<M>,
-        pc: u64,
-    ) -> Option<Arc<Translation>> {
-        let openings = crate::trampoline::openings();
-        let cached = self.cached.read().unwrap_or_else(|e| e.into_inner());
-        let (part, region) = cached.iter().find_map(|part| {
-            // The thread mapping cold parts in the background was not forked.
-            if crate::fork::in_child() && !part.code_mapped() {
-                let _ = part.map_code();
-            }
-            let index = part.claim(pc)?;
-            Some((part, part.region(&self.config, index)?))
-        })?;
-        let cold = !part.hot;
-        let translation = region.translation;
-        // `covered` is in lift-time addresses; the code runs `moved` from there.
-        let start = translation.covered.iter().map(|r| r.start).min()?;
-        let end = translation.covered.iter().map(|r| r.end).max()?;
-        let (start, end) = (
-            start.wrapping_add(part.moved()),
-            end.wrapping_add(part.moved()),
-        );
-        crate::fault::placed(
-            translation.entry as usize as u64,
-            translation.link_target as usize as u64,
-            start,
-            end,
-            region.lift_base,
-            &region.map,
-        );
-        if crate::lldb::enabled() {
-            let mut guest_bytes = vec![0u8; (end - start) as usize];
-            if read_image_code(program, start, &mut guest_bytes) {
-                crate::lldb::register(
-                    translation.link_target as usize as u64,
-                    start,
-                    end,
-                    &program.locate(start).unwrap_or_default(),
-                    &guest_bytes,
-                    &region.map,
-                );
-            }
-        }
-        crate::stats::record_cached(region.code_len);
-        if crate::shims::vmmap::tracing() {
-            eprintln!("rosemary: aot: published {pc:#x}");
-        }
-        drop(cached);
-        if cold {
-            // Code that ran is what the next build compiles first and fully; code the
-            // first part already holds is not logged, so the log stops growing once
-            // the cache holds what runs.
-            crate::aot::profile::note_miss(program, pc);
-        }
-        let mut published = self.write();
-        // As in `lift_and_publish`.
-        if crate::trampoline::openings() != openings {
-            published.retained.push(Arc::new(translation));
-            return None;
-        }
-        let (translation, unreachable) = published.cache.insert_displacing(translation);
-        published.retained.push(Arc::clone(&translation));
-        self.inserts.fetch_add(1, Ordering::Release);
-        self.index
-            .publish(&translation.resume_points, Arc::as_ptr(&translation));
-        supersede(&[], &unreachable);
-        Some(translation)
-    }
-
-    /// One lift of `pc`, published - or `None` when the guest rewrote the bytes it
-    /// was made from before it could be, and `last` is not set.
-    ///
-    /// Lifting at [`Tier::Final`] an address whose translation is provisional replaces
-    /// it; see [`upgrade`](Self::upgrade).
     fn lift_and_publish<M: Regions>(
         &self,
-        program: &Program<M>,
+        _program: &Program<M>,
         pc: u64,
-        last: bool,
-        tier: Tier,
+        _last: bool,
+        _tier: Tier,
     ) -> Result<Option<(Arc<Translation>, Fresh)>, VmError> {
-        let openings = crate::trampoline::openings();
-        let selecting = crate::stats::enabled().then(std::time::Instant::now);
-        // A region always begins at the address it was made for, so its cache
-        // key is `pc` and two entry points into one function are two keys.
-        let (region, bytes) = program
-            .lift_region(pc)
-            .ok_or(VmError::NoCode { pc, from: None })?;
-        if let Some(selecting) = selecting {
-            crate::stats::record_select(selecting.elapsed());
-        }
-        let start = region.range.start;
-        let generated = crate::shims::vmmap::contains(start) || crate::trampoline::is_open(start);
-
-        // How long one region took to compile, when tracing. Not curiosity. A
-        // big region is not slow in proportion to its size.
-        let started = crate::shims::vmmap::tracing().then(std::time::Instant::now);
-
-        // Where control can arrive from outside without any lift knowing: a
-        // function reached only through a pointer. See the module note.
-        let mut declared = program.function_starts_in(region.range.clone());
-        declared.push(pc);
-        declared.sort_unstable();
-        declared.dedup();
-
-        // A region that will not compile is refused outright.
-        let compiled =
-            match compile_region(&self.config, &bytes, &region, &declared, tier, generated) {
-                Ok(compiled) => compiled,
-                Err(source) => {
-                    crate::stats::record_refused();
-                    if crate::shims::vmmap::tracing() {
-                        let head: Vec<String> =
-                            bytes.iter().take(64).map(|b| format!("{b:02x}")).collect();
-                        eprintln!(
-                            "rosemary: region {start:#x}..{:#x} would not compile, bytes {}",
-                            region.range.end,
-                            head.join(" ")
-                        );
-                    }
-                    return Err(VmError::Lift {
-                        pc,
-                        start,
-                        source,
-                        at: program.locate(start),
-                    });
-                }
-            };
-        let end = region.range.end;
-
-        if let Some(started) = started {
-            let took = started.elapsed();
-            // Only the ones worth reading. A warm program lifts thousands of
-            // regions and a line each would bury the one that matters.
-            if took.as_millis() >= 50 {
-                eprintln!(
-                    "rosemary: compiled {} ({start:#x}..{end:#x}, {} instruction(s), \
-                     {} byte(s), {} link cell(s)) in {took:.1?}",
-                    program
-                        .locate(start)
-                        .unwrap_or_else(|| "generated code".to_string()),
-                    region.instructions(),
-                    end - start,
-                    compiled.link_sites.len(),
-                );
-            }
-        }
-
-        crate::fault::placed(
-            compiled.region.entry as usize as u64,
-            compiled.region.link_target as usize as u64,
-            start,
-            end,
-            pc,
-            &compiled.map,
-        );
-        crate::lldb::register(
-            compiled.region.link_target as usize as u64,
-            start,
-            end,
-            &program
-                .locate(start)
-                .unwrap_or_else(|| "generated code".to_string()),
-            &compiled.guest_bytes,
-            &compiled.map,
-        );
-
-        // Lifted at run-time addresses with a zero slide, so the address a region was
-        // lifted for is the address it runs at, and the image base is the region's own start.
-        let translation = Translation::from_owned(
-            compiled.region,
-            start,
-            compiled.resume_points,
-            compiled.covered,
-            compiled.data_dependencies,
-            compiled.link_sites,
-            microlift::runtime::jit::JitRegion::owner(),
-        );
-        debug_assert!(
-            translation.covers(pc),
-            "translation {start:#x}..{end:#x} cannot be entered at the {pc:#x} \
-             it was lifted for"
-        );
-
-        // Two threads that missed on the same address both compiled it. The loser is
-        // displaced from microlift's map but not dropped - see [`Published::retained`].
-        let mut published = self.write();
-        // This may hold inline a call to a function opened to patching meanwhile.
-        if crate::trampoline::openings() != openings {
-            published.retained.push(Arc::new(translation));
-            drop(published);
-            return self.lift_and_publish(program, pc, last, tier);
-        }
-        // Removed only once this is sure to be published: what a stale upgrade
-        // would have replaced stays provisional.
-        let replacing = tier == Tier::Final && published.provisional.contains(&pc);
-        if tier == Tier::Final && !replacing && published.cache.peek(pc).is_some() {
-            // Published while this compiled - by an upgrade, or by a region that can
-            // also be entered here - and what is published stays.
-            published.retained.push(Arc::new(translation));
-            return Ok(None);
-        }
-        let snapshot = match generated {
-            false => None,
-            true => {
-                let snapshot = snapshot_of(&translation, start, &bytes);
-                // Guarded, then compared: a store since the copy the lift was made
-                // from is either seen here or faults and is seen by a drain, which
-                // cannot run before this lock is let go.
-                crate::smc::guard(&snapshot.spans());
-                if !snapshot.changed().is_empty() {
-                    crate::stats::record_stale_lift();
-                    if !last {
-                        published.retained.push(Arc::new(translation));
-                        return Ok(None);
-                    }
-                    crate::smc::requeue(&snapshot.spans());
-                }
-                Some(snapshot)
-            }
-        };
-        if replacing {
-            published.provisional.remove(&pc);
-        }
-        // The one call that matters: as well as making the translation findable, this
-        // fills in every link cell whose target is already compiled, and every cell
-        // *elsewhere* that has been waiting for one of these resume points.
-        let (translation, unreachable) = published.cache.insert_displacing(translation);
-        published.retained.push(Arc::clone(&translation));
-        if tier == Tier::Provisional {
-            published.provisional.insert(pc);
-        }
-        // What makes `len`'s memo stale, bumped under the same lock the insert took.
-        self.inserts.fetch_add(1, Ordering::Release);
-        self.index
-            .publish(&translation.resume_points, Arc::as_ptr(&translation));
-        // After the index answers with the replacement: a thread that caught up
-        // before then would relink the old code and never be told again.
-        let replaced: &[u64] = match replacing {
-            true => &translation.resume_points,
-            false => &[],
-        };
-        supersede(replaced, &unreachable);
-        if let Some(snapshot) = snapshot {
-            let snapshot = Arc::new(snapshot);
-            let mut pages: Vec<u64> = snapshot.pages().collect();
-            pages.dedup();
-            for page in pages {
-                published
-                    .snapshots
-                    .entry(page)
-                    .or_default()
-                    .push((Arc::clone(&translation), Arc::clone(&snapshot)));
-            }
-        }
-        let fresh = Fresh {
-            returns: region.returns,
-        };
-        Ok(Some((translation, fresh)))
-    }
-
-    /// Retire every translation whose guest bytes a write has changed since it was
-    /// lifted. Called by the run loop before it looks anything up, whenever
-    /// [`crate::smc::dirty`] says a guarded page was written.
-    ///
-    /// Retired translations are unpublished here and in [`EntryIndex`]; each thread
-    /// drops its own rows when it replays the log [`crate::smc::retire`] appends to.
-    /// None is freed - see [`Published::retained`].
-    pub fn drain_writes(&self) {
-        let mut published = self.write();
-        let published = &mut *published;
-        let mut retired = Vec::new();
-        let drain = crate::smc::take_pending();
-        for page in drain.pages() {
-            let start = page.start();
-            let Some(snaps) = published.snapshots.get_mut(&start) else {
-                continue;
-            };
-            page.guard();
-            let changed: Vec<(u64, u64)> = snaps.iter().flat_map(|(_, s)| s.changed()).collect();
-            for (at, len) in changed {
-                for pc in published.cache.invalidate_range(at, len) {
-                    self.index.retract(pc);
-                    // An upgrade would lift whatever the guest has put there since.
-                    published.provisional.remove(&pc);
-                    retired.push(pc);
-                }
-            }
-            // A snapshot is kept while its translation still answers for the address
-            // it was published under.
-            let cache = &published.cache;
-            snaps.retain(|(translation, s)| {
-                cache
-                    .peek(s.entry)
-                    .is_some_and(|t| Arc::ptr_eq(t, translation))
-            });
-            if snaps.is_empty() {
-                published.snapshots.remove(&start);
-            }
-        }
-        if !retired.is_empty() {
-            crate::stats::record_retired(retired.len());
-            crate::smc::retire(&retired);
-        }
-        // Only now: until then a thread that skipped draining because the list
-        // was empty would enter what this is about to retire.
-        drop(drain);
+        Err(VmError::NoCode { pc, from: None })
     }
 
     /// Retire every translation, when something they all took for granted changed.
@@ -1101,9 +660,7 @@ impl CodeCache {
             self.index.retract(pc);
         }
         published.provisional.clear();
-        published.snapshots.clear();
-        crate::stats::record_retired(retired.len());
-        crate::smc::retire(&retired);
+        let _ = retired;
     }
 
     /// An existing translation covering `pc`, if there is one.
@@ -1113,11 +670,6 @@ impl CodeCache {
     /// code, and the import lookups are the more expensive question. See
     /// `Vm::run_loop`.
     pub(crate) fn lookup(&self, pc: u64) -> Option<Arc<Translation>> {
-        // Not before: a translation that is still in the index here may be one a
-        // write has already made wrong.
-        if crate::smc::dirty() {
-            self.drain_writes();
-        }
         if let Some(hit) = self.index.get(pc) {
             // SAFETY: the pointer was taken from an `Arc` this cache put in
             // `retained`, which never gives one up. So the strong count is at least
@@ -1149,46 +701,8 @@ fn supersede(replaced: &[u64], unreachable: &[Arc<Translation>]) {
         .collect();
     retired.sort_unstable();
     retired.dedup();
-    crate::smc::retire(&retired);
     for old in unreachable {
         old.supersede();
-    }
-}
-
-/// What a translation of generated code was made from: the bytes of the region it
-/// derives from, as lifted, and any data it read outside them, as they are now.
-fn snapshot_of(translation: &Translation, start: u64, bytes: &[u8]) -> crate::smc::Snapshot {
-    let end = start + bytes.len() as u64;
-    let mut ranges: Vec<(u64, Box<[u8]>)> = translation
-        .covered
-        .iter()
-        .map(|r| r.start.max(start)..r.end.min(end))
-        .filter(|r| r.start < r.end)
-        .map(|r| {
-            let lifted = &bytes[(r.start - start) as usize..(r.end - start) as usize];
-            (r.start, lifted.into())
-        })
-        .collect();
-    for dep in &translation.data_dependencies {
-        if dep.start >= start && dep.end <= end {
-            continue;
-        }
-        if !crate::smc::tracked(dep.start, dep.end - dep.start) {
-            continue;
-        }
-        // FIXME (ACCURACY): read after the lift rather than by it, so a store to a
-        // jump table between the two is missed. Every arena this has met keeps its
-        // tables inside the region.
-        // A table the guest has unmapped since is left out, and the region's own
-        // bytes then decide.
-        let mut live = vec![0u8; (dep.end - dep.start) as usize];
-        if crate::smc::read(dep.start, &mut live) {
-            ranges.push((dep.start, live.into()));
-        }
-    }
-    crate::smc::Snapshot {
-        entry: start,
-        ranges,
     }
 }
 
@@ -1201,9 +715,6 @@ fn compile_region(
     tier: Tier,
     generated: bool,
 ) -> microlift::Result<Compiled> {
-    let clock = crate::stats::enabled().then(std::time::Instant::now);
-    crate::stats::record_extent(region.range.start, region.range.end);
-
     // Cheap: the two fields with a program's worth of data in them are behind
     // `Arc`s, so this copies pointers. It did not always, and that clone was 7%
     // of a process's wall clock.
@@ -1218,21 +729,11 @@ fn compile_region(
     config.supersedable = tier.supersedable();
 
     let lifted = crate::jit::lift_region(bytes, region.range.start, config)?;
-    let lift_took = clock.map(|c| c.elapsed());
     let compiled = {
         // Compiling runs on a guest thread, whose `errno` is the guest's.
         let _errno = crate::thread::Errno::now();
         crate::jit::region_compiler(tier)?.compile(lifted)?
     };
-    if let (Some(clock), Some(lift)) = (clock, lift_took) {
-        crate::stats::record_lift(
-            region.instructions(),
-            bytes.len(),
-            lift,
-            clock.elapsed() - lift,
-        );
-    }
-    crate::stats::record_code(compiled.code_len);
     Ok(Compiled {
         region: compiled.region,
         map: compiled.map,

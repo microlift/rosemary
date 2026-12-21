@@ -8,8 +8,6 @@ fn main() {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=GIT_HASH={}", hash.trim());
-    // The AOT cache names itself with this; the fork has no lifter to cache.
-    println!("cargo:rustc-env=ROSEMARY_BUILD_ID={}", hash.trim());
 
     let date = Command::new("date")
         .arg("+%Y-%m-%d")

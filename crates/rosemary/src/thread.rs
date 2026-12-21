@@ -227,9 +227,6 @@ pub struct ThreadState {
     /// [`crate::dispatch::IndirectCache`].
     indirect: crate::dispatch::IndirectCache,
     signals: crate::siginfo::ThreadSignals,
-    /// Where a fault in the innermost entry into translated code returns to. See
-    /// [`crate::recover`].
-    pub(crate) landing: Cell<*mut crate::recover::Landing>,
 }
 
 impl ThreadState {
@@ -262,7 +259,6 @@ impl ThreadState {
             code: CodeWindow::new(),
             indirect: crate::dispatch::IndirectCache::new(),
             signals: crate::siginfo::ThreadSignals::new(),
-            landing: Cell::new(std::ptr::null_mut()),
         }
     }
 
@@ -559,8 +555,7 @@ impl CodeWindow {
                     None => links,
                 }
             }),
-            // Nothing retired before this thread existed can be in its tables.
-            seen: Cell::new(crate::smc::logged()),
+            seen: Cell::new(0),
         }
     }
 
@@ -621,12 +616,7 @@ impl CodeWindow {
     /// Drop every slot and row naming an address a write to guest code retired
     /// since this window last looked. One load when nothing was.
     #[inline(always)]
-    pub(crate) fn catch_up(&self) {
-        if let Some((retired, cursor)) = crate::smc::retracted_since(self.seen.get()) {
-            self.retract(&retired);
-            self.seen.set(cursor);
-        }
-    }
+    pub(crate) fn catch_up(&self) {}
 
     #[cold]
     fn retract(&self, retired: &[u64]) {
@@ -651,9 +641,7 @@ impl CodeWindow {
             if links.table().get(pc).is_some() {
                 return;
             }
-            if links.publish_at(translation, pc) {
-                crate::stats::record_relink();
-            }
+            let _ = links.publish_at(translation, pc);
         }
     }
 
@@ -702,7 +690,7 @@ impl CodeWindow {
                     }
                 }
             };
-            crate::stats::record_published(rows);
+            let _ = rows;
         }
     }
 }

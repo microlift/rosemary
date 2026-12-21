@@ -16,9 +16,6 @@
 )]
 
 pub mod abi;
-pub mod aot;
-pub mod atomic128;
-pub mod audit;
 pub mod bridge;
 /// Resolve guest `.app` bundles and their executables on any host.
 pub mod bundle;
@@ -30,35 +27,25 @@ pub mod error;
 pub mod exec;
 pub mod fault;
 pub mod fork;
-pub mod fxsave;
 pub mod heapcheck;
 pub mod host;
-pub mod interp;
 pub mod interpose;
-pub mod iret;
 pub mod jit;
 pub mod jmpbuf;
 pub mod lldb;
-pub mod prelift;
 pub mod program;
-mod recover;
 pub mod region;
-pub mod retstub;
 pub mod shims;
 mod siginfo;
 pub mod signal;
-pub mod smc;
 pub mod stack;
 pub mod startup;
-pub mod stats;
 /// The Steam bridge, which puts a guest's Steamworks calls on the host's own
 /// Steam client instead of a macOS one that does not exist here.
 pub mod steam;
 pub mod thread;
 pub mod thunk;
-pub mod thunk_stub;
 pub mod tls;
-pub mod trace;
 pub mod trampoline;
 pub mod unwind;
 pub mod userland;
@@ -99,7 +86,6 @@ pub mod gui;
 pub mod profile;
 
 pub use abi::{AbiError, Classification, call_import};
-pub use audit::{CallTargetAudit, UnresolvedCall, audit_call_targets};
 pub use error::VmError;
 pub use exec::{Engine, Execution, Native};
 pub use program::{ImportPolicy, Program, ProgramError};

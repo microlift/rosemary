@@ -16,7 +16,7 @@ use std::mem::{MaybeUninit, offset_of};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, compiler_fence};
 
 use darwin::signal::{Code, Disposition, Siginfo, Ucontext, flag, signum};
-use microlift::arch::x86_64::context::RegisterContext;
+use microlift::arch::x86_64::context::{MXCSR_MASK, RegisterContext};
 use microlift::core::exit::ExitReason;
 
 use crate::thread::ThreadState;
@@ -103,6 +103,105 @@ struct ExceptionState {
     faultvaddr: u64,
 }
 
+const FXSAVE_AREA: usize = 512;
+
+fn flags(ctx: &RegisterContext) -> u64 {
+    const ONE: u64 = 1 << 1;
+    const IF: u64 = 1 << 9;
+    let bits = [
+        (ctx.cf != 0, 1 << 0),
+        (ctx.pf(), 1 << 2),
+        (ctx.af(), 1 << 4),
+        (ctx.zf != 0, 1 << 6),
+        (ctx.sf != 0, 1 << 7),
+        (ctx.df != 0, 1 << 10),
+        (ctx.of != 0, 1 << 11),
+    ];
+    bits.into_iter()
+        .filter(|(set, _)| *set)
+        .fold(ONE | IF, |image, (_, bit)| image | bit)
+}
+
+fn set_flags(ctx: &mut RegisterContext, rflags: u64) {
+    let bit = |mask: u64| u8::from(rflags & mask != 0);
+    ctx.cf = bit(1 << 0);
+    ctx.set_pf(rflags & (1 << 2) != 0);
+    ctx.set_af(rflags & (1 << 4) != 0);
+    ctx.zf = bit(1 << 6);
+    ctx.sf = bit(1 << 7);
+    ctx.df = bit(1 << 10);
+    ctx.of = bit(1 << 11);
+}
+
+fn fxsave_image(ctx: &RegisterContext) -> [u8; FXSAVE_AREA] {
+    const FSW_TOP_SHIFT: u16 = 11;
+    const FSW_TOP: u16 = 0b111 << FSW_TOP_SHIFT;
+    const FCW: usize = 0;
+    const FSW: usize = 2;
+    const FTW: usize = 4;
+    const MXCSR: usize = 24;
+    const MXCSR_MASK_AT: usize = 28;
+    const ST0: usize = 32;
+    const XMM0: usize = 160;
+    const SLOT: usize = 16;
+    let mut area = [0u8; FXSAVE_AREA];
+    let sw = (ctx.fpu_sw & !FSW_TOP) | ((ctx.fpu_top & 0b111) << FSW_TOP_SHIFT);
+    area[FCW..FCW + 2].copy_from_slice(&ctx.fpu_cw.to_le_bytes());
+    area[FSW..FSW + 2].copy_from_slice(&sw.to_le_bytes());
+    area[FTW] = ctx.fpu_tag as u8;
+    area[MXCSR..MXCSR + 4].copy_from_slice(&ctx.mxcsr.to_le_bytes());
+    area[MXCSR_MASK_AT..MXCSR_MASK_AT + 4].copy_from_slice(&MXCSR_MASK.to_le_bytes());
+    for i in 0..8 {
+        let [mantissa, sign_exp] = ctx.fpr[(usize::from(ctx.fpu_top) + i) & 7];
+        let at = ST0 + i * SLOT;
+        area[at..at + 8].copy_from_slice(&mantissa.to_le_bytes());
+        area[at + 8..at + 10].copy_from_slice(&(sign_exp as u16).to_le_bytes());
+    }
+    for (i, [lo, hi]) in ctx.xmm.iter().enumerate() {
+        let at = XMM0 + i * SLOT;
+        area[at..at + 8].copy_from_slice(&lo.to_le_bytes());
+        area[at + 8..at + 16].copy_from_slice(&hi.to_le_bytes());
+    }
+    area
+}
+
+fn fxsave_restore(ctx: &mut RegisterContext, area: &[u8; FXSAVE_AREA]) -> Result<(), &'static str> {
+    const FSW_TOP_SHIFT: u16 = 11;
+    const FSW_TOP: u16 = 0b111 << FSW_TOP_SHIFT;
+    const FCW: usize = 0;
+    const FSW: usize = 2;
+    const FTW: usize = 4;
+    const MXCSR: usize = 24;
+    const ST0: usize = 32;
+    const XMM0: usize = 160;
+    const SLOT: usize = 16;
+    let word = |at: usize| u16::from_le_bytes([area[at], area[at + 1]]);
+    let mxcsr = u32::from_le_bytes(area[MXCSR..MXCSR + 4].try_into().unwrap());
+    if mxcsr & !MXCSR_MASK != 0 {
+        return Err("reserved MXCSR bits set, which is a #GP");
+    }
+    ctx.fpu_cw = word(FCW);
+    let sw = word(FSW);
+    ctx.fpu_sw = sw & !FSW_TOP;
+    ctx.fpu_top = (sw & FSW_TOP) >> FSW_TOP_SHIFT;
+    ctx.fpu_tag = u16::from(area[FTW]);
+    ctx.mxcsr = mxcsr;
+    for i in 0..8 {
+        let at = ST0 + i * SLOT;
+        let mantissa = u64::from_le_bytes(area[at..at + 8].try_into().unwrap());
+        let sign_exp = u64::from(word(at + 8));
+        ctx.fpr[(usize::from(ctx.fpu_top) + i) & 7] = [mantissa, sign_exp];
+    }
+    for (i, xmm) in ctx.xmm.iter_mut().enumerate() {
+        let at = XMM0 + i * SLOT;
+        *xmm = [
+            u64::from_le_bytes(area[at..at + 8].try_into().unwrap()),
+            u64::from_le_bytes(area[at + 8..at + 16].try_into().unwrap()),
+        ];
+    }
+    Ok(())
+}
+
 /// `struct __darwin_x86_thread_state64`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,7 +249,7 @@ impl Registers {
             r14: ctx.r14,
             r15: ctx.r15,
             rip: ctx.rip,
-            rflags: crate::iret::flags(ctx),
+            rflags: flags(ctx),
             cs: ctx.cs.into(),
             fs: ctx.fs.into(),
             gs: ctx.gs.into(),
@@ -176,7 +275,7 @@ impl Registers {
         ctx.r14 = self.r14;
         ctx.r15 = self.r15;
         ctx.rip = self.rip;
-        crate::iret::set_flags(ctx, self.rflags);
+        set_flags(ctx, self.rflags);
     }
 }
 
@@ -184,7 +283,7 @@ impl Registers {
 #[repr(C)]
 struct FloatState {
     reserved: [i32; 2],
-    fxsave: [u8; crate::fxsave::AREA],
+    fxsave: [u8; FXSAVE_AREA],
     reserved1: i32,
 }
 
@@ -456,10 +555,10 @@ fn run(
     // until this returns, and a host call has read its arguments already.
     let interrupted = unsafe { &*ctx };
     let before = Registers::of(interrupted);
-    let fxsave = crate::fxsave::image(interrupted);
+    let fxsave = fxsave_image(interrupted);
     let es = ExceptionState::default();
     let at = push(state, interrupted, es, action, info, mask);
-    let rsp = push_return(at, crate::retstub::address());
+    let rsp = push_return(at, 0);
 
     let mut args = RegisterContext::new();
     set_arguments(&mut args, signum, at);
@@ -486,8 +585,8 @@ fn run(
     frame.ucontext.sigmask
 }
 
-fn load_fxsave(ctx: &mut RegisterContext, area: &[u8; crate::fxsave::AREA]) {
-    if let Err(reason) = crate::fxsave::restore(ctx, area) {
+fn load_fxsave(ctx: &mut RegisterContext, area: &[u8; FXSAVE_AREA]) {
+    if let Err(reason) = fxsave_restore(ctx, area) {
         eprintln!("rosemary: a signal handler left a bad FPU state: {reason}");
     }
 }
@@ -521,7 +620,7 @@ fn push(
                 ss: before,
                 fs: FloatState {
                     reserved: [0; 2],
-                    fxsave: crate::fxsave::image(ctx),
+                    fxsave: fxsave_image(ctx),
                     reserved1: 0,
                 },
             },
@@ -615,42 +714,6 @@ pub(crate) fn trap(
     true
 }
 
-/// Continue the guest in its handler for the memory fault the instruction at
-/// `ctx.rip` took, with `ctx` the registers from before it. Answers whether there is
-/// a handler to continue in.
-pub(crate) fn fault(
-    vm: &Vm,
-    state: &ThreadState,
-    ctx: &mut RegisterContext,
-    fault: &crate::recover::Fault,
-) -> bool {
-    let signum = fault.signum;
-    let mask = darwin::signal::block(0);
-    let action = crate::signal::disposition(signum, vm);
-    // An ignored or blocked fault is taken again forever on macOS; refused here,
-    // as one with no handler is.
-    if !vm.program.is_guest_address(action.handler) || mask & bit(signum) != 0 {
-        return false;
-    }
-    crate::signal::reset_if_one_shot(signum, &action);
-
-    let info = Siginfo::raised(signum, fault.code, fault.addr);
-    // Rosetta's: no protection bit, even for a page that is mapped. FIXME (ACCURACY):
-    // a host that does not say whether the access was a store reports a load.
-    let write = match fault.write {
-        Some(true) => PF_WRITE,
-        _ => 0,
-    };
-    let es = ExceptionState {
-        trapno: T_PAGE_FAULT,
-        err: PF_USER | write,
-        faultvaddr: fault.addr,
-        ..Default::default()
-    };
-    enter_handler(state, ctx, signum, &action, &info, es, mask);
-    true
-}
-
 /// Point `ctx` at the handler of `action`, over a frame describing the registers it
 /// holds now. `mask` is the one the handler returns to.
 fn enter_handler(
@@ -666,7 +729,7 @@ fn enter_handler(
     set_arguments(ctx, signum, at);
     ctx.df = 0;
     ctx.rip = action.handler;
-    ctx.rsp = push_return(at, crate::retstub::sigreturn());
+    ctx.rsp = push_return(at, 0);
     state.rsp.set(ctx.rsp);
     darwin::signal::set_mask(mask | handler_mask(signum, action));
 }

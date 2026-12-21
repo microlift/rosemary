@@ -217,32 +217,6 @@ impl From<crate::error::VmError> for VmError {
     }
 }
 
-/// An exit, as [`crate::stats`] counts them.
-pub(crate) fn classify(exit: ExitReason, code: u32) -> crate::stats::Exit {
-    use crate::stats::Exit;
-    match exit {
-        // The end of a call this runtime made - the `int3` in [`crate::retstub`]
-        // - and not a guest breakpoint, which does not come back from `step` at
-        // all.
-        ExitReason::Breakpoint => Exit::Return,
-        ExitReason::None => Exit::Fallthrough,
-        ExitReason::ImportedFunctionCall => Exit::Import,
-        ExitReason::IndirectCall => Exit::Indirect,
-        ExitReason::Cpuid => Exit::Instruction,
-        ExitReason::UnknownJump => match TransferKind::try_from(code) {
-            Ok(TransferKind::DirectCall) => Exit::DirectCall,
-            Ok(TransferKind::RegionTail | TransferKind::NoResumePoint) => Exit::RegionTail,
-            Ok(TransferKind::Superseded) => Exit::Superseded,
-            Ok(TransferKind::IndirectJump) => Exit::IndirectJump,
-            Ok(TransferKind::Return) => Exit::ReturnOut,
-            Ok(TransferKind::DirectJump) => Exit::DirectJump,
-            Ok(TransferKind::ConditionalJump) => Exit::CondJump,
-            _ => Exit::OtherJump,
-        },
-        _ => Exit::Other,
-    }
-}
-
 impl From<AbiError> for VmError {
     fn from(e: AbiError) -> Self {
         VmError::Abi(e)
@@ -589,7 +563,7 @@ impl Vm {
         // static initializer may already ask for.
         crate::dyld::register_mapped_images(&program.report);
 
-        let cache = CodeCache::new(program.lifter_config_with(policy));
+        let cache = CodeCache::new(microlift::core::LifterConfig::default());
         // The calling thread becomes the guest's main thread: this is the stack
         // `argv` was laid out on, so it is the only one `main` can run on.
         crate::thread::install(crate::thread::ThreadState::new(stack));
@@ -826,7 +800,7 @@ impl Vm {
         }
         let rsp = args_at - 8;
         state
-            .store_return(rsp, crate::retstub::address(), &mut &self.view)
+            .store_return(rsp, 0, &mut &self.view)
             .map_err(|source| VmError::Stack { source })?;
         self.enter(state, entry, &mut ctx, rsp)
     }
@@ -900,7 +874,6 @@ impl Vm {
         // Publish the VM for the duration: a thunk called from inside a host
         // function has no other way to find it. See `crate::thunk`.
         let result = crate::thunk::with_current(self, || self.run_loop(state, ctx));
-        crate::stats::record_returns(ctx);
         state.restore_context(outer_context);
         state.leave(outer_entry);
         state.depth.set(state.depth.get() - 1);
@@ -959,12 +932,6 @@ impl Vm {
                 }
             }
 
-            // A write to generated code retires what was lifted from it, here and
-            // in every thread's tables, before anything is looked up. See
-            // [`crate::smc`].
-            if crate::smc::dirty() {
-                self.cache.drain_writes();
-            }
             state.code().catch_up();
 
             let mut missed = false;
@@ -1002,7 +969,6 @@ impl Vm {
                             .or_else(|| self.program.import_by_target(pc)),
                     };
                     if let Some(site) = site {
-                        crate::stats::record_tail_import();
                         ctx.imported_function_va = pc;
                         if self.service_site_as(site, ctx, true, Some(state))? != Redirect::None {
                             continue;
@@ -1014,9 +980,6 @@ impl Vm {
                         ctx.rsp = ctx.rsp.wrapping_add(8);
                         state.code().note_return(ctx);
                         let ret = u64::from_le_bytes(ret);
-                        if crate::retstub::is_exit(ret) {
-                            return Ok(ctx.rax);
-                        }
                         ctx.rip = ret;
                         continue;
                     }
@@ -1030,8 +993,7 @@ impl Vm {
                             .cache
                             .get_or_lift_fresh(&self.program, pc)
                             .map(|(lifted, fresh)| {
-                                if let Some(fresh) = fresh {
-                                    self.lift_successors(&lifted, &fresh, 1);
+                                if fresh.is_some() {
                                     self.queue_upgrade(pc, true);
                                 }
                                 lifted
@@ -1056,29 +1018,9 @@ impl Vm {
             // itself looks its own successor up, instead of coming back here to
             // have this loop do it.
             ctx.link_table = state.code().link_table();
-            crate::stats::record_entry(missed);
-            let exit = match crate::recover::enter(state, &translation, ctx) {
-                Ok(exit) => exit,
-                Err(fault) => {
-                    state.rsp.set(ctx.rsp);
-                    crate::recover::trace(&fault, ctx.rip);
-                    if !crate::siginfo::fault(self, state, ctx, &fault) {
-                        return Err(VmError::Fault {
-                            signum: fault.signum,
-                            addr: fault.addr,
-                            pc: ctx.rip,
-                        });
-                    }
-                    from = None;
-                    continue;
-                }
-            };
+            let _ = missed;
+            let exit = crate::cache::enter(&translation, ctx);
             state.rsp.set(ctx.rsp);
-            // Reaching here at all is what makes this a probe miss: a linked exit
-            // continues in guest code and never comes back to this loop.
-            let kind = classify(exit, ctx.exit_code);
-            crate::stats::record_exit(kind);
-            crate::stats::record_probe_miss(kind);
             from = Some(Transfer {
                 pc,
                 exit,
@@ -1110,16 +1052,6 @@ impl Vm {
         exit: ExitReason,
     ) -> Result<Option<u64>, VmError> {
         match exit {
-            // The guest returned to the stub this VM pushed and executed the
-            // one `int3` there: the function it called is finished.
-            ExitReason::Breakpoint if crate::retstub::is_exit(ctx.rip) => Ok(Some(ctx.rax)),
-
-            // A signal handler returned.
-            ExitReason::Breakpoint if crate::retstub::is_sigreturn(ctx.rip) => {
-                crate::siginfo::sigreturn(state, ctx);
-                Ok(None)
-            }
-
             // Control fell out of the *bottom* of the region.
             ExitReason::None => Ok(None),
 
@@ -1135,10 +1067,7 @@ impl Vm {
                 // address, either because the instruction there runs past the
                 // bytes it was given or because its dispatch was never offered
                 // that address.
-                Ok(TransferKind::RegionTail | TransferKind::NoResumePoint) => {
-                    crate::stats::record_tail_exit();
-                    Ok(None)
-                }
+                Ok(TransferKind::RegionTail | TransferKind::NoResumePoint) => Ok(None),
                 // An upgrade replaced the region: the loop catches up and enters the
                 // replacement at the same PC.
                 Ok(TransferKind::Superseded) => Ok(None),
@@ -1384,11 +1313,9 @@ impl Vm {
         if let Some(known) = state
             && let Some(target) = known.indirect().get(callee)
         {
-            crate::stats::record_dispatch(true);
             self.enter_guest_callee(target, resume, ctx, state)?;
             return Ok(Redirect::Call);
         }
-        crate::stats::record_dispatch(false);
 
         // A pointer read out of an import slot: the same host function the
         // import would have reached, so service it identically.
@@ -1404,8 +1331,8 @@ impl Vm {
             self.enter_guest_callee(target, resume, ctx, state)?;
             // Only this verdict is remembered, and only once it has been reached the
             // long way round.
-            if state.is_some_and(|s| s.indirect().put(callee, target)) {
-                crate::stats::record_dispatch_eviction();
+            if let Some(state) = state {
+                let _ = state.indirect().put(callee, target);
             }
             return Ok(Redirect::Call);
         }
@@ -1513,11 +1440,7 @@ impl Vm {
     /// Recompile the code lifted for `guest_va` at the run's own level, on a worker,
     /// if it was lifted provisionally. See [`crate::jit::tiered`].
     fn queue_upgrade(&self, guest_va: u64, ran: bool) {
-        if let Some(vm) = self.as_published()
-            && self.cache.is_provisional(guest_va)
-        {
-            crate::prelift::upgrade(vm, guest_va, ran);
-        }
+        let _ = (guest_va, ran);
     }
 
     /// Replace the provisional translation lifted for `guest_va`, if there is one,
@@ -1546,80 +1469,24 @@ impl Vm {
     /// Lift the code at `guest_va`, `depth` hops from code that ran, unless it is
     /// translated or being translated already. Called by [`crate::prelift`]'s workers.
     pub(crate) fn lift_ahead(&self, guest_va: u64, depth: usize) {
-        if self.cache.has_or_lifting(guest_va) || !self.lifts_ahead_at(guest_va, depth) {
-            return;
-        }
-        if let Some((lifted, fresh)) = self.cache.lift_ahead(&self.program, guest_va) {
-            self.lift_successors(&lifted, &fresh, depth + 1);
-            self.queue_upgrade(guest_va, false);
-        }
+        let _ = (guest_va, depth);
     }
 
-    /// Queue the constant targets `lifted` can leave for, `depth` hops from code
-    /// that ran, to be lifted ahead on workers - and where the calls it ends at
-    /// return to, which continue the code `lifted` came from and so are as near as it.
-    fn lift_successors(
-        &self,
-        lifted: &crate::cache::Translation,
-        fresh: &crate::cache::Fresh,
-        depth: usize,
-    ) {
-        let Some(vm) = self.as_published() else {
-            return;
-        };
-        if depth > crate::prelift::ahead_depth() {
-            return;
-        }
-        // Lock-free: a worker's `lift_ahead` checks again, claims included.
-        let returns = fresh
-            .returns
-            .iter()
-            .copied()
-            .filter(|&target| !self.cache.is_translated(target));
-        crate::prelift::ahead(vm, returns, (depth - 1).max(1));
-        let targets = lifted
-            .link_sites
-            .iter()
-            .filter(|site| site.kind == microlift::core::link::LinkSiteKind::StaticEdge)
-            .map(|site| site.target)
-            .filter(|&target| !self.cache.is_translated(target));
-        crate::prelift::ahead(vm, targets, depth);
-    }
-
-    /// Whether a lift ahead `depth` hops from code that ran may translate `guest_va`:
-    /// never an import, which the run loop services rather than lifts, and code the
-    /// guest wrote only one hop from code that ran, which is code the guest finished
-    /// writing; further out it may be memory the guest is still filling.
     fn lifts_ahead_at(&self, guest_va: u64, depth: usize) -> bool {
-        let written = crate::shims::vmmap::contains(guest_va);
-        let reachable = match written {
-            true => depth <= 1,
-            false => self.program.code_image(guest_va).is_some(),
-        };
-        reachable
-            && self.program.import_at(guest_va).is_none()
-            && self.program.import_by_target(guest_va).is_none()
+        let _ = (guest_va, depth);
+        false
     }
 
     /// Lift the code at `guest_va` on a worker, as a lift ahead of one hop, or not at
     /// all if this VM is not the process's published one: its first call lifts it.
     fn lift_hinted(&self, guest_va: u64) {
-        // A callback can be passed on every call. Avoid waking a worker
-        // just to have it find the translation already in the cache.
-        if let Some(vm) = self.as_published()
-            && !self.cache.is_translated(guest_va)
-        {
-            crate::prelift::ahead(vm, std::iter::once(guest_va), 1);
-        }
+        let _ = guest_va;
     }
 
     /// Lift the code at `guest_va` on a worker, or now if this VM is not the
     /// process's published one and so cannot be handed to another thread.
     fn lift_soon(&self, guest_va: u64) {
-        match self.as_published() {
-            Some(vm) => crate::prelift::expect(vm, [guest_va]),
-            None => self.lift_now(guest_va),
-        }
+        self.lift_now(guest_va);
     }
 
     /// This VM, if it is the process's published one: only that one can be handed to

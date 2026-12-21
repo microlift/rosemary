@@ -25,10 +25,8 @@ struct Bounce {
 
 impl Bounce {
     fn new(guest: *mut c_void, len: usize) -> Option<Self> {
-        crate::smc::refuses_kernel(guest as u64, len as u64).then(|| Bounce {
-            guest: guest.cast(),
-            bytes: vec![0; len],
-        })
+        let _ = (guest, len);
+        None
     }
 
     /// Copy out the first `filled` bytes, or all of them if it is more.

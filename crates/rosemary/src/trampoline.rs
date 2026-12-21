@@ -163,12 +163,7 @@ pub fn for_site(site: &ImportSite) -> Option<u64> {
     if !enabled() || site.resolved == 0 {
         return None;
     }
-    // The same three questions `ImportPolicy::promotion_for` asks of a static
-    // call site, asked here because the answer must be the same.
-    if crate::trace::watching(&site.symbol) {
-        return None;
-    }
-    let promotion = site.promotion()?;
+    let promotion = crate::abi::site_promotion(site)?;
 
     let mut guard = STATE.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, so the reservation happens once however many threads
@@ -255,7 +250,6 @@ pub fn open(address: u64, len: u64) {
     if !opened {
         return;
     }
-    crate::smc::track(address, end - address, libc::PROT_READ | libc::PROT_WRITE);
     OPENINGS.fetch_add(1, Ordering::AcqRel);
     if let Some(vm) = crate::thunk::current() {
         vm.retire_translations();

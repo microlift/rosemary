@@ -541,9 +541,6 @@ fn find_handler(
             }
         }
         step(&mut regs, &entry, mem)?;
-        if crate::retstub::is_exit(regs.rip) {
-            return Err(edge_of_the_walk(undecidable));
-        }
     }
     Err(UnwindError::BadFrame)
 }
@@ -586,9 +583,6 @@ fn enter_next_pad(
     }
 
     for _ in 0..MAX_FRAMES {
-        if crate::retstub::is_exit(regs.rip) {
-            return Ok(false);
-        }
         let Some(entry) = vm.program.unwind_entry(regs.rip) else {
             return Ok(false);
         };

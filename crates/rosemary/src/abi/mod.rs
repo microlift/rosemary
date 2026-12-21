@@ -242,8 +242,6 @@ pub fn call_import_with(
 #[derive(Clone, Copy)]
 pub struct Plan {
     route: Route,
-    /// `ROSEMARY_TRACE_CALL` names this symbol.
-    traced: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -275,10 +273,7 @@ pub fn plan(symbol: &str, tag: u64, host: u64) -> Plan {
             Lookup::Unknown => Route::Unknown,
         }
     };
-    Plan {
-        route,
-        traced: crate::trace::watching(symbol),
-    }
+    Plan { route }
 }
 
 /// Service one call to `symbol` as `plan`, which [`plan`] made for the same
@@ -292,13 +287,7 @@ pub fn call_planned(
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    if !plan.traced {
-        return call_route(plan.route, symbol, host, ctx, mem, callbacks);
-    }
-    crate::trace::entering(symbol, ctx);
-    let result = call_route(plan.route, symbol, host, ctx, mem, callbacks);
-    crate::trace::leaving(symbol, ctx, &result);
-    result
+    call_route(plan.route, symbol, host, ctx, mem, callbacks)
 }
 
 /// [`call_planned`], without the trace around it.

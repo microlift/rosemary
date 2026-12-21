@@ -47,8 +47,6 @@ enum Code {
     /// A trampoline compiled for this guest address alone; the module keeps its
     /// pages mapped.
     Compiled { _backend: CraneliftBackend },
-    /// A stub entering a shared [`Template`], which lives for the process.
-    Stub { _stub: crate::thunk_stub::Stub },
 }
 
 // SAFETY: as for `Translation` in `crate::cache`, and for the same reason. A
@@ -536,46 +534,11 @@ static TEMPLATES: std::sync::Mutex<Vec<Template>> = std::sync::Mutex::new(Vec::n
 /// `host_entry`, compiling the template the first time; `Ok(None)` when the
 /// signature leaves no integer argument register for the guest address.
 fn from_template(
-    signature: Option<&ThunkSignature>,
-    host_entry: u64,
-    guest_va: u64,
+    _signature: Option<&ThunkSignature>,
+    _host_entry: u64,
+    _guest_va: u64,
 ) -> Result<Option<Thunk>, String> {
-    let mut templates = TEMPLATES.lock().unwrap_or_else(|e| e.into_inner());
-    let found = templates
-        .iter()
-        .find(|t| t.host_entry == host_entry && t.signature.as_deref() == signature);
-    let (register, code) = match found {
-        Some(template) => (template.register, template.code),
-        None => {
-            let signature = signature.map(|s| Box::new(s.clone()));
-            let built = match signature.as_deref() {
-                Some(sig) => typed_function(sig, host_entry, GuestAddress::Argument),
-                None => generic_function(GuestAddress::Argument),
-            };
-            let (func, Some(register)) = built? else {
-                return Ok(None);
-            };
-            let (backend, code) = compile(func)?;
-            templates.push(Template {
-                signature,
-                host_entry,
-                register,
-                code,
-                _backend: backend,
-            });
-            (register, code)
-        }
-    };
-    drop(templates);
-    let Some(stub) = crate::thunk_stub::allocate(register, guest_va, code) else {
-        return Ok(None);
-    };
-    Ok(Some(Thunk {
-        guest: guest_va,
-        host: stub.address(),
-        _code: Code::Stub { _stub: stub },
-        _signature: None,
-    }))
+    Ok(None)
 }
 
 /// Which integer argument register comes after `sig`'s parameters, or `None` if
@@ -594,7 +557,7 @@ fn next_integer_register(sig: &Signature) -> Option<usize> {
             _ => return None,
         }
     }
-    (used < crate::thunk_stub::ARGUMENT_REGISTERS).then_some(used)
+    (used < GUEST_INT_ARGS).then_some(used)
 }
 
 /// Declares the guest address as a trailing integer parameter under
@@ -1505,7 +1468,7 @@ mod callback_abi_tests {
 
     #[test]
     fn a_signature_with_no_register_to_spare_is_compiled_per_address() {
-        let signature = word_parameters(crate::thunk_stub::ARGUMENT_REGISTERS);
+        let signature = word_parameters(GUEST_INT_ARGS);
         let entry = capture_guest as *const () as usize as u64;
         let thunk = build_typed_with_entry(0x3000, signature, entry).unwrap();
         assert!(matches!(thunk._code, Code::Compiled { .. }));

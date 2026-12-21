@@ -729,48 +729,18 @@ fn salvage() {
     out.flush();
 }
 
-/// Whether a `SIGSEGV`/`SIGBUS` is one [`crate::smc::on_fault`] answered: a
-/// store to a guarded arena page, or a copy of one the guest just unmapped.
-/// Async-signal-safe.
-fn is_guarded_write(signal: i32, info: *mut libc::siginfo_t) -> bool {
-    if signal != libc::SIGSEGV && signal != libc::SIGBUS {
-        return false;
-    }
-    // SAFETY: the kernel's own `siginfo_t`, live for the handler.
-    let Some(info) = (unsafe { info.as_ref() }) else {
-        return false;
-    };
-    // SAFETY: as above; `si_addr` is defined for both signals.
-    if !crate::smc::on_fault(unsafe { darwin::signal::fault_address(info) }) {
-        return false;
-    }
-    // The write may have changed code this thread is about to link into.
-    crate::thread::break_links();
-    true
-}
-
 /// The faults [`darwin::signal`]'s handler, which displaces this one when the guest
 /// installs a fault handler of its own, must not deliver as they are.
 pub(crate) fn fault_filter(
-    signal: i32,
-    info: *mut libc::siginfo_t,
-    context: *mut libc::c_void,
+    _signal: i32,
+    _info: *mut libc::siginfo_t,
+    _context: *mut libc::c_void,
 ) -> bool {
-    is_guarded_write(signal, info) || crate::recover::intercept(signal, info, context)
+    false
 }
 
 /// The handler. Prints, restores the previous disposition, and returns.
 extern "C" fn report(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
-    // A store to a page the code cache guarded is not a crash: unprotect, note it,
-    // and let the store retry. First, and before any lock, since the store may be a
-    // host `memcpy` as easily as lifted code. See [`crate::smc`].
-    if is_guarded_write(signal, info) {
-        return;
-    }
-    // A fault in translated code that the guest handles itself is the guest's.
-    if crate::recover::intercept(signal, info, context) {
-        return;
-    }
     // A fault *inside* this handler would recurse until the alternate stack ran
     // out, which would replace one unexplained crash with another.
     static REPORTING: AtomicBool = AtomicBool::new(false);

@@ -583,7 +583,7 @@ pub fn side_stack() -> Option<SideStackConfig> {
     static CONFIG: Option<SideStackConfig> = (cfg!(target_arch = "aarch64")
         && link_cells()
         && switch(SIDE_STACK_ENV, false))
-    .then(|| SideStackConfig::new(SIDE_STACK_PAIRS).counting_returns(crate::stats::enabled()));
+    .then(|| SideStackConfig::new(SIDE_STACK_PAIRS).counting_returns(false));
     *CONFIG
 }
 

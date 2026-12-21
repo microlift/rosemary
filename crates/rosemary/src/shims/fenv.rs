@@ -26,11 +26,25 @@ pub fn shim_for(name: &str) -> Option<Shim> {
     }
 }
 
+
+/// `TOP`, bits 11-13 of the status word.
+const FSW_TOP_SHIFT: u16 = 11;
+const FSW_TOP: u16 = 0b111 << FSW_TOP_SHIFT;
+
+fn status_word(ctx: &RegisterContext) -> u16 {
+    (ctx.fpu_sw & !FSW_TOP) | ((ctx.fpu_top & 0b111) << FSW_TOP_SHIFT)
+}
+
+fn set_status_word(ctx: &mut RegisterContext, sw: u16) {
+    ctx.fpu_sw = sw & !FSW_TOP;
+    ctx.fpu_top = (sw & FSW_TOP) >> FSW_TOP_SHIFT;
+}
+
 /// `int fegetenv(fenv_t *envp)`
 fn fegetenv(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
     let mut environment = [0u8; FENV_SIZE];
     environment[0..2].copy_from_slice(&ctx.fpu_cw.to_le_bytes());
-    environment[2..4].copy_from_slice(&crate::fxsave::status_word(ctx).to_le_bytes());
+    environment[2..4].copy_from_slice(&status_word(ctx).to_le_bytes());
     environment[4..8].copy_from_slice(&ctx.mxcsr.to_le_bytes());
     mem.write_bytes(ctx.rdi, &environment, symbol)?;
     set_int_return(ctx, 0);
@@ -54,12 +68,12 @@ fn fesetenv(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) 
     if crate::host::symbol("_FE_DFL_ENV") == Some(ctx.rdi) {
         let reset = RegisterContext::new();
         (ctx.fpu_cw, ctx.mxcsr) = (reset.fpu_cw, reset.mxcsr);
-        crate::fxsave::set_status_word(ctx, crate::fxsave::status_word(&reset));
+        set_status_word(ctx, status_word(&reset));
     } else {
         let environment = mem.read_bytes(ctx.rdi, FENV_SIZE, symbol)?;
         let word = |at: usize| u16::from_le_bytes([environment[at], environment[at + 1]]);
         ctx.fpu_cw = word(0);
-        crate::fxsave::set_status_word(ctx, word(2));
+        set_status_word(ctx, word(2));
         ctx.mxcsr = u32::from(word(4)) | (u32::from(word(6)) << 16);
     }
     set_int_return(ctx, 0);
@@ -90,6 +104,6 @@ mod tests {
 
         fesetenv("_fesetenv", &mut ctx, &mut mem).expect("restored");
         assert_eq!((ctx.fpu_cw, ctx.mxcsr), (0x037b, 0x1da0));
-        assert_eq!(crate::fxsave::status_word(&ctx), 0x7020);
+        assert_eq!(status_word(&ctx), 0x7020);
     }
 }

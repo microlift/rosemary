@@ -1,11 +1,7 @@
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-use rosemary::{
-    Classification, Engine, Execution, ImportPolicy, Native, Program, audit_call_targets,
-    startup,
-};
+use rosemary::{Engine, Execution, Native, Program, startup};
 
 use clap::{Args, Parser, Subcommand};
 
@@ -37,15 +33,9 @@ extern "C" fn confine() {
 /// `path` is this host's - it is what gets opened - and `guest` is the spelling
 /// the guest is given, which under a prefix is not the same string. See
 /// `docs/prefixes.md`.
-fn run(
-    path: &str,
-    guest: &str,
-    args: Vec<OsString>,
-    policy: ImportPolicy,
-) -> ExitCode {
+fn run(path: &str, guest: &str, args: Vec<OsString>) -> ExitCode {
     let mut argv = vec![OsString::from(guest)];
     argv.extend(args);
-    rosemary::stats::start();
 
     darwin::spawn::set_emulation(None);
     if let Err(e) = prefix_cli::ensure_cxx_runtime(Engine::Native) {
@@ -191,9 +181,6 @@ fn imply_builtin_runtime() {
 /// How a guest is run; shared by `rosemary run` and the bare form.
 #[derive(Args, Debug, Default)]
 struct RunOptions {
-    /// Turn every import into a VM exit instead of binding known ones directly
-    #[arg(long)]
-    slow: bool,
     /// Enable the built-in Objective-C runtime's fail-fast checks (needs ROSEMARY_OBJC=builtin)
     #[arg(long)]
     objc_debug: bool,
@@ -214,15 +201,9 @@ struct Target {
     #[command(flatten)]
     run: RunOptions,
     /// Report what loading the program finds instead of running it: images,
-    /// imports, ABI coverage, Objective-C metadata and one lifted region
+    /// imports and Objective-C metadata
     #[arg(long)]
     analyze: bool,
-    /// With the analysis, also check every direct call target (implies --analyze)
-    #[arg(long)]
-    audit: bool,
-    /// With the analysis, print the lifted IR (implies --analyze)
-    #[arg(long)]
-    ir: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -273,36 +254,6 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
-    /// Compile a program's x86-64 code into the on-disk code cache without running it
-    Aot(AotOptions),
-}
-
-#[derive(Args, Debug)]
-struct AotOptions {
-    /// Mach-O executable or .app bundle
-    path: OsString,
-    /// Stop starting new work after this many seconds and write what finished
-    #[arg(long, value_name = "SECONDS")]
-    deadline: Option<u64>,
-    /// Compiler threads (default: one per CPU)
-    #[arg(long)]
-    threads: Option<usize>,
-    /// Leave images that already have a cache file alone
-    #[arg(long)]
-    only_missing: bool,
-    /// Continue in a detached, lowest-priority process and return at once
-    #[arg(long)]
-    detach: bool,
-    /// Compile only what earlier runs executed and what start-up needs
-    #[arg(long)]
-    hot_only: bool,
-    /// Build images with no cache file, and rebuild the start-up part of those whose
-    /// runs have since compiled enough uncached code; leave the rest alone
-    #[arg(long)]
-    refresh: bool,
-    /// Do not draw the live status panel on a terminal
-    #[arg(long)]
-    no_progress: bool,
 }
 
 fn main() -> ExitCode {
@@ -316,7 +267,6 @@ fn main() -> ExitCode {
         Some(Command::Prefix { args }) => prefix_cli::command(args.into_iter()),
         Some(Command::Server { args }) => server_cli::command(args.into_iter()),
         Some(Command::Desktop { args }) => desktop_cli::command(args.into_iter()),
-        Some(Command::Aot(options)) => aot(options),
         Some(Command::Run {
             options,
             mut program,
@@ -332,8 +282,8 @@ fn main() -> ExitCode {
                 eprintln!("rosemary: no program given; see `rosemary --help`");
                 return ExitCode::FAILURE;
             };
-            match t.analyze || t.audit || t.ir {
-                true => analyze(path, t.ir, t.audit),
+            match t.analyze {
+                true => analyze(path),
                 false => launch(path, &t.run, t.args),
             }
         }
@@ -347,17 +297,7 @@ fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode
     prefix_cli::settle_prefix();
     #[cfg(target_os = "macos")]
     imply_builtin_runtime();
-    // `--slow` turns every import into a VM exit.
-    let policy = match options.slow {
-        true => ImportPolicy::AlwaysSlow,
-        false => ImportPolicy::FastWhenKnown,
-    };
     let objc_debug = options.objc_debug;
-    // Before anything can ask which prefix this is, including the paths
-    // published below.
-    prefix_cli::settle_prefix();
-    #[cfg(target_os = "macos")]
-    imply_builtin_runtime();
     // The guest's *arguments* are bytes; its own path is not. Refused by
     // name rather than converted, because every later use of it - the
     // bundle layout, `_NSGetExecutablePath`, the fault reports - is text.
@@ -434,7 +374,7 @@ fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode
         // strictly better than not running.
         eprintln!("rosemary: could not re-execute from the bundle mirror: {e}");
     }
-    run(path, &guest, args, policy)
+    run(path, &guest, args)
 }
 
 /// LaunchServices' rule that an application runs once, before the program is
@@ -495,46 +435,8 @@ fn claim_application(
     }
 }
 
-/// `rosemary aot`: load the program as `run` would, compile it into the code
-/// cache, and exit without running it.
-fn aot(options: AotOptions) -> ExitCode {
-    if options.detach
-        && let Err(e) = rosemary::aot::spawn::detach()
-    {
-        eprintln!("rosemary: aot: could not detach: {e}");
-        return ExitCode::FAILURE;
-    }
-    prefix_cli::settle_prefix();
-    #[cfg(target_os = "macos")]
-    imply_builtin_runtime();
-    let Some(layout) = rosemary::aot::Layout::current() else {
-        eprintln!(
-            "rosemary: aot: the code cache is disabled ({}) or has nowhere to go",
-            rosemary::aot::CACHE_ENV
-        );
-        return ExitCode::FAILURE;
-    };
-    let Some(path) = options.path.to_str().map(program_path) else {
-        eprintln!("rosemary: the program's path is not valid UTF-8");
-        return ExitCode::FAILURE;
-    };
-    let executable = match rosemary::bundle::executable(std::path::Path::new(&path)) {
-        Ok(executable) => executable,
-        Err(e) => {
-            eprintln!("rosemary: {path}: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let Some(path) = executable.to_str() else {
-        eprintln!("rosemary: the bundle executable's path is not valid UTF-8");
-        return ExitCode::FAILURE;
-    };
-    eprintln!("rosemary: AOT compilation requires the emulated backend, which is not compiled in");
-    return ExitCode::FAILURE;
-}
-
 /// Load `path` without running it and report what was found.
-fn analyze(path: OsString, show_ir: bool, audit_calls: bool) -> ExitCode {
+fn analyze(path: OsString) -> ExitCode {
     let Some(path) = path.to_str().map(str::to_owned) else {
         eprintln!("rosemary: the program's path is not valid UTF-8");
         return ExitCode::FAILURE;
@@ -608,25 +510,6 @@ fn analyze(path: OsString, show_ir: bool, audit_calls: bool) -> ExitCode {
         }
     }
 
-    // What it would take to *call* each of those imports. An unknown symbol is
-    // the only entry that matters.
-    let classified = program.classify_imports();
-    let count = |want: fn(&Classification) -> bool| classified.values().filter(|c| want(c)).count();
-    println!(
-        "  abi: {} fast, {} slow, {} refused, {} unknown",
-        count(|c| matches!(c, Classification::Fast)),
-        count(|c| matches!(c, Classification::Slow)),
-        count(|c| matches!(c, Classification::Refused(_))),
-        count(|c| matches!(c, Classification::Unknown)),
-    );
-    for (symbol, class) in &classified {
-        match class {
-            Classification::Unknown => println!("  abi: {symbol} has no signature"),
-            Classification::Refused(reason) => println!("  abi: {symbol} refused: {reason}"),
-            _ => {}
-        }
-    }
-
     // What the guest declares to the Objective-C runtime.
     for img in &program.report.images {
         let Some(objc) = &img.objc else { continue };
@@ -655,11 +538,5 @@ fn analyze(path: OsString, show_ir: bool, audit_calls: bool) -> ExitCode {
         }
     }
 
-    // One lift, on demand, of the region control would actually reach first.
-    eprintln!("rosemary: lifting requires the emulated backend, which is not compiled in");
-    if show_ir || audit_calls {
-        eprintln!("rosemary: --ir and --audit require the emulated backend");
-        return ExitCode::FAILURE;
-    }
     ExitCode::SUCCESS
 }

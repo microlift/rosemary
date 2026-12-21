@@ -249,32 +249,20 @@ unsafe extern "C" fn syscall(ctx: *mut RegisterContext) {
 }
 
 /// Perform the instructions the recompiler declined to lift, at the PC it left.
-unsafe extern "C" fn interpret(ctx: *mut RegisterContext, instructions: u64) {
+unsafe extern "C" fn interpret(ctx: *mut RegisterContext, _instructions: u64) {
     // SAFETY: as in `import_call`.
     let ctx = unsafe { &mut *ctx };
     let Some(vm) = crate::thunk::current() else {
         no_vm("an instruction for the interpreter")
     };
-    let state = crate::thread::current();
-    publish_rsp(state, ctx);
-    // `AssertUnwindSafe` for the reason `caught` gives: a panic here is a bug in
-    // this runtime, and one worth reporting rather than aborting on.
-    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::interp::run(ctx, &mut vm.view(), instructions)
-    }));
-    match done {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => abort(vm, ctx, err),
-        // The PC advances per finished instruction, so it names the one that panicked.
-        Err(payload) => abort(
-            vm,
-            ctx,
-            crate::vm::VmError::Interpret {
-                pc: ctx.rip,
-                what: format!("the runtime panicked: {}", panic_message(&*payload)),
-            },
-        ),
-    }
+    abort(
+        vm,
+        ctx,
+        crate::vm::VmError::Interpret {
+            pc: ctx.rip,
+            what: "the interpreter is not compiled in".into(),
+        },
+    )
 }
 
 /// The callbacks every guest context carries. See [`crate::vm::Vm::enter`].
@@ -324,7 +312,7 @@ impl ImportRegistry for DynamicImports {
 
 /// `site` as an inline call, if it is one an inline call can express.
 fn fast_import(site: &crate::program::ImportSite) -> Option<ImportKind> {
-    if site.resolved == 0 || crate::trace::watching(&site.symbol) || site.patchable() {
+    if site.resolved == 0 || site.patchable() {
         return None;
     }
     // Guest-resolved is the exclusion that cannot be skipped, and it is not
@@ -333,7 +321,7 @@ fn fast_import(site: &crate::program::ImportSite) -> Option<ImportKind> {
     if vm.program.is_guest_address(site.resolved) {
         return None;
     }
-    let promotion = site.promotion()?;
+    let promotion = crate::abi::site_promotion(site)?;
     Some(ImportKind::Fast(crate::abi::fast_import(site, &promotion)))
 }
 
