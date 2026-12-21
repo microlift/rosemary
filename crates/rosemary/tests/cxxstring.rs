@@ -238,50 +238,6 @@ fn mutex_fixture() -> Option<String> {
         .clone()
 }
 
-#[test]
-fn no_inlined_import_targets_guest_memory() {
-    let Some(path) = mutex_fixture() else {
-        skip!("no x86_64 C++ toolchain");
-    };
-    // `load_executable`, not `load`: the question is about real mappings, and
-    // the inspectable form places images nominally.
-    let program = rosemary::Program::load_executable(&path, &[]).expect("load");
-    let config = program.lifter_config();
-
-    let mut promoted_into_libcxx = 0;
-    for (&site, kind) in config.imports.iter() {
-        let microlift::core::bridge::ImportKind::Fast(import) = kind else {
-            continue;
-        };
-        let target = import.symbol.value as usize as u64;
-        assert!(
-            !program.is_guest_address(target),
-            "the call site at {site:#x} would inline a native call to {} at {target:#x}, \
-             which is guest memory and is not executable",
-            import.symbol.name
-        );
-        promoted_into_libcxx += 1;
-    }
-    assert!(
-        promoted_into_libcxx > 0,
-        "nothing was promoted at all; the test proves nothing"
-    );
-
-    // And the other half: the describable libc++ entry points really are
-    // present and really do resolve into the guest, so the assertion above had
-    // something to catch.
-    let guest_resolved = program
-        .report
-        .bindings()
-        .filter(|b| b.symbol.contains("5mutex") && program.is_guest_address(b.resolved))
-        .count();
-    assert!(
-        guest_resolved > 0,
-        "the fixture imported no guest-resolved std::mutex entry points, so this \
-         test cannot see the bug it exists for"
-    );
-}
-
 /// The fixture above must actually run, not merely link.
 #[test]
 fn the_mutex_fixture_agrees_with_itself() {

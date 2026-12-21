@@ -45,8 +45,6 @@ sha2.workspace = true
 libc.workspace = true
 static_init.workspace = true
 clap = { version = "4", features = ["derive"] }
-iced-x86 = "1"
-microlift = { path = "../microlift", features = ["disasm", "runtime"] }
 # `override` feature disabled on macOS for now because it has a bug where it improperly sets `_malloc_fork` info,
 # causing child processes to get their memory allocator corrupted.
 [target.'cfg(target_os = "macos")'.dependencies]

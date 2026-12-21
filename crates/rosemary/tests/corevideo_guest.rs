@@ -364,61 +364,6 @@ fn native_aarch64_rosemary_corevideo_pixel_buffers_cross_the_guest_abi() {
     assert_eq!(out, "corevideo pixel buffer abi ok\n", "stderr: {err}");
 }
 
-#[test]
-fn x86_64_guest_registers_marshal_pixel_buffer_create_and_boolean_returns() {
-    use machish::memory::{AddressSpace, BufferSpace, Placement};
-    use microlift::arch::x86_64::context::RegisterContext;
-    use rosemary::abi::{GuestMemory, marshal, table};
-
-    const STACK: u64 = 0x2_3000_0000;
-    let mut mem = BufferSpace::new(STACK);
-    mem.reserve(4096, 16, Placement::Fixed(STACK))
-        .expect("test guest stack");
-    AddressSpace::write(&mut mem, STACK, &[0; 16]).expect("initialize stack");
-
-    let abi = match table::lookup(0, "CVPixelBufferCreate") {
-        table::Lookup::Known(abi) => abi,
-        _ => panic!("missing CVPixelBufferCreate ABI declaration"),
-    };
-    let mut buffer: corefoundation::base::CFTypeRef = std::ptr::null();
-    let mut regs = RegisterContext::new();
-    regs.rsp = STACK;
-    regs.rdi = 0;
-    regs.rsi = 7;
-    regs.rdx = 5;
-    regs.rcx = u64::from(u32::from_be_bytes(*b"420v"));
-    regs.r8 = 0;
-    regs.r9 = (&mut buffer as *mut corefoundation::base::CFTypeRef) as u64;
-    marshal::call(
-        "CVPixelBufferCreate",
-        abi,
-        corevideo::pixel_buffer::CVPixelBufferCreate as *const () as usize as u64,
-        &mut regs,
-        &mem as &dyn GuestMemory,
-    )
-    .expect("ABI call succeeds");
-    assert_eq!(regs.rax as u32 as i32, 0);
-    assert!(!buffer.is_null());
-
-    let bool_abi = match table::lookup(0, "CVPixelBufferIsPlanar") {
-        table::Lookup::Known(abi) => abi,
-        _ => panic!("missing CVPixelBufferIsPlanar ABI declaration"),
-    };
-    regs = RegisterContext::new();
-    regs.rsp = STACK;
-    regs.rdi = buffer as u64;
-    marshal::call(
-        "CVPixelBufferIsPlanar",
-        bool_abi,
-        corevideo::pixel_buffer::CVPixelBufferIsPlanar as *const () as usize as u64,
-        &mut regs,
-        &mem as &dyn GuestMemory,
-    )
-    .expect("Boolean ABI call succeeds");
-    assert_eq!(regs.rax & 0xff, 1);
-    unsafe { corevideo::pixel_buffer::CVPixelBufferRelease(buffer) };
-}
-
 const COREGRAPHICS_GUEST: &str = include_str!("fixtures/corevideo_coregraphics.c");
 
 #[test]
