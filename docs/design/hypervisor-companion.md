@@ -189,7 +189,8 @@ thread is a host thread with its own vCPU. Its stack, `pthread_t` and kevent are
 `workq_create_threadstack` lays them out. A thread that returns from an item parks on the host and later re-enters
 `start_wqthread` with `WQ_FLAG_THREAD_REUSE`. One parked for 5 s (`wq_reduce_pool_window`) is sent into
 `start_wqthread` with `WQ_EXIT_THREAD_NKEVENT`, which makes libpthread end it with `bsdthread_terminate`, as
-`workq_unpark_for_death_and_unlock` does. Constrained items are limited to one per CPU. A constrained thread
+`workq_unpark_for_death_and_unlock` does. A request goes to the thread parked last, as in xnu, so a light load reuses
+a few warm threads and the rest end. Constrained items are limited to one per CPU. A constrained thread
 that blocks in a forwarded wait (`ulock`, `psynch`, `mach_msg`, semaphores) stops counting against the limit, as xnu's
 scheduler callback arranges. `FIXME (ACCURACY)`: requests are served FIFO, not by QoS.
 
