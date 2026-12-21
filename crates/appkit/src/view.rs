@@ -2434,6 +2434,25 @@ pub unsafe fn presentation_frame(view: Id) -> Option<Frame> {
     Some(frame)
 }
 
+/// Whether `view` covers all its window shows below the titlebar.
+pub(crate) fn fills_window(view: Id) -> bool {
+    let size = frame_of(view).size;
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return false;
+    }
+    // SAFETY: a view of this crate's, whose window's content view is another.
+    let (view, content) = unsafe {
+        let content = crate::window::content_view_of(window_of(view));
+        (presentation_frame(view), presentation_frame(content))
+    };
+    view.zip(content).is_some_and(|(view, content)| {
+        view.x <= content.x
+            && view.y <= content.y
+            && view.x + view.width as i32 >= content.x + content.width as i32
+            && view.y + view.height as i32 >= content.y + content.height as i32
+    })
+}
+
 /// Where `layer`, the layer of `view`, shows contents of `size` pixels, in the
 /// window pixels [`presentation_frame`] answers in: the view's own frame under
 /// the default `resize` gravity, and otherwise the contents at their own size,
@@ -4814,6 +4833,58 @@ mod tests {
         );
         crate::backing::forget(native);
         objc::arc::release(window);
+    }
+
+    /// Whichever was last given a picture: a view that takes a new surface
+    /// gives its overlay up and sets it again.
+    #[test]
+    fn overlapping_overlays_are_stacked_as_their_views_are() {
+        const BELOW: [u8; 4] = [0, 0, 255, 255];
+        const ABOVE: [u8; 4] = [0, 255, 0, 255];
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        if !sdl3::may_pump() {
+            return;
+        }
+        let frame = |width, height| NSRect {
+            origin: NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize { width, height },
+        };
+        let create = |class: &std::ffi::CStr| {
+            objc::object::create_instance(objc::class::lookup(class).unwrap(), 0)
+        };
+        let view = |frame| unsafe {
+            init_with_frame(create(c"NSView"), objc::sel::get("initWithFrame:"), frame)
+        };
+        let window = create(c"NSWindow");
+        let content = view(frame(64.0, 64.0));
+        let (below, above) = (view(frame(64.0, 64.0)), view(frame(64.0, 64.0)));
+        unsafe {
+            let init: unsafe extern "C" fn(Id, Sel, NSRect, u64, u64, u8) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let init_window = objc::sel::get("initWithContentRect:styleMask:backing:defer:");
+            init(window, init_window, frame(64.0, 64.0), 0, 2, 0);
+            let send: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            send(window, objc::sel::get("setContentView:"), content);
+            send(content, objc::sel::get("addSubview:"), below);
+            send(content, objc::sel::get("addSubview:"), above);
+            send(window, objc::sel::get("orderFront:"), std::ptr::null_mut());
+        }
+        let show = |view, color: [u8; 4]| {
+            crate::backing::set_overlay(
+                view,
+                crate::backing::Overlay {
+                    width: 1,
+                    height: 1,
+                    picture: crate::backing::Picture::Pixels(color.to_vec()),
+                },
+            );
+        };
+        show(above, ABOVE);
+        show(below, BELOW);
+        assert_eq!(crate::backing::shown_pixel_for_tests(window, 32, 32), ABOVE);
     }
 
     /// A drawable larger than its layer, under a gravity other than `resize`,

@@ -1,7 +1,9 @@
 //! Entry points whose arguments or effects need changing on the way to the
 //! driver.
 
+use std::collections::BTreeSet;
 use std::ffi::{CStr, c_void};
+use std::sync::Mutex;
 
 use crate::driver::Entry;
 
@@ -17,8 +19,8 @@ pub fn address(name: &str) -> Option<u64> {
     let f = match name {
         "glDrawElements" => draw_elements as *const (),
         "glBindVertexArrayAPPLE" => bind_vertex_array as *const (),
-        "glGenVertexArraysAPPLE" => gen_vertex_arrays as *const (),
-        "glDeleteVertexArraysAPPLE" => delete_vertex_arrays as *const (),
+        "glGenVertexArrays" | "glGenVertexArraysAPPLE" => gen_vertex_arrays as *const (),
+        "glDeleteVertexArrays" | "glDeleteVertexArraysAPPLE" => delete_vertex_arrays as *const (),
         "glFlush" => flush as *const (),
         "glFinish" => finish as *const (),
         "glBindTexture" => crate::surface::bind_texture as *const (),
@@ -105,20 +107,71 @@ unsafe extern "C" fn bind_vertex_array(array: u32) {
     }
 }
 
+/// The vertex array names guests hold, in every context.
+///
+/// Apple's contexts share vertex arrays with their share group (Technical Q&A
+/// QA1248), so a program may delete a closed panel's array with its main
+/// context current. A host driver numbers each context's from 1, where that
+/// deletes the main context's own. So no name is given out twice while held.
+///
+/// FIXME (ACCURACY): the arrays themselves are still their context's alone:
+/// one bound in another context is refused, and one deleted from another
+/// lives as long as its context.
+static VERTEX_ARRAYS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
 unsafe extern "C" fn gen_vertex_arrays(count: i32, arrays: *mut u32) {
-    if let Some(entry) = vao_entry(c"glGenVertexArrays", c"glGenVertexArraysAPPLE") {
-        // SAFETY: both spellings are `void (GLsizei, GLuint *)`.
-        let f: unsafe extern "C" fn(i32, *mut u32) = unsafe { std::mem::transmute(entry) };
-        unsafe { f(count, arrays) };
+    let (Some(generate), Some(delete)) = (
+        vao_entry(c"glGenVertexArrays", c"glGenVertexArraysAPPLE"),
+        vao_entry(c"glDeleteVertexArrays", c"glDeleteVertexArraysAPPLE"),
+    ) else {
+        return;
+    };
+    // SAFETY: both spellings are `void (GLsizei, GLuint *)`.
+    let generate: unsafe extern "C" fn(i32, *mut u32) = unsafe { std::mem::transmute(generate) };
+    // SAFETY: both spellings are `void (GLsizei, const GLuint *)`.
+    let delete: unsafe extern "C" fn(i32, *const u32) = unsafe { std::mem::transmute(delete) };
+    if count <= 0 || arrays.is_null() {
+        // SAFETY: nothing is written; the driver raises the guest's error.
+        unsafe { generate(count.min(0), arrays) };
+        return;
     }
+    let mut held = VERTEX_ARRAYS.lock().unwrap_or_else(|e| e.into_inner());
+    // Kept until the end, so that the driver does not offer them again.
+    let mut taken = Vec::new();
+    for i in 0..count as usize {
+        let name = loop {
+            let mut name = 0;
+            // SAFETY: one name into a local.
+            unsafe { generate(1, &mut name) };
+            if name == 0 || held.insert(name) {
+                break name;
+            }
+            taken.push(name);
+        };
+        // SAFETY: the guest's array holds `count` names.
+        unsafe { *arrays.add(i) = name };
+    }
+    // SAFETY: names just generated in this context, which nothing uses.
+    unsafe { delete(taken.len() as i32, taken.as_ptr()) };
 }
 
 unsafe extern "C" fn delete_vertex_arrays(count: i32, arrays: *const u32) {
-    if let Some(entry) = vao_entry(c"glDeleteVertexArrays", c"glDeleteVertexArraysAPPLE") {
-        // SAFETY: both spellings are `void (GLsizei, const GLuint *)`.
-        let f: unsafe extern "C" fn(i32, *const u32) = unsafe { std::mem::transmute(entry) };
-        unsafe { f(count, arrays) };
+    let Some(entry) = vao_entry(c"glDeleteVertexArrays", c"glDeleteVertexArraysAPPLE") else {
+        return;
+    };
+    if count > 0 && !arrays.is_null() {
+        // SAFETY: the guest's array holds `count` names.
+        let names = unsafe { std::slice::from_raw_parts(arrays, count as usize) };
+        let mut held = VERTEX_ARRAYS.lock().unwrap_or_else(|e| e.into_inner());
+        for name in names {
+            held.remove(name);
+        }
     }
+    // SAFETY: both spellings are `void (GLsizei, const GLuint *)`.
+    let f: unsafe extern "C" fn(i32, *const u32) = unsafe { std::mem::transmute(entry) };
+    // SAFETY: the guest's call, passed on. A name of another context's is
+    // unused in this one, which GL ignores.
+    unsafe { f(count, arrays) };
 }
 
 #[cfg(target_os = "macos")]
@@ -158,4 +211,37 @@ unsafe extern "C" fn finish() {
         unsafe { real() };
     }
     appkit::opengl::present_single_buffered();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleting_another_contexts_vertex_array_leaves_this_ones() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        use sdl3::video;
+        if !video::gl_load_library() {
+            return;
+        }
+        let flags = video::flags::OPENGL | video::flags::HIDDEN;
+        let window = video::create_window(c"test", 1, 1, flags).expect("GL window");
+        let main = video::gl_create_context(window).expect("GL context");
+        let panel = video::gl_create_context(window).expect("GL context");
+        let is_array: unsafe extern "C" fn(u32) -> u8 =
+            unsafe { std::mem::transmute(video::gl_proc_address(c"glIsVertexArray").unwrap()) };
+        let (mut mains, mut panels) = (0, 0);
+        unsafe {
+            assert!(video::gl_make_current(window, main));
+            gen_vertex_arrays(1, &mut mains);
+            assert!(video::gl_make_current(window, panel));
+            gen_vertex_arrays(1, &mut panels);
+            assert!(video::gl_make_current(window, main));
+            bind_vertex_array(mains);
+            delete_vertex_arrays(1, &panels);
+            assert_eq!(is_array(mains), 1);
+        }
+    }
 }

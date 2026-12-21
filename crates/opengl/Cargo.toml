@@ -16,5 +16,8 @@ static_init.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
 
+[dev-dependencies]
+sdl3 = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

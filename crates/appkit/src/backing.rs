@@ -3776,6 +3776,20 @@ pub(crate) fn compose_window_for_tests(window: Id) {
     compose_window(window);
 }
 
+/// What `window` shows at a pixel, overlays included, as B, G, R, A.
+#[cfg(test)]
+pub(crate) fn shown_pixel_for_tests(window: Id, x: usize, y: usize) -> [u8; 4] {
+    compose_window(window);
+    // SAFETY: a window this crate made.
+    let sdl = unsafe { crate::window::sdl_window(window) };
+    let stores = STORES.lock().unwrap();
+    let store = &stores.as_ref().unwrap()[&(sdl as usize)];
+    let (composed, _) = compose(sdl, store);
+    let shown = composed.as_ref().unwrap_or(store);
+    let at = (y * shown.width as usize + x) * 4;
+    shown.pixels[at..at + 4].try_into().unwrap()
+}
+
 fn compose_window(window: Id) {
     // First, so it drops last: after every lock below is released.
     let _owed = crate::coreanimation::defer_releases();
@@ -3880,7 +3894,9 @@ fn compose_window(window: Id) {
                 .any(|p| views.contains_key(&(p.view as usize)))
         }) || placed
             .iter()
-            .any(|p| crate::coreanimation::has_tree(crate::view::layer_of(p.view)));
+            .any(|p| crate::coreanimation::has_tree(crate::view::layer_of(p.view)))
+            // Overlays are drawn over what is composed here.
+            || placed.iter().any(|p| overlaid.contains(&(p.view as usize)));
         if !drawn {
             return;
         }
@@ -4709,13 +4725,19 @@ pub fn native_dma_above_metal(sdl: sdl3::Window) -> Vec<usize> {
 ///
 /// The view must call [`remove_overlay`] before it is deallocated.
 pub fn set_overlay(view: Id, overlay: Overlay) {
-    {
+    let replaced = {
         let mut overlays = OVERLAYS.lock().unwrap_or_else(|e| e.into_inner());
         match overlays.iter_mut().find(|(key, _)| *key == view as usize) {
-            Some((_, existing)) => *existing = overlay,
-            None => overlays.push((view as usize, overlay)),
+            Some((_, existing)) => {
+                *existing = overlay;
+                true
+            }
+            None => {
+                overlays.push((view as usize, overlay));
+                false
+            }
         }
-    }
+    };
     OVERLAY_REVISIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4723,7 +4745,11 @@ pub fn set_overlay(view: Id, overlay: Overlay) {
             view as usize,
             NEXT_OVERLAY_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         );
-    mark_window_of(view);
+    // What is under a picture does not change with it, so a video or a 3D
+    // view's next frame has its window presented again, not redrawn.
+    if !replaced || !touch_window_of(view) {
+        mark_window_of(view);
+    }
     crate::view::invalidate_metal_scene_for_view(view);
 }
 
@@ -4760,19 +4786,34 @@ pub fn covered(sdl: sdl3::Window, layer: Id) -> Vec<Rect> {
 /// an overlay on a window nothing else draws into still has to reach the
 /// screen.
 fn mark_window_of(view: Id) {
-    // SAFETY: a live view, which both callers are passed.
-    let Some(frame) = (unsafe { crate::view::presentation_frame(view) }) else {
-        return;
+    if let Some((window, rect)) = place_of(view) {
+        damage(window, rect);
+    }
+}
+
+/// Have `view`'s window present its composite again where the view is.
+/// Whether it has one.
+fn touch_window_of(view: Id) -> bool {
+    let Some((window, rect)) = place_of(view) else {
+        return false;
     };
-    damage(
-        frame.window,
-        Rect {
-            x: i64::from(frame.x),
-            y: i64::from(frame.y),
-            width: i64::from(frame.width),
-            height: i64::from(frame.height),
-        },
-    );
+    let mut stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
+    let store = stores
+        .as_mut()
+        .and_then(|stores| stores.get_mut(&(window as usize)));
+    store.map(|store| store.touch_region(rect)).is_some()
+}
+
+fn place_of(view: Id) -> Option<(sdl3::Window, Rect)> {
+    // SAFETY: a live view, which every caller is passed.
+    let frame = unsafe { crate::view::presentation_frame(view) }?;
+    let rect = Rect {
+        x: i64::from(frame.x),
+        y: i64::from(frame.y),
+        width: i64::from(frame.width),
+        height: i64::from(frame.height),
+    };
+    Some((frame.window, rect))
 }
 
 /// The store with every visible pixel overlay of `window` drawn over it, or
@@ -4787,7 +4828,20 @@ pub(crate) fn gpu_overlay_instances_for_tests(
 }
 
 fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverlay>) {
+    // Back to front, as the last composite placed the views.
+    let order: HashMap<usize, usize> = WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|windows| windows.get(&(window as usize)))
+        .map(|state| state.placed.iter().map(|(view, ..)| *view))
+        .into_iter()
+        .flatten()
+        .zip(0..)
+        .collect();
     let overlays = OVERLAYS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stacked: Vec<_> = overlays.iter().collect();
+    stacked.sort_by_key(|(view, _)| order.get(view));
     let mut composed: Option<Store> = None;
     let mut gpu = Vec::new();
     let allowed = logical_pixel_bounds(
@@ -4799,7 +4853,7 @@ fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverla
             height: i64::from(store.height),
         },
     );
-    for (view, overlay) in overlays.iter() {
+    for (view, overlay) in stacked {
         let view = *view as Id;
         // SAFETY: an overlay is removed before its view is deallocated.
         let shown = unsafe { crate::view::window_of(view) };
