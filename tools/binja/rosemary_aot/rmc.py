@@ -16,7 +16,8 @@ from enum import IntEnum
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
 IMAGE_MAGIC = b"MLIMAGE2"
-IMAGE_FORMAT_VERSION = 7
+IMAGE_FORMAT_V7 = 7
+IMAGE_FORMAT_V8 = 8
 CACHE_MAGIC = b"RMAOTv4\0"
 
 # Microlift `image::file`.
@@ -69,6 +70,19 @@ class DecisionKind(IntEnum):
     # Legacy: a bridge whose effects were not recorded.
     BRIDGE = 3
     CONFIGURED_BRIDGE = 4
+
+
+class FaultNodeKind(IntEnum):
+    INT = 0
+    VECTOR = 1
+    FRAME = 2
+    CONST = 3
+    OP = 4
+
+
+# Microlift `core::fault` limits.
+MAX_FAULT_FIELDS = 64
+FAULT_OP_COUNT = 18
 
 
 _SHARED_GUEST_ADDRESS = 0
@@ -134,6 +148,8 @@ class RegionMeta:
     link_sites: List[Tuple[int, LinkSiteKind]] = field(default_factory=list)
     import_decisions: List[Tuple[int, ImportDecision]] = field(default_factory=list)
     map: List[Tuple[int, int, int]] = field(default_factory=list)
+    # (host offset relative to the body, lift-time guest VA) pairs.
+    fault_sites: List[Tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -162,6 +178,7 @@ _HEADER_WORDS = (
 
 @dataclass(frozen=True)
 class Header:
+    version: int
     isa_fingerprint: int
     config_fingerprint: int
     text_offset: int
@@ -180,13 +197,15 @@ class Header:
         if data[:8] != IMAGE_MAGIC:
             raise FormatError("not a microlift image")
         version = int.from_bytes(data[8:12], "little")
-        if version != IMAGE_FORMAT_VERSION:
-            raise FormatError(f"image format version {version}, this plugin reads {IMAGE_FORMAT_VERSION}")
+        if version not in (IMAGE_FORMAT_V7, IMAGE_FORMAT_V8):
+            raise FormatError(
+                f"image format version {version}, this plugin reads {IMAGE_FORMAT_V7} and {IMAGE_FORMAT_V8}"
+            )
         words = _u64s(data[16 : 16 + 8 * (len(_HEADER_WORDS) + 2 * len(_SECTIONS))])
         fields = dict(zip(_HEADER_WORDS, words))
         rest = words[len(_HEADER_WORDS) :]
         sections = {name: Section(rest[2 * i], rest[2 * i + 1]) for i, name in enumerate(_SECTIONS)}
-        return Header(sections=sections, **fields)
+        return Header(version=version, sections=sections, **fields)
 
     def validate(self, file_len: int) -> None:
         inside = lambda offset, length: offset + length <= file_len
@@ -509,6 +528,8 @@ class Image:
                 raise FormatError("bad map range")
             guest_va = (guest_va + r.signed()) & U64_MASK
             meta.map.append((start, end, guest_va))
+        if self.header.version == IMAGE_FORMAT_V8:
+            meta.fault_sites = _fault_sites(r, base, code_len - self.records.link_target[index])
         if not r.done():
             raise FormatError("trailing bytes in a region's metadata")
         if self.records.has_cells(index) == (not meta.link_sites):
@@ -560,6 +581,55 @@ def _ranges(r: _Varints, base: int) -> List[Tuple[int, int]]:
         previous = (start + r.get()) & U64_MASK
         out.append((start, previous))
     return out
+
+
+def _fault_sites(r: _Varints, base: int, body_len: int) -> List[Tuple[int, int]]:
+    """Read Microlift's fault states, retaining the instruction locations for annotation."""
+    field_count = r.count()
+    if field_count > MAX_FAULT_FIELDS:
+        raise FormatError("too many fault fields")
+    field_offset = 0
+    for _ in range(field_count):
+        field_offset += r.signed()
+        r.byte()  # field width
+        if not 0 <= field_offset <= 0xFFFF_FFFF:
+            raise FormatError("bad fault field offset")
+
+    node_count = r.count()
+    for index in range(node_count):
+        tag = r.byte()
+        if tag in (FaultNodeKind.INT, FaultNodeKind.VECTOR):
+            r.byte()
+        elif tag == FaultNodeKind.FRAME:
+            if not -(1 << 31) <= r.signed() < (1 << 31):
+                raise FormatError("bad fault frame offset")
+        elif tag == FaultNodeKind.CONST:
+            r.get()
+        elif tag == FaultNodeKind.OP:
+            if r.byte() >= FAULT_OP_COUNT:
+                raise FormatError("unknown fault operation")
+            r.byte()  # result width
+            r.byte()  # source width or lane
+            for _ in range(2):
+                if not 1 <= r.get() <= index:
+                    raise FormatError("bad fault operand")
+        else:
+            raise FormatError("unknown fault node")
+
+    sites = []
+    offset, guest_va = 0, base
+    for _ in range(r.count()):
+        offset += r.get()
+        if offset >= body_len:
+            raise FormatError("fault site outside its region's code")
+        guest_va = (guest_va + r.signed()) & U64_MASK
+        for _ in range(r.count()):
+            if r.byte() >= field_count:
+                raise FormatError("a fault change names no field")
+            if r.get() >= node_count + 2:  # 0 = context, 1 = unknown, then node indices
+                raise FormatError("a fault change names no node")
+        sites.append((offset, guest_va))
+    return sites
 
 
 def is_cache_file(read: ReadAt, file_len: int) -> bool:

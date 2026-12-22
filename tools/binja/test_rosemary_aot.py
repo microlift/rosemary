@@ -94,12 +94,14 @@ def site(va, decision):
     return out
 
 
-def image_file(text, shared, regions, bss_len, embedded):
+def image_file(text, shared, regions, bss_len, embedded, *, version=rmc.IMAGE_FORMAT_V8, faults=()):
     """An image as Microlift's `image::file::Writer` lays it out. `regions` holds
     (code, code_len, entry, link_target, cells, meta)."""
     text_len = -(-len(text) // rmc.PAGE) * rmc.PAGE
     sites = []
     metas = [region_meta(r[5], sites) for r in regions]
+    if version == rmc.IMAGE_FORMAT_V8:
+        metas = [meta + (faults[i] if i < len(faults) else b"\0\0\0") for i, meta in enumerate(metas)]
     records = b""
     meta_offset = 0
     entries = []
@@ -125,7 +127,7 @@ def image_file(text, shared, regions, bss_len, embedded):
         sections += u64(at) + u64(len(table))
         at += len(table)
     words = (0x1111, 0x2222, rmc.PAGE, text_len, bss_len, len(shared), len(regions), len(entries), entry_base)
-    header = rmc.IMAGE_MAGIC + u32(rmc.IMAGE_FORMAT_VERSION) + u32(0) + b"".join(u64(w) for w in words) + sections
+    header = rmc.IMAGE_MAGIC + u32(version) + u32(0) + b"".join(u64(w) for w in words) + sections
     header = header.ljust(rmc.PAGE, b"\0")
     return header + text.ljust(text_len, b"\0") + b"".join(tables)
 
@@ -167,7 +169,7 @@ SECOND = rmc.RegionMeta(
 
 def sample_file(**kwargs):
     regions = [(0x80, 0x40, 0x20, 0, 0, FIRST), (0xC0, 0x10, 0, 0, None, SECOND)]
-    return image_file(b"\xcc" * 0xD0, SHARED, regions, 3 * rmc.LINK_ENTRY_SIZE, embedded(**kwargs))
+    return image_file(b"\xcc" * 0xD0, SHARED, regions, 3 * rmc.LINK_ENTRY_SIZE, embedded(), **kwargs)
 
 
 class ReaderTests(unittest.TestCase):
@@ -181,6 +183,28 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(image.records.entry, [0x20, 0])
         self.assertEqual(image.meta(0), FIRST)
         self.assertEqual(image.meta(1), SECOND)
+
+    def test_reads_v7_regions_without_fault_states(self):
+        data = sample_file(version=rmc.IMAGE_FORMAT_V7)
+        self.assertTrue(rmc.is_cache_file(lambda offset, length: data[offset : offset + length], len(data)))
+        self.assertEqual(rmc.decode(data).meta(0), FIRST)
+
+    def test_reads_v8_fault_sites_and_their_deltas(self):
+        fields = varint(2) + signed(32) + b"\x08" + signed(-32) + b"\x08"
+        nodes = (
+            varint(5) + b"\x00\x03\x01\x00" + b"\x02" + signed(-16)
+            + b"\x03" + varint(128) + b"\x04\x00\x40\x40\x04\x01"
+        )
+        sites = (
+            varint(2)
+            + varint(4) + signed(4) + varint(2) + b"\x00\x06\x01\x00"
+            + varint(8) + signed(-2) + varint(1) + b"\x01\x01"
+        )
+        image = rmc.decode(sample_file(faults=(fields + nodes + sites,)))
+        self.assertEqual(image.meta(0).fault_sites, [(4, 0x1004), (12, 0x1002)])
+        self.assertEqual(image.meta(1).fault_sites, [])
+        with self.assertRaises(rmc.FormatError):
+            rmc.decode(sample_file(faults=(fields + nodes + sites[:-1],))).meta(0)
 
     def test_decodes_covered_ranges_alone(self):
         image = rmc.decode(sample_file())
@@ -212,7 +236,7 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaises(rmc.FormatError):
             rmc.decode(b"not a cache file".ljust(rmc.HEADER_LEN, b"\0"))
         newer = bytearray(data)
-        newer[8:12] = u32(rmc.IMAGE_FORMAT_VERSION + 1)
+        newer[8:12] = u32(rmc.IMAGE_FORMAT_V8 + 1)
         with self.assertRaises(rmc.FormatError):
             rmc.decode(bytes(newer))
 
@@ -320,7 +344,6 @@ CF = 160
 STP_FP_LR = 0xA9BF7BFD
 MOV_FP_SP = 0x910003FD
 SUB_SP_16 = 0xD10043FF
-MOV_X3_X5 = 0xAA0503E3
 BLR_X0 = 0xD63F0000
 BLR_X1 = 0xD63F0020
 RET = 0xD65F03C0
@@ -405,7 +428,10 @@ class ContextTests(unittest.TestCase):
         self.assertEqual((offset("cf"), offset("control"), offset("callret_base")), (160, 168, 624))
         whole = context.layout_of(context.REGISTER_CONTEXT)
         self.assertEqual(offset("side_stack"), 648)
-        self.assertEqual((whole.size, whole.align), (672, 16))
+        self.assertEqual(offset("host_fp_control"), 672)
+        self.assertEqual((whole.size, whole.align), (688, 16))
+        legacy = context.layout_of(context.REGISTER_CONTEXT, native_fp=False)
+        self.assertEqual((legacy.size, legacy.align), (672, 16))
         self.assertEqual(context.layout_of(context.LINK_ENTRY).size, rmc.LINK_ENTRY_SIZE)
 
     def test_control_fields_sit_where_regions_store_them(self):
@@ -465,7 +491,32 @@ class ContextTests(unittest.TestCase):
         self.assertIsNone(context.decode_aarch64_thunk(code(ldr_x(3, 0, 32), RET), 0))
         self.assertIsNone(context.decode_aarch64_thunk(code(ldr_x(3, 0, 32), BLR_X1), 0))
         # An instruction the decoder does not model may move the context anywhere.
-        self.assertIsNone(context.decode_aarch64_thunk(code(MOV_X3_X5, stur_x(0, 0), ldur_x(2, 0), BLR_X1), 0))
+        add_x3_x5_x4 = 0x8B0400A3
+        self.assertIsNone(context.decode_aarch64_thunk(code(add_x3_x5_x4, stur_x(0, 0), ldur_x(2, 0), BLR_X1), 0))
+
+    def test_follows_pinned_arguments_through_the_native_fp_switch(self):
+        thunk = lazy_flags_thunk().replace(
+            code(ldr_x(3, 0, 32)),
+            code(
+                ldr_x(1, 0, 32), stur_x(1, 24),
+                ldr_x(28, 0, 56),  # scratch copy of rdi survives through the call
+                0xB9425816,  # ldr w22, [x0, #600] (MXCSR)
+                0x927A02D7,  # and x23, x22, #0x40
+                0xD346FED6,  # lsr x22, x22, #6
+                orr_lsl(23, 23, 22, 10),
+                0xD53B4416,  # mrs x22, FPCR
+                cmp_x(22, 23), b_eq(2),
+                0xD51B4417,  # msr FPCR, x23
+                ldur_x(3, 24), mov_x(4, 28),
+            ),
+        ).replace(code(mov_x(26, 27)), code(stur_x(27, 8), ldur_x(26, 8)))
+        abi = context.decode_aarch64_thunk(thunk, 0)
+        self.assertEqual(abi.context, "x2")
+        self.assertEqual(
+            [(slot.register, slot.guest) for slot in abi.slots],
+            [("x3", "rsp"), ("x4", "rdi"), ("x24", context.LAZY_KC), ("x25", context.LAZY_A),
+             ("x26", context.LAZY_B), ("x27", context.VECTORS_LIVE)],
+        )
 
     def test_names_lazy_flags_and_the_live_vector_argument(self):
         abi = context.decode_aarch64_thunk(lazy_flags_thunk(), 0)
