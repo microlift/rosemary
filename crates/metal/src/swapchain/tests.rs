@@ -18942,3 +18942,235 @@ surface_tests! {
     reduced_surface_contents_composite_like_the_cpu(true) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Reduced); }
     fractional_scaled_surface_contents_composite_like_the_cpu(true) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Fractional); }
 }
+
+/// A window with an OpenGL panel in part of it, presented through the Vulkan
+/// swapchain.
+#[cfg(target_os = "linux")]
+struct GlPanel {
+    window: objc::object::Id,
+    panel: objc::object::Id,
+    context: objc::object::Id,
+    sdl: sdl3::Window,
+    gpu: &'static Gpu,
+}
+
+#[cfg(target_os = "linux")]
+impl GlPanel {
+    const WINDOW: (usize, usize) = (120, 90);
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const BLUE: [u8; 4] = [255, 0, 0, 255];
+    const SCISSOR_TEST: u32 = 0x0C11;
+    const COLOR_BUFFER_BIT: u32 = 0x4000;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> foundation::geometry::NSRect {
+        foundation::geometry::NSRect {
+            origin: foundation::geometry::NSPoint { x, y },
+            size: foundation::geometry::NSSize { width, height },
+        }
+    }
+
+    /// `None` where GL does not draw with the GPU that presents.
+    fn new(attributes: &[u32]) -> Option<Self> {
+        use foundation::geometry::NSRect;
+        use objc::object::Id;
+        crate::bootstrap();
+        let make = |class: &std::ffi::CStr| {
+            objc::object::create_instance(objc::class::lookup(class).unwrap(), 0)
+        };
+        let get = objc::sel::get;
+        let entry = objc::msg::entry();
+        // SAFETY: each selector is sent with its own prototype.
+        let (window, content, panel, context) = unsafe {
+            let window: unsafe extern "C" fn(Id, objc::sel::Sel, NSRect, usize, usize, u8) -> Id =
+                std::mem::transmute(entry);
+            let view: unsafe extern "C" fn(Id, objc::sel::Sel, NSRect) -> Id =
+                std::mem::transmute(entry);
+            let format: unsafe extern "C" fn(Id, objc::sel::Sel, *const u32) -> Id =
+                std::mem::transmute(entry);
+            let context: unsafe extern "C" fn(Id, objc::sel::Sel, Id, Id) -> Id =
+                std::mem::transmute(entry);
+            let whole = Self::rect(0., 0., Self::WINDOW.0 as f64, Self::WINDOW.1 as f64);
+            let format = format(
+                make(c"NSOpenGLPixelFormat"),
+                get("initWithAttributes:"),
+                attributes.as_ptr(),
+            );
+            (
+                window(
+                    make(c"NSWindow"),
+                    get("initWithContentRect:styleMask:backing:defer:"),
+                    whole,
+                    0,
+                    0,
+                    0,
+                ),
+                view(make(c"NSView"), get("initWithFrame:"), whole),
+                view(
+                    make(c"NSView"),
+                    get("initWithFrame:"),
+                    Self::rect(20., 10., 60., 40.),
+                ),
+                context(
+                    make(c"NSOpenGLContext"),
+                    get("initWithFormat:shareContext:"),
+                    format,
+                    std::ptr::null_mut(),
+                ),
+            )
+        };
+        send(window, "setContentView:", content);
+        send(content, "addSubview:", panel);
+        send(context, "setView:", panel);
+        send::<Id>(window, "orderFront:", std::ptr::null_mut());
+        // SAFETY: a window AppKit made.
+        let sdl = unsafe { appkit::window::sdl_window(window) };
+        let gpu = crate::vulkan::adapters().unwrap().first()?.gpu().unwrap();
+        let scene = Self {
+            window,
+            panel,
+            context,
+            sdl,
+            gpu,
+        };
+        scene.make_current();
+        let shares = sdl3::video::egl::render_node()
+            .is_some_and(|node| crate::overlay::importer().is_some_and(|gpu| gpu.device == node));
+        if !shares {
+            eprintln!("skipped: GL does not draw with the presenter's GPU");
+        }
+        shares.then_some(scene)
+    }
+
+    fn message(&self, selector: &str) {
+        // SAFETY: each selector sent takes no arguments.
+        unsafe {
+            let send: unsafe extern "C" fn(objc::object::Id, objc::sel::Sel) =
+                std::mem::transmute(objc::msg::entry());
+            send(self.context, objc::sel::get(selector));
+        }
+    }
+
+    fn make_current(&self) {
+        self.message("makeCurrentContext");
+    }
+
+    fn gl<T>(name: &std::ffi::CStr) -> T {
+        let found = sdl3::video::gl_proc_address(name).expect("a GL entry point");
+        // SAFETY: the caller names the prototype GL declares for it.
+        unsafe { std::mem::transmute_copy(&found) }
+    }
+
+    /// Draw `color`, B, G, R, A and half transparent, under a green bottom
+    /// left corner of 10 by 10 pixels, leaving the scissor test on.
+    fn draw(&self, color: [u8; 4]) {
+        let toggle_on: unsafe extern "C" fn(u32) = Self::gl(c"glEnable");
+        let toggle_off: unsafe extern "C" fn(u32) = Self::gl(c"glDisable");
+        let clear_color: unsafe extern "C" fn(f32, f32, f32, f32) = Self::gl(c"glClearColor");
+        let clear: unsafe extern "C" fn(u32) = Self::gl(c"glClear");
+        let scissor: unsafe extern "C" fn(i32, i32, i32, i32) = Self::gl(c"glScissor");
+        let [b, g, r, _] = color.map(|channel| f32::from(channel) / 255.);
+        // SAFETY: a current context, and entry points of its GL.
+        unsafe {
+            toggle_off(Self::SCISSOR_TEST);
+            clear_color(r, g, b, 0.5);
+            clear(Self::COLOR_BUFFER_BIT);
+            toggle_on(Self::SCISSOR_TEST);
+            scissor(0, 0, 10, 10);
+            clear_color(0., 1., 0., 1.);
+            clear(Self::COLOR_BUFFER_BIT);
+        }
+    }
+
+    /// Flush frames of `color` until the GPU has blended one from a dma-buf,
+    /// and answer the window it made: B, G, R, A, top row first.
+    fn shown(&self, color: [u8; 4], at: (usize, usize)) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let before = crate::present::accepted_dma_blends_for_test();
+        loop {
+            self.draw(color);
+            self.message("flushBuffer");
+            appkit::event::pump(std::ptr::null_mut());
+            if crate::present::accepted_dma_blends_for_test() > before
+                && let Some(blended) = crate::present::backing_store_blended_for_test(self.sdl)
+            {
+                let image = &blended.image;
+                assert_eq!((image.width as usize, image.height as usize), Self::WINDOW);
+                let mut pixels = read_scene_image(self.gpu, image.image, image.width, image.height);
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+                if Self::pixel(&pixels, at) == color {
+                    return pixels;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no OpenGL frame reached the GPU's composite"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn pixel(image: &[u8], (x, y): (usize, usize)) -> [u8; 4] {
+        image[(y * Self::WINDOW.0 + x) * 4..][..4]
+            .try_into()
+            .unwrap()
+    }
+
+    /// The panel starts as x 20 to 80 and, from the top, y 40 to 80.
+    fn check(&self) {
+        let red = self.shown(Self::RED, (21, 41));
+        assert_eq!(Self::pixel(&red, (78, 78)), Self::RED, "drawn opaque");
+        assert_eq!(Self::pixel(&red, (21, 78)), Self::GREEN, "bottom left");
+        assert_eq!(Self::pixel(&red, (21, 68)), Self::RED, "above the corner");
+        for outside in [(19, 60), (81, 60), (50, 39), (50, 81)] {
+            let shown = Self::pixel(&red, outside);
+            assert!(shown != Self::RED && shown != Self::GREEN, "{outside:?}");
+        }
+        // More frames than the pool holds, so each buffer is drawn into again.
+        for color in [Self::BLUE, Self::RED, Self::BLUE, Self::RED, Self::BLUE] {
+            self.shown(color, (21, 41));
+        }
+        // SAFETY: a current context, and entry points of its GL.
+        unsafe {
+            let error: unsafe extern "C" fn() -> u32 = Self::gl(c"glGetError");
+            let enabled: unsafe extern "C" fn(u32) -> u8 = Self::gl(c"glIsEnabled");
+            assert_eq!(error(), 0, "presenting left the guest a GL error");
+            assert_eq!(enabled(Self::SCISSOR_TEST), 1, "the guest's scissor test");
+        }
+        // Grown, the view gets a new surface while its context is current.
+        send(self.panel, "setFrame:", Self::rect(20., 10., 90., 70.));
+        self.message("update");
+        let grown = self.shown(Self::RED, (108, 12));
+        assert_eq!(Self::pixel(&grown, (21, 78)), Self::GREEN);
+        send::<objc::object::Id>(self.window, "orderOut:", std::ptr::null_mut());
+    }
+}
+
+/// `NSOpenGLPFADoubleBuffer`, and `NSOpenGLPFASampleBuffers` and
+/// `NSOpenGLPFASamples` with their values.
+#[cfg(target_os = "linux")]
+const GL_DOUBLE_BUFFERED: [u32; 2] = [5, 0];
+#[cfg(target_os = "linux")]
+const GL_MULTISAMPLED: [u32; 6] = [5, 55, 1, 56, 4, 0];
+
+#[test]
+#[cfg(target_os = "linux")]
+fn opengl_panel_is_composited_on_the_gpu() {
+    if runs_surface_test("opengl_panel_is_composited_on_the_gpu", false)
+        && let Some(panel) = GlPanel::new(&GL_DOUBLE_BUFFERED)
+    {
+        panel.check();
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn multisampled_opengl_panel_is_composited_on_the_gpu() {
+    if runs_surface_test("multisampled_opengl_panel_is_composited_on_the_gpu", false)
+        && let Some(panel) = GlPanel::new(&GL_MULTISAMPLED)
+    {
+        panel.check();
+    }
+}

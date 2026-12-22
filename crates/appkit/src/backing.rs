@@ -1148,7 +1148,12 @@ pub struct Importer {
     pub device: u64,
     /// DRM fourcc and modifier pairs it can sample.
     pub formats: Vec<(u32, u64)>,
+    pub allocate: Allocate,
 }
+
+/// Makes a picture on the presenter's GPU for another API to draw into, of a
+/// width, height and DRM fourcc, with one of the modifiers given.
+pub type Allocate = fn(u32, u32, u32, &[u64]) -> Result<Dmabuf, String>;
 
 /// Asks the presenter for its [`Importer`].
 pub type ImporterQuery = fn() -> Option<Importer>;

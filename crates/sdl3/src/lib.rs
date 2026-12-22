@@ -4656,7 +4656,8 @@ pub mod video {
         Some((major, minor, profile))
     }
 
-    /// EGL underneath SDL's GL, for the one thing SDL's own API cannot express.
+    /// EGL underneath SDL's GL, for what SDL's own API cannot express: contexts
+    /// sharing with one current elsewhere, and images of dma-bufs.
     ///
     /// AppKit lets a program send `-makeCurrentContext` to one `NSOpenGLContext`
     /// from two threads and serialise the two itself, which is how every program
@@ -4680,6 +4681,21 @@ pub mod video {
         const CONTEXT_MAJOR_VERSION: i32 = 0x3098;
         const CONTEXT_MINOR_VERSION: i32 = 0x30FB;
         const CONTEXT_OPENGL_PROFILE_MASK: i32 = 0x30FD;
+        const EXTENSIONS: i32 = 0x3055;
+        const WIDTH: i32 = 0x3057;
+        const HEIGHT: i32 = 0x3056;
+        const DEVICE: i32 = 0x322C;
+        const DRM_RENDER_NODE_FILE: i32 = 0x3377;
+        const LINUX_DMA_BUF: u32 = 0x3270;
+        const LINUX_DRM_FOURCC: i32 = 0x3271;
+        /// Each plane's fd, offset, pitch and modifier halves
+        /// (`EGL_EXT_image_dma_buf_import_modifiers`).
+        const PLANES: [[i32; 5]; 4] = [
+            [0x3272, 0x3273, 0x3274, 0x3443, 0x3444],
+            [0x3275, 0x3276, 0x3277, 0x3445, 0x3446],
+            [0x3278, 0x3279, 0x327A, 0x3447, 0x3448],
+            [0x3440, 0x3441, 0x3442, 0x3449, 0x344A],
+        ];
 
         /// The core EGL calls this module makes. Resolved by hand because SDL
         /// exposes its display and config but not the calls that take them.
@@ -4694,6 +4710,21 @@ pub mod video {
             destroy_context: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
             bind_api: unsafe extern "C" fn(u32) -> u32,
             get_error: unsafe extern "C" fn() -> i32,
+            query_string: unsafe extern "C" fn(*mut c_void, i32) -> *const c_char,
+        }
+
+        /// The extension calls that make images of dma-bufs.
+        struct DmabufImages {
+            query_modifiers:
+                unsafe extern "C" fn(*mut c_void, i32, i32, *mut u64, *mut u32, *mut i32) -> u32,
+            create_image: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                *mut c_void,
+                *const i32,
+            ) -> *mut c_void,
+            destroy_image: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
         }
 
         /// One EGL entry point.
@@ -4729,34 +4760,233 @@ pub mod video {
             (!found.is_null()).then_some(found)
         }
 
+        /// Each field from the entry point of the same name.
+        macro_rules! resolve {
+            ($table:ident { $($field:ident => $name:literal),* $(,)? }) => {
+                $table {
+                    // SAFETY: each field's type above is the prototype the
+                    // EGL headers declare for that name.
+                    $($field: unsafe {
+                        std::mem::transmute(entry_point($name)?)
+                    },)*
+                }
+            };
+        }
+
         // The target type of each transmute is the field it is assigned to,
-        // declared on `Egl` a few lines up; spelling it again inside the macro
+        // declared on its table a few lines up; spelling it again inside the macro
         // would be the same statement twice and only one of them checked.
         #[allow(clippy::missing_transmute_annotations)]
         fn egl() -> Option<&'static Egl> {
             static EGL: OnceLock<Option<Egl>> = OnceLock::new();
             EGL.get_or_init(|| {
-                /// Each field from the entry point of the same name.
-                macro_rules! resolve {
-                    ($($field:ident => $name:literal),* $(,)?) => {
-                        Egl {
-                            // SAFETY: each field's type above is the prototype
-                            // `EGL/egl.h` declares for that name.
-                            $($field: unsafe {
-                                std::mem::transmute(entry_point($name)?)
-                            },)*
-                        }
-                    };
-                }
-                Some(resolve! {
+                Some(resolve!(Egl {
                     get_current_context => c"eglGetCurrentContext",
                     create_context => c"eglCreateContext",
                     destroy_context => c"eglDestroyContext",
                     bind_api => c"eglBindAPI",
                     get_error => c"eglGetError",
-                })
+                    query_string => c"eglQueryString",
+                }))
             })
             .as_ref()
+        }
+
+        fn extensions(display: *mut c_void) -> Option<&'static str> {
+            // SAFETY: SDL's initialized display, or null for the client's.
+            let names = unsafe { (egl()?.query_string)(display, EXTENSIONS) };
+            // SAFETY: null, or EGL's own NUL-terminated static string.
+            (!names.is_null())
+                .then(|| unsafe { CStr::from_ptr(names) }.to_str().ok())
+                .flatten()
+        }
+
+        /// Absent where SDL's display cannot import dma-bufs by modifier.
+        #[allow(clippy::missing_transmute_annotations)]
+        fn dmabuf_images() -> Option<&'static DmabufImages> {
+            static IMAGES: OnceLock<Option<DmabufImages>> = OnceLock::new();
+            let (display, _) = display_and_config()?;
+            IMAGES
+                .get_or_init(|| {
+                    let names = extensions(display)?;
+                    let has = |wanted| names.split(' ').any(|name| name == wanted);
+                    if !has("EGL_KHR_image_base")
+                        || !has("EGL_EXT_image_dma_buf_import")
+                        || !has("EGL_EXT_image_dma_buf_import_modifiers")
+                    {
+                        return None;
+                    }
+                    Some(resolve!(DmabufImages {
+                        query_modifiers => c"eglQueryDmaBufModifiersEXT",
+                        create_image => c"eglCreateImageKHR",
+                        destroy_image => c"eglDestroyImageKHR",
+                    }))
+                })
+                .as_ref()
+        }
+
+        /// The calls that name the device behind a display.
+        struct Devices {
+            query_display: unsafe extern "C" fn(*mut c_void, i32, *mut isize) -> u32,
+            query_device: unsafe extern "C" fn(*mut c_void, i32) -> *const c_char,
+        }
+
+        /// The DRM render node of the GPU SDL's GL draws with, as `st_rdev`;
+        /// `None` for a software renderer, or where EGL does not say.
+        #[allow(clippy::missing_transmute_annotations)]
+        pub fn render_node() -> Option<u64> {
+            static DEVICES: OnceLock<Option<Devices>> = OnceLock::new();
+            let (display, _) = display_and_config()?;
+            let devices = DEVICES
+                .get_or_init(|| {
+                    // Of the client, not a display, so asked of no display.
+                    let names = extensions(std::ptr::null_mut())?;
+                    let has = |wanted| names.split(' ').any(|name| name == wanted);
+                    if !has("EGL_EXT_device_query") && !has("EGL_EXT_device_base") {
+                        return None;
+                    }
+                    Some(resolve!(Devices {
+                        query_display => c"eglQueryDisplayAttribEXT",
+                        query_device => c"eglQueryDeviceStringEXT",
+                    }))
+                })
+                .as_ref()?;
+            let mut device = 0;
+            // SAFETY: SDL's display, and room for one attribute.
+            if unsafe { (devices.query_display)(display, DEVICE, &mut device) } == 0 {
+                return None;
+            }
+            // SAFETY: the display's own device; null where it has no such name.
+            let path = unsafe {
+                let path = (devices.query_device)(device as *mut c_void, DRM_RENDER_NODE_FILE);
+                (!path.is_null()).then(|| CStr::from_ptr(path))
+            }?;
+            let node = std::fs::metadata(path.to_str().ok()?).ok()?;
+            Some(std::os::unix::fs::MetadataExt::rdev(&node))
+        }
+
+        /// The modifiers a dma-buf of `fourcc` can have for GL to draw into
+        /// it; none where SDL's GL is not EGL-backed.
+        pub fn drawable_modifiers(fourcc: u32) -> Vec<u64> {
+            let (Some(images), Some((display, _))) = (dmabuf_images(), display_and_config()) else {
+                return Vec::new();
+            };
+            let mut count = 0;
+            let query = |room: i32, modifiers: *mut u64, external: *mut u32, count: &mut i32| {
+                // SAFETY: SDL's display, and `room` elements in each array.
+                unsafe {
+                    (images.query_modifiers)(
+                        display,
+                        fourcc as i32,
+                        room,
+                        modifiers,
+                        external,
+                        count,
+                    ) != 0
+                }
+            };
+            if !query(0, std::ptr::null_mut(), std::ptr::null_mut(), &mut count) || count <= 0 {
+                return Vec::new();
+            }
+            let mut modifiers = vec![0; count as usize];
+            let mut external = vec![0; count as usize];
+            if !query(
+                count,
+                modifiers.as_mut_ptr(),
+                external.as_mut_ptr(),
+                &mut count,
+            ) {
+                return Vec::new();
+            }
+            modifiers.truncate(count.max(0) as usize);
+            // An external-only image can be sampled but not drawn into.
+            modifiers
+                .into_iter()
+                .zip(external)
+                .filter(|(_, external)| *external == 0)
+                .map(|(modifier, _)| modifier)
+                .collect()
+        }
+
+        /// One plane of a dma-buf.
+        pub struct Plane<'a> {
+            pub fd: std::os::fd::BorrowedFd<'a>,
+            pub offset: u32,
+            pub stride: u32,
+        }
+
+        /// An `EGLImage` of a dma-buf, which it keeps alive.
+        pub struct Image(*mut c_void);
+
+        // SAFETY: an EGLImage belongs to its display, not to a thread.
+        unsafe impl Send for Image {}
+
+        impl Image {
+            pub fn of_dmabuf(
+                (width, height): (u32, u32),
+                fourcc: u32,
+                modifier: u64,
+                planes: &[Plane<'_>],
+            ) -> Result<Image, String> {
+                use std::os::fd::AsRawFd;
+                let (Some(egl), Some(images), Some((display, _))) =
+                    (egl(), dmabuf_images(), display_and_config())
+                else {
+                    return Err("SDL's EGL display imports no dma-bufs".into());
+                };
+                if planes.len() > PLANES.len() {
+                    return Err(format!("a dma-buf of {} planes", planes.len()));
+                }
+                let mut attributes = vec![
+                    WIDTH,
+                    width as i32,
+                    HEIGHT,
+                    height as i32,
+                    LINUX_DRM_FOURCC,
+                    fourcc as i32,
+                ];
+                for (plane, [fd, offset, pitch, low, high]) in planes.iter().zip(PLANES) {
+                    attributes.extend_from_slice(&[
+                        fd,
+                        plane.fd.as_raw_fd(),
+                        offset,
+                        plane.offset as i32,
+                        pitch,
+                        plane.stride as i32,
+                        low,
+                        modifier as i32,
+                        high,
+                        (modifier >> 32) as i32,
+                    ]);
+                }
+                attributes.push(NONE);
+                let null = std::ptr::null_mut();
+                // SAFETY: SDL's display, no context as the target requires,
+                // and an `EGL_NONE`-terminated list naming live descriptors.
+                let image = unsafe {
+                    (images.create_image)(display, null, LINUX_DMA_BUF, null, attributes.as_ptr())
+                };
+                if image.is_null() {
+                    // SAFETY: takes nothing.
+                    let code = unsafe { (egl.get_error)() };
+                    return Err(format!("eglCreateImageKHR failed with {code:#x}"));
+                }
+                Ok(Image(image))
+            }
+
+            pub fn as_ptr(&self) -> *mut c_void {
+                self.0
+            }
+        }
+
+        impl Drop for Image {
+            fn drop(&mut self) {
+                if let (Some(images), Some((display, _))) = (dmabuf_images(), display_and_config())
+                {
+                    // SAFETY: SDL's display and an image made from it.
+                    unsafe { (images.destroy_image)(display, self.0) };
+                }
+            }
         }
 
         /// SDL's `EGLDisplay` and `EGLConfig`, which are the video device's

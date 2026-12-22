@@ -9,6 +9,8 @@ use static_init::dynamic;
 
 use crate::define::{class_methods, methods};
 
+mod gpu_frames;
+
 #[repr(C)]
 pub struct PixelFormat {
     isa: *const c_void,
@@ -47,6 +49,9 @@ struct Cell {
     state: std::sync::Mutex<Shared>,
     /// Raised when the thread holding the SDL context gives it up.
     released: std::sync::Condvar,
+    /// The frames of the context's own surface the presenter is given. Apart
+    /// from `state`, which is held while a surface is replaced.
+    frames: std::sync::Mutex<gpu_frames::Pool>,
 }
 
 /// The part of a context that more than one thread reaches.
@@ -282,6 +287,7 @@ fn shared_of(context: &mut Context) -> &'static Cell {
         context.shared = Box::into_raw(Box::new(Cell {
             state: std::sync::Mutex::new(Shared::default()),
             released: std::sync::Condvar::new(),
+            frames: Default::default(),
         }));
     }
     // SAFETY: allocated just above, and leaked with the object it belongs to.
@@ -828,10 +834,15 @@ fn drop_surface(receiver: Id) {
 }
 
 fn destroy_surface(receiver: Id) {
-    let surface = std::mem::replace(&mut context_of(receiver).surface, std::ptr::null_mut());
+    let context = context_of(receiver);
+    let surface = std::mem::replace(&mut context.surface, std::ptr::null_mut());
     if surface.is_null() {
         return;
     }
+    *shared_of(context)
+        .frames
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Default::default();
     OWN_SURFACES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2270,7 +2281,19 @@ fn present_own_surface(receiver: Id) {
     let (view_width, view_height) = (frame.width as i32, frame.height as i32);
     // GL's origin is the surface's bottom left, and so the view's.
     let (width, height) = (view_width.min(width), view_height.min(height));
-    let Some(pixels) = chrome_blit::read(width, height) else {
+    let shared = crate::backing::shows_dmabufs_for_view(frame.window, context.view as usize)
+        .then(|| {
+            shared_of(context)
+                .frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .share(width, height)
+        })
+        .flatten()
+        .map(crate::backing::Picture::Dmabuf);
+    let Some(picture) =
+        shared.or_else(|| chrome_blit::read(width, height).map(crate::backing::Picture::Pixels))
+    else {
         return;
     };
     crate::backing::set_overlay(
@@ -2278,7 +2301,7 @@ fn present_own_surface(receiver: Id) {
         crate::backing::Overlay {
             width: width as u32,
             height: height as u32,
-            picture: crate::backing::Picture::Pixels(pixels),
+            picture,
         },
     );
     if !sdl3::video::is_video_thread() {
@@ -2538,6 +2561,11 @@ mod chrome_blit {
         DrawBuffer: unsafe extern "C" fn(u32),
         ReadBuffer: unsafe extern "C" fn(u32),
         ReadPixels: unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void),
+        DeleteTextures: unsafe extern "C" fn(i32, *const u32),
+        DeleteFramebuffers: unsafe extern "C" fn(i32, *const u32),
+        Finish: unsafe extern "C" fn(),
+        /// `GL_OES_EGL_image`'s.
+        EGLImageTargetTexture2DOES: Option<unsafe extern "C" fn(u32, *mut c_void)>,
     }
 
     impl Gl {
@@ -2574,6 +2602,14 @@ mod chrome_blit {
                 DrawBuffer: get(c"glDrawBuffer")?,
                 ReadBuffer: get(c"glReadBuffer")?,
                 ReadPixels: get(c"glReadPixels")?,
+                DeleteTextures: get(c"glDeleteTextures")?,
+                DeleteFramebuffers: get(c"glDeleteFramebuffers")?,
+                Finish: get(c"glFinish")?,
+                EGLImageTargetTexture2DOES: sdl3::video::gl_extension_supported(
+                    c"GL_OES_EGL_image",
+                )
+                .then(|| get(c"glEGLImageTargetTexture2DOES"))
+                .flatten(),
             })
         }
     }
@@ -2970,6 +3006,77 @@ mod chrome_blit {
             pixel[3] = u8::MAX;
         }
         Some(pixels)
+    }
+
+    /// Draw what [`read`] returns into `image`, top row first but with the
+    /// alpha the guest drew. Finished on return: the presenter's API does not
+    /// wait for GL's work by itself.
+    ///
+    /// The names are made for one frame, so that none is left among the
+    /// guest's, which a legacy context lets it choose for itself.
+    pub(super) fn copy_to(image: &sdl3::video::egl::Image, width: i32, height: i32) -> bool {
+        let Some((gl, target)) = gl().and_then(|gl| Some((gl, gl.EGLImageTargetTexture2DOES?)))
+        else {
+            return false;
+        };
+        let get = |name| {
+            let mut value = 0;
+            // SAFETY: a single-valued query into a local.
+            unsafe { (gl.GetIntegerv)(name, &mut value) };
+            value
+        };
+        let read = get(READ_FRAMEBUFFER_BINDING);
+        let draw = get(DRAW_FRAMEBUFFER_BINDING);
+        let bound = get(TEXTURE_BINDING_2D);
+        let (mut texture, mut framebuffer) = (0, 0);
+        // SAFETY: the current context and a live image; every piece of state
+        // changed is put back.
+        unsafe {
+            let scissor = (gl.IsEnabled)(SCISSOR_TEST) != 0;
+            let srgb = (gl.IsEnabled)(FRAMEBUFFER_SRGB) != 0;
+            (gl.GenTextures)(1, &mut texture);
+            (gl.GenFramebuffers)(1, &mut framebuffer);
+            (gl.BindTexture)(TEXTURE_2D, texture);
+            target(TEXTURE_2D, image.as_ptr());
+            (gl.BindFramebuffer)(DRAW_FRAMEBUFFER, framebuffer);
+            (gl.FramebufferTexture2D)(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, texture, 0);
+            let complete = (gl.CheckFramebufferStatus)(DRAW_FRAMEBUFFER) == FRAMEBUFFER_COMPLETE;
+            if complete {
+                (gl.BindFramebuffer)(READ_FRAMEBUFFER, 0);
+                let source = get(READ_BUFFER);
+                (gl.ReadBuffer)(window_buffer(gl, READ_FRAMEBUFFER));
+                (gl.Disable)(SCISSOR_TEST);
+                (gl.Disable)(FRAMEBUFFER_SRGB);
+                (gl.BlitFramebuffer)(
+                    0,
+                    0,
+                    width,
+                    height,
+                    0,
+                    height,
+                    width,
+                    0,
+                    COLOR_BUFFER_BIT,
+                    NEAREST as u32,
+                );
+                (gl.ReadBuffer)(source as u32);
+            }
+            if scissor {
+                (gl.Enable)(SCISSOR_TEST);
+            }
+            if srgb {
+                (gl.Enable)(FRAMEBUFFER_SRGB);
+            }
+            (gl.BindTexture)(TEXTURE_2D, bound as u32);
+            (gl.BindFramebuffer)(READ_FRAMEBUFFER, read as u32);
+            (gl.BindFramebuffer)(DRAW_FRAMEBUFFER, draw as u32);
+            (gl.DeleteFramebuffers)(1, &framebuffer);
+            (gl.DeleteTextures)(1, &texture);
+            if complete {
+                (gl.Finish)();
+            }
+            complete
+        }
     }
 
     /// Give the content below the chrome's `top` rows full alpha, and clear

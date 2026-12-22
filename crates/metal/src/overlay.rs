@@ -1,6 +1,6 @@
-//! Overlays drawn straight from dma-bufs: a web view's page, rendered on the
-//! GPU by its compositor, blended over the window's store without coming
-//! back to the CPU.
+//! Overlays drawn straight from dma-bufs: a web view's page or an OpenGL
+//! view's frame, rendered on the GPU by its producer, blended over the
+//! window's store without coming back to the CPU.
 //!
 //! The store is blitted into an image the pass can write, and each overlay
 //! is sampled and blended over it, source-over and premultiplied, as
@@ -9,12 +9,12 @@
 //! neither blend nor scale with filtering into one channel order from
 //! another.
 
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, Weak};
 
 use appkit::backing::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888,
-    DRM_FORMAT_XRGB8888, Dmabuf, GpuOverlay, Importer,
+    DRM_FORMAT_XRGB8888, Dmabuf, DmabufPlane, GpuOverlay, Importer,
 };
 use ash::vk;
 use rspirv::binary::Assemble;
@@ -78,7 +78,11 @@ pub(crate) fn importer() -> Option<Importer> {
             formats.push((code, modifier));
         }
     }
-    (!formats.is_empty()).then_some(Importer { device, formats })
+    (!formats.is_empty()).then_some(Importer {
+        device,
+        formats,
+        allocate,
+    })
 }
 
 /// The modifiers `format` can be imported and sampled with.
@@ -112,15 +116,28 @@ fn modifiers(
                 .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
         })
         .map(|entry| entry.drm_format_modifier)
-        .filter(|&modifier| importable(instance, physical, format, modifier))
+        .filter(|&modifier| {
+            shareable(
+                instance,
+                physical,
+                format,
+                modifier,
+                vk::ImageUsageFlags::SAMPLED,
+                vk::ExternalMemoryFeatureFlags::IMPORTABLE,
+            )
+        })
         .collect()
 }
 
-fn importable(
+/// Whether an image of `format` and `modifier` for `usage` can be shared as a
+/// dma-buf in the way `feature` names.
+fn shareable(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     format: vk::Format,
     modifier: u64,
+    usage: vk::ImageUsageFlags,
+    feature: vk::ExternalMemoryFeatureFlags,
 ) -> bool {
     let mut drm = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
         .drm_format_modifier(modifier)
@@ -131,7 +148,7 @@ fn importable(
         .format(format)
         .ty(vk::ImageType::TYPE_2D)
         .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-        .usage(vk::ImageUsageFlags::SAMPLED)
+        .usage(usage)
         .push_next(&mut drm)
         .push_next(&mut external);
     let mut answer = vk::ExternalImageFormatProperties::default();
@@ -144,7 +161,136 @@ fn importable(
         && answer
             .external_memory_properties
             .external_memory_features
-            .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+            .contains(feature)
+}
+
+/// What a picture another API draws and this one samples is made for.
+const PRODUCED: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw(),
+);
+
+/// See [`Importer::allocate`]. The descriptor keeps the memory alive, so the
+/// image that chose its layout goes; [`import`] makes one to sample.
+fn allocate(width: u32, height: u32, fourcc: u32, modifiers: &[u64]) -> Result<Dmabuf, String> {
+    // SAFETY: the Metal framework's exported constructor, which has no
+    // preconditions.
+    let device = unsafe { crate::MTLCreateSystemDefaultDevice() };
+    let gpu = crate::gpu_of_device(device).ok_or("no GPU")?;
+    let instance = crate::vulkan::instance().ok_or("no Vulkan instance")?;
+    let support = gpu.dmabuf.as_ref().ok_or("the device shares no dma-bufs")?;
+    let (format, _) = sampled_as(fourcc).ok_or("a fourcc the pass does not sample")?;
+    let modifiers: Vec<u64> = modifiers
+        .iter()
+        .copied()
+        .filter(|&modifier| {
+            shareable(
+                instance,
+                gpu.physical,
+                format,
+                modifier,
+                PRODUCED,
+                vk::ExternalMemoryFeatureFlags::EXPORTABLE,
+            )
+        })
+        .collect();
+    if modifiers.is_empty() {
+        return Err("no modifier the device can export".into());
+    }
+    let failed = |what: &'static str| move |error: vk::Result| format!("{what}: {error:?}");
+    let mut list =
+        vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
+    let mut external = vk::ExternalMemoryImageCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .usage(PRODUCED)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .push_next(&mut external)
+        .push_next(&mut list);
+    let device = &gpu.device;
+    // SAFETY: a well-formed create info on this live device.
+    let image = unsafe { device.create_image(&info, None) }.map_err(failed("vkCreateImage"))?;
+    let image = gpu::Guard::new(image, |image| {
+        // SAFETY: an image of this device's, referred to by nothing.
+        unsafe { device.destroy_image(image, None) };
+    });
+    // SAFETY: the image was just created by this device.
+    let requirements = unsafe { device.get_image_memory_requirements(*image) };
+    let mut export = vk::ExportMemoryAllocateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(*image);
+    // The lowest type allowed is the best one: Vulkan orders them so.
+    let info = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(requirements.memory_type_bits.trailing_zeros())
+        .push_next(&mut export)
+        .push_next(&mut dedicated);
+    // SAFETY: a well-formed allocate info for the image above.
+    let memory =
+        unsafe { device.allocate_memory(&info, None) }.map_err(failed("vkAllocateMemory"))?;
+    let memory = gpu::Guard::new(memory, |memory| {
+        // SAFETY: memory of this device's no work refers to.
+        unsafe { device.free_memory(memory, None) };
+    });
+    // SAFETY: fresh, unbound image and memory from this device.
+    unsafe { device.bind_image_memory(*image, *memory, 0) }.map_err(failed("vkBindImageMemory"))?;
+    let info = vk::MemoryGetFdInfoKHR::default()
+        .memory(*memory)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    // SAFETY: memory allocated for export as a dma-buf.
+    let fd =
+        unsafe { support.memory_fd.get_memory_fd(&info) }.map_err(failed("vkGetMemoryFdKHR"))?;
+    // SAFETY: a new descriptor, which is the caller's.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut chosen = vk::ImageDrmFormatModifierPropertiesEXT::default();
+    // SAFETY: an image made with a list of modifiers.
+    unsafe {
+        ash::ext::image_drm_format_modifier::Device::new(instance, device)
+            .get_image_drm_format_modifier_properties(*image, &mut chosen)
+    }
+    .map_err(failed("vkGetImageDrmFormatModifierPropertiesEXT"))?;
+    let modifier = chosen.drm_format_modifier;
+    const PLANES: [vk::ImageAspectFlags; 4] = [
+        vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+        vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+        vk::ImageAspectFlags::MEMORY_PLANE_2_EXT,
+        vk::ImageAspectFlags::MEMORY_PLANE_3_EXT,
+    ];
+    let count = modifier_plane_count(instance, gpu.physical, format, modifier)
+        .ok_or("the chosen modifier is not listed")?;
+    let planes = PLANES
+        .into_iter()
+        .take(count as usize)
+        .map(|aspect| {
+            let plane = vk::ImageSubresource::default().aspect_mask(aspect);
+            // SAFETY: a memory plane the image's modifier has.
+            let layout = unsafe { device.get_image_subresource_layout(*image, plane) };
+            Ok(DmabufPlane {
+                fd: fd.try_clone().map_err(|error| error.to_string())?,
+                offset: u32::try_from(layout.offset).map_err(|error| error.to_string())?,
+                stride: u32::try_from(layout.row_pitch).map_err(|error| error.to_string())?,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Dmabuf {
+        width,
+        height,
+        fourcc,
+        modifier,
+        planes,
+        surface: None,
+    })
 }
 
 /// A dma-buf made into an image, for as long as its picture lives.
