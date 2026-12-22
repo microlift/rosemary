@@ -482,27 +482,54 @@ pub fn metallib_airs(bytes: &[u8]) -> Result<Vec<&[u8]>, TranslateError> {
         .collect())
 }
 
+/// One entry point named by a metallib's function list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MetallibFunction {
+    pub name: String,
+    /// The `TYPE` tag's stage, when it names one of Metal's stages.
+    pub stage: Option<ir::Stage>,
+    /// Index into [`metallib_airs`] of the module that owns the function.
+    pub module: usize,
+}
+
+/// The functions in a metallib's function list, without translating any
+/// bitcode. Reading the list lets unused modules go untranslated, and the
+/// `TYPE` tag beside each name gives its stage.
+pub fn metallib_functions(bytes: &[u8]) -> Result<Vec<MetallibFunction>, TranslateError> {
+    metallib_function_list(bytes)
+}
+
 /// The names of the functions in each of [`metallib_airs`]'s modules, from
 /// the library's function list, in the same order.
 pub fn metallib_module_functions(bytes: &[u8]) -> Result<Vec<Vec<String>>, TranslateError> {
+    let mut names = vec![Vec::new(); metallib_wrappers(bytes)?.len()];
+    for function in metallib_function_list(bytes)? {
+        if let Some(module) = names.get_mut(function.module) {
+            module.push(function.name);
+        }
+    }
+    Ok(names)
+}
+
+fn metallib_function_list(bytes: &[u8]) -> Result<Vec<MetallibFunction>, TranslateError> {
     const FUNCTION_LIST: usize = 24;
     // `OFFT` is the function's public metadata, private metadata and bitcode
     // offsets; the last is relative to the bitcode-wrapper section.
     const BITCODE_OFFSET: usize = 16;
     let malformed = |message| TranslateError::one(Diagnostic::new(Phase::AirContainer, message));
     let wrappers = metallib_wrappers(bytes)?;
-    let mut names = vec![Vec::new(); wrappers.len()];
     let list = u64_at(bytes, FUNCTION_LIST)
         .and_then(|offset| usize::try_from(offset).ok())
         .ok_or_else(|| malformed("metallib has no function list"))?;
     let count =
         u32_at(bytes, list).ok_or_else(|| malformed("metallib function list is truncated"))?;
+    let mut functions = Vec::new();
     let mut entry = list + 4;
     for _ in 0..count {
         let size = u32_at(bytes, entry)
             .and_then(|size| usize::try_from(size).ok())
             .ok_or_else(|| malformed("metallib function entry is truncated"))?;
-        let (mut name, mut bitcode) = (None, None);
+        let (mut name, mut stage, mut bitcode) = (None, None, None);
         let mut tag = entry + 4;
         while bytes.get(tag..tag + 4) != Some(b"ENDT") {
             let length = bytes
@@ -518,6 +545,17 @@ pub fn metallib_module_functions(bytes: &[u8]) -> Result<Vec<Vec<String>>, Trans
                         .ok()
                         .map(str::to_owned)
                 }
+                b"TYPE" => {
+                    const TYPE_VERTEX: u8 = 0;
+                    const TYPE_FRAGMENT: u8 = 1;
+                    const TYPE_KERNEL: u8 = 2;
+                    stage = value.first().copied().and_then(|stage| match stage {
+                        TYPE_VERTEX => Some(ir::Stage::Vertex),
+                        TYPE_FRAGMENT => Some(ir::Stage::Fragment),
+                        TYPE_KERNEL => Some(ir::Stage::Kernel),
+                        _ => None,
+                    })
+                }
                 b"OFFT" => bitcode = u64_at(value, BITCODE_OFFSET),
                 _ => {}
             }
@@ -530,12 +568,16 @@ pub fn metallib_module_functions(bytes: &[u8]) -> Result<Vec<Vec<String>>, Trans
             .iter()
             .position(|(offset, _)| u64::try_from(*offset).ok() == Some(bitcode))
             .ok_or_else(|| malformed("metallib function names no bitcode module"))?;
-        names[module].push(name);
+        functions.push(MetallibFunction {
+            name,
+            stage,
+            module,
+        });
         entry = entry
             .checked_add(size)
             .ok_or_else(|| malformed("metallib function entry size overflows"))?;
     }
-    Ok(names)
+    Ok(functions)
 }
 
 fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {

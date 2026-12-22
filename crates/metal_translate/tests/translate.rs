@@ -627,6 +627,52 @@ fn extracts_every_air_module_from_a_metallib() {
 }
 
 #[test]
+fn reads_function_metadata_without_translating_bitcode() {
+    fn wrapper(payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x0b17_c0de_u32.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&20_u32.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes.resize((bytes.len() + 15) & !15, 0);
+        bytes
+    }
+    fn tag(entry: &mut Vec<u8>, name: &[u8; 4], body: &[u8]) {
+        entry.extend_from_slice(name);
+        entry.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        entry.extend_from_slice(body);
+    }
+
+    let payload = [b'B', b'C', 0xc0, 0xde, 1];
+    let wrappers = wrapper(&payload);
+    let mut library = vec![0; 88];
+    library[..4].copy_from_slice(b"MTLB");
+    let list_at = 88 + wrappers.len();
+    library[24..32].copy_from_slice(&(list_at as u64).to_le_bytes());
+    library[72..80].copy_from_slice(&88_u64.to_le_bytes());
+    library[80..88].copy_from_slice(&(wrappers.len() as u64).to_le_bytes());
+    let mut entry = Vec::new();
+    tag(&mut entry, b"NAME", b"main0\0");
+    tag(&mut entry, b"TYPE", &[1]);
+    let mut offsets = [0; 24];
+    offsets[16..].copy_from_slice(&0_u64.to_le_bytes());
+    tag(&mut entry, b"OFFT", &offsets);
+    entry.extend_from_slice(b"ENDT");
+    library.extend_from_slice(&wrappers);
+    library.extend_from_slice(&1_u32.to_le_bytes());
+    library.extend_from_slice(&((4 + entry.len()) as u32).to_le_bytes());
+    library.extend_from_slice(&entry);
+
+    let functions = metal_translate::metallib_functions(&library).unwrap();
+    assert_eq!(functions.len(), 1);
+    assert_eq!(functions[0].name, "main0");
+    assert_eq!(functions[0].stage, Some(Stage::Fragment));
+    assert_eq!(functions[0].module, 0);
+}
+
+#[test]
 fn textual_and_bitcode_store_modules_are_equivalent() {
     let text = parse_air(AirInput::Text(STORE)).unwrap();
     let bitcode = parse_air(AirInput::Bitcode(&store_bitcode())).unwrap();
