@@ -1,6 +1,7 @@
 //! Frames of an OpenGL view the presenter samples on the GPU, in place of a
 //! read back: dma-bufs it allocates, which the view's context draws into
-//! through EGL, or by way of a canvas the two share under GLX.
+//! through EGL, or by way of a canvas the two share under GLX. Where the
+//! presenter is OpenGL too, the two share the frames themselves.
 
 use std::os::fd::AsFd;
 use std::sync::Arc;
@@ -8,23 +9,21 @@ use std::sync::Arc;
 use sdl3::video::egl;
 
 use super::chrome_blit;
-use crate::backing::{Canvas, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, Dmabuf, Importer};
+use super::compositor::{Rendered, Sharer};
+use crate::backing::{Canvas, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, Dmabuf, Importer, Picture};
 
 /// The most frames one view has: one being shown, one waiting to be, one
 /// being drawn, and one to spare while the presenter lets go.
 const FRAMES: usize = 4;
 
-/// Whoever else holds `picture` may be reading it, so it is drawn into again
+/// A picture, and how GL reaches its pixels.
+///
+/// Whoever else holds the picture may be reading it, so it is drawn into again
 /// only once the pool holds the only reference.
-struct Frame {
-    picture: Arc<Dmabuf>,
-    target: Target,
-}
-
-/// How GL reaches a picture's pixels.
-enum Target {
-    Image(egl::Image),
-    Canvas(Canvas),
+enum Frame {
+    Image(Arc<Dmabuf>, egl::Image),
+    Canvas(Arc<Dmabuf>, Canvas),
+    Rendered(Arc<Rendered>),
 }
 
 /// What a view's frames are made with.
@@ -34,6 +33,8 @@ enum Source {
     Images(Importer, Vec<u64>),
     /// The presenter's GPU, where GL imports no dma-bufs.
     Canvases(Importer),
+    /// The view's own context, where the window is shown with OpenGL.
+    Rendered(Sharer),
     /// GL draws with another device, or sharing failed.
     Unavailable,
 }
@@ -55,19 +56,27 @@ impl Default for Pool {
 impl Pool {
     /// The bottom left `width` by `height` pixels of the current context's
     /// default framebuffer, on the presenter's GPU. `None` when they have to
-    /// be read back instead.
-    pub(super) fn share(&mut self, width: i32, height: i32) -> Option<Arc<Dmabuf>> {
+    /// be read back instead. `sharer` is the current context, given when the
+    /// window is shown with OpenGL.
+    pub(super) fn share(
+        &mut self,
+        width: i32,
+        height: i32,
+        sharer: Option<Sharer>,
+    ) -> Option<Picture> {
         let size = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+        if matches!(self.source, Source::Rendered(_)) && sharer.is_none() {
+            *self = Pool::default();
+        }
         if let Source::Unasked = self.source {
-            self.source = Source::ask();
+            self.source = sharer.map_or_else(Source::ask, Source::Rendered);
         }
         if let Source::Unavailable = self.source {
             return None;
         }
-        let free = |frame: &Frame| Arc::strong_count(&frame.picture) == 1;
-        let fits = |frame: &Frame| (frame.picture.width, frame.picture.height) == size;
-        self.frames.retain(|frame| fits(frame) || !free(frame));
-        let at = match self.frames.iter().position(|f| fits(f) && free(f)) {
+        let fits = |frame: &Frame| frame.size() == size;
+        self.frames.retain(|frame| fits(frame) || !frame.is_free());
+        let at = match self.frames.iter().position(|f| fits(f) && f.is_free()) {
             Some(at) => Ok(at),
             None if self.frames.len() >= FRAMES => return None,
             None => Frame::new(&self.source, size).map(|frame| {
@@ -77,9 +86,7 @@ impl Pool {
         };
         let shared = at.and_then(|at| {
             let frame = &self.frames[at];
-            frame
-                .fill(width, height)
-                .map(|()| Arc::clone(&frame.picture))
+            frame.fill(width, height).map(|()| frame.picture())
         });
         match shared {
             Ok(picture) => Some(picture),
@@ -118,7 +125,7 @@ impl Source {
 
 impl Frame {
     fn new(source: &Source, size: (u32, u32)) -> Result<Frame, String> {
-        let (picture, target) = match source {
+        Ok(match source {
             Source::Images(importer, modifiers) => {
                 // A Mac's GL view hides what is behind it whatever alpha it
                 // drew, so the presenter is told there is none. GL draws to
@@ -135,31 +142,55 @@ impl Frame {
                     .collect();
                 let image =
                     egl::Image::of_dmabuf(size, DRM_FORMAT_ARGB8888, picture.modifier, &planes)?;
-                (picture, Target::Image(image))
+                Frame::Image(Arc::new(picture), image)
             }
             Source::Canvases(importer) => {
                 let (picture, canvas) = (importer.share)(size.0, size.1)?;
-                (picture, Target::Canvas(canvas))
+                Frame::Canvas(Arc::new(picture), canvas)
             }
+            Source::Rendered(sharer) => Frame::Rendered(Arc::new(Rendered::new(*sharer, size)?)),
             Source::Unasked | Source::Unavailable => return Err("no GPU to share with".into()),
-        };
-        Ok(Frame {
-            picture: Arc::new(picture),
-            target,
         })
     }
 
+    fn is_free(&self) -> bool {
+        match self {
+            Frame::Image(picture, _) | Frame::Canvas(picture, _) => Arc::strong_count(picture) == 1,
+            Frame::Rendered(frame) => Arc::strong_count(frame) == 1,
+        }
+    }
+
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Frame::Image(picture, _) | Frame::Canvas(picture, _) => (picture.width, picture.height),
+            Frame::Rendered(frame) => (frame.width, frame.height),
+        }
+    }
+
+    fn picture(&self) -> Picture {
+        match self {
+            Frame::Image(picture, _) | Frame::Canvas(picture, _) => {
+                Picture::Dmabuf(Arc::clone(picture))
+            }
+            Frame::Rendered(frame) => Picture::Rendered(Arc::clone(frame)),
+        }
+    }
+
     fn fill(&self, width: i32, height: i32) -> Result<(), String> {
-        match &self.target {
-            Target::Image(image) => chrome_blit::copy_to(image, width, height)
+        match self {
+            Frame::Image(_, image) => chrome_blit::copy_to(image, width, height)
                 .then_some(())
                 .ok_or_else(|| "GL cannot draw into the presenter's dma-buf".into()),
-            Target::Canvas(canvas) => {
+            Frame::Canvas(_, canvas) => {
                 if !chrome_blit::draw_on(canvas, width, height) {
                     return Err("GL cannot draw into the presenter's image".into());
                 }
                 (canvas.publish)()
             }
+            Frame::Rendered(frame) => frame
+                .draw()
+                .then_some(())
+                .ok_or_else(|| "GL cannot draw into a renderbuffer".into()),
         }
     }
 }

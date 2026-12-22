@@ -45,6 +45,12 @@ impl Store {
         Store::new(width, height)
     }
 
+    #[cfg(test)]
+    pub(crate) fn fill_for_tests(&mut self, color: [u8; 4]) {
+        self.pixels.as_chunks_mut::<4>().0.fill(color);
+        self.touch();
+    }
+
     /// Allocate an initially clean premultiplied-BGRA backing store.
     pub fn new(width: u32, height: u32) -> Self {
         Store {
@@ -58,6 +64,10 @@ impl Store {
             changes: VecDeque::new(),
             alpha_class: AtomicU8::new(ALPHA_UNCLASSIFIED),
         }
+    }
+
+    pub(crate) fn instance(&self) -> u64 {
+        self.instance
     }
 
     pub fn generation(&self) -> u64 {
@@ -100,7 +110,7 @@ impl Store {
     /// work. Answered in the coordinates of what the store holds, which for a
     /// view's store is the view. Preserve disjoint rectangles: unioning six 1px changes at
     /// distant 6K positions would needlessly dirty megabytes of pixels.
-    fn damage_regions_since(&self, generation: u64) -> Option<Vec<Rect>> {
+    pub(crate) fn damage_regions_since(&self, generation: u64) -> Option<Vec<Rect>> {
         if generation >= self.generation {
             return None;
         }
@@ -1200,6 +1210,19 @@ pub fn importer() -> Option<Importer> {
     query()
 }
 
+static ON_A_GPU: Mutex<Option<fn() -> bool>> = Mutex::new(None);
+
+/// Let the presenter say whether it shows windows with a GPU, rather than not
+/// at all or with a software renderer.
+pub fn set_presents_on_a_gpu(query: fn() -> bool) {
+    *ON_A_GPU.lock().unwrap_or_else(|e| e.into_inner()) = Some(query);
+}
+
+pub(crate) fn presents_on_a_gpu() -> bool {
+    let query = *ON_A_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    query.is_some_and(|query| query())
+}
+
 /// A window whose last present went through the presenter, or whose
 /// presenter could not import a dma-buf overlay.
 #[derive(Clone, Copy, Default)]
@@ -1305,7 +1328,7 @@ pub fn shows_dmabufs_for_view(sdl: sdl3::Window, view: usize) -> bool {
         .find(|(owner, _)| *owner == view)
         .and_then(|(_, overlay)| match &overlay.picture {
             Picture::Dmabuf(picture) => Some(std::sync::Arc::clone(picture)),
-            Picture::Pixels(_) => None,
+            Picture::Pixels(_) | Picture::Rendered(_) => None,
         });
     picture.is_none_or(|picture| !dmabuf_producer_refused(sdl, view, &picture))
 }
@@ -2765,6 +2788,52 @@ fn first_gpu_view(sdl: sdl3::Window, placed: &[Placed]) -> Option<usize> {
     })
 }
 
+pub(crate) fn holds_metal_layer(window: Id) -> bool {
+    // SAFETY: a window this crate made.
+    let sdl = unsafe { crate::window::sdl_window(window) };
+    place_tree(window, sdl)
+        .iter()
+        .any(|p| crate::layer::is_metal(crate::view::layer_of(p.view)))
+}
+
+/// Read back what the OpenGL views of `sdl`'s window show, before the contexts
+/// that can go: a view may not draw again.
+fn read_rendered_overlays(sdl: sdl3::Window) {
+    for (view, overlay) in OVERLAYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter_mut()
+    {
+        if let Picture::Rendered(frame) = &overlay.picture
+            && crate::view::overlay_frame(*view as Id).is_some_and(|at| at.window == sdl)
+            && let Some(pixels) = crate::opengl::compositor::pixels(sdl, frame)
+        {
+            overlay.picture = Picture::Pixels(pixels);
+        }
+    }
+}
+
+/// Hand a window shown with OpenGL to the presenter once a Metal layer is in
+/// it, which only the presenter draws.
+fn hand_over_metal_windows() {
+    let windows: Vec<usize> = WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .flatten()
+        .filter(|(window, state)| {
+            !state.holes.is_empty()
+                && crate::window::composited_with_opengl(**window as sdl3::Window)
+        })
+        .map(|(window, _)| *window)
+        .collect();
+    for window in windows {
+        let sdl = window as sdl3::Window;
+        read_rendered_overlays(sdl);
+        crate::window::rebuild_for_compositing(crate::window::window_for(sdl));
+    }
+}
+
 /// `placed[first]` when it is a [`GpuSurface`], whose background the
 /// underlay holds under the contents the scene shows.
 fn underlay_surface(placed: &[Placed], first: usize) -> Option<&Placed> {
@@ -3817,7 +3886,16 @@ pub(crate) fn shown_pixel_for_tests(window: Id, x: usize, y: usize) -> [u8; 4] {
     let sdl = unsafe { crate::window::sdl_window(window) };
     let stores = STORES.lock().unwrap();
     let store = &stores.as_ref().unwrap()[&(sdl as usize)];
-    let (composed, _) = compose(sdl, store);
+    if crate::window::composited_with_opengl(sdl) {
+        let (composed, _, rendered) = compose(sdl, store);
+        let shown = composed.as_ref().unwrap_or(store);
+        if crate::opengl::compositor::present(sdl, shown, &rendered) {
+            return crate::opengl::compositor::tests::shown_pixel(sdl, x, y).unwrap();
+        }
+        read_rendered_overlays(sdl);
+        crate::opengl::compositor::give_up(sdl);
+    }
+    let (composed, ..) = compose(sdl, store);
     let shown = composed.as_ref().unwrap_or(store);
     let at = (y * shown.width as usize + x) * 4;
     shown.pixels[at..at + 4].try_into().unwrap()
@@ -4535,6 +4613,7 @@ fn blackout_software_exterior(
 }
 
 fn present_dirty() {
+    hand_over_metal_windows();
     let presenter = *PRESENTER.lock().unwrap_or_else(|e| e.into_inner());
     let mut stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(stores) = stores.as_mut() else {
@@ -4547,9 +4626,17 @@ fn present_dirty() {
         let window = window as sdl3::Window;
         store.dirty = false;
         let backing = store;
-        let (composed, gpu_overlays) = compose(window, backing);
+        let (composed, gpu_overlays, rendered) = compose(window, backing);
         let store = composed.as_ref().unwrap_or(backing);
         dump(window, store);
+        if crate::window::composited_with_opengl(window) {
+            if !crate::opengl::compositor::present(window, store, &rendered) {
+                read_rendered_overlays(window);
+                crate::opengl::compositor::give_up(window);
+                backing.dirty = true;
+            }
+            continue;
+        }
         let holes = WINDOWS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4700,6 +4787,8 @@ pub enum Picture {
     Pixels(Vec<u8>),
     /// Drawn by the presenter; see [`shows_dmabufs`].
     Dmabuf(std::sync::Arc<Dmabuf>),
+    /// Drawn by [`crate::opengl::compositor`], in a window it shows.
+    Rendered(std::sync::Arc<crate::opengl::Rendered>),
 }
 
 /// Keyed by the view's address, in the order the overlays were first set.
@@ -4850,7 +4939,8 @@ fn place_of(view: Id) -> Option<(sdl3::Window, Rect)> {
 
 /// The store with every visible pixel overlay of `window` drawn over it, or
 /// `None` when there is nothing to draw and the store can be presented as it
-/// is; and the dma-buf overlays, which only the presenter can draw.
+/// is; the dma-buf overlays, which only the presenter can draw; and the
+/// OpenGL ones, which only `crate::opengl::compositor` can.
 #[cfg(test)]
 pub(crate) fn gpu_overlay_instances_for_tests(
     window: sdl3::Window,
@@ -4859,7 +4949,9 @@ pub(crate) fn gpu_overlay_instances_for_tests(
     compose(window, store).1
 }
 
-fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverlay>) {
+type Rendered = (std::sync::Arc<crate::opengl::Rendered>, Rect);
+
+fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverlay>, Vec<Rendered>) {
     // Back to front, as the last composite placed the views.
     let order: HashMap<usize, usize> = WINDOWS
         .lock()
@@ -4876,6 +4968,7 @@ fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverla
     stacked.sort_by_key(|(view, _)| order.get(view));
     let mut composed: Option<Store> = None;
     let mut gpu = Vec::new();
+    let mut rendered: Vec<Rendered> = Vec::new();
     let allowed = logical_pixel_bounds(
         window,
         Rect {
@@ -4917,6 +5010,23 @@ fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverla
             });
             continue;
         }
+        if let Picture::Rendered(frame) = &overlay.picture {
+            // One left from before its window stopped being shown with OpenGL
+            // is replaced by the view's next frame.
+            if crate::window::composited_with_opengl(window) {
+                rendered.push((frame.clone(), original));
+            }
+            continue;
+        }
+        // What an OpenGL frame is under has to be blended with it, so it goes
+        // into the store as well, with every one it could be over.
+        let under = match rendered
+            .iter()
+            .any(|(_, rect)| !rect.intersection(&original).is_empty())
+        {
+            true => std::mem::take(&mut rendered),
+            false => Vec::new(),
+        };
         let target = composed.get_or_insert_with(|| Store {
             instance: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             width: store.width,
@@ -4929,6 +5039,25 @@ fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverla
             changes: VecDeque::new(),
             alpha_class: AtomicU8::new(ALPHA_UNCLASSIFIED),
         });
+        for (frame, rect) in under {
+            let Some(pixels) = crate::opengl::compositor::pixels(window, &frame) else {
+                continue;
+            };
+            let overlay = Overlay {
+                width: frame.width,
+                height: frame.height,
+                picture: Picture::Pixels(pixels),
+            };
+            blend_overlay_clipped(
+                target,
+                &overlay,
+                rect.x as i32,
+                rect.y as i32,
+                rect.width as u32,
+                rect.height as u32,
+                allowed,
+            );
+        }
         blend_overlay_clipped(
             target,
             overlay,
@@ -4939,7 +5068,7 @@ fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverla
             allowed,
         );
     }
-    (composed, gpu)
+    (composed, gpu, rendered)
 }
 
 /// Draw `overlay` scaled into the rectangle at `left`, `top` of `store`,

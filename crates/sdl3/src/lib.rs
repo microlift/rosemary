@@ -333,6 +333,7 @@ struct Api {
     SDL_GL_SetAttribute: Option<unsafe extern "C" fn(c_int, c_int) -> bool>,
     SDL_GL_ResetAttributes: Option<unsafe extern "C" fn()>,
     SDL_GL_SetSwapInterval: Option<unsafe extern "C" fn(c_int) -> bool>,
+    SDL_GL_GetSwapInterval: Option<unsafe extern "C" fn(*mut c_int) -> bool>,
     SDL_GL_GetProcAddress: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
     SDL_GL_ExtensionSupported: Option<unsafe extern "C" fn(*const c_char) -> bool>,
 
@@ -340,6 +341,7 @@ struct Api {
     /// see [`video::egl`]. Absent on an SDL whose GL is not EGL-backed.
     SDL_EGL_GetCurrentDisplay: Option<unsafe extern "C" fn() -> *mut c_void>,
     SDL_EGL_GetCurrentConfig: Option<unsafe extern "C" fn() -> *mut c_void>,
+    SDL_EGL_GetWindowSurface: Option<unsafe extern "C" fn(Window) -> *mut c_void>,
     SDL_EGL_GetProcAddress: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
 
     SDL_GetPrimaryDisplay: Option<unsafe extern "C" fn() -> u32>,
@@ -586,10 +588,12 @@ fn api() -> Option<&'static Api> {
             SDL_GL_SetAttribute,
             SDL_GL_ResetAttributes,
             SDL_GL_SetSwapInterval,
+            SDL_GL_GetSwapInterval,
             SDL_GL_GetProcAddress,
             SDL_GL_ExtensionSupported,
             SDL_EGL_GetCurrentDisplay,
             SDL_EGL_GetCurrentConfig,
+            SDL_EGL_GetWindowSurface,
             SDL_EGL_GetProcAddress,
             SDL_GetPrimaryDisplay,
             SDL_GetDisplays,
@@ -3389,7 +3393,7 @@ pub mod video {
     /// current (or leaves none) afterwards. The thread's context is usually a
     /// guest's, and its next GL call would otherwise land where none of its
     /// objects exist.
-    fn keep_gl_context<T>(f: impl FnOnce() -> T) -> T {
+    pub fn keep_gl_context<T>(f: impl FnOnce() -> T) -> T {
         let context = gl_current_context();
         let window = gl_current_window();
         let result = f();
@@ -4545,6 +4549,7 @@ pub mod video {
 
     /// A context sharing every object with `share` that can be made current on
     /// `window`, at the given version and profile; see [`egl::create_shared`].
+    /// It shares with none where `share` is null.
     pub fn gl_create_shared_context(
         window: Window,
         share: GlContext,
@@ -4552,7 +4557,7 @@ pub mod video {
     ) -> Result<GlContext, String> {
         match host_is_x11() && !egl::in_use() {
             true => crate::glx::create_shared(window, share, version),
-            false => egl::create_shared(share, version),
+            false => egl::create_shared_for(window, share, version),
         }
     }
 
@@ -4612,6 +4617,14 @@ pub mod video {
         };
         // SAFETY: an integer.
         unsafe { f(interval) }
+    }
+
+    /// The swap interval of the context current on this thread.
+    pub fn gl_swap_interval() -> Option<i32> {
+        let f = api()?.SDL_GL_GetSwapInterval?;
+        let mut interval = 0;
+        // SAFETY: a writable integer.
+        unsafe { f(&mut interval) }.then_some(interval)
     }
 
     /// The version and profile mask of the GL context current on this thread,
@@ -4684,6 +4697,7 @@ pub mod video {
         const EXTENSIONS: i32 = 0x3055;
         const WIDTH: i32 = 0x3057;
         const HEIGHT: i32 = 0x3056;
+        const CONFIG_ID: i32 = 0x3028;
         const DEVICE: i32 = 0x322C;
         const DRM_RENDER_NODE_FILE: i32 = 0x3377;
         const LINUX_DMA_BUF: u32 = 0x3270;
@@ -4711,6 +4725,14 @@ pub mod video {
             bind_api: unsafe extern "C" fn(u32) -> u32,
             get_error: unsafe extern "C" fn() -> i32,
             query_string: unsafe extern "C" fn(*mut c_void, i32) -> *const c_char,
+            query_surface: unsafe extern "C" fn(*mut c_void, *mut c_void, i32, *mut i32) -> u32,
+            choose_config: unsafe extern "C" fn(
+                *mut c_void,
+                *const i32,
+                *mut *mut c_void,
+                i32,
+                *mut i32,
+            ) -> u32,
         }
 
         /// The extension calls that make images of dma-bufs.
@@ -4787,6 +4809,8 @@ pub mod video {
                     bind_api => c"eglBindAPI",
                     get_error => c"eglGetError",
                     query_string => c"eglQueryString",
+                    query_surface => c"eglQuerySurface",
+                    choose_config => c"eglChooseConfig",
                 }))
             })
             .as_ref()
@@ -5032,12 +5056,46 @@ pub mod video {
             share: GlContext,
             version: Option<(i32, i32, i32)>,
         ) -> Result<GlContext, String> {
+            create_shared_for(std::ptr::null_mut(), share, version)
+        }
+
+        /// The config `window`'s surface was made with, which a context has to
+        /// match to be made current on it.
+        fn config_of(egl: &Egl, display: *mut c_void, window: Window) -> Option<*mut c_void> {
+            if window.is_null() {
+                return None;
+            }
+            // SAFETY: a window this crate created.
+            let surface = unsafe { (api()?.SDL_EGL_GetWindowSurface?)(window) };
+            let (mut id, mut config, mut found) = (0, std::ptr::null_mut(), 0);
+            // SAFETY: SDL's display, its surface, and room for each answer.
+            unsafe {
+                if surface.is_null()
+                    || (egl.query_surface)(display, surface, CONFIG_ID, &mut id) == 0
+                {
+                    return None;
+                }
+                let wanted = [CONFIG_ID, id, NONE];
+                let chosen =
+                    (egl.choose_config)(display, wanted.as_ptr(), &mut config, 1, &mut found);
+                (chosen != 0 && found == 1).then_some(config)
+            }
+        }
+
+        /// [`create_shared`] with the config of `window`, or without one with
+        /// that of the last GL window SDL made.
+        pub(super) fn create_shared_for(
+            window: Window,
+            share: GlContext,
+            version: Option<(i32, i32, i32)>,
+        ) -> Result<GlContext, String> {
             let Some(egl) = egl() else {
                 return Err("this SDL's OpenGL is not EGL-backed".into());
             };
             let Some((display, config)) = display_and_config() else {
                 return Err("SDL has no EGL display".into());
             };
+            let config = config_of(egl, display, window).unwrap_or(config);
 
             let mut attributes = Vec::new();
             if let Some((major, minor, profile)) = version {

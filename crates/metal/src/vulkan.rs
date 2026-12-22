@@ -10,6 +10,8 @@ pub struct Adapter {
     pub handle: usize,
     pub name: String,
     pub recommended_working_set: u64,
+    /// Whether it draws with the CPU.
+    pub software: bool,
     pub target: metal_translate::TargetProfile,
     /// The logical device, created the first time a Metal object needs one.
     /// Enumerating adapters must stay cheap: a guest asks for the device list
@@ -194,6 +196,7 @@ fn initialize() -> Result<State, String> {
                     handle: handle.as_raw() as usize,
                     name,
                     recommended_working_set: recommended_working_set(&memory, budget.as_ref()),
+                    software: properties.device_type == vk::PhysicalDeviceType::CPU,
                     target,
                     gpu: OnceLock::new(),
                 },

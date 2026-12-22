@@ -1889,11 +1889,20 @@ pub(crate) fn send_size(receiver: Id, selector: &str) -> (f64, f64) {
     (size.width, size.height)
 }
 
+/// Whether windows are shown with a GPU: not where Vulkan has only a software
+/// renderer, as hosts whose GPU has no Vulkan driver often do.
+fn presents_on_a_gpu() -> bool {
+    forced_readback()
+        || crate::vulkan::adapters()
+            .is_ok_and(|adapters| adapters.first().is_some_and(|adapter| !adapter.software))
+}
+
 pub(crate) fn install() {
     appkit::bootstrap();
     appkit::backing::set_presenter(present_store);
     appkit::view::set_metal_scene_changed(crate::swapchain::scene_changed);
     appkit::backing::set_importer(crate::overlay::importer);
+    appkit::backing::set_presents_on_a_gpu(presents_on_a_gpu);
     appkit::event::add_pump_hook(flush_readbacks);
     appkit::event::add_modal_presentation_hook(flush_readbacks);
     appkit::window::add_destroy_hook(forget_window);

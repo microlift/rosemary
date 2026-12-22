@@ -11,6 +11,9 @@ use crate::define::{class_methods, methods};
 
 mod gpu_frames;
 
+pub(crate) use chrome_blit::compositor;
+pub use compositor::Rendered;
+
 #[repr(C)]
 pub struct PixelFormat {
     isa: *const c_void,
@@ -953,6 +956,8 @@ fn ensure(receiver: Id, sent: &str) -> sdl3::Window {
                     sdl3::error()
                 );
             }
+            // A window made meanwhile has attributes of its own.
+            apply(context.format);
             let surface = own_surface(receiver);
             if surface.is_null() {
                 objc::fail!(
@@ -2281,16 +2286,17 @@ fn present_own_surface(receiver: Id) {
     let (view_width, view_height) = (frame.width as i32, frame.height as i32);
     // GL's origin is the surface's bottom left, and so the view's.
     let (width, height) = (view_width.min(width), view_height.min(height));
-    let shared = crate::backing::shows_dmabufs_for_view(frame.window, context.view as usize)
-        .then(|| {
-            shared_of(context)
-                .frames
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .share(width, height)
-        })
-        .flatten()
-        .map(crate::backing::Picture::Dmabuf);
+    let sharer = crate::window::composited_with_opengl(frame.window).then(|| sharer_of(context));
+    let shared = (sharer.is_some()
+        || crate::backing::shows_dmabufs_for_view(frame.window, context.view as usize))
+    .then(|| {
+        shared_of(context)
+            .frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .share(width, height, sharer)
+    })
+    .flatten();
     let Some(picture) =
         shared.or_else(|| chrome_blit::read(width, height).map(crate::backing::Picture::Pixels))
     else {
@@ -2308,6 +2314,17 @@ fn present_own_surface(receiver: Id) {
         sdl3::video::wake();
     }
     wait_for_refresh(receiver);
+}
+
+fn sharer_of(context: &mut Context) -> compositor::Sharer {
+    let cell = shared_of(context);
+    let state = cell.state.lock().unwrap_or_else(|e| e.into_inner());
+    compositor::Sharer {
+        // Leaked, so no other context ever has the same.
+        id: std::ptr::from_ref(cell) as usize,
+        context: context.sdl,
+        version: state.version,
+    }
 }
 
 /// Pace a surface that is never swapped as its swap interval would.
@@ -2494,6 +2511,8 @@ mod chrome_blit {
     use std::ffi::{CStr, c_void};
     use std::os::fd::IntoRawFd;
 
+    pub(crate) mod compositor;
+
     const READ_FRAMEBUFFER: u32 = 0x8CA8;
     const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
     const READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
@@ -2531,6 +2550,11 @@ mod chrome_blit {
     const DRAW_BUFFER: u32 = 0x0C01;
     const BACK_LEFT: u32 = 0x0402;
     const FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE: u32 = 0x8CD0;
+    const RENDERER: u32 = 0x1F01;
+    const RENDERBUFFER: u32 = 0x8D41;
+    const RENDERBUFFER_BINDING: u32 = 0x8CA7;
+    const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+    const TIMEOUT_IGNORED: u64 = u64::MAX;
     const NONE: i32 = 0;
     const BACK: u32 = 0x0405;
     const FRONT: u32 = 0x0404;
@@ -2557,9 +2581,25 @@ mod chrome_blit {
         SignalSemaphoreEXT: unsafe extern "C" fn(u32, u32, *const u32, u32, *const u32, *const u32),
     }
 
+    /// What frames shared between contexts take: renderbuffers, and
+    /// `GL_ARB_sync`.
+    #[allow(non_snake_case)]
+    struct Frames {
+        GenRenderbuffers: unsafe extern "C" fn(i32, *mut u32),
+        DeleteRenderbuffers: unsafe extern "C" fn(i32, *const u32),
+        BindRenderbuffer: unsafe extern "C" fn(u32, u32),
+        RenderbufferStorage: unsafe extern "C" fn(u32, u32, i32, i32),
+        FramebufferRenderbuffer: unsafe extern "C" fn(u32, u32, u32, u32),
+        FenceSync: unsafe extern "C" fn(u32, u32) -> *mut c_void,
+        WaitSync: unsafe extern "C" fn(*mut c_void, u32, u64),
+        DeleteSync: unsafe extern "C" fn(*mut c_void),
+        Flush: unsafe extern "C" fn(),
+    }
+
     #[allow(non_snake_case)]
     struct Gl {
         GetIntegerv: unsafe extern "C" fn(u32, *mut i32),
+        GetString: unsafe extern "C" fn(u32) -> *const u8,
         IsEnabled: unsafe extern "C" fn(u32) -> u8,
         Enable: unsafe extern "C" fn(u32),
         Disable: unsafe extern "C" fn(u32),
@@ -2567,6 +2607,7 @@ mod chrome_blit {
         BindTexture: unsafe extern "C" fn(u32, u32),
         TexParameteri: unsafe extern "C" fn(u32, u32, i32),
         TexImage2D: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
+        TexSubImage2D: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
         PixelStorei: unsafe extern "C" fn(u32, i32),
         BindBuffer: unsafe extern "C" fn(u32, u32),
         GenFramebuffers: unsafe extern "C" fn(i32, *mut u32),
@@ -2590,6 +2631,7 @@ mod chrome_blit {
         /// `GL_OES_EGL_image`'s.
         EGLImageTargetTexture2DOES: Option<unsafe extern "C" fn(u32, *mut c_void)>,
         shared: Option<Shared>,
+        frames: Option<Frames>,
     }
 
     impl Gl {
@@ -2616,8 +2658,22 @@ mod chrome_blit {
                     SignalSemaphoreEXT: get(c"glSignalSemaphoreEXT")?,
                 })
             };
+            let frames = || {
+                Some(Frames {
+                    GenRenderbuffers: get(c"glGenRenderbuffers")?,
+                    DeleteRenderbuffers: get(c"glDeleteRenderbuffers")?,
+                    BindRenderbuffer: get(c"glBindRenderbuffer")?,
+                    RenderbufferStorage: get(c"glRenderbufferStorage")?,
+                    FramebufferRenderbuffer: get(c"glFramebufferRenderbuffer")?,
+                    FenceSync: get(c"glFenceSync")?,
+                    WaitSync: get(c"glWaitSync")?,
+                    DeleteSync: get(c"glDeleteSync")?,
+                    Flush: get(c"glFlush")?,
+                })
+            };
             Some(Gl {
                 GetIntegerv: get(c"glGetIntegerv")?,
+                GetString: get(c"glGetString")?,
                 IsEnabled: get(c"glIsEnabled")?,
                 Enable: get(c"glEnable")?,
                 Disable: get(c"glDisable")?,
@@ -2625,6 +2681,7 @@ mod chrome_blit {
                 BindTexture: get(c"glBindTexture")?,
                 TexParameteri: get(c"glTexParameteri")?,
                 TexImage2D: get(c"glTexImage2D")?,
+                TexSubImage2D: get(c"glTexSubImage2D")?,
                 PixelStorei: get(c"glPixelStorei")?,
                 BindBuffer: get(c"glBindBuffer")?,
                 GenFramebuffers: get(c"glGenFramebuffers")?,
@@ -2654,6 +2711,9 @@ mod chrome_blit {
                     .into_iter()
                     .all(sdl3::video::gl_extension_supported)
                     .then(shared)
+                    .flatten(),
+                frames: sdl3::video::gl_extension_supported(c"GL_ARB_sync")
+                    .then(frames)
                     .flatten(),
             })
         }
@@ -2961,14 +3021,29 @@ mod chrome_blit {
         };
         // SAFETY: a current context, and entry points of its GL.
         unsafe {
-            if transparent {
-                let top = chrome.as_ref().map_or(0, |chrome| chrome.height as i32);
-                let radius = chrome.as_ref().map_or(0.0, |chrome| chrome.radius);
-                seal(gl, width, height, top, radius);
-            }
+            seal_window(gl, window, chrome.as_deref(), (width, height));
             if let Some(chrome) = &chrome {
                 blit(gl, context as usize, chrome, height);
             }
+        }
+    }
+
+    /// [`seal`] a window that shows its alpha, under its chrome.
+    ///
+    /// # Safety
+    ///
+    /// `gl` is that of a context current on `window`.
+    unsafe fn seal_window(
+        gl: &Gl,
+        window: sdl3::Window,
+        chrome: Option<&crate::decor::Pixels>,
+        (width, height): (i32, i32),
+    ) {
+        if sdl3::video::window_flags(window) & sdl3::video::flags::TRANSPARENT != 0 {
+            let top = chrome.map_or(0, |chrome| chrome.height as i32);
+            let radius = chrome.map_or(0.0, |chrome| chrome.radius);
+            // SAFETY: the caller's.
+            unsafe { seal(gl, width, height, top, radius) };
         }
     }
 
@@ -3042,6 +3117,12 @@ mod chrome_blit {
             (gl.BindBuffer)(PIXEL_PACK_BUFFER, buffer as u32);
             (gl.BindFramebuffer)(READ_FRAMEBUFFER, framebuffer as u32);
         }
+        upright(&mut pixels, row);
+        Some(pixels)
+    }
+
+    /// Turn what GL read, in rows of `row` bytes, top row first and opaque.
+    fn upright(pixels: &mut [u8], row: usize) {
         let mut rows = pixels.chunks_exact_mut(row);
         while let (Some(top), Some(bottom)) = (rows.next(), rows.next_back()) {
             top.swap_with_slice(bottom);
@@ -3050,7 +3131,6 @@ mod chrome_blit {
         for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel[3] = u8::MAX;
         }
-        Some(pixels)
     }
 
     /// The driver of the current context, where it can import the images of
@@ -3159,6 +3239,43 @@ mod chrome_blit {
         attach: impl FnOnce(u32),
         finish: impl FnOnce(u32),
     ) -> bool {
+        let (mut texture, mut bound) = (0, 0);
+        // SAFETY: the current context; the binding changed is put back.
+        unsafe {
+            (gl.GetIntegerv)(TEXTURE_BINDING_2D, &mut bound);
+            (gl.GenTextures)(1, &mut texture);
+            (gl.BindTexture)(TEXTURE_2D, texture);
+            attach(texture);
+            let complete = blit_framebuffer(gl, (width, height), true, || {
+                (gl.FramebufferTexture2D)(
+                    DRAW_FRAMEBUFFER,
+                    COLOR_ATTACHMENT0,
+                    TEXTURE_2D,
+                    texture,
+                    0,
+                );
+            });
+            (gl.BindTexture)(TEXTURE_2D, bound as u32);
+            if complete {
+                finish(texture);
+            }
+            (gl.DeleteTextures)(1, &texture);
+            complete
+        }
+    }
+
+    /// Draw the bottom left of the default framebuffer into what `attach`
+    /// gives the framebuffer bound for drawing, top row first if `flipped`.
+    ///
+    /// # Safety
+    ///
+    /// `gl` is the current context's, and the closure leaves its state be.
+    unsafe fn blit_framebuffer(
+        gl: &Gl,
+        (width, height): (i32, i32),
+        flipped: bool,
+        attach: impl FnOnce(),
+    ) -> bool {
         let get = |name| {
             let mut value = 0;
             // SAFETY: a single-valued query into a local.
@@ -3167,19 +3284,15 @@ mod chrome_blit {
         };
         let read = get(READ_FRAMEBUFFER_BINDING);
         let draw = get(DRAW_FRAMEBUFFER_BINDING);
-        let bound = get(TEXTURE_BINDING_2D);
-        let (mut texture, mut framebuffer) = (0, 0);
+        let mut framebuffer = 0;
         // SAFETY: the current context; every piece of state changed is put
         // back.
         unsafe {
             let scissor = (gl.IsEnabled)(SCISSOR_TEST) != 0;
             let srgb = (gl.IsEnabled)(FRAMEBUFFER_SRGB) != 0;
-            (gl.GenTextures)(1, &mut texture);
             (gl.GenFramebuffers)(1, &mut framebuffer);
-            (gl.BindTexture)(TEXTURE_2D, texture);
-            attach(texture);
             (gl.BindFramebuffer)(DRAW_FRAMEBUFFER, framebuffer);
-            (gl.FramebufferTexture2D)(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, texture, 0);
+            attach();
             let complete = (gl.CheckFramebufferStatus)(DRAW_FRAMEBUFFER) == FRAMEBUFFER_COMPLETE;
             if complete {
                 (gl.BindFramebuffer)(READ_FRAMEBUFFER, 0);
@@ -3187,15 +3300,16 @@ mod chrome_blit {
                 (gl.ReadBuffer)(window_buffer(gl, READ_FRAMEBUFFER));
                 (gl.Disable)(SCISSOR_TEST);
                 (gl.Disable)(FRAMEBUFFER_SRGB);
+                let (bottom, top) = if flipped { (height, 0) } else { (0, height) };
                 (gl.BlitFramebuffer)(
                     0,
                     0,
                     width,
                     height,
                     0,
-                    height,
+                    bottom,
                     width,
-                    0,
+                    top,
                     COLOR_BUFFER_BIT,
                     NEAREST as u32,
                 );
@@ -3207,14 +3321,9 @@ mod chrome_blit {
             if srgb {
                 (gl.Enable)(FRAMEBUFFER_SRGB);
             }
-            (gl.BindTexture)(TEXTURE_2D, bound as u32);
             (gl.BindFramebuffer)(READ_FRAMEBUFFER, read as u32);
             (gl.BindFramebuffer)(DRAW_FRAMEBUFFER, draw as u32);
             (gl.DeleteFramebuffers)(1, &framebuffer);
-            if complete {
-                finish(texture);
-            }
-            (gl.DeleteTextures)(1, &texture);
             complete
         }
     }
@@ -3599,13 +3708,17 @@ mod tests {
     }
 
     fn fill(red: f32, green: f32) {
+        fill_with_alpha(red, green, 1.0);
+    }
+
+    fn fill_with_alpha(red: f32, green: f32, alpha: f32) {
         const COLOR_BUFFER_BIT: u32 = 0x4000;
         unsafe {
             let color: unsafe extern "C" fn(f32, f32, f32, f32) =
                 std::mem::transmute(sdl3::video::gl_proc_address(c"glClearColor").unwrap());
             let clear: unsafe extern "C" fn(u32) =
                 std::mem::transmute(sdl3::video::gl_proc_address(c"glClear").unwrap());
-            color(red, green, 0.0, 1.0);
+            color(red, green, 0.0, alpha);
             clear(COLOR_BUFFER_BIT);
         }
     }
@@ -3840,6 +3953,194 @@ mod tests {
         }
         assert_eq!(at(5, 235), RED, "the grown panel's bottom left");
         assert_eq!(at(145, 85), RED, "the grown panel's top right");
+    }
+
+    fn draws_with_the_cpu() -> bool {
+        const RENDERER: u32 = 0x1F01;
+        let get = sdl3::video::gl_proc_address(c"glGetString").unwrap();
+        // SAFETY: the prototype GL declares, and a context is current.
+        let name = unsafe {
+            let get: unsafe extern "C" fn(u32) -> *const std::ffi::c_char =
+                std::mem::transmute(get);
+            std::ffi::CStr::from_ptr(get(RENDERER))
+        };
+        name.to_bytes().starts_with(b"llvmpipe")
+    }
+
+    /// A panel over the bottom left of a window shown with OpenGL, with `red`
+    /// flushed.
+    fn composited_panel(window: Id, panel: impl Fn(NSRect, Id) -> Id, samples: u32) -> Id {
+        let sel = objc::sel::get;
+        let context = panel(rect(0.0, 0.0, 80.0, 80.0), std::ptr::null_mut());
+        let attributes = [
+            attribute::DOUBLE_BUFFER,
+            attribute::SAMPLE_BUFFERS,
+            u32::from(samples != 0),
+            attribute::SAMPLES,
+            samples,
+            0,
+        ];
+        // SAFETY: a zero-terminated list, and a context nothing has made yet.
+        unsafe {
+            init_with_attributes(
+                context_of(context).format,
+                sel("initWithAttributes:"),
+                attributes.as_ptr(),
+            );
+            make_current_context(context, sel("makeCurrentContext"));
+            fill(1.0, 0.0);
+            flush_buffer(context, sel("flushBuffer"));
+        }
+        show(window);
+        crate::backing::shown_pixel_for_tests(window, 0, 0);
+        // SAFETY: a window this crate made.
+        let sdl = unsafe { crate::window::sdl_window(window) };
+        assert_ne!(
+            crate::window::composited_with_opengl(sdl),
+            draws_with_the_cpu(),
+            "shown with OpenGL on a GPU alone"
+        );
+        context
+    }
+
+    fn assert_a_flush_keeps_the_guests_state(vars: &[(&str, &str)], samples: u32) {
+        const RENDERBUFFER_BINDING: u32 = 0x8CA7;
+        const READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
+        const DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+        const TEXTURE_BINDING_2D: u32 = 0x8069;
+        const RENDERBUFFER: u32 = 0x8D41;
+        const SCISSOR_TEST: u32 = 0x0C11;
+        let Some((window, panel)) = panels_with_env(vars) else {
+            return;
+        };
+        let context = composited_panel(window, panel, samples);
+        let at = |x, y| crate::backing::shown_pixel_for_tests(window, x, y);
+        assert_eq!(at(40, 200), RED);
+        let address = |name| sdl3::video::gl_proc_address(name).unwrap();
+        // SAFETY: each entry point is given the prototype GL declares.
+        unsafe {
+            let get: unsafe extern "C" fn(u32, *mut i32) =
+                std::mem::transmute(address(c"glGetIntegerv"));
+            let enable: unsafe extern "C" fn(u32) = std::mem::transmute(address(c"glEnable"));
+            let disable: unsafe extern "C" fn(u32) = std::mem::transmute(address(c"glDisable"));
+            let scissor: unsafe extern "C" fn(i32, i32, i32, i32) =
+                std::mem::transmute(address(c"glScissor"));
+            let error: unsafe extern "C" fn() -> u32 = std::mem::transmute(address(c"glGetError"));
+            let generate: unsafe extern "C" fn(i32, *mut u32) =
+                std::mem::transmute(address(c"glGenRenderbuffers"));
+            let bind: unsafe extern "C" fn(u32, u32) =
+                std::mem::transmute(address(c"glBindRenderbuffer"));
+            let mut mine = 0;
+            generate(1, &mut mine);
+            bind(RENDERBUFFER, mine);
+            fill_with_alpha(0.0, 1.0, 0.5);
+            enable(SCISSOR_TEST);
+            scissor(1, 2, 3, 4);
+            let state = || {
+                [
+                    RENDERBUFFER_BINDING,
+                    READ_FRAMEBUFFER_BINDING,
+                    DRAW_FRAMEBUFFER_BINDING,
+                    TEXTURE_BINDING_2D,
+                    SCISSOR_TEST,
+                ]
+                .map(|name| {
+                    let mut value = 0;
+                    get(name, &mut value);
+                    value
+                })
+            };
+            let (before, native) = (state(), sdl3::video::gl_current_context());
+            flush_buffer(context, objc::sel::get("flushBuffer"));
+            assert_eq!(at(40, 200), GREEN, "all of it, whatever the scissor");
+            assert_eq!(at(79, 160), GREEN, "its top right");
+            assert_ne!(at(80, 159), GREEN, "outside it");
+            assert_eq!(state(), before);
+            assert_eq!(sdl3::video::gl_current_context(), native);
+            assert_eq!(error(), 0);
+            disable(SCISSOR_TEST);
+        }
+    }
+
+    #[test]
+    fn a_flush_keeps_the_guests_state() {
+        assert_a_flush_keeps_the_guests_state(&[], 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_flush_keeps_the_guests_state_on_glx() {
+        assert_a_flush_keeps_the_guests_state(&[("SDL_VIDEO_DRIVER", "x11")], 0);
+    }
+
+    #[test]
+    fn a_multisampled_view_is_shown_with_opengl() {
+        assert_a_flush_keeps_the_guests_state(&[], 4);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_multisampled_view_is_shown_with_opengl_on_glx() {
+        assert_a_flush_keeps_the_guests_state(&[("SDL_VIDEO_DRIVER", "x11")], 4);
+    }
+
+    /// A web view over a 3D one, whose frame shows through it.
+    #[test]
+    fn pixels_over_a_gl_view_are_blended_with_its_frame() {
+        let Some((window, panel)) = panels() else {
+            return;
+        };
+        let context = composited_panel(window, &panel, 0);
+        let over = context_of(panel(rect(40.0, 0.0, 80.0, 80.0), std::ptr::null_mut())).view;
+        crate::backing::set_overlay(
+            over,
+            crate::backing::Overlay {
+                width: 1,
+                height: 1,
+                picture: crate::backing::Picture::Pixels(vec![128, 0, 0, 128]),
+            },
+        );
+        let at = |x, y| crate::backing::shown_pixel_for_tests(window, x, y);
+        assert_eq!(at(20, 200), RED, "beside it");
+        assert_eq!(at(60, 200), [128, 0, 127, 255], "under it");
+        fill(0.0, 1.0);
+        // SAFETY: the current context.
+        unsafe { flush_buffer(context, objc::sel::get("flushBuffer")) };
+        assert_eq!(at(60, 200), [128, 127, 0, 255], "the next frame");
+    }
+
+    /// What a frame hides is not uploaded until it no longer does.
+    #[test]
+    fn a_change_under_a_frame_shows_once_the_frame_is_gone() {
+        let Some((window, panel)) = panels() else {
+            return;
+        };
+        let context = composited_panel(window, panel, 0);
+        if draws_with_the_cpu() {
+            return;
+        }
+        // SAFETY: a window this crate made.
+        let sdl = unsafe { crate::window::sdl_window(window) };
+        let frame = compositor::Rendered::new(sharer_of(context_of(context)), (80, 80)).unwrap();
+        assert!(frame.draw());
+        let over = [(
+            std::sync::Arc::new(frame),
+            crate::backing::Rect {
+                x: 0,
+                y: 160,
+                width: 80,
+                height: 80,
+            },
+        )];
+        let shows = |store: &crate::backing::Store, frames: &[_]| {
+            assert!(compositor::present(sdl, store, frames));
+            compositor::tests::shown_pixel(sdl, 40, 200).unwrap()
+        };
+        let mut store = crate::backing::Store::for_tests(320, 240);
+        assert_eq!(shows(&store, &over), RED);
+        store.fill_for_tests(GREEN);
+        assert_eq!(shows(&store, &over), RED);
+        assert_eq!(shows(&store, &[]), GREEN);
     }
 
     #[test]

@@ -18972,6 +18972,18 @@ impl GlPanel {
 
     /// `None` where GL does not draw with the GPU that presents.
     fn new(attributes: &[u32]) -> Option<Self> {
+        let scene = Self::open(attributes)?;
+        let shares = crate::overlay::importer().is_some_and(|gpu| {
+            sdl3::video::egl::render_node() == Some(gpu.device)
+                || Self::driver() == Some(gpu.driver.driver)
+        });
+        if !shares {
+            eprintln!("skipped: GL does not draw with the presenter's GPU");
+        }
+        shares.then_some(scene)
+    }
+
+    fn open(attributes: &[u32]) -> Option<Self> {
         use foundation::geometry::NSRect;
         use objc::object::Id;
         crate::bootstrap();
@@ -19034,14 +19046,7 @@ impl GlPanel {
             gpu,
         };
         scene.make_current();
-        let shares = crate::overlay::importer().is_some_and(|gpu| {
-            sdl3::video::egl::render_node() == Some(gpu.device)
-                || Self::driver() == Some(gpu.driver.driver)
-        });
-        if !shares {
-            eprintln!("skipped: GL does not draw with the presenter's GPU");
-        }
-        shares.then_some(scene)
+        Some(scene)
     }
 
     /// `GL_DRIVER_UUID_EXT`, which GLX has in place of a render node.
@@ -19186,5 +19191,71 @@ fn multisampled_opengl_panel_is_composited_on_the_gpu() {
         && let Some(panel) = GlPanel::new(&GL_MULTISAMPLED)
     {
         panel.check();
+    }
+}
+
+/// Where Vulkan has only a software renderer the window is OpenGL's, until
+/// there is something in it that only Vulkan draws.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_metal_layer_takes_over_a_window_shown_with_opengl() {
+    use objc::object::Id;
+    if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none()
+        || !sdl3::isolated::run_here_with_env(&[("VK_LOADER_DRIVERS_SELECT", "*lvp*")])
+    {
+        return;
+    }
+    let software = crate::vulkan::adapters().is_ok_and(|all| all.iter().all(|a| a.software));
+    let Some(panel) = software
+        .then(|| GlPanel::open(&GL_DOUBLE_BUFFERED))
+        .flatten()
+    else {
+        eprintln!("skipped: no software Vulkan");
+        return;
+    };
+    // SAFETY: a window AppKit made.
+    let shown_by_opengl = || {
+        let sdl = unsafe { appkit::window::sdl_window(panel.window) };
+        sdl3::video::window_flags(sdl) & sdl3::video::flags::OPENGL != 0
+    };
+    let flush = |color| {
+        panel.draw(color);
+        panel.message("flushBuffer");
+        appkit::event::pump(std::ptr::null_mut());
+    };
+    flush(GlPanel::RED);
+    assert!(shown_by_opengl());
+
+    let make = |class: &std::ffi::CStr| {
+        objc::object::create_instance(objc::class::lookup(class).unwrap(), 0)
+    };
+    let view = make(c"NSView");
+    send(view, "setFrame:", GlPanel::rect(90., 10., 20., 20.));
+    send(view, "setLayer:", make(c"CAMetalLayer"));
+    let content: Id = crate::present::send_id(panel.window, "contentView");
+    send(content, "addSubview:", view);
+
+    // The frame flushed before stays, and the next ones come.
+    for color in [GlPanel::RED, GlPanel::BLUE] {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        if color != GlPanel::RED {
+            flush(color);
+        }
+        loop {
+            appkit::event::pump(std::ptr::null_mut());
+            // SAFETY: as above; the window was made again.
+            let sdl = unsafe { appkit::window::sdl_window(panel.window) };
+            let image = crate::present::backing_store_image_for_test(sdl).map(|(image, _)| image);
+            if let Some(image) = image {
+                let image = &image.image;
+                let pixels = read_scene_image(panel.gpu, image.image, image.width, image.height);
+                if GlPanel::pixel(&pixels, (30, 50)) == color {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "no {color:?} in Vulkan's store");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!shown_by_opengl());
     }
 }
