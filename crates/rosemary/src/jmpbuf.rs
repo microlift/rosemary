@@ -21,6 +21,8 @@ pub struct SavedContext {
     pub r13: u64,
     pub r14: u64,
     pub r15: u64,
+    pub fpu_cw: u16,
+    pub mxcsr: u32,
     /// The [`crate::thread::ThreadState`] that saved this, as an integer.
     pub owner: u64,
     /// Which VM entry was live when this was saved. See [`longjmp_to`].
@@ -32,8 +34,11 @@ pub struct SavedContext {
 /// Set in the record's mask word when it holds one.
 const HAS_MASK: u64 = 1 << 32;
 
-/// The magic word plus eleven payload words: well inside what the guest allocated.
-const RECORD: usize = 12 * 8;
+/// Where the word holding `MXCSR` keeps the x87 control word.
+const FPU_CW_SHIFT: u32 = 32;
+
+/// The magic word plus twelve payload words: well inside what the guest allocated.
+const RECORD: usize = 13 * 8;
 const _: () = assert!(RECORD <= GUEST_JMP_BUF);
 
 impl SavedContext {
@@ -48,6 +53,8 @@ impl SavedContext {
             r13: ctx.r13,
             r14: ctx.r14,
             r15: ctx.r15,
+            fpu_cw: ctx.fpu_cw,
+            mxcsr: ctx.mxcsr,
             owner,
             entry,
             mask,
@@ -56,7 +63,8 @@ impl SavedContext {
 
     /// Put the guest back where [`SavedContext::capture`] found it.
     ///
-    /// Callee-saved registers and the stack only.
+    /// Callee-saved registers, the stack and the floating-point environment only.
+    /// As in Darwin's, the x87 stack ends up empty and its status word clear.
     pub fn restore(&self, ctx: &mut RegisterContext) {
         ctx.rip = self.rip;
         ctx.rsp = self.rsp;
@@ -66,13 +74,18 @@ impl SavedContext {
         ctx.r13 = self.r13;
         ctx.r14 = self.r14;
         ctx.r15 = self.r15;
+        ctx.fpu_cw = self.fpu_cw;
+        ctx.fpu_tag = 0;
+        crate::fxsave::set_status_word(ctx, 0);
+        ctx.mxcsr = self.mxcsr;
     }
 
     fn to_bytes(self) -> [u8; RECORD] {
         let mask = self.mask.map_or(0, |mask| HAS_MASK | u64::from(mask));
+        let fp_control = u64::from(self.fpu_cw) << FPU_CW_SHIFT | u64::from(self.mxcsr);
         let words = [
             MAGIC, self.rip, self.rsp, self.rbx, self.rbp, self.r12, self.r13, self.r14, self.r15,
-            self.owner, self.entry, mask,
+            fp_control, self.owner, self.entry, mask,
         ];
         let mut out = [0u8; RECORD];
         for (slot, word) in out.chunks_exact_mut(8).zip(words) {
@@ -88,15 +101,19 @@ impl SavedContext {
             u64::from_le_bytes(w)
         });
         (words.next()? == MAGIC).then_some(())?;
+        let [rip, rsp, rbx, rbp, r12, r13, r14, r15] = std::array::from_fn(|_| words.next());
+        let fp_control = words.next()?;
         Some(SavedContext {
-            rip: words.next()?,
-            rsp: words.next()?,
-            rbx: words.next()?,
-            rbp: words.next()?,
-            r12: words.next()?,
-            r13: words.next()?,
-            r14: words.next()?,
-            r15: words.next()?,
+            rip: rip?,
+            rsp: rsp?,
+            rbx: rbx?,
+            rbp: rbp?,
+            r12: r12?,
+            r13: r13?,
+            r14: r14?,
+            r15: r15?,
+            fpu_cw: (fp_control >> FPU_CW_SHIFT) as u16,
+            mxcsr: fp_control as u32,
             owner: words.next()?,
             entry: words.next()?,
             mask: words
