@@ -22,7 +22,9 @@ const MXCSR_MASKS_SHIFT: u32 = 7;
 const MXCSR_FLUSH: u32 = 0x8040;
 
 /// The `FE_*` rounding modes, which are the x87 control word's field in place.
-const ROUNDING_MODES: u16 = 0x0c00;
+pub(super) const ROUNDING_MODES: u16 = 0x0c00;
+pub(super) const ROUND_DOWN: u16 = 0x0400;
+pub(super) const ROUND_UP: u16 = 0x0800;
 /// How far above the x87 field `MXCSR` keeps its own.
 const MXCSR_ROUNDING_SHIFT: u32 = 3;
 

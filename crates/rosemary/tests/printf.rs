@@ -96,9 +96,14 @@ impl Guest {
 
 /// What the shim renders.
 fn shimmed(fmt: &str, args: &[V]) -> String {
+    shimmed_with_rounding(fmt, args, 0)
+}
+
+fn shimmed_with_rounding(fmt: &str, args: &[V], rounding: u16) -> String {
     let mut guest = Guest::new();
     let fmt_va = guest.intern(fmt);
-    let ctx = guest.context(fmt_va, args);
+    let mut ctx = guest.context(fmt_va, args);
+    ctx.fpu_cw |= rounding;
     let mem = &guest.mem as &dyn GuestMemory;
     let mut walk = VarArgs::new("_printf", &ctx, mem, 1);
     let bytes = render(fmt.as_bytes(), &mut walk).expect("rendering must not fail");
@@ -272,6 +277,70 @@ fn floats() {
         same("%G", &[V::Double(v)]);
         same("%.3g", &[V::Double(v)]);
     }
+}
+
+#[test]
+fn hexadecimal_floats() {
+    for (fmt, value, expected) in [
+        ("%a", 1.5, "0x1.8p+0"),
+        ("%A", 13.5, "0X1.BP+3"),
+        ("%la", -0.0, "-0x0p+0"),
+        ("%a", f64::from_bits(1), "0x1p-1074"),
+        ("%a", f64::MAX, "0x1.fffffffffffffp+1023"),
+        ("%.0a", f64::MAX, "0x2p+1023"),
+        ("%.0a", 1.5, "0x1p+0"),
+        ("%.0a", 1.5625, "0x2p+0"),
+        ("%.1a", 1.09375, "0x1.1p+0"),
+        ("%.1a", f64::from_bits(0x3ff1_8f00_0000_0000), "0x1.2p+0"),
+        ("%#.0a", 0.0, "0x0.p+0"),
+        ("%.15a", 1.5, "0x1.800000000000000p+0"),
+        ("%+015.2A", 1.5, "+0X000001.80P+0"),
+        ("[%-10a]", 1.0, "[0x1p+0    ]"),
+        ("[% 010a]", f64::NEG_INFINITY, "[      -inf]"),
+        ("[%+010A]", -f64::NAN, "[       NAN]"),
+    ] {
+        assert_eq!(shimmed(fmt, &[V::Double(value)]), expected, "{fmt}");
+        #[cfg(target_os = "macos")]
+        same(fmt, &[V::Double(value)]);
+    }
+}
+
+#[test]
+fn hexadecimal_floats_use_the_guest_argument_order_and_rounding_mode() {
+    assert_eq!(
+        shimmed(
+            "%d %*.*a %f",
+            &[
+                V::Int(7),
+                V::Int(11),
+                V::Int(2),
+                V::Double(1.5),
+                V::Double(2.0)
+            ]
+        ),
+        "7   0x1.80p+0 2.000000"
+    );
+    assert_eq!(
+        shimmed(
+            "%2$.*1$A %3$.0f",
+            &[V::Int(1), V::Double(13.5), V::Double(2.0)]
+        ),
+        "0X1.BP+3 2"
+    );
+
+    let args = &[V::Double(1.5), V::Double(-1.5)];
+    assert_eq!(
+        shimmed_with_rounding("%.0a %.0a", args, 0x0400),
+        "0x1p+0 -0x2p+0"
+    );
+    assert_eq!(
+        shimmed_with_rounding("%.0a %.0a", args, 0x0800),
+        "0x2p+0 -0x1p+0"
+    );
+    assert_eq!(
+        shimmed_with_rounding("%.0a %.0a", args, 0x0c00),
+        "0x1p+0 -0x1p+0"
+    );
 }
 
 #[test]

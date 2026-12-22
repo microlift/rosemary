@@ -1,7 +1,10 @@
+use std::fmt::Write;
+
 use microlift::arch::x86_64::context::RegisterContext;
 
 use crate::abi::{AbiError, GuestMemory, Result};
 
+use super::fenv::{ROUND_DOWN, ROUND_UP, ROUNDING_MODES};
 use super::{bad_pointer, set_int_return};
 
 /// SysV AMD64 integer argument registers, in order.
@@ -21,6 +24,7 @@ pub struct VarArgs<'a> {
     symbol: &'a str,
     mem: &'a dyn GuestMemory,
     source: Source<'a>,
+    rounding: u16,
     /// How to render `%@`, for a format string that is an `NSString`.
     object: Option<&'a dyn Fn(u64) -> Vec<u8>>,
 }
@@ -64,6 +68,7 @@ impl<'a> VarArgs<'a> {
                 fp: 0,
                 stack: 0,
             },
+            rounding: ctx.fpu_cw & ROUNDING_MODES,
             object: None,
         }
     }
@@ -72,11 +77,13 @@ impl<'a> VarArgs<'a> {
     /// register context.
     pub fn from_list(
         symbol: &'a str,
-        _ctx: &'a RegisterContext,
+        ctx: &RegisterContext,
         mem: &'a dyn GuestMemory,
         addr: u64,
     ) -> Result<Self> {
-        VarArgs::from_va_list(symbol, mem, addr)
+        let mut args = VarArgs::from_va_list(symbol, mem, addr)?;
+        args.rounding = ctx.fpu_cw & ROUNDING_MODES;
+        Ok(args)
     }
 
     /// [`VarArgs::from_list`] without a register context, for the native
@@ -87,6 +94,7 @@ impl<'a> VarArgs<'a> {
             symbol,
             mem,
             source: Source::List(VaList::read(symbol, mem, addr)?),
+            rounding: 0,
             object: None,
         })
     }
@@ -98,6 +106,7 @@ impl<'a> VarArgs<'a> {
             symbol,
             mem,
             source: Source::Stack(ap),
+            rounding: 0,
             object: None,
         }
     }
@@ -449,6 +458,7 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
         }
 
         let mut len = Len::Int;
+        let mut long_double = false;
         loop {
             match fmt.get(i) {
                 Some(b'h') => {
@@ -473,7 +483,10 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
                     len = Len::Size;
                     i += 1;
                 }
-                Some(b'L') => i += 1,
+                Some(b'L') => {
+                    long_double = true;
+                    i += 1;
+                }
                 _ => break,
             }
         }
@@ -559,9 +572,15 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
                 spec.zero = false;
                 pad_bytes(&mut out, body.as_bytes(), &spec);
             }
-            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+            // FIXME (ACCURACY): SysV long doubles require an x87 stack argument.
+            b'a' | b'A' if long_double => out.extend_from_slice(&fmt[start..i]),
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
                 let v = take_fp(args, numbered, position)?;
-                let body = format_float(v, conv, &spec);
+                let (prefix, body) = match conv {
+                    b'a' if v.is_finite() => ("0x", hexadecimal(v, false, &spec, args.rounding)),
+                    b'A' if v.is_finite() => ("0X", hexadecimal(v, true, &spec, args.rounding)),
+                    _ => ("", format_float(v, conv, &spec)),
+                };
                 // Darwin prints a NaN with no sign at all, and pads neither a
                 // NaN nor an infinity with zeros.
                 let spec = Spec {
@@ -571,7 +590,7 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
                     ..spec
                 };
                 let negative = v.is_sign_negative() && !v.is_nan();
-                pad_number(&mut out, body.as_bytes(), negative, &spec, "", None);
+                pad_number(&mut out, body.as_bytes(), negative, &spec, prefix, None);
             }
             // Everything unhandled - `%n` included - comes out verbatim and
             // fetches no argument of its own, so the rest of the format still
@@ -704,6 +723,74 @@ fn format_float(v: f64, conv: u8, spec: &Spec) -> String {
             }
         }
     }
+}
+
+/// Render a finite binary64 value without the sign or hexadecimal prefix.
+fn hexadecimal(v: f64, upper: bool, spec: &Spec, rounding: u16) -> String {
+    const FRACTION_BITS: u32 = f64::MANTISSA_DIGITS - 1;
+    const HEX_BITS: u32 = 4;
+    const HEX_DIGITS: usize = (FRACTION_BITS / HEX_BITS) as usize;
+    const LEADING_BIT: u64 = 1 << FRACTION_BITS;
+    const FRACTION_MASK: u64 = LEADING_BIT - 1;
+    const EXPONENT_BIAS: i32 = f64::MAX_EXP - 1;
+
+    let bits = v.abs().to_bits();
+    let fraction = bits & FRACTION_MASK;
+    let encoded_exponent = (bits >> FRACTION_BITS) as i32;
+    let (significand, exponent) = if encoded_exponent != 0 {
+        (LEADING_BIT | fraction, encoded_exponent - EXPONENT_BIAS)
+    } else if fraction != 0 {
+        // Darwin normalizes subnormals to a leading 1, too.
+        let shift = fraction.leading_zeros() - LEADING_BIT.leading_zeros();
+        (fraction << shift, 1 - EXPONENT_BIAS - shift as i32)
+    } else {
+        (0, 0)
+    };
+
+    let precision = spec.prec.unwrap_or_else(|| {
+        let trailing_bits = (significand & FRACTION_MASK)
+            .trailing_zeros()
+            .min(FRACTION_BITS);
+        HEX_DIGITS - (trailing_bits / HEX_BITS) as usize
+    });
+    let digits = precision.min(HEX_DIGITS);
+    let dropped = FRACTION_BITS - HEX_BITS * digits as u32;
+    let mut rounded = significand >> dropped;
+    if dropped != 0 {
+        let first_shift = dropped - HEX_BITS;
+        let first = (significand >> first_shift) & 0xf;
+        // Darwin's nearest mode tests the low bit of the second discarded
+        // digit when the first is 8. Directed modes test the first digit.
+        let round_up = match rounding {
+            ROUND_DOWN => first != 0 && v.is_sign_negative(),
+            ROUND_UP => first != 0 && v.is_sign_positive(),
+            0 => {
+                let second_odd =
+                    first_shift >= HEX_BITS && (significand >> (first_shift - HEX_BITS)) & 1 != 0;
+                first > 8 || (first == 8 && second_odd)
+            }
+            _ => false,
+        };
+        rounded += u64::from(round_up);
+    }
+
+    let retained_bits = FRACTION_BITS - dropped;
+    let mut body = (rounded >> retained_bits).to_string();
+    if precision != 0 || spec.hash {
+        body.push('.');
+    }
+    if digits != 0 {
+        let fraction = rounded & ((1 << retained_bits) - 1);
+        if upper {
+            write!(body, "{fraction:0digits$X}").unwrap();
+        } else {
+            write!(body, "{fraction:0digits$x}").unwrap();
+        }
+    }
+    body.extend(std::iter::repeat_n('0', precision - digits));
+    let marker = if upper { 'P' } else { 'p' };
+    write!(body, "{marker}{exponent:+}").unwrap();
+    body
 }
 
 /// `%e`, from Rust's exact `{:e}` digits: C wants a signed exponent of at
