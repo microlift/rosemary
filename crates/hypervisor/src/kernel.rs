@@ -357,15 +357,16 @@ impl Kernel {
         crate::process::register(&process);
         crate::stacks::start();
         crate::stats::start_reporter();
-        let mut main = Self::new_thread(process);
+        let mut main = Self::new_thread(process)?;
         main.is_main = true;
         Ok(main)
     }
 
     /// Another guest thread. Hypervisor.framework binds a vCPU to the thread
     /// that creates it, so call this on the host thread that will run it.
-    pub fn new_thread(process: Arc<Process>) -> Self {
-        let frame = OwnFrame::new(&mut process.space()).expect("guest memory for a thread");
+    /// Fails if there is no guest memory for its registers.
+    pub fn new_thread(process: Arc<Process>) -> Result<Self, Fault> {
+        let frame = OwnFrame::new(&mut process.space())?;
         let vcpu = Vcpu::new(process.vcpu_setup, frame);
         process
             .threads
@@ -387,7 +388,7 @@ impl Kernel {
             host_background: false,
         };
         crate::process::apply_priority(&mut thread);
-        thread
+        Ok(thread)
     }
 
     pub fn space(&self) -> MutexGuard<'_, GuestSpace> {

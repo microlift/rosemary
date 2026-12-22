@@ -295,7 +295,14 @@ fn spawn_all(process: &Arc<Process>, requests: Vec<Request>) {
 }
 
 fn worker(process: Arc<Process>, request: Request) {
-    let mut k = Kernel::new_thread(process);
+    let mut k = match Kernel::new_thread(process.clone()) {
+        Ok(k) => k,
+        Err(e) => {
+            // As for a stack: the request cannot be served or given back.
+            crate::process::crash(&process, &format!("no workqueue thread: {e:?}"));
+            return;
+        }
+    };
     let layout = *k.process.pthread.lock().unwrap();
     let Some(thread) = allocate_thread(&k, &layout) else {
         let why = "no room for a workqueue thread's stack".to_string();
