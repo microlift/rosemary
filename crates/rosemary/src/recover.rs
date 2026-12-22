@@ -20,6 +20,8 @@ use darwin::signal::Code;
 use microlift::arch::x86_64::context::RegisterContext;
 use microlift::core::exit::ExitReason;
 use microlift::core::fault::HostState;
+#[cfg(target_arch = "aarch64")]
+use microlift::core::fpenv::FpEnvironment;
 use microlift::runtime::Translation;
 use starnix::signal::Machine;
 use static_init::dynamic;
@@ -27,9 +29,9 @@ use static_init::dynamic;
 use crate::thread::ThreadState;
 
 /// The host registers [`enter_recoverable`] saves for [`landed`] to put back:
-/// the callee-saved ones and the stack pointer.
+/// the callee-saved ones, the stack pointer, and on AArch64 `FPCR` and `FPSR`.
 #[cfg(target_arch = "aarch64")]
-const SAVED: usize = 19;
+const SAVED: usize = 21;
 #[cfg(target_arch = "x86_64")]
 const SAVED: usize = 6;
 
@@ -170,7 +172,10 @@ unsafe extern "C" fn enter_recoverable(
         "stp d12, d13, [x0, #112]",
         "stp d14, d15, [x0, #128]",
         "mov x9, sp",
-        "str x9, [x0, #144]",
+        "mrs x10, fpcr",
+        "mrs x11, fpsr",
+        "stp x9, x10, [x0, #144]",
+        "str x11, [x0, #160]",
         "mov x0, x2",
         "blr x1",
         "mov x0, #0",
@@ -192,8 +197,12 @@ unsafe extern "C" fn landed(landing: *mut Landing) -> u64 {
         "ldp d10, d11, [x0, #96]",
         "ldp d12, d13, [x0, #112]",
         "ldp d14, d15, [x0, #128]",
-        "ldr x9, [x0, #144]",
+        "ldp x9, x10, [x0, #144]",
+        "ldr x11, [x0, #160]",
         "mov sp, x9",
+        // Translated code was not left through the exit that puts these back.
+        "msr fpcr, x10",
+        "msr fpsr, x11",
         "mov x0, #1",
         "ldp x29, x30, [sp], #16",
         "ret",
@@ -294,6 +303,19 @@ impl HostState for Host<'_> {
     }
 }
 
+/// Move the exceptions translated code raised in the host's status register into the
+/// guest's `MXCSR`, as leaving through an exit does.
+fn merge_fp_flags(ctx: &mut RegisterContext, machine: &Machine) {
+    #[cfg(target_arch = "aarch64")]
+    if let FpEnvironment::Native { afp } = crate::jit::fp_environment()
+        && let Some(fpsimd) = &machine.fpsimd
+    {
+        ctx.mxcsr |= RegisterContext::fp_environment(afp).guest_flags(fpsimd.fpsr.into());
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (ctx, machine);
+}
+
 /// Whether the access that faulted was a store, from the host's report of it.
 fn was_write(machine: &Machine) -> Option<bool> {
     #[cfg(target_arch = "aarch64")]
@@ -355,6 +377,8 @@ pub(crate) fn intercept(host: c_int, info: *mut libc::siginfo_t, raw: *mut c_voi
     else {
         return false;
     };
+    // SAFETY: as above.
+    merge_fp_flags(unsafe { &mut *landing.ctx }, &context.machine);
     landing.fault = Some(Fault {
         signum,
         code,

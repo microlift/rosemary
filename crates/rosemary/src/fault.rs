@@ -761,6 +761,7 @@ pub(crate) fn fault_filter(
 
 /// The handler. Prints, restores the previous disposition, and returns.
 extern "C" fn report(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    starnix::fp::enter_default_modes();
     // A store to a page the code cache guarded is not a crash: unprotect, note it,
     // and let the store retry. First, and before any lock, since the store may be a
     // host `memcpy` as easily as lifted code. See [`crate::smc`].
