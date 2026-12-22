@@ -2294,7 +2294,7 @@ fn present_own_surface(receiver: Id) {
             .frames
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .share(width, height, sharer)
+            .share(context.surface, (width, height), sharer)
     })
     .flatten();
     let Some(picture) =
@@ -2512,6 +2512,7 @@ mod chrome_blit {
     use std::os::fd::IntoRawFd;
 
     pub(crate) mod compositor;
+    pub(super) mod painter;
 
     const READ_FRAMEBUFFER: u32 = 0x8CA8;
     const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
@@ -2560,7 +2561,7 @@ mod chrome_blit {
     const FRONT: u32 = 0x0404;
     const DEDICATED_MEMORY_OBJECT_EXT: u32 = 0x9581;
     const HANDLE_TYPE_OPAQUE_FD_EXT: u32 = 0x9586;
-    const LAYOUT_TRANSFER_SRC_EXT: u32 = 0x9592;
+    const LAYOUT_SHADER_READ_ONLY_EXT: u32 = 0x9591;
     const DEVICE_UUID_EXT: u32 = 0x9597;
     const DRIVER_UUID_EXT: u32 = 0x9598;
 
@@ -3133,6 +3134,37 @@ mod chrome_blit {
         }
     }
 
+    /// A context only this crate draws with, made current for the length of a
+    /// call at a time.
+    struct Private(sdl3::GlContext);
+
+    impl Private {
+        /// Current on `window` when it returns.
+        fn new(window: sdl3::Window, sharer: Option<compositor::Sharer>) -> Result<Self, String> {
+            let (share, version) = sharer.map_or((std::ptr::null_mut(), None), |sharer| {
+                (sharer.context, sharer.version)
+            });
+            let context = Private(sdl3::video::gl_create_shared_context(
+                window, share, version,
+            )?);
+            context.make_current(window)?;
+            Ok(context)
+        }
+
+        fn make_current(&self, window: sdl3::Window) -> Result<(), String> {
+            match sdl3::video::gl_make_current(window, self.0) {
+                true => Ok(()),
+                false => Err(sdl3::error()),
+            }
+        }
+    }
+
+    impl Drop for Private {
+        fn drop(&mut self) {
+            sdl3::video::gl_destroy_context(self.0);
+        }
+    }
+
     /// The driver of the current context, where it can import the images of
     /// other APIs.
     pub(super) fn driver() -> Option<crate::backing::DriverId> {
@@ -3157,95 +3189,15 @@ mod chrome_blit {
         else {
             return false;
         };
-        // SAFETY: the current context and a live image.
-        unsafe {
-            blit_into(
-                gl,
-                width,
-                height,
-                |_| target(TEXTURE_2D, image.as_ptr()),
-                |_| (gl.Finish)(),
-            )
-        }
-    }
-
-    /// [`copy_to`] for a canvas of the driver's, whose `drawn` tells the
-    /// presenter's API when to go on.
-    pub(super) fn draw_on(canvas: &crate::backing::Canvas, width: i32, height: i32) -> bool {
-        let Some((gl, shared)) = gl().and_then(|gl| Some((gl, gl.shared.as_ref()?))) else {
-            return false;
-        };
-        let copies = [&canvas.memory, &canvas.ready, &canvas.drawn].map(|fd| fd.try_clone());
-        let [Ok(memory), Ok(ready), Ok(drawn)] = copies else {
-            return false;
-        };
-        let (mut object, mut semaphores) = (0, [0; 2]);
-        // SAFETY: the current context, and handles its driver exported, which
-        // the imports take; the names go once GL has been given their use.
-        unsafe {
-            (shared.CreateMemoryObjectsEXT)(1, &mut object);
-            (shared.MemoryObjectParameterivEXT)(object, DEDICATED_MEMORY_OBJECT_EXT, &1);
-            (shared.ImportMemoryFdEXT)(
-                object,
-                canvas.size,
-                HANDLE_TYPE_OPAQUE_FD_EXT,
-                memory.into_raw_fd(),
-            );
-            (shared.GenSemaphoresEXT)(2, semaphores.as_mut_ptr());
-            for (name, fd) in semaphores.into_iter().zip([ready, drawn]) {
-                (shared.ImportSemaphoreFdEXT)(name, HANDLE_TYPE_OPAQUE_FD_EXT, fd.into_raw_fd());
-            }
-            let [ready, drawn] = semaphores;
-            let done = blit_into(
-                gl,
-                width,
-                height,
-                |texture| {
-                    let format = RGBA8 as u32;
-                    (shared.TexStorageMem2DEXT)(TEXTURE_2D, 1, format, width, height, object, 0);
-                    let undefined = NONE as u32;
-                    (shared.WaitSemaphoreEXT)(ready, 0, std::ptr::null(), 1, &texture, &undefined);
-                },
-                |texture| {
-                    (shared.SignalSemaphoreEXT)(
-                        drawn,
-                        0,
-                        std::ptr::null(),
-                        1,
-                        &texture,
-                        &LAYOUT_TRANSFER_SRC_EXT,
-                    );
-                },
-            );
-            (shared.DeleteSemaphoresEXT)(2, semaphores.as_ptr());
-            (shared.DeleteMemoryObjectsEXT)(1, &object);
-            done
-        }
-    }
-
-    /// Draw what [`read`] returns into a texture `attach` gives its storage,
-    /// calling `finish` with it if that worked.
-    ///
-    /// The names are made for one frame, so that none is left among the
-    /// guest's, which a legacy context lets it choose for itself.
-    ///
-    /// # Safety
-    ///
-    /// `gl` is the current context's, and the closures leave its state be.
-    unsafe fn blit_into(
-        gl: &Gl,
-        width: i32,
-        height: i32,
-        attach: impl FnOnce(u32),
-        finish: impl FnOnce(u32),
-    ) -> bool {
         let (mut texture, mut bound) = (0, 0);
-        // SAFETY: the current context; the binding changed is put back.
+        // SAFETY: the current context, whose binding is put back, and a live
+        // image. The name is made for one frame, so that none is left among
+        // the guest's, which a legacy context lets it choose for itself.
         unsafe {
             (gl.GetIntegerv)(TEXTURE_BINDING_2D, &mut bound);
             (gl.GenTextures)(1, &mut texture);
             (gl.BindTexture)(TEXTURE_2D, texture);
-            attach(texture);
+            target(TEXTURE_2D, image.as_ptr());
             let complete = blit_framebuffer(gl, (width, height), true, || {
                 (gl.FramebufferTexture2D)(
                     DRAW_FRAMEBUFFER,
@@ -3257,7 +3209,7 @@ mod chrome_blit {
             });
             (gl.BindTexture)(TEXTURE_2D, bound as u32);
             if complete {
-                finish(texture);
+                (gl.Finish)();
             }
             (gl.DeleteTextures)(1, &texture);
             complete

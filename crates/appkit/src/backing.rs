@@ -1134,6 +1134,8 @@ pub const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 pub const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+/// No layout that another device or API could be told.
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 pub struct DmabufPlane {
     pub fd: std::os::fd::OwnedFd,
@@ -1176,8 +1178,9 @@ pub struct DriverId {
 pub type Allocate = fn(u32, u32, u32, &[u64]) -> Result<Dmabuf, String>;
 
 /// Makes an opaque picture of a width and height on the presenter's GPU, and
-/// the canvas it is drawn on by an API that imports no dma-bufs.
-pub type Share = fn(u32, u32) -> Result<(Dmabuf, Canvas), String>;
+/// the canvas it is drawn on by an API that imports no dma-bufs. The picture
+/// has no planes: only the presenter that made it knows its memory.
+pub type Share = fn(u32, u32) -> Result<(std::sync::Arc<Dmabuf>, Canvas), String>;
 
 /// An R, G, B, A image in optimal tiling with memory of its own, by opaque
 /// handles of the driver [`Importer::driver`] names.
@@ -1186,10 +1189,11 @@ pub struct Canvas {
     pub size: u64,
     /// A semaphore to wait for before drawing, which finds no contents.
     pub ready: std::os::fd::OwnedFd,
-    /// A semaphore to signal once drawn, with the image left as the source
-    /// of a transfer. Every wait for `ready` has to be followed by it.
+    /// A semaphore to signal once drawn, with the image left for a shader to
+    /// read. Every wait for `ready` has to be followed by it.
     pub drawn: std::os::fd::OwnedFd,
-    /// Copies what is drawn to the picture. Finished on return.
+    /// Has the presenter's later work wait for what is being drawn. Returns
+    /// before that is finished, unless the canvas's last frame still is not.
     pub publish: Box<dyn Fn() -> Result<(), String> + Send>,
 }
 

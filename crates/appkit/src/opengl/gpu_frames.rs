@@ -1,7 +1,7 @@
 //! Frames of an OpenGL view the presenter samples on the GPU, in place of a
 //! read back: dma-bufs it allocates, which the view's context draws into
-//! through EGL, or by way of a canvas the two share under GLX. Where the
-//! presenter is OpenGL too, the two share the frames themselves.
+//! through EGL, or canvases of its driver's under GLX. Where the presenter is
+//! OpenGL too, the two share the frames themselves.
 
 use std::os::fd::AsFd;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use std::sync::Arc;
 use sdl3::video::egl;
 
 use super::chrome_blit;
+use super::chrome_blit::painter::{Painted, Painter};
 use super::compositor::{Rendered, Sharer};
 use crate::backing::{Canvas, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, Dmabuf, Importer, Picture};
 
@@ -22,7 +23,7 @@ const FRAMES: usize = 4;
 /// only once the pool holds the only reference.
 enum Frame {
     Image(Arc<Dmabuf>, egl::Image),
-    Canvas(Arc<Dmabuf>, Canvas),
+    Canvas(Arc<Dmabuf>, Canvas, Painted),
     Rendered(Arc<Rendered>),
 }
 
@@ -32,7 +33,7 @@ enum Source {
     /// The presenter's GPU, and the modifiers both it and GL can use.
     Images(Importer, Vec<u64>),
     /// The presenter's GPU, where GL imports no dma-bufs.
-    Canvases(Importer),
+    Canvases(Importer, Arc<Painter>),
     /// The view's own context, where the window is shown with OpenGL.
     Rendered(Sharer),
     /// GL draws with another device, or sharing failed.
@@ -54,14 +55,14 @@ impl Default for Pool {
 }
 
 impl Pool {
-    /// The bottom left `width` by `height` pixels of the current context's
-    /// default framebuffer, on the presenter's GPU. `None` when they have to
-    /// be read back instead. `sharer` is the current context, given when the
-    /// window is shown with OpenGL.
+    /// The bottom left `width` by `height` pixels of `surface`, which the
+    /// current context draws to, on the presenter's GPU. `None` when they have
+    /// to be read back instead. `sharer` is the current context, given when
+    /// the window is shown with OpenGL. The pool is of one surface.
     pub(super) fn share(
         &mut self,
-        width: i32,
-        height: i32,
+        surface: sdl3::Window,
+        (width, height): (i32, i32),
         sharer: Option<Sharer>,
     ) -> Option<Picture> {
         let size = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
@@ -69,7 +70,7 @@ impl Pool {
             *self = Pool::default();
         }
         if let Source::Unasked = self.source {
-            self.source = sharer.map_or_else(Source::ask, Source::Rendered);
+            self.source = sharer.map_or_else(|| Source::ask(surface), Source::Rendered);
         }
         if let Source::Unavailable = self.source {
             return None;
@@ -103,7 +104,7 @@ impl Pool {
 impl Source {
     /// Any other device reaches the presenter's memory over the bus, which
     /// takes a software renderer far longer than reading the frame back.
-    fn ask() -> Source {
+    fn ask(surface: sdl3::Window) -> Source {
         let Some(importer) = crate::backing::importer() else {
             return Source::Unavailable;
         };
@@ -116,9 +117,15 @@ impl Source {
                 return Source::Images(importer, modifiers);
             }
         }
-        match chrome_blit::driver() == Some(importer.driver) {
-            true => Source::Canvases(importer),
-            false => Source::Unavailable,
+        if chrome_blit::driver() != Some(importer.driver) {
+            return Source::Unavailable;
+        }
+        match Painter::new(surface) {
+            Ok(painter) => Source::Canvases(importer, Arc::new(painter)),
+            Err(why) => {
+                eprintln!("rosemary: appkit: an OpenGL view's frames will be read back: {why}");
+                Source::Unavailable
+            }
         }
     }
 }
@@ -144,9 +151,10 @@ impl Frame {
                     egl::Image::of_dmabuf(size, DRM_FORMAT_ARGB8888, picture.modifier, &planes)?;
                 Frame::Image(Arc::new(picture), image)
             }
-            Source::Canvases(importer) => {
+            Source::Canvases(importer, painter) => {
                 let (picture, canvas) = (importer.share)(size.0, size.1)?;
-                Frame::Canvas(Arc::new(picture), canvas)
+                let painted = Painted::new(painter, &canvas, size)?;
+                Frame::Canvas(picture, canvas, painted)
             }
             Source::Rendered(sharer) => Frame::Rendered(Arc::new(Rendered::new(*sharer, size)?)),
             Source::Unasked | Source::Unavailable => return Err("no GPU to share with".into()),
@@ -155,21 +163,25 @@ impl Frame {
 
     fn is_free(&self) -> bool {
         match self {
-            Frame::Image(picture, _) | Frame::Canvas(picture, _) => Arc::strong_count(picture) == 1,
+            Frame::Image(picture, _) | Frame::Canvas(picture, ..) => {
+                Arc::strong_count(picture) == 1
+            }
             Frame::Rendered(frame) => Arc::strong_count(frame) == 1,
         }
     }
 
     fn size(&self) -> (u32, u32) {
         match self {
-            Frame::Image(picture, _) | Frame::Canvas(picture, _) => (picture.width, picture.height),
+            Frame::Image(picture, _) | Frame::Canvas(picture, ..) => {
+                (picture.width, picture.height)
+            }
             Frame::Rendered(frame) => (frame.width, frame.height),
         }
     }
 
     fn picture(&self) -> Picture {
         match self {
-            Frame::Image(picture, _) | Frame::Canvas(picture, _) => {
+            Frame::Image(picture, _) | Frame::Canvas(picture, ..) => {
                 Picture::Dmabuf(Arc::clone(picture))
             }
             Frame::Rendered(frame) => Picture::Rendered(Arc::clone(frame)),
@@ -181,10 +193,8 @@ impl Frame {
             Frame::Image(_, image) => chrome_blit::copy_to(image, width, height)
                 .then_some(())
                 .ok_or_else(|| "GL cannot draw into the presenter's dma-buf".into()),
-            Frame::Canvas(_, canvas) => {
-                if !chrome_blit::draw_on(canvas, width, height) {
-                    return Err("GL cannot draw into the presenter's image".into());
-                }
+            Frame::Canvas(_, canvas, painted) => {
+                painted.draw()?;
                 (canvas.publish)()
             }
             Frame::Rendered(frame) => frame

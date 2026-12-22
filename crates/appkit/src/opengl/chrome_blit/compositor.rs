@@ -176,19 +176,12 @@ impl Rendered {
 }
 
 /// A context for one window, with a framebuffer to read from bound in it.
-struct Reader {
-    context: sdl3::GlContext,
-}
+struct Reader(Private);
 
 impl Reader {
     /// Current on `window` when it returns.
     fn new(window: sdl3::Window, sharer: Option<Sharer>) -> Result<Reader, String> {
-        let (share, version) = sharer.map_or((std::ptr::null_mut(), None), |sharer| {
-            (sharer.context, sharer.version)
-        });
-        let context = video::gl_create_shared_context(window, share, version)?;
-        let reader = Reader { context };
-        reader.make_current(window)?;
+        let reader = Reader(Private::new(window, sharer)?);
         let gl = gl().ok_or("this OpenGL has no framebuffers")?;
         let mut framebuffer = 0;
         // SAFETY: the context just made current, which only this module uses.
@@ -200,16 +193,7 @@ impl Reader {
     }
 
     fn make_current(&self, window: sdl3::Window) -> Result<(), String> {
-        match video::gl_make_current(window, self.context) {
-            true => Ok(()),
-            false => Err(sdl3::error()),
-        }
-    }
-}
-
-impl Drop for Reader {
-    fn drop(&mut self) {
-        video::gl_destroy_context(self.context);
+        self.0.make_current(window)
     }
 }
 

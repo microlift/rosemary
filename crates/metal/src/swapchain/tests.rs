@@ -19194,6 +19194,80 @@ fn multisampled_opengl_panel_is_composited_on_the_gpu() {
     }
 }
 
+/// Nothing waits for the GPU to finish a frame before its window is presented,
+/// so one still being drawn must not show as what its buffer held before.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_opengl_frame_shows_whole_while_the_gpu_is_busy() {
+    /// Enough layers over the view to keep any GPU drawing past the flush.
+    const LAYERS: usize = 100_000;
+    /// More than the pool holds, so that a buffer's last frame is another's.
+    const FRAMES: u8 = 12;
+    if !runs_surface_test("an_opengl_frame_shows_whole_while_the_gpu_is_busy", false) {
+        return;
+    }
+    let Some(panel) = GlPanel::new(&GL_DOUBLE_BUFFERED) else {
+        return;
+    };
+    let toggle_on: unsafe extern "C" fn(u32) = GlPanel::gl(c"glEnable");
+    let toggle_off: unsafe extern "C" fn(u32) = GlPanel::gl(c"glDisable");
+    let blend: unsafe extern "C" fn(u32, u32) = GlPanel::gl(c"glBlendFunc");
+    let paint: unsafe extern "C" fn(f32, f32, f32, f32) = GlPanel::gl(c"glColor4f");
+    let cover: unsafe extern "C" fn(f32, f32, f32, f32) = GlPanel::gl(c"glRectf");
+    const BLEND: u32 = 0x0BE2;
+    const ONE: u32 = 1;
+    const ZERO: u32 = 0;
+    // Until the presenter has the window, frames are read back.
+    panel.shown(GlPanel::GREEN, (21, 41));
+    let mut last = GlPanel::GREEN;
+    for frame in 0..FRAMES {
+        let color = [frame * 20, 0, 255 - frame * 20, 255];
+        let [b, g, r, _] = color.map(|channel| f32::from(channel) / 255.);
+        // SAFETY: a current legacy context, and entry points of its GL.
+        unsafe {
+            toggle_off(GlPanel::SCISSOR_TEST);
+            toggle_on(BLEND);
+            blend(ONE, ONE);
+            paint(0., 1. / 255., 0., 0.);
+            for _ in 0..LAYERS {
+                cover(-1., -1., 1., 1.);
+            }
+            blend(ONE, ZERO);
+            paint(r, g, b, 0.5);
+            cover(-1., -1., 1., 1.);
+        }
+        panel.message("flushBuffer");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            appkit::event::pump(std::ptr::null_mut());
+            if let Some(blended) = crate::present::backing_store_blended_for_test(panel.sdl) {
+                let image = &blended.image;
+                let mut pixels =
+                    read_scene_image(panel.gpu, image.image, image.width, image.height);
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+                let corners =
+                    [(21, 41), (78, 41), (21, 78), (78, 78)].map(|at| GlPanel::pixel(&pixels, at));
+                assert!(
+                    corners.iter().all(|corner| *corner == corners[0]),
+                    "{corners:?}"
+                );
+                if corners[0] == color {
+                    break;
+                }
+                assert!(
+                    corners[0] == last,
+                    "frame {frame} showed {:?}, neither {color:?} nor {last:?}",
+                    corners[0]
+                );
+            }
+            assert!(Instant::now() < deadline, "frame {frame} never showed");
+        }
+        last = color;
+    }
+}
+
 /// Where Vulkan has only a software renderer the window is OpenGL's, until
 /// there is something in it that only Vulkan draws.
 #[test]
