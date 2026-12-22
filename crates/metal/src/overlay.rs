@@ -337,14 +337,6 @@ fn share(width: u32, height: u32) -> Result<(Arc<Dmabuf>, Canvas), String> {
         // SAFETY: a view of this device's no work refers to.
         unsafe { device.destroy_image_view(view, None) };
     });
-    // SAFETY: a well-formed create info on this live device.
-    let published = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
-        .map_err(|error| format!("vkCreateFence: {error:?}"))?;
-    let published = gpu::Guard::new(published, |fence| {
-        // SAFETY: a fence of this device's never submitted.
-        unsafe { device.destroy_fence(fence, None) };
-    });
-    let (pool, take_over) = take_over_commands(gpu, *image)?;
     let canvas = Arc::new(CanvasImage {
         gpu,
         image: image.take(),
@@ -352,10 +344,6 @@ fn share(width: u32, height: u32) -> Result<(Arc<Dmabuf>, Canvas), String> {
         view: view.take(),
         ready: ready.take(),
         drawn: drawn.take(),
-        pool,
-        take_over,
-        published: published.take(),
-        pending: Mutex::new(false),
     });
     // The first frame waits for `ready` as every other does.
     gpu.one_shot_synchronized(Arc::clone(&canvas), &[], &[canvas.ready], |_, _, _| {})?;
@@ -397,117 +385,58 @@ struct CanvasImage {
     view: vk::ImageView,
     ready: vk::Semaphore,
     drawn: vk::Semaphore,
-    pool: vk::CommandPool,
-    /// Recorded once, by [`take_over_commands`].
-    take_over: vk::CommandBuffer,
-    /// Signalled once `take_over` has run.
-    published: vk::Fence,
-    /// Whether `published` is still to be waited for.
-    pending: Mutex<bool>,
 }
 
 impl CanvasImage {
-    /// See [`Canvas::publish`]. Blends come after this on the same queue, so
-    /// they wait for the drawing with it.
-    fn publish(&self) -> Result<(), String> {
-        let mut pending = self.pending.lock().expect("canvas publication");
-        self.settle(&mut pending)?;
-        // Signalled before the blends that read the image, but it is not drawn
-        // on again until they have let go of its picture.
-        self.gpu.submit_synchronized(
-            self.take_over,
-            self.published,
+    /// See [`Canvas::publish`]. Takes the image over from the API that drew it,
+    /// for every later command to sample. Nothing gives it back: what it holds
+    /// is not wanted again.
+    fn publish(self: &Arc<Self>) -> Result<(), String> {
+        let gpu = self.gpu;
+        let taken = vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+            .dst_queue_family_index(gpu.queue_family)
+            .image(self.image)
+            .subresource_range(color_range());
+        // `ready` comes before the blends that read the image, but it is not
+        // drawn on again until they have let go of its picture.
+        gpu.one_shot_synchronized(
+            Arc::clone(self),
             &[(self.drawn, vk::PipelineStageFlags::COMPUTE_SHADER)],
             &[self.ready],
-        )?;
-        *pending = true;
-        Ok(())
-    }
-
-    /// Wait for the last publication, which also keeps a guest that never
-    /// stops drawing from getting further ahead of the GPU than its pool.
-    fn settle(&self, pending: &mut bool) -> Result<(), String> {
-        if *pending {
-            self.gpu.wait(self.published)?;
-            *pending = false;
-        }
-        Ok(())
+            |device, commands, _| {
+                // SAFETY: commands the call owns, and an image of this device's.
+                unsafe {
+                    device.cmd_pipeline_barrier(
+                        commands,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[taken],
+                    )
+                };
+            },
+        )
     }
 }
 
 impl Drop for CanvasImage {
     fn drop(&mut self) {
-        let mut pending = *self.pending.get_mut().expect("canvas publication");
-        if let Err(why) = self.settle(&mut pending) {
-            // The GPU may still be using all of it.
-            gpu::trace(format!("a canvas was not released: {why}"));
-            return;
-        }
         let device = &self.gpu.device;
-        // SAFETY: objects of this device's. Their last publication has
-        // finished, and every other submission keeps this alive.
+        // SAFETY: objects of this device's, which every submission that names
+        // them keeps until it has finished.
         unsafe {
-            device.destroy_fence(self.published, None);
-            device.destroy_command_pool(self.pool, None);
             device.destroy_semaphore(self.ready, None);
             device.destroy_semaphore(self.drawn, None);
             device.destroy_image_view(self.view, None);
             device.destroy_image(self.image, None);
             device.free_memory(self.memory, None);
         }
-    }
-}
-
-/// A command buffer that takes `image` over from the API that drew it, for
-/// every later command to sample, and its pool. Nothing gives the image back:
-/// what it holds is not wanted again.
-fn take_over_commands(
-    gpu: &'static Gpu,
-    image: vk::Image,
-) -> Result<(vk::CommandPool, vk::CommandBuffer), String> {
-    let failed = |what: &'static str| move |error: vk::Result| format!("{what}: {error:?}");
-    let device = &gpu.device;
-    let info = vk::CommandPoolCreateInfo::default().queue_family_index(gpu.queue_family);
-    // SAFETY: a well-formed create info on this live device.
-    let pool = unsafe { device.create_command_pool(&info, None) }
-        .map_err(failed("vkCreateCommandPool"))?;
-    let pool = gpu::Guard::new(pool, |pool| {
-        // SAFETY: a pool of this device's none of whose commands ran.
-        unsafe { device.destroy_command_pool(pool, None) };
-    });
-    let info = vk::CommandBufferAllocateInfo::default()
-        .command_pool(*pool)
-        .level(vk::CommandBufferLevel::PRIMARY)
-        .command_buffer_count(1);
-    let taken = vk::ImageMemoryBarrier::default()
-        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .dst_access_mask(vk::AccessFlags::SHADER_READ)
-        .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-        .dst_queue_family_index(gpu.queue_family)
-        .image(image)
-        .subresource_range(color_range());
-    // SAFETY: a new pool nothing else uses, and an image of this device's.
-    unsafe {
-        let commands = device
-            .allocate_command_buffers(&info)
-            .map_err(failed("vkAllocateCommandBuffers"))?[0];
-        device
-            .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default())
-            .map_err(failed("vkBeginCommandBuffer"))?;
-        device.cmd_pipeline_barrier(
-            commands,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &[taken],
-        );
-        device
-            .end_command_buffer(commands)
-            .map_err(failed("vkEndCommandBuffer"))?;
-        Ok((pool.take(), commands))
     }
 }
 

@@ -1192,8 +1192,9 @@ pub struct Canvas {
     /// A semaphore to signal once drawn, with the image left for a shader to
     /// read. Every wait for `ready` has to be followed by it.
     pub drawn: std::os::fd::OwnedFd,
-    /// Has the presenter's later work wait for what is being drawn. Returns
-    /// before that is finished, unless the canvas's last frame still is not.
+    /// Gives what is drawn to the presenter. Finished on return: a guest that
+    /// drew faster than its window is composited would keep the compositor on
+    /// new frames, and none would be presented.
     pub publish: Box<dyn Fn() -> Result<(), String> + Send>,
 }
 
