@@ -435,24 +435,45 @@ impl Kernel {
         } else {
             StaleTlb::default()
         };
-        if stale.is_empty() {
-            // Another vCPU may be broadcasting a change this thread made or saw.
-            while self.vcpu.frame().in_flight().load(Ordering::Acquire) != 0 {
-                std::hint::spin_loop();
+        if !stale.is_empty() {
+            let at_once = stale.freed.len() > MAX_DEFERRED_PAGES;
+            self.vcpu.frame().owe(&stale, at_once);
+            self.freed = stale.freed;
+            if !at_once {
+                // EL1 waits for the other vCPUs' after its own.
+                crate::stats::count(crate::stats::Event::TlbDeferred);
+                return Ok(());
             }
-            return Ok(());
-        }
-        if stale.freed.len() > MAX_DEFERRED_PAGES {
-            self.vcpu.frame().owe(&stale, true);
-            self.vcpu.invalidate().map_err(|e| e.to_string())?;
-            self.freed = stale.freed;
+            self.vcpu.invalidate()?;
             self.reclaim();
-        } else {
-            crate::stats::count(crate::stats::Event::TlbDeferred);
-            self.vcpu.frame().owe(&stale, false);
-            self.freed = stale.freed;
+        }
+        // Another vCPU may be broadcasting a change this thread made or saw.
+        while self.vcpu.frame().in_flight().load(Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
         }
         Ok(())
+    }
+
+    /// After the vCPU failed, give `process`'s space back the invalidation
+    /// EL1 was to do, if it did not, and the pages `freed` by it, so that
+    /// other vCPUs neither wait for it forever nor go on without it.
+    fn give_back_stale_tlb(&self, process: &Process, freed: Vec<HvIpa>) {
+        let frame = self.vcpu.frame();
+        if !frame.owes() {
+            process.space().reclaim(freed);
+            return;
+        }
+        frame.forget();
+        // Owed again before anything stops waiting for it.
+        process.space().owe_all(freed);
+        frame.in_flight().fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// As [`give_back_stale_tlb`](Self::give_back_stale_tlb), for what this
+    /// thread took on its way to guest code.
+    fn abandon_run(&mut self) {
+        let freed = std::mem::take(&mut self.freed);
+        self.give_back_stale_tlb(&self.process, freed);
     }
 
     /// Take the invalidations `process`'s space owes, or with `all`, a full
@@ -522,7 +543,10 @@ impl Kernel {
         let stale = self.take_stale_tlb(process, true);
         self.vcpu.frame().owe(&stale, true);
         let timer = crate::stats::start();
-        self.vcpu.invalidate().map_err(|e| e.to_string())?;
+        if let Err(why) = self.vcpu.invalidate() {
+            self.give_back_stale_tlb(process, stale.freed);
+            return Err(why);
+        }
         crate::stats::event(crate::stats::Event::TlbFlush, timer);
         process.space().reclaim(stale.freed);
         Ok(())
@@ -562,6 +586,8 @@ impl Kernel {
                 continue;
             }
             if let Err(why) = self.settle_tlb() {
+                self.abandon_run();
+                self.control.leave_guest();
                 return Stop::Crashed(why);
             }
             let timer = crate::stats::start();
@@ -576,9 +602,13 @@ impl Kernel {
                     continue;
                 }
                 Ok(Exit::Unexpected(what)) => {
+                    self.abandon_run();
                     return Stop::Crashed(format!("{what}\n{}", self.describe_state()));
                 }
-                Err(e) => return Stop::Crashed(e.to_string()),
+                Err(e) => {
+                    self.abandon_run();
+                    return Stop::Crashed(e.to_string());
+                }
             }
             if let Some(stop) = self.user_sync() {
                 return stop;

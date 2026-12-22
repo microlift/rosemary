@@ -420,6 +420,13 @@ impl GuestSpace {
         std::mem::take(&mut self.stale_tlb)
     }
 
+    /// Owe a full invalidation in place of one that was taken and not done,
+    /// with the pages it was to free.
+    pub fn owe_all(&mut self, freed: Vec<HvIpa>) {
+        self.invalidate_all();
+        self.stale_tlb.freed.extend(freed);
+    }
+
     /// Return pages a completed broadcast of their invalidations freed.
     pub fn reclaim(&mut self, freed: Vec<HvIpa>) {
         let mut phys = self.phys();

@@ -95,6 +95,12 @@ impl Frame {
         self.invalidate.get() != 0
     }
 
+    /// Drop the invalidation EL1 was given and did not do.
+    pub fn forget(&self) {
+        self.invalidate.set(0);
+        self.exit_after.set(0);
+    }
+
     pub fn set_exit_after(&self, exit: bool) {
         self.exit_after.set(u64::from(exit));
     }

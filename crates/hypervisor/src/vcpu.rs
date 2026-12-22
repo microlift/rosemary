@@ -229,18 +229,20 @@ impl Vcpu {
             // On the way in, other vCPUs may be waiting for the invalidation.
             if self.frame.owes() {
                 self.frame.set_exit_after(true);
-                self.finish_invalidation(&hw)?;
+                if let Err(why) = self.finish_invalidation(&hw) {
+                    return Ok(Exit::Unexpected(why));
+                }
             }
             return Ok(Exit::Interrupted);
         }
     }
 
     /// Broadcast the invalidation the frame owes, and wait for it, running no
-    /// guest code.
-    pub fn invalidate(&self) -> Result<(), HvError> {
-        self.attach()?;
+    /// guest code. After a failure the frame may still owe it.
+    pub fn invalidate(&self) -> Result<(), String> {
+        self.attach().map_err(|e| e.to_string())?;
         let hw = self.hw.get().unwrap();
-        self.resume(&hw)?;
+        self.resume(&hw).map_err(|e| e.to_string())?;
         self.finish_invalidation(&hw)
     }
 
@@ -254,18 +256,17 @@ impl Vcpu {
     }
 
     /// Let EL1 run on to the exit after the invalidation.
-    fn finish_invalidation(&self, hw: &Hw) -> Result<(), HvError> {
+    fn finish_invalidation(&self, hw: &Hw) -> Result<(), String> {
         // An exit another thread asked for lands wherever it lands.
         let exit = loop {
-            let exit = hw.run()?;
+            let exit = hw.run().map_err(|e| e.to_string())?;
             if !interrupted(&exit) {
                 break exit;
             }
         };
         self.frame.set_exit_after(false);
         if exception_vector(&exit) != Some(vectors::INVALIDATED) {
-            // Nothing safe is left to run: the guest could reach freed pages.
-            panic!("TLB invalidation: {}", describe_exit(&exit, hw));
+            return Err(format!("TLB invalidation: {}", describe_exit(&exit, hw)));
         }
         Ok(())
     }

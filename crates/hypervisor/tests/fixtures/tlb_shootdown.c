@@ -7,7 +7,7 @@
 #include <stdatomic.h>
 #include <sys/mman.h>
 
-enum { WRITERS = 2, MAPPERS = 2, ROUNDS = 10000, SETTLE = 200 };
+enum { WRITERS = 2, MAPPERS = 3, ROUNDS = 10000, SETTLE = 200 };
 
 static _Atomic unsigned long *page;
 static atomic_bool writable = true, suspended_enough, done;
@@ -23,14 +23,20 @@ static void *write_page(void *arg) {
     return NULL;
 }
 
+// The last frees more pages at once than the kernel leaves for later.
+static const int mapped_pages[MAPPERS] = {2, 2, 96};
+
 static void *change_mappings(void *arg) {
+    int pages = *(const int *)arg;
     while (!atomic_load(&done)) {
-        char *p = mmap(NULL, 2 * vm_page_size, PROT_READ | PROT_WRITE,
+        char *p = mmap(NULL, pages * vm_page_size, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANON, -1, 0);
         assert(p != MAP_FAILED);
-        assert(p[0] == 0 && p[vm_page_size] == 0);
-        p[0] = p[vm_page_size] = 1;
-        assert(munmap(p, 2 * vm_page_size) == 0);
+        for (int i = 0; i < pages; i++) {
+            assert(p[i * vm_page_size] == 0);
+            p[i * vm_page_size] = 1;
+        }
+        assert(munmap(p, pages * vm_page_size) == 0);
     }
     return NULL;
 }
@@ -58,7 +64,7 @@ int main(void) {
         ports[i] = pthread_mach_thread_np(writers[i]);
     }
     for (int i = 0; i < MAPPERS; i++)
-        assert(pthread_create(&mappers[i], NULL, change_mappings, NULL) == 0);
+        assert(pthread_create(&mappers[i], NULL, change_mappings, (void *)&mapped_pages[i]) == 0);
     assert(pthread_create(&suspender, NULL, suspend, ports) == 0);
 
     for (int round = 0; round < ROUNDS; round++) {
