@@ -1,12 +1,14 @@
-//! Frames of an OpenGL view the presenter samples on the GPU: dma-bufs it
-//! allocates and the view's context draws into, in place of a read back.
+//! Frames of an OpenGL view the presenter samples on the GPU, in place of a
+//! read back: dma-bufs it allocates, which the view's context draws into
+//! through EGL, or by way of a canvas the two share under GLX.
 
 use std::os::fd::AsFd;
 use std::sync::Arc;
 
 use sdl3::video::egl;
 
-use crate::backing::{DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, Dmabuf, Importer};
+use super::chrome_blit;
+use crate::backing::{Canvas, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, Dmabuf, Importer};
 
 /// The most frames one view has: one being shown, one waiting to be, one
 /// being drawn, and one to spare while the presenter lets go.
@@ -16,14 +18,22 @@ const FRAMES: usize = 4;
 /// only once the pool holds the only reference.
 struct Frame {
     picture: Arc<Dmabuf>,
-    image: egl::Image,
+    target: Target,
+}
+
+/// How GL reaches a picture's pixels.
+enum Target {
+    Image(egl::Image),
+    Canvas(Canvas),
 }
 
 /// What a view's frames are made with.
 enum Source {
     Unasked,
     /// The presenter's GPU, and the modifiers both it and GL can use.
-    Presenter(Importer, Vec<u64>),
+    Images(Importer, Vec<u64>),
+    /// The presenter's GPU, where GL imports no dma-bufs.
+    Canvases(Importer),
     /// GL draws with another device, or sharing failed.
     Unavailable,
 }
@@ -51,25 +61,25 @@ impl Pool {
         if let Source::Unasked = self.source {
             self.source = Source::ask();
         }
-        let Source::Presenter(importer, modifiers) = &self.source else {
+        if let Source::Unavailable = self.source {
             return None;
-        };
+        }
         let free = |frame: &Frame| Arc::strong_count(&frame.picture) == 1;
         let fits = |frame: &Frame| (frame.picture.width, frame.picture.height) == size;
         self.frames.retain(|frame| fits(frame) || !free(frame));
         let at = match self.frames.iter().position(|f| fits(f) && free(f)) {
             Some(at) => Ok(at),
             None if self.frames.len() >= FRAMES => return None,
-            None => Frame::new(importer, modifiers, size).map(|frame| {
+            None => Frame::new(&self.source, size).map(|frame| {
                 self.frames.push(frame);
                 self.frames.len() - 1
             }),
         };
         let shared = at.and_then(|at| {
             let frame = &self.frames[at];
-            super::chrome_blit::copy_to(&frame.image, width, height)
-                .then(|| Arc::clone(&frame.picture))
-                .ok_or_else(|| "GL cannot draw into the presenter's dma-buf".to_string())
+            frame
+                .fill(width, height)
+                .map(|()| Arc::clone(&frame.picture))
         });
         match shared {
             Ok(picture) => Some(picture),
@@ -84,43 +94,72 @@ impl Pool {
 }
 
 impl Source {
+    /// Any other device reaches the presenter's memory over the bus, which
+    /// takes a software renderer far longer than reading the frame back.
     fn ask() -> Source {
-        // Any other device reaches the presenter's memory over the bus, which
-        // takes a software renderer far longer than reading the frame back.
-        let Some(importer) = egl::render_node()
-            .and_then(|node| crate::backing::importer().filter(|importer| importer.device == node))
-        else {
+        let Some(importer) = crate::backing::importer() else {
             return Source::Unavailable;
         };
-        let modifiers: Vec<u64> = egl::drawable_modifiers(DRM_FORMAT_ARGB8888)
-            .into_iter()
-            .filter(|&modifier| importer.formats.contains(&(DRM_FORMAT_XRGB8888, modifier)))
-            .collect();
-        match modifiers.is_empty() {
-            true => Source::Unavailable,
-            false => Source::Presenter(importer, modifiers),
+        if egl::render_node() == Some(importer.device) {
+            let modifiers: Vec<u64> = egl::drawable_modifiers(DRM_FORMAT_ARGB8888)
+                .into_iter()
+                .filter(|&modifier| importer.formats.contains(&(DRM_FORMAT_XRGB8888, modifier)))
+                .collect();
+            if !modifiers.is_empty() {
+                return Source::Images(importer, modifiers);
+            }
+        }
+        match chrome_blit::driver() == Some(importer.driver) {
+            true => Source::Canvases(importer),
+            false => Source::Unavailable,
         }
     }
 }
 
 impl Frame {
-    fn new(importer: &Importer, modifiers: &[u64], size: (u32, u32)) -> Result<Frame, String> {
-        // A Mac's GL view hides what is behind it whatever alpha it drew, so
-        // the presenter is told there is none. GL draws to formats with it.
-        let picture = (importer.allocate)(size.0, size.1, DRM_FORMAT_XRGB8888, modifiers)?;
-        let planes: Vec<egl::Plane> = picture
-            .planes
-            .iter()
-            .map(|plane| egl::Plane {
-                fd: plane.fd.as_fd(),
-                offset: plane.offset,
-                stride: plane.stride,
-            })
-            .collect();
-        let image = egl::Image::of_dmabuf(size, DRM_FORMAT_ARGB8888, picture.modifier, &planes)?;
+    fn new(source: &Source, size: (u32, u32)) -> Result<Frame, String> {
+        let (picture, target) = match source {
+            Source::Images(importer, modifiers) => {
+                // A Mac's GL view hides what is behind it whatever alpha it
+                // drew, so the presenter is told there is none. GL draws to
+                // formats with it.
+                let picture = (importer.allocate)(size.0, size.1, DRM_FORMAT_XRGB8888, modifiers)?;
+                let planes: Vec<egl::Plane> = picture
+                    .planes
+                    .iter()
+                    .map(|plane| egl::Plane {
+                        fd: plane.fd.as_fd(),
+                        offset: plane.offset,
+                        stride: plane.stride,
+                    })
+                    .collect();
+                let image =
+                    egl::Image::of_dmabuf(size, DRM_FORMAT_ARGB8888, picture.modifier, &planes)?;
+                (picture, Target::Image(image))
+            }
+            Source::Canvases(importer) => {
+                let (picture, canvas) = (importer.share)(size.0, size.1)?;
+                (picture, Target::Canvas(canvas))
+            }
+            Source::Unasked | Source::Unavailable => return Err("no GPU to share with".into()),
+        };
         Ok(Frame {
             picture: Arc::new(picture),
-            image,
+            target,
         })
+    }
+
+    fn fill(&self, width: i32, height: i32) -> Result<(), String> {
+        match &self.target {
+            Target::Image(image) => chrome_blit::copy_to(image, width, height)
+                .then_some(())
+                .ok_or_else(|| "GL cannot draw into the presenter's dma-buf".into()),
+            Target::Canvas(canvas) => {
+                if !chrome_blit::draw_on(canvas, width, height) {
+                    return Err("GL cannot draw into the presenter's image".into());
+                }
+                (canvas.publish)()
+            }
+        }
     }
 }

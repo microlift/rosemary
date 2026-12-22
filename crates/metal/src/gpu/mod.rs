@@ -279,6 +279,8 @@ pub struct Gpu {
 /// What importing a dma-buf as an image takes.
 pub(crate) struct DmabufImport {
     pub memory_fd: ash::khr::external_memory_fd::Device,
+    /// Where the device can share semaphores too.
+    pub semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
     /// Whether ownership comes from `VK_QUEUE_FAMILY_FOREIGN_EXT`, rather
     /// than the less specific `VK_QUEUE_FAMILY_EXTERNAL`.
     pub foreign: bool,
@@ -834,6 +836,7 @@ impl Gpu {
             && has(ash::ext::image_drm_format_modifier::NAME)
             && (target.vulkan_version >= (1, 2) || has(ash::khr::image_format_list::NAME));
         let foreign = dmabuf && has(ash::ext::queue_family_foreign::NAME);
+        let semaphore_fd = dmabuf && has(ash::khr::external_semaphore_fd::NAME);
         if dmabuf {
             enabled.push(ash::khr::external_memory_fd::NAME.as_ptr());
             enabled.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
@@ -843,6 +846,9 @@ impl Gpu {
             }
             if foreign {
                 enabled.push(ash::ext::queue_family_foreign::NAME.as_ptr());
+            }
+            if semaphore_fd {
+                enabled.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
             }
         }
         let host_import = has(ash::ext::external_memory_host::NAME);
@@ -964,6 +970,8 @@ impl Gpu {
             metal_objects.then(|| ash::ext::metal_objects::Device::new(instance, &device));
         let dmabuf = dmabuf.then(|| DmabufImport {
             memory_fd: ash::khr::external_memory_fd::Device::new(instance, &device),
+            semaphore_fd: semaphore_fd
+                .then(|| ash::khr::external_semaphore_fd::Device::new(instance, &device)),
             foreign,
             render_node,
         });

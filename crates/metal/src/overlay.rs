@@ -13,8 +13,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, Weak};
 
 use appkit::backing::{
-    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888,
-    DRM_FORMAT_XRGB8888, Dmabuf, DmabufPlane, GpuOverlay, Importer,
+    Canvas, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888,
+    DRM_FORMAT_XRGB8888, Dmabuf, DmabufPlane, DriverId, GpuOverlay, Importer,
 };
 use ash::vk;
 use rspirv::binary::Assemble;
@@ -78,10 +78,20 @@ pub(crate) fn importer() -> Option<Importer> {
             formats.push((code, modifier));
         }
     }
+    let mut id = vk::PhysicalDeviceIDProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+    // SAFETY: a device of this instance, and structures that live across the
+    // query.
+    unsafe { instance.get_physical_device_properties2(gpu.physical, &mut properties) };
     (!formats.is_empty()).then_some(Importer {
         device,
         formats,
         allocate,
+        driver: DriverId {
+            device: id.device_uuid,
+            driver: id.driver_uuid,
+        },
+        share,
     })
 }
 
@@ -151,11 +161,21 @@ fn shareable(
         .usage(usage)
         .push_next(&mut drm)
         .push_next(&mut external);
+    has_external(instance, physical, &info, feature)
+}
+
+/// Whether the device has `feature` for the external image `info` describes.
+fn has_external(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    info: &vk::PhysicalDeviceImageFormatInfo2,
+    feature: vk::ExternalMemoryFeatureFlags,
+) -> bool {
     let mut answer = vk::ExternalImageFormatProperties::default();
     let mut properties = vk::ImageFormatProperties2::default().push_next(&mut answer);
     // SAFETY: every structure lives across the query.
     let supported = unsafe {
-        instance.get_physical_device_image_format_properties2(physical, &info, &mut properties)
+        instance.get_physical_device_image_format_properties2(physical, info, &mut properties)
     };
     supported.is_ok()
         && answer
@@ -169,13 +189,329 @@ const PRODUCED: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
     vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw(),
 );
 
-/// See [`Importer::allocate`]. The descriptor keeps the memory alive, so the
-/// image that chose its layout goes; [`import`] makes one to sample.
-fn allocate(width: u32, height: u32, fourcc: u32, modifiers: &[u64]) -> Result<Dmabuf, String> {
+/// The GPU windows are presented with.
+fn presenter() -> Result<&'static Gpu, String> {
     // SAFETY: the Metal framework's exported constructor, which has no
     // preconditions.
     let device = unsafe { crate::MTLCreateSystemDefaultDevice() };
-    let gpu = crate::gpu_of_device(device).ok_or("no GPU")?;
+    crate::gpu_of_device(device).ok_or_else(|| "no GPU".into())
+}
+
+/// See [`Importer::allocate`]. The descriptor keeps the memory alive, so the
+/// image that chose its layout goes; [`import`] makes one to sample.
+fn allocate(width: u32, height: u32, fourcc: u32, modifiers: &[u64]) -> Result<Dmabuf, String> {
+    exported(presenter()?, (width, height), fourcc, modifiers, PRODUCED).map(|made| made.0)
+}
+
+/// See [`Importer::share`]. The canvas is copied from, because a driver need
+/// not export one allocation both as an opaque handle and as a dma-buf.
+fn share(width: u32, height: u32) -> Result<(Dmabuf, Canvas), String> {
+    const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+    const HANDLE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+    // The other API may use the image in any of these ways.
+    let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+        | vk::ImageUsageFlags::SAMPLED
+        | vk::ImageUsageFlags::TRANSFER_SRC
+        | vk::ImageUsageFlags::TRANSFER_DST;
+    let gpu = presenter()?;
+    let instance = crate::vulkan::instance().ok_or("no Vulkan instance")?;
+    let support = gpu.dmabuf.as_ref().ok_or("the device shares no dma-bufs")?;
+    let semaphore_fd = support
+        .semaphore_fd
+        .as_ref()
+        .ok_or("the device shares no semaphores")?;
+    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(HANDLE);
+    let info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(FORMAT)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .push_next(&mut external);
+    if !has_external(
+        instance,
+        gpu.physical,
+        &info,
+        vk::ExternalMemoryFeatureFlags::EXPORTABLE,
+    ) {
+        return Err("the device shares no images".into());
+    }
+    let info = vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(SEMAPHORE_HANDLE);
+    let mut answer = vk::ExternalSemaphoreProperties::default();
+    // SAFETY: a device of this instance, and structures that live across the
+    // query.
+    unsafe {
+        instance.get_physical_device_external_semaphore_properties(gpu.physical, &info, &mut answer)
+    };
+    if !answer
+        .external_semaphore_features
+        .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+    {
+        return Err("the device shares no semaphores".into());
+    }
+    let (picture, target, picture_memory) = exported(
+        gpu,
+        (width, height),
+        DRM_FORMAT_XBGR8888,
+        &modifiers(instance, gpu.physical, FORMAT),
+        vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+    )?;
+    let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(HANDLE);
+    let info = picture_info((width, height), FORMAT, usage)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .push_next(&mut external);
+    let (image, memory, size) = shared_image(gpu, &info, HANDLE)?;
+    let ready = shared_semaphore(gpu, semaphore_fd)?;
+    let drawn = shared_semaphore(gpu, semaphore_fd)?;
+    let memory_fd = export_fd(support, *memory, HANDLE)?;
+
+    // Shared with each submission, which may outlive a failed wait for it.
+    let kept = Arc::new((image, memory, picture_memory, ready.0, drawn.0));
+    gpu.one_shot_synchronized(Arc::clone(&kept), &[], &[*kept.3], |_, _, _| {})?;
+    let publish = move || {
+        gpu.one_shot_synchronized(
+            Arc::clone(&kept),
+            &[(*kept.4, vk::PipelineStageFlags::TRANSFER)],
+            &[*kept.3],
+            |device, commands, kept| {
+                let families = (gpu.queue_family, producers(gpu));
+                // SAFETY: recording; `kept` keeps both images, and nothing
+                // else uses either until this has finished.
+                unsafe { copy_drawn(device, commands, *kept.0, target, (width, height), families) };
+            },
+        )
+    };
+    Ok((
+        picture,
+        Canvas {
+            memory: memory_fd,
+            size,
+            ready: ready.1,
+            drawn: drawn.1,
+            publish: Box::new(publish),
+        },
+    ))
+}
+
+/// Copy all of `drawn`, which another API left as the source of a transfer,
+/// to `target`, and leave that as [`ownership`] takes it. `families` are the
+/// queue's and the one dma-bufs come from.
+///
+/// # Safety
+///
+/// Recording into `commands`; both images are `device`'s and of the size.
+unsafe fn copy_drawn(
+    device: &ash::Device,
+    commands: vk::CommandBuffer,
+    drawn: vk::Image,
+    target: vk::Image,
+    (width, height): (u32, u32),
+    (queue, producers): (u32, u32),
+) {
+    const SOURCE: vk::ImageLayout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+    const TARGET: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+    let barrier = |image, (old, new), (source, target), (from, to)| {
+        vk::ImageMemoryBarrier::default()
+            .old_layout(old)
+            .new_layout(new)
+            .src_access_mask(source)
+            .dst_access_mask(target)
+            .src_queue_family_index(from)
+            .dst_queue_family_index(to)
+            .image(image)
+            .subresource_range(color_range())
+    };
+    let none = vk::AccessFlags::empty();
+    let acquired = barrier(
+        drawn,
+        (SOURCE, SOURCE),
+        (none, vk::AccessFlags::TRANSFER_READ),
+        (vk::QUEUE_FAMILY_EXTERNAL, queue),
+    );
+    let discarded = barrier(
+        target,
+        (vk::ImageLayout::UNDEFINED, TARGET),
+        (none, vk::AccessFlags::TRANSFER_WRITE),
+        (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED),
+    );
+    let released = barrier(
+        target,
+        (TARGET, vk::ImageLayout::GENERAL),
+        (vk::AccessFlags::TRANSFER_WRITE, none),
+        (queue, producers),
+    );
+    let layers = vk::ImageSubresourceLayers {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        mip_level: 0,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let whole = vk::ImageCopy::default()
+        .src_subresource(layers)
+        .dst_subresource(layers)
+        .extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        });
+    // SAFETY: as the caller promises.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            commands,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[acquired, discarded],
+        );
+        device.cmd_copy_image(commands, drawn, SOURCE, target, TARGET, &[whole]);
+        device.cmd_pipeline_barrier(
+            commands,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[released],
+        );
+    }
+}
+
+const SEMAPHORE_HANDLE: vk::ExternalSemaphoreHandleTypeFlags =
+    vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD;
+
+/// A semaphore, and the opaque handle another API knows it by.
+fn shared_semaphore(
+    gpu: &'static Gpu,
+    api: &ash::khr::external_semaphore_fd::Device,
+) -> Result<
+    (
+        gpu::Guard<vk::Semaphore, impl FnOnce(vk::Semaphore) + use<>>,
+        OwnedFd,
+    ),
+    String,
+> {
+    let device = &gpu.device;
+    let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(SEMAPHORE_HANDLE);
+    let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
+    // SAFETY: a well-formed create info on this live device.
+    let semaphore = unsafe { device.create_semaphore(&info, None) }
+        .map_err(|error| format!("vkCreateSemaphore: {error:?}"))?;
+    let semaphore = gpu::Guard::new(semaphore, |semaphore| {
+        // SAFETY: a semaphore of this device's no work refers to.
+        unsafe { device.destroy_semaphore(semaphore, None) };
+    });
+    let info = vk::SemaphoreGetFdInfoKHR::default()
+        .semaphore(*semaphore)
+        .handle_type(SEMAPHORE_HANDLE);
+    // SAFETY: a semaphore made for export as such a handle.
+    let fd = unsafe { api.get_semaphore_fd(&info) }
+        .map_err(|error| format!("vkGetSemaphoreFdKHR: {error:?}"))?;
+    // SAFETY: a new descriptor, which is the caller's.
+    Ok((semaphore, unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// The queue family dma-bufs come from and go back to.
+fn producers(gpu: &Gpu) -> u32 {
+    match gpu.dmabuf.as_ref().is_some_and(|support| support.foreign) {
+        true => vk::QUEUE_FAMILY_FOREIGN_EXT,
+        false => vk::QUEUE_FAMILY_EXTERNAL,
+    }
+}
+
+/// A 2D image of one level, layer and sample; the caller names its tiling.
+fn picture_info(
+    (width, height): (u32, u32),
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> vk::ImageCreateInfo<'static> {
+    vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+}
+
+/// An image in video memory of its own to export as `handle`, and the size of
+/// that.
+#[allow(clippy::type_complexity)]
+fn shared_image(
+    gpu: &'static Gpu,
+    info: &vk::ImageCreateInfo,
+    handle: vk::ExternalMemoryHandleTypeFlags,
+) -> Result<
+    (
+        gpu::Guard<vk::Image, impl FnOnce(vk::Image) + use<>>,
+        gpu::Guard<vk::DeviceMemory, impl FnOnce(vk::DeviceMemory) + use<>>,
+        u64,
+    ),
+    String,
+> {
+    let failed = |what: &'static str| move |error: vk::Result| format!("{what}: {error:?}");
+    let device = &gpu.device;
+    // SAFETY: a well-formed create info on this live device.
+    let image = unsafe { device.create_image(info, None) }.map_err(failed("vkCreateImage"))?;
+    let image = gpu::Guard::new(image, |image| {
+        // SAFETY: an image of this device's no work refers to.
+        unsafe { device.destroy_image(image, None) };
+    });
+    // SAFETY: the image was just created by this device.
+    let requirements = unsafe { device.get_image_memory_requirements(*image) };
+    let kind = gpu
+        .private_memory_type(requirements.memory_type_bits)
+        .ok_or("no memory type the image allows")?;
+    let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle);
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(*image);
+    let info = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(kind)
+        .push_next(&mut export)
+        .push_next(&mut dedicated);
+    // SAFETY: a well-formed allocate info for the image above.
+    let memory =
+        unsafe { device.allocate_memory(&info, None) }.map_err(failed("vkAllocateMemory"))?;
+    let memory = gpu::Guard::new(memory, |memory| {
+        // SAFETY: memory of this device's no work refers to.
+        unsafe { device.free_memory(memory, None) };
+    });
+    // SAFETY: fresh, unbound image and memory from this device.
+    unsafe { device.bind_image_memory(*image, *memory, 0) }.map_err(failed("vkBindImageMemory"))?;
+    Ok((image, memory, requirements.size))
+}
+
+fn export_fd(
+    support: &gpu::DmabufImport,
+    memory: vk::DeviceMemory,
+    handle: vk::ExternalMemoryHandleTypeFlags,
+) -> Result<OwnedFd, String> {
+    let info = vk::MemoryGetFdInfoKHR::default()
+        .memory(memory)
+        .handle_type(handle);
+    // SAFETY: memory allocated for export as such a handle.
+    let fd = unsafe { support.memory_fd.get_memory_fd(&info) }
+        .map_err(|error| format!("vkGetMemoryFdKHR: {error:?}"))?;
+    // SAFETY: a new descriptor, which is the caller's.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// A picture of `size` for `usage`, with one of `modifiers`; its image, and
+/// what keeps that.
+fn exported(
+    gpu: &'static Gpu,
+    (width, height): (u32, u32),
+    fourcc: u32,
+    modifiers: &[u64],
+    usage: vk::ImageUsageFlags,
+) -> Result<(Dmabuf, vk::Image, impl Send + Sync + use<>), String> {
     let instance = crate::vulkan::instance().ok_or("no Vulkan instance")?;
     let support = gpu.dmabuf.as_ref().ok_or("the device shares no dma-bufs")?;
     let (format, _) = sampled_as(fourcc).ok_or("a fourcc the pass does not sample")?;
@@ -188,7 +524,7 @@ fn allocate(width: u32, height: u32, fourcc: u32, modifiers: &[u64]) -> Result<D
                 gpu.physical,
                 format,
                 modifier,
-                PRODUCED,
+                usage,
                 vk::ExternalMemoryFeatureFlags::EXPORTABLE,
             )
         })
@@ -201,58 +537,14 @@ fn allocate(width: u32, height: u32, fourcc: u32, modifiers: &[u64]) -> Result<D
         vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
     let mut external = vk::ExternalMemoryImageCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let info = vk::ImageCreateInfo::default()
-        .image_type(vk::ImageType::TYPE_2D)
-        .format(format)
-        .extent(vk::Extent3D {
-            width,
-            height,
-            depth: 1,
-        })
-        .mip_levels(1)
-        .array_layers(1)
-        .samples(vk::SampleCountFlags::TYPE_1)
+    let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    let info = picture_info((width, height), format, usage)
         .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-        .usage(PRODUCED)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE)
-        .initial_layout(vk::ImageLayout::UNDEFINED)
         .push_next(&mut external)
         .push_next(&mut list);
     let device = &gpu.device;
-    // SAFETY: a well-formed create info on this live device.
-    let image = unsafe { device.create_image(&info, None) }.map_err(failed("vkCreateImage"))?;
-    let image = gpu::Guard::new(image, |image| {
-        // SAFETY: an image of this device's, referred to by nothing.
-        unsafe { device.destroy_image(image, None) };
-    });
-    // SAFETY: the image was just created by this device.
-    let requirements = unsafe { device.get_image_memory_requirements(*image) };
-    let mut export = vk::ExportMemoryAllocateInfo::default()
-        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(*image);
-    // The lowest type allowed is the best one: Vulkan orders them so.
-    let info = vk::MemoryAllocateInfo::default()
-        .allocation_size(requirements.size)
-        .memory_type_index(requirements.memory_type_bits.trailing_zeros())
-        .push_next(&mut export)
-        .push_next(&mut dedicated);
-    // SAFETY: a well-formed allocate info for the image above.
-    let memory =
-        unsafe { device.allocate_memory(&info, None) }.map_err(failed("vkAllocateMemory"))?;
-    let memory = gpu::Guard::new(memory, |memory| {
-        // SAFETY: memory of this device's no work refers to.
-        unsafe { device.free_memory(memory, None) };
-    });
-    // SAFETY: fresh, unbound image and memory from this device.
-    unsafe { device.bind_image_memory(*image, *memory, 0) }.map_err(failed("vkBindImageMemory"))?;
-    let info = vk::MemoryGetFdInfoKHR::default()
-        .memory(*memory)
-        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    // SAFETY: memory allocated for export as a dma-buf.
-    let fd =
-        unsafe { support.memory_fd.get_memory_fd(&info) }.map_err(failed("vkGetMemoryFdKHR"))?;
-    // SAFETY: a new descriptor, which is the caller's.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let (image, memory, _) = shared_image(gpu, &info, handle)?;
+    let fd = export_fd(support, *memory, handle)?;
     let mut chosen = vk::ImageDrmFormatModifierPropertiesEXT::default();
     // SAFETY: an image made with a list of modifiers.
     unsafe {
@@ -283,14 +575,15 @@ fn allocate(width: u32, height: u32, fourcc: u32, modifiers: &[u64]) -> Result<D
             })
         })
         .collect::<Result<_, String>>()?;
-    Ok(Dmabuf {
+    let picture = Dmabuf {
         width,
         height,
         fourcc,
         modifier,
         planes,
         surface: None,
-    })
+    };
+    Ok((picture, *image, (image, memory)))
 }
 
 /// A dma-buf made into an image, for as long as its picture lives.
@@ -1104,10 +1397,7 @@ pub(crate) fn blend_with_store_init_owned<R: Send + 'static>(
         // use.
         unsafe { device.update_descriptor_sets(&writes, &[]) };
     }
-    let external = match gpu.dmabuf.as_ref().is_some_and(|support| support.foreign) {
-        true => vk::QUEUE_FAMILY_FOREIGN_EXT,
-        false => vk::QUEUE_FAMILY_EXTERNAL,
-    };
+    let external = producers(gpu);
     let (width, height) = (store.width, store.height);
     let producer_leases = placed
         .iter()

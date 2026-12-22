@@ -2492,6 +2492,7 @@ pub(crate) fn mask_logical_frame_for_test(object: Id, window: sdl3::Window) {
 mod chrome_blit {
     use std::cell::RefCell;
     use std::ffi::{CStr, c_void};
+    use std::os::fd::IntoRawFd;
 
     const READ_FRAMEBUFFER: u32 = 0x8CA8;
     const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
@@ -2533,6 +2534,28 @@ mod chrome_blit {
     const NONE: i32 = 0;
     const BACK: u32 = 0x0405;
     const FRONT: u32 = 0x0404;
+    const DEDICATED_MEMORY_OBJECT_EXT: u32 = 0x9581;
+    const HANDLE_TYPE_OPAQUE_FD_EXT: u32 = 0x9586;
+    const LAYOUT_TRANSFER_SRC_EXT: u32 = 0x9592;
+    const DEVICE_UUID_EXT: u32 = 0x9597;
+    const DRIVER_UUID_EXT: u32 = 0x9598;
+
+    /// `GL_EXT_memory_object_fd`'s and `GL_EXT_semaphore_fd`'s.
+    #[allow(non_snake_case)]
+    struct Shared {
+        GetUnsignedBytevEXT: unsafe extern "C" fn(u32, *mut u8),
+        GetUnsignedBytei_vEXT: unsafe extern "C" fn(u32, u32, *mut u8),
+        CreateMemoryObjectsEXT: unsafe extern "C" fn(i32, *mut u32),
+        DeleteMemoryObjectsEXT: unsafe extern "C" fn(i32, *const u32),
+        MemoryObjectParameterivEXT: unsafe extern "C" fn(u32, u32, *const i32),
+        ImportMemoryFdEXT: unsafe extern "C" fn(u32, u64, u32, i32),
+        TexStorageMem2DEXT: unsafe extern "C" fn(u32, i32, u32, i32, i32, u32, u64),
+        GenSemaphoresEXT: unsafe extern "C" fn(i32, *mut u32),
+        DeleteSemaphoresEXT: unsafe extern "C" fn(i32, *const u32),
+        ImportSemaphoreFdEXT: unsafe extern "C" fn(u32, u32, i32),
+        WaitSemaphoreEXT: unsafe extern "C" fn(u32, u32, *const u32, u32, *const u32, *const u32),
+        SignalSemaphoreEXT: unsafe extern "C" fn(u32, u32, *const u32, u32, *const u32, *const u32),
+    }
 
     #[allow(non_snake_case)]
     struct Gl {
@@ -2566,6 +2589,7 @@ mod chrome_blit {
         Finish: unsafe extern "C" fn(),
         /// `GL_OES_EGL_image`'s.
         EGLImageTargetTexture2DOES: Option<unsafe extern "C" fn(u32, *mut c_void)>,
+        shared: Option<Shared>,
     }
 
     impl Gl {
@@ -2576,6 +2600,22 @@ mod chrome_blit {
                 // SAFETY: the caller names the prototype GL declares for it.
                 Some(unsafe { std::mem::transmute_copy(&found) })
             }
+            let shared = || {
+                Some(Shared {
+                    GetUnsignedBytevEXT: get(c"glGetUnsignedBytevEXT")?,
+                    GetUnsignedBytei_vEXT: get(c"glGetUnsignedBytei_vEXT")?,
+                    CreateMemoryObjectsEXT: get(c"glCreateMemoryObjectsEXT")?,
+                    DeleteMemoryObjectsEXT: get(c"glDeleteMemoryObjectsEXT")?,
+                    MemoryObjectParameterivEXT: get(c"glMemoryObjectParameterivEXT")?,
+                    ImportMemoryFdEXT: get(c"glImportMemoryFdEXT")?,
+                    TexStorageMem2DEXT: get(c"glTexStorageMem2DEXT")?,
+                    GenSemaphoresEXT: get(c"glGenSemaphoresEXT")?,
+                    DeleteSemaphoresEXT: get(c"glDeleteSemaphoresEXT")?,
+                    ImportSemaphoreFdEXT: get(c"glImportSemaphoreFdEXT")?,
+                    WaitSemaphoreEXT: get(c"glWaitSemaphoreEXT")?,
+                    SignalSemaphoreEXT: get(c"glSignalSemaphoreEXT")?,
+                })
+            };
             Some(Gl {
                 GetIntegerv: get(c"glGetIntegerv")?,
                 IsEnabled: get(c"glIsEnabled")?,
@@ -2610,6 +2650,11 @@ mod chrome_blit {
                 )
                 .then(|| get(c"glEGLImageTargetTexture2DOES"))
                 .flatten(),
+                shared: [c"GL_EXT_memory_object_fd", c"GL_EXT_semaphore_fd"]
+                    .into_iter()
+                    .all(sdl3::video::gl_extension_supported)
+                    .then(shared)
+                    .flatten(),
             })
         }
     }
@@ -3008,17 +3053,112 @@ mod chrome_blit {
         Some(pixels)
     }
 
+    /// The driver of the current context, where it can import the images of
+    /// other APIs.
+    pub(super) fn driver() -> Option<crate::backing::DriverId> {
+        let shared = gl()?.shared.as_ref()?;
+        let mut id = crate::backing::DriverId {
+            device: [0; 16],
+            driver: [0; 16],
+        };
+        // SAFETY: the current context, and room for each 16 byte answer.
+        unsafe {
+            (shared.GetUnsignedBytei_vEXT)(DEVICE_UUID_EXT, 0, id.device.as_mut_ptr());
+            (shared.GetUnsignedBytevEXT)(DRIVER_UUID_EXT, id.driver.as_mut_ptr());
+        }
+        Some(id)
+    }
+
     /// Draw what [`read`] returns into `image`, top row first but with the
     /// alpha the guest drew. Finished on return: the presenter's API does not
     /// wait for GL's work by itself.
-    ///
-    /// The names are made for one frame, so that none is left among the
-    /// guest's, which a legacy context lets it choose for itself.
     pub(super) fn copy_to(image: &sdl3::video::egl::Image, width: i32, height: i32) -> bool {
         let Some((gl, target)) = gl().and_then(|gl| Some((gl, gl.EGLImageTargetTexture2DOES?)))
         else {
             return false;
         };
+        // SAFETY: the current context and a live image.
+        unsafe {
+            blit_into(
+                gl,
+                width,
+                height,
+                |_| target(TEXTURE_2D, image.as_ptr()),
+                |_| (gl.Finish)(),
+            )
+        }
+    }
+
+    /// [`copy_to`] for a canvas of the driver's, whose `drawn` tells the
+    /// presenter's API when to go on.
+    pub(super) fn draw_on(canvas: &crate::backing::Canvas, width: i32, height: i32) -> bool {
+        let Some((gl, shared)) = gl().and_then(|gl| Some((gl, gl.shared.as_ref()?))) else {
+            return false;
+        };
+        let copies = [&canvas.memory, &canvas.ready, &canvas.drawn].map(|fd| fd.try_clone());
+        let [Ok(memory), Ok(ready), Ok(drawn)] = copies else {
+            return false;
+        };
+        let (mut object, mut semaphores) = (0, [0; 2]);
+        // SAFETY: the current context, and handles its driver exported, which
+        // the imports take; the names go once GL has been given their use.
+        unsafe {
+            (shared.CreateMemoryObjectsEXT)(1, &mut object);
+            (shared.MemoryObjectParameterivEXT)(object, DEDICATED_MEMORY_OBJECT_EXT, &1);
+            (shared.ImportMemoryFdEXT)(
+                object,
+                canvas.size,
+                HANDLE_TYPE_OPAQUE_FD_EXT,
+                memory.into_raw_fd(),
+            );
+            (shared.GenSemaphoresEXT)(2, semaphores.as_mut_ptr());
+            for (name, fd) in semaphores.into_iter().zip([ready, drawn]) {
+                (shared.ImportSemaphoreFdEXT)(name, HANDLE_TYPE_OPAQUE_FD_EXT, fd.into_raw_fd());
+            }
+            let [ready, drawn] = semaphores;
+            let done = blit_into(
+                gl,
+                width,
+                height,
+                |texture| {
+                    let format = RGBA8 as u32;
+                    (shared.TexStorageMem2DEXT)(TEXTURE_2D, 1, format, width, height, object, 0);
+                    let undefined = NONE as u32;
+                    (shared.WaitSemaphoreEXT)(ready, 0, std::ptr::null(), 1, &texture, &undefined);
+                },
+                |texture| {
+                    (shared.SignalSemaphoreEXT)(
+                        drawn,
+                        0,
+                        std::ptr::null(),
+                        1,
+                        &texture,
+                        &LAYOUT_TRANSFER_SRC_EXT,
+                    );
+                },
+            );
+            (shared.DeleteSemaphoresEXT)(2, semaphores.as_ptr());
+            (shared.DeleteMemoryObjectsEXT)(1, &object);
+            done
+        }
+    }
+
+    /// Draw what [`read`] returns into a texture `attach` gives its storage,
+    /// calling `finish` with it if that worked.
+    ///
+    /// The names are made for one frame, so that none is left among the
+    /// guest's, which a legacy context lets it choose for itself.
+    ///
+    /// # Safety
+    ///
+    /// `gl` is the current context's, and the closures leave its state be.
+    unsafe fn blit_into(
+        gl: &Gl,
+        width: i32,
+        height: i32,
+        attach: impl FnOnce(u32),
+        finish: impl FnOnce(u32),
+    ) -> bool {
         let get = |name| {
             let mut value = 0;
             // SAFETY: a single-valued query into a local.
@@ -3029,15 +3169,15 @@ mod chrome_blit {
         let draw = get(DRAW_FRAMEBUFFER_BINDING);
         let bound = get(TEXTURE_BINDING_2D);
         let (mut texture, mut framebuffer) = (0, 0);
-        // SAFETY: the current context and a live image; every piece of state
-        // changed is put back.
+        // SAFETY: the current context; every piece of state changed is put
+        // back.
         unsafe {
             let scissor = (gl.IsEnabled)(SCISSOR_TEST) != 0;
             let srgb = (gl.IsEnabled)(FRAMEBUFFER_SRGB) != 0;
             (gl.GenTextures)(1, &mut texture);
             (gl.GenFramebuffers)(1, &mut framebuffer);
             (gl.BindTexture)(TEXTURE_2D, texture);
-            target(TEXTURE_2D, image.as_ptr());
+            attach(texture);
             (gl.BindFramebuffer)(DRAW_FRAMEBUFFER, framebuffer);
             (gl.FramebufferTexture2D)(DRAW_FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, texture, 0);
             let complete = (gl.CheckFramebufferStatus)(DRAW_FRAMEBUFFER) == FRAMEBUFFER_COMPLETE;
@@ -3071,10 +3211,10 @@ mod chrome_blit {
             (gl.BindFramebuffer)(READ_FRAMEBUFFER, read as u32);
             (gl.BindFramebuffer)(DRAW_FRAMEBUFFER, draw as u32);
             (gl.DeleteFramebuffers)(1, &framebuffer);
-            (gl.DeleteTextures)(1, &texture);
             if complete {
-                (gl.Finish)();
+                finish(texture);
             }
+            (gl.DeleteTextures)(1, &texture);
             complete
         }
     }

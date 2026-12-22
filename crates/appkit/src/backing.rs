@@ -1149,11 +1149,39 @@ pub struct Importer {
     /// DRM fourcc and modifier pairs it can sample.
     pub formats: Vec<(u32, u64)>,
     pub allocate: Allocate,
+    pub driver: DriverId,
+    pub share: Share,
+}
+
+/// What every API of one driver calls it and the GPU it drives: only where
+/// both are the same can one import another's opaque handles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DriverId {
+    pub device: [u8; 16],
+    pub driver: [u8; 16],
 }
 
 /// Makes a picture on the presenter's GPU for another API to draw into, of a
 /// width, height and DRM fourcc, with one of the modifiers given.
 pub type Allocate = fn(u32, u32, u32, &[u64]) -> Result<Dmabuf, String>;
+
+/// Makes an opaque picture of a width and height on the presenter's GPU, and
+/// the canvas it is drawn on by an API that imports no dma-bufs.
+pub type Share = fn(u32, u32) -> Result<(Dmabuf, Canvas), String>;
+
+/// An R, G, B, A image in optimal tiling with memory of its own, by opaque
+/// handles of the driver [`Importer::driver`] names.
+pub struct Canvas {
+    pub memory: std::os::fd::OwnedFd,
+    pub size: u64,
+    /// A semaphore to wait for before drawing, which finds no contents.
+    pub ready: std::os::fd::OwnedFd,
+    /// A semaphore to signal once drawn, with the image left as the source
+    /// of a transfer. Every wait for `ready` has to be followed by it.
+    pub drawn: std::os::fd::OwnedFd,
+    /// Copies what is drawn to the picture. Finished on return.
+    pub publish: Box<dyn Fn() -> Result<(), String> + Send>,
+}
 
 /// Asks the presenter for its [`Importer`].
 pub type ImporterQuery = fn() -> Option<Importer>;

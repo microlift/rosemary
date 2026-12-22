@@ -2900,6 +2900,9 @@ pub(crate) fn present_store_synchronous(
     {
         return store_terminal_outcome(window);
     }
+    // Otherwise only a presentation retires them, and there is none to come
+    // once every source is held by a frame in flight.
+    crate::swapchain::retire_copied_on(gpu);
     let mut images = STORE_IMAGES.lock().expect("store images");
     let at = images.iter().position(|(key, _)| *key == window as usize);
     let stale = at.is_some_and(|at| {

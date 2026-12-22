@@ -19034,12 +19034,26 @@ impl GlPanel {
             gpu,
         };
         scene.make_current();
-        let shares = sdl3::video::egl::render_node()
-            .is_some_and(|node| crate::overlay::importer().is_some_and(|gpu| gpu.device == node));
+        let shares = crate::overlay::importer().is_some_and(|gpu| {
+            sdl3::video::egl::render_node() == Some(gpu.device)
+                || Self::driver() == Some(gpu.driver.driver)
+        });
         if !shares {
             eprintln!("skipped: GL does not draw with the presenter's GPU");
         }
         shares.then_some(scene)
+    }
+
+    /// `GL_DRIVER_UUID_EXT`, which GLX has in place of a render node.
+    fn driver() -> Option<[u8; 16]> {
+        const DRIVER_UUID: u32 = 0x9598;
+        sdl3::video::gl_extension_supported(c"GL_EXT_memory_object_fd").then(|| {
+            let get: unsafe extern "C" fn(u32, *mut u8) = Self::gl(c"glGetUnsignedBytevEXT");
+            let mut id = [0; 16];
+            // SAFETY: a current context with the extension, and room for it.
+            unsafe { get(DRIVER_UUID, id.as_mut_ptr()) };
+            id
+        })
     }
 
     fn message(&self, selector: &str) {
