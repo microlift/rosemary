@@ -27,8 +27,7 @@ pub(crate) fn suits(window: Id) -> bool {
 /// A view's context, to share objects with.
 #[derive(Clone, Copy)]
 pub(in crate::opengl) struct Sharer {
-    /// Never another context's, which the address of one may become.
-    pub id: usize,
+    pub holding: sdl3::Window,
     pub context: sdl3::GlContext,
     pub version: Option<(i32, i32, i32)>,
 }
@@ -45,10 +44,10 @@ struct Fences {
 /// A renderbuffer, because a legacy context lets the guest choose the names of
 /// its textures, and one of ours could be among them.
 pub struct Rendered {
-    renderbuffer: u32,
+    pub(in crate::opengl) renderbuffer: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    sharer: Sharer,
+    reader: Arc<FrameReader>,
     fences: Mutex<Fences>,
 }
 
@@ -57,14 +56,51 @@ unsafe impl Send for Rendered {}
 // SAFETY: as above; the fences are behind a lock.
 unsafe impl Sync for Rendered {}
 
-/// What frames let go of, by the id of the context to delete it in.
-static RETIRED: Mutex<Vec<(usize, u32, [usize; 2])>> = Mutex::new(Vec::new());
+/// A pool and its outstanding frames share one reader. Its holding window
+/// outlives both the view surface and any window that showed the frame.
+pub(in crate::opengl) struct FrameReader {
+    holding: sdl3::Window,
+    context: Reader,
+}
+
+// SAFETY: the compositor lock serializes all bindings, including deletion.
+unsafe impl Send for FrameReader {}
+unsafe impl Sync for FrameReader {}
+
+impl FrameReader {
+    pub(in crate::opengl) fn new(sharer: Sharer) -> Result<Self, String> {
+        if sharer.holding.is_null() {
+            return Err("no holding window for the OpenGL reader".into());
+        }
+        let _guard = lock(&COMPOSITORS);
+        video::keep_gl_context(|| {
+            Ok(Self {
+                holding: sharer.holding,
+                context: Reader::new(sharer.holding, Some(sharer))?,
+            })
+        })
+    }
+}
 
 impl Drop for Rendered {
     fn drop(&mut self) {
-        let fences = self.fences.get_mut().unwrap_or_else(|e| e.into_inner());
-        let fences = [fences.drawn as usize, fences.read as usize];
-        lock(&RETIRED).push((self.sharer.id, self.renderbuffer, fences));
+        let _guard = lock(&COMPOSITORS);
+        video::keep_gl_context(|| {
+            if let Err(why) = self.reader.context.make_current(self.reader.holding) {
+                eprintln!("rosemary: appkit: cannot release OpenGL frame: {why}");
+                return;
+            }
+            let frames = gl()
+                .and_then(|gl| gl.frames.as_ref())
+                .expect("frame functions");
+            let fences = self.fences.get_mut().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the last reference, in the frame's share group.
+            unsafe {
+                (frames.DeleteRenderbuffers)(1, &self.renderbuffer);
+                (frames.DeleteSync)(fences.drawn);
+                (frames.DeleteSync)(fences.read);
+            }
+        });
     }
 }
 
@@ -100,24 +136,14 @@ unsafe fn renew(frames: &Frames, fence: &mut *mut c_void) {
 }
 
 impl Rendered {
-    /// Made in `sharer`'s context, which is current.
-    pub(in crate::opengl) fn new(sharer: Sharer, size: (u32, u32)) -> Result<Rendered, String> {
+    /// The current guest context shares objects with the reader.
+    pub(in crate::opengl) fn new(
+        reader: Arc<FrameReader>,
+        size: (u32, u32),
+    ) -> Result<Rendered, String> {
         let (gl, frames) = gl()
             .and_then(|gl| Some((gl, gl.frames.as_ref()?)))
             .ok_or("this OpenGL has no fences or renderbuffers")?;
-        lock(&RETIRED).retain(|&(id, renderbuffer, fences)| {
-            if id != sharer.id {
-                return true;
-            }
-            // SAFETY: objects of this context's share group.
-            unsafe {
-                (frames.DeleteRenderbuffers)(1, &renderbuffer);
-                for fence in fences {
-                    (frames.DeleteSync)(fence as *mut c_void);
-                }
-            }
-            false
-        });
         let (mut renderbuffer, mut bound) = (0, 0);
         // SAFETY: the current context, whose binding is put back.
         unsafe {
@@ -132,7 +158,7 @@ impl Rendered {
             renderbuffer,
             width: size.0,
             height: size.1,
-            sharer,
+            reader,
             fences: Mutex::new(Fences {
                 drawn: std::ptr::null_mut(),
                 read: std::ptr::null_mut(),
@@ -175,7 +201,7 @@ impl Rendered {
     }
 }
 
-/// A context for one window, with a framebuffer to read from bound in it.
+/// A private context with a framebuffer bound for reading.
 struct Reader(Private);
 
 impl Reader {
@@ -214,8 +240,6 @@ struct Compositor {
     /// Asked once.
     software: Option<bool>,
     upload: Upload,
-    /// By the id of the view's context.
-    views: Vec<(usize, Reader)>,
 }
 
 // SAFETY: contexts are current only inside this module's calls, under the lock.
@@ -238,7 +262,6 @@ fn with<T>(
                     base: Reader::new(window, None)?,
                     software: None,
                     upload: Upload::default(),
-                    views: Vec::new(),
                 });
                 all.len() - 1
             }
@@ -293,7 +316,7 @@ fn draws_with_the_cpu(gl: &Gl) -> bool {
 /// `frame` as opaque B, G, R, A, top row first.
 pub(crate) fn pixels(window: sdl3::Window, frame: &Rendered) -> Option<Vec<u8>> {
     with(window, |compositor| {
-        let (gl, frames) = compositor.reader(frame.sharer)?;
+        let (gl, frames) = compositor.reader(frame)?;
         let fences = lock(&frame.fences);
         let mut pixels = vec![0; frame.width as usize * frame.height as usize * 4];
         // SAFETY: a context of this module's, and a buffer of the size read.
@@ -318,15 +341,11 @@ pub(crate) fn pixels(window: sdl3::Window, frame: &Rendered) -> Option<Vec<u8>> 
 }
 
 impl Compositor {
-    /// Make the context sharing with `sharer` current.
-    fn reader(&mut self, sharer: Sharer) -> Result<(&'static Gl, &'static Frames), String> {
-        let window = self.window as sdl3::Window;
-        match self.views.iter().find(|(id, _)| *id == sharer.id) {
-            Some((_, reader)) => reader.make_current(window)?,
-            None => self
-                .views
-                .push((sharer.id, Reader::new(window, Some(sharer))?)),
-        }
+    fn reader(&self, frame: &Rendered) -> Result<(&'static Gl, &'static Frames), String> {
+        frame
+            .reader
+            .context
+            .make_current(self.window as sdl3::Window)?;
         gl().and_then(|gl| Some((gl, gl.frames.as_ref()?)))
             .ok_or_else(|| "this OpenGL has no fences or renderbuffers".into())
     }
@@ -350,7 +369,7 @@ impl Compositor {
             blit_from_bound(gl, (w, h), (0, height, w, height - h));
         }
         for (frame, rect) in frames {
-            let (gl, shared) = self.reader(frame.sharer)?;
+            let (gl, shared) = self.reader(frame)?;
             let mut fences = lock(&frame.fences);
             let size = (frame.width as i32, frame.height as i32);
             let (x, w, h) = (rect.x as i32, rect.width as i32, rect.height as i32);

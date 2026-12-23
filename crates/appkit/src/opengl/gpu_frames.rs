@@ -10,7 +10,7 @@ use sdl3::video::egl;
 
 use super::chrome_blit;
 use super::chrome_blit::painter::{Painted, Painter};
-use super::compositor::{Rendered, Sharer};
+use super::compositor::{FrameReader, Rendered, Sharer};
 use crate::backing::{Canvas, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, Dmabuf, Importer, Picture};
 
 /// The most frames one view has: one being shown, one waiting to be, one
@@ -35,7 +35,7 @@ enum Source {
     /// The presenter's GPU, where GL imports no dma-bufs.
     Canvases(Importer, Arc<Painter>),
     /// The view's own context, where the window is shown with OpenGL.
-    Rendered(Sharer),
+    Rendered(Arc<FrameReader>),
     /// GL draws with another device, or sharing failed.
     Unavailable,
 }
@@ -70,7 +70,16 @@ impl Pool {
             *self = Pool::default();
         }
         if let Source::Unasked = self.source {
-            self.source = sharer.map_or_else(|| Source::ask(surface), Source::Rendered);
+            self.source = match sharer {
+                Some(sharer) => match FrameReader::new(sharer) {
+                    Ok(reader) => Source::Rendered(Arc::new(reader)),
+                    Err(why) => {
+                        eprintln!("rosemary: appkit: cannot share OpenGL frames: {why}");
+                        Source::Unavailable
+                    }
+                },
+                None => Source::ask(surface),
+            };
         }
         if let Source::Unavailable = self.source {
             return None;
@@ -156,7 +165,9 @@ impl Frame {
                 let painted = Painted::new(painter, &canvas, size)?;
                 Frame::Canvas(picture, canvas, painted)
             }
-            Source::Rendered(sharer) => Frame::Rendered(Arc::new(Rendered::new(*sharer, size)?)),
+            Source::Rendered(reader) => {
+                Frame::Rendered(Arc::new(Rendered::new(Arc::clone(reader), size)?))
+            }
             Source::Unasked | Source::Unavailable => return Err("no GPU to share with".into()),
         })
     }

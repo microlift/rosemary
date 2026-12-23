@@ -38,6 +38,8 @@ pub struct Context {
     /// The hidden window whose surface stands for the view's own, or null for
     /// a context drawing straight into its view's window; see [`ensure`].
     surface: sdl3::Window,
+    /// A stable drawable for the reader after a resize or window teardown.
+    reader_window: sdl3::Window,
 }
 
 /// Storage added by `NSOpenGLView` after its `NSView` body.
@@ -690,8 +692,12 @@ unsafe extern "C" fn set_open_gl_context(receiver: Id, _sel: Sel, context: Id) {
     if view.context == context {
         return;
     }
-    objc::arc::release(view.context);
-    view.context = objc::arc::retain(context);
+    let old = std::mem::replace(&mut view.context, objc::arc::retain(context));
+    if !old.is_null() && context_of(old).view == receiver {
+        // Detach before the old context loses its last owner.
+        unsafe { clear_drawable(old, objc::sel::get("clearDrawable")) };
+    }
+    objc::arc::release(old);
     if !context.is_null() {
         // SAFETY: an NSOpenGLContext supplied to its declared setter.
         unsafe { set_view(context, objc::sel::get("setView:"), receiver) };
@@ -875,16 +881,18 @@ fn destroy_surface(receiver: Id) {
 /// created next takes that config. EGL will not bind a context to a surface of
 /// another config, so the window a context is born against has to have been
 /// made from the format the guest's real window will be remade from.
-fn holding_window(format: Id) -> sdl3::Window {
-    static WINDOWS: std::sync::Mutex<Vec<(Vec<u32>, usize)>> = std::sync::Mutex::new(Vec::new());
-    let key = match format.is_null() {
+fn holding_window(format: Option<Id>) -> sdl3::Window {
+    // Readers cannot bind a surface a viewless guest may hold on another thread.
+    type Key = Option<Vec<u32>>;
+    static WINDOWS: std::sync::Mutex<Vec<(Key, usize)>> = std::sync::Mutex::new(Vec::new());
+    let key = format.map(|format| match format.is_null() {
         true => Vec::new(),
         // SAFETY: a pixel format this crate made; the pointer is its own.
         false => unsafe { format_of(format).attributes.as_ref() }
             .cloned()
             .unwrap_or_default(),
-    };
-    let held = |windows: &[(Vec<u32>, usize)]| {
+    });
+    let held = |windows: &[(Key, usize)]| {
         windows
             .iter()
             .find(|(held, _)| *held == key)
@@ -939,7 +947,7 @@ fn ensure(receiver: Id, sent: &str) -> sdl3::Window {
     let core = creating && apply(context.format);
     let window = match sdl_window.is_null() {
         true => {
-            let holding = holding_window(context.format);
+            let holding = holding_window(Some(context.format));
             if holding.is_null() {
                 objc::fail!(
                     "-[NSOpenGLContext {sent}]: this context has no view yet, and no window \
@@ -955,6 +963,13 @@ fn ensure(receiver: Id, sent: &str) -> sdl3::Window {
                     "-[NSOpenGLContext {sent}]: cannot restore window compositing: {}",
                     sdl3::error()
                 );
+            }
+            // The reader uses the compositor's default format, even for MSAA views.
+            if crate::window::composited_with_opengl(unsafe { crate::window::sdl_window(object) })
+                && context.reader_window.is_null()
+            {
+                apply(std::ptr::null_mut());
+                context.reader_window = holding_window(None);
             }
             // A window made meanwhile has attributes of its own.
             apply(context.format);
@@ -2320,8 +2335,7 @@ fn sharer_of(context: &mut Context) -> compositor::Sharer {
     let cell = shared_of(context);
     let state = cell.state.lock().unwrap_or_else(|e| e.into_inner());
     compositor::Sharer {
-        // Leaked, so no other context ever has the same.
-        id: std::ptr::from_ref(cell) as usize,
+        holding: context.reader_window,
         context: context.sdl,
         version: state.version,
     }
@@ -4061,6 +4075,49 @@ mod tests {
         assert_eq!(at(60, 200), [128, 127, 0, 255], "the next frame");
     }
 
+    #[test]
+    fn last_frame_releases_its_renderbuffer_and_reader() {
+        use sdl3::video;
+        if !sdl3::isolated::run_here() || !video::gl_load_library() {
+            eprintln!("skipped: no OpenGL driver");
+            return;
+        }
+        let flags = video::flags::OPENGL | video::flags::HIDDEN;
+        let Some(surface) = video::create_window(c"frame producer", 80, 80, flags) else {
+            eprintln!("skipped: {}", sdl3::error());
+            return;
+        };
+        let Some(context) = video::gl_create_context(surface) else {
+            eprintln!("skipped: {}", sdl3::error());
+            return;
+        };
+        if !video::is_x11() && !video::egl::backs(context) {
+            eprintln!("skipped: no GLX or EGL sharing");
+            return;
+        }
+        let sharer = compositor::Sharer {
+            holding: holding_window(None),
+            context,
+            version: None,
+        };
+        let reader = std::sync::Arc::new(compositor::FrameReader::new(sharer).unwrap());
+        let weak = std::sync::Arc::downgrade(&reader);
+        let frame = compositor::Rendered::new(reader, (80, 80)).unwrap();
+        assert!(frame.draw());
+        let name = frame.renderbuffer;
+        // SAFETY: the current guest context shares the renderbuffer.
+        let exists: unsafe extern "C" fn(u32) -> u8 = unsafe {
+            std::mem::transmute(sdl3::video::gl_proc_address(c"glIsRenderbuffer").unwrap())
+        };
+        assert_ne!(unsafe { exists(name) }, 0);
+        drop(frame);
+        assert_eq!(sdl3::video::gl_current_context(), sharer.context);
+        assert_eq!(unsafe { exists(name) }, 0);
+        assert!(weak.upgrade().is_none());
+        video::gl_destroy_context(context);
+        video::destroy_window(surface);
+    }
+
     /// What a frame hides is not uploaded until it no longer does.
     #[test]
     fn a_change_under_a_frame_shows_once_the_frame_is_gone() {
@@ -4073,7 +4130,8 @@ mod tests {
         }
         // SAFETY: a window this crate made.
         let sdl = unsafe { crate::window::sdl_window(window) };
-        let frame = compositor::Rendered::new(sharer_of(context_of(context)), (80, 80)).unwrap();
+        let reader = compositor::FrameReader::new(sharer_of(context_of(context))).unwrap();
+        let frame = compositor::Rendered::new(std::sync::Arc::new(reader), (80, 80)).unwrap();
         assert!(frame.draw());
         let over = [(
             std::sync::Arc::new(frame),
@@ -4245,6 +4303,19 @@ mod tests {
         // SAFETY: the declared signatures.
         unsafe { set_view_pixel_format(view, objc::sel::get("setPixelFormat:"), second) };
         assert_eq!(context_of(gl_view_of(view).context).format, second);
+    }
+
+    #[test]
+    fn replacing_a_views_context_detaches_the_previous_drawable() {
+        crate::bootstrap();
+        let view = new_view(new_format(&[attribute::DOUBLE_BUFFER, 0]));
+        let old = objc::arc::retain(gl_view_of(view).context);
+        let replacement = test_context();
+        // SAFETY: a live view and two contexts of this crate.
+        unsafe { set_open_gl_context(view, objc::sel::get("setOpenGLContext:"), replacement) };
+        assert!(context_of(old).view.is_null());
+        assert_eq!(context_of(replacement).view, view);
+        objc::arc::release(old);
     }
 
     #[test]
