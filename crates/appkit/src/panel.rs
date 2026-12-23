@@ -190,10 +190,7 @@ unsafe extern "C" fn run_modal(receiver: Id, _sel: Sel) -> i64 {
         }
         (kind, filters, start)
     });
-    let window = crate::window::sdl_windows()
-        .first()
-        .copied()
-        .unwrap_or(std::ptr::null_mut());
+    let window = crate::dialog::parent();
     let Some(answer) = sdl3::dialog::show(kind, window, &filters, start.as_deref()) else {
         eprintln!(
             "rosemary: appkit: no file chooser is available ({}); the panel is answered as cancelled",

@@ -5080,6 +5080,28 @@ mod tests {
         target_os = "macos",
         ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
     )]
+    fn a_dialog_is_not_modal_for_a_window_that_was_ordered_out() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let first = titled_window();
+        let second = titled_window();
+        let order = objc::sel::get("orderFront:");
+        // SAFETY: two windows this test made.
+        unsafe {
+            order_front_selector(first, order, std::ptr::null_mut());
+            order_front_selector(second, order, std::ptr::null_mut());
+            order_out(first, objc::sel::get("orderOut:"), std::ptr::null_mut());
+        }
+        set_key_window(std::ptr::null_mut());
+        assert_eq!(crate::dialog::parent(), window_of(second).sdl);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
     fn order_front_keeps_key_on_a_shown_window_and_make_key_window_moves_it() {
         if !sdl3::isolated::run_here_with_dummy_video() {
             return;
