@@ -3158,7 +3158,7 @@ fn stage_native_scene_source_effective(
         let output =
             BackingImageLease::create_for_window(gpu, frame.window as usize, &description)?;
         let overlay = [appkit::backing::GpuOverlay {
-            picture: Arc::clone(picture),
+            picture: appkit::backing::GpuPicture::Dmabuf(Arc::clone(picture)),
             view: layer.id & !appkit::backing::NATIVE_SOURCE_BIT,
             rect: appkit::backing::Rect {
                 x: -i64::from(native.dma_sample.map_or(0, |sample| sample.crop_x)),

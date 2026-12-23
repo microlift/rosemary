@@ -2017,7 +2017,11 @@ fn backing_store_with_gpu_overlay_uses_direct_wsi_without_extra_composite() {
     store.pixels.fill(42);
     let overlays = [appkit::backing::GpuOverlay {
         view: 0,
-        picture: real_gbm_picture_with_pixels(160, 120, |_, _| [0, 0, 255, 255]),
+        picture: appkit::backing::GpuPicture::Dmabuf(real_gbm_picture_with_pixels(
+            160,
+            120,
+            |_, _| [0, 0, 255, 255],
+        )),
         rect: appkit::backing::Rect {
             x: 0,
             y: 0,
@@ -2160,7 +2164,7 @@ fn failed_dma_blend_defers_or_requests_cpu_without_accepting_raw_store() {
     }
     let picture = real_gbm_picture_with_pixels(80, 64, |_, _| [0, 0, 255, 255]);
     let overlays = [appkit::backing::GpuOverlay {
-        picture: Arc::clone(&picture),
+        picture: appkit::backing::GpuPicture::Dmabuf(Arc::clone(&picture)),
         view: 0x3157,
         rect: appkit::backing::Rect {
             x: 0,
@@ -2284,7 +2288,7 @@ fn failed_dma_blend_defers_or_requests_cpu_without_accepting_raw_store() {
     let valid_picture = real_gbm_picture_with_pixels(80, 64, |_, _| [255, 0, 0, 255]);
     let independent = [appkit::backing::GpuOverlay {
         view: 0x3158,
-        picture: Arc::clone(&valid_picture),
+        picture: appkit::backing::GpuPicture::Dmabuf(Arc::clone(&valid_picture)),
         rect: overlays[0].rect,
     }];
     assert!(!appkit::backing::dmabuf_producer_refused(
@@ -2331,7 +2335,7 @@ fn ninth_dma_overlay_cannot_be_accepted_without_its_last_pixel() {
     let mut overlays = (0..8)
         .map(|view| appkit::backing::GpuOverlay {
             view,
-            picture: Arc::clone(&red),
+            picture: appkit::backing::GpuPicture::Dmabuf(Arc::clone(&red)),
             rect: appkit::backing::Rect {
                 x: 0,
                 y: 0,
@@ -2363,7 +2367,7 @@ fn ninth_dma_overlay_cannot_be_accepted_without_its_last_pixel() {
     );
     overlays.push(appkit::backing::GpuOverlay {
         view: 8,
-        picture: blue,
+        picture: appkit::backing::GpuPicture::Dmabuf(blue),
         rect: overlays[0].rect,
     });
     let old_pixel = read_scene_pixel(old.gpu, old.image.image, 80, 64, 40, 30);
@@ -3068,6 +3072,47 @@ fn native_gpu_escrow_never_reads_busy_frame_or_unsupported_format() {
     drop(state);
     gpu.destroy_image(metal);
     sdl3::video::destroy_window(window);
+}
+
+#[test]
+fn uploaded_pixels_blend_over_prior_gpu_draws_in_order() {
+    use appkit::backing::{GpuOverlay, GpuPicture, Rect};
+    if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none() {
+        return;
+    }
+    let gpu = crate::vulkan::adapters().unwrap()[0].gpu().unwrap();
+    let image = || {
+        gpu.create_image(&crate::overlay::target_description(2, 1))
+            .unwrap()
+    };
+    let store = image();
+    let target = image();
+    let layer = |view, width, bgra: [u8; 4]| GpuOverlay {
+        view,
+        rect: Rect {
+            x: 0,
+            y: 0,
+            width,
+            height: 1,
+        },
+        picture: GpuPicture::Pixels(Arc::new(bgra.repeat(width as usize))),
+    };
+    let layers = [layer(1, 2, [0, 0, 255, 255]), layer(2, 1, [128, 0, 0, 128])];
+    let refused = crate::overlay::blend_with_store_init_owned(
+        gpu,
+        &store,
+        &target,
+        &layers,
+        Some(crate::overlay::StoreInit::Transparent),
+        true,
+        (),
+    )
+    .unwrap();
+    assert!(refused.is_empty());
+    let pixels = read_scene_image(gpu, target.image, 2, 1);
+    gpu.destroy_image(target);
+    gpu.destroy_image(store);
+    assert_eq!(pixels, [127, 0, 128, 255, 255, 0, 0, 255]);
 }
 
 /// Read a window accumulator only after the staging queue has completed.

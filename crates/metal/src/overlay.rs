@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, Weak};
 use appkit::backing::{
     Canvas, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID,
     DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, Dmabuf, DmabufPlane, DriverId,
-    GpuOverlay, Importer,
+    GpuOverlay, GpuPicture, Importer,
 };
 use ash::vk;
 use rspirv::binary::Assemble;
@@ -1363,8 +1363,51 @@ pub(crate) fn blend_with_store_init_owned<R: Send + 'static>(
 
     let mut refused = Vec::new();
     let mut placed = Vec::new();
+    let mut uploads = Vec::new();
     for overlay in overlays {
-        match import(gpu, &overlay.picture) {
+        let picture = match &overlay.picture {
+            GpuPicture::Dmabuf(picture) => picture,
+            GpuPicture::Pixels(bgra) => {
+                let width =
+                    u32::try_from(overlay.rect.width).map_err(|_| "invalid overlay width")?;
+                let height =
+                    u32::try_from(overlay.rect.height).map_err(|_| "invalid overlay height")?;
+                if width == 0
+                    || height == 0
+                    || bgra.len() % 4 != 0
+                    || u64::from(width) * u64::from(height) != (bgra.len() / 4) as u64
+                {
+                    return Err("invalid BGRA overlay size".into());
+                }
+                let description = ImageDescription {
+                    format: vk::Format::B8G8R8A8_UNORM,
+                    usage: gpu::USAGE_SHADER_READ,
+                    ..target_description(width, height)
+                };
+                let image = gpu::Guard::new(gpu.create_image(&description)?, move |image| {
+                    gpu.destroy_image(image)
+                });
+                let staging =
+                    gpu::Guard::new(gpu.create_buffer(bgra.len() as u64)?, move |buffer| {
+                        gpu.destroy_buffer(buffer)
+                    });
+                // SAFETY: the fresh mapping and source both hold the full BGRA image.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bgra.as_ptr(), staging.contents, bgra.len())
+                };
+                placed.push((
+                    overlay,
+                    Source {
+                        image: image.image,
+                        view: image.view,
+                        foreign: false,
+                    },
+                ));
+                uploads.push((image, staging));
+                continue;
+            }
+        };
+        match import(gpu, picture) {
             Ok(source) => placed.push((overlay, source)),
             Err((kind, reason)) => {
                 gpu::trace_once(format!(
@@ -1407,16 +1450,57 @@ pub(crate) fn blend_with_store_init_owned<R: Send + 'static>(
     let (width, height) = (store.width, store.height);
     let producer_leases = placed
         .iter()
-        .map(|(overlay, _)| Arc::clone(&overlay.picture))
+        .filter_map(|(overlay, _)| match &overlay.picture {
+            GpuPicture::Dmabuf(picture) => Some(Arc::clone(picture)),
+            GpuPicture::Pixels(_) => None,
+        })
         .collect::<Vec<_>>();
     gpu.one_shot_owned(
-        (pass, producer_leases, retained),
+        (pass, producer_leases, retained, uploads),
         |device, command_buffer, resources| {
             let pass = &resources.0;
             // SAFETY: recording into the call's command buffer; the store and
             // target are in GENERAL from creation, and each imported image is
             // taken from its producer and handed back around its read.
             unsafe {
+                for (image, staging) in &resources.3 {
+                    let region = vk::BufferImageCopy::default()
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: image.width,
+                            height: image.height,
+                            depth: 1,
+                        });
+                    device.cmd_copy_buffer_to_image(
+                        command_buffer,
+                        staging.buffer,
+                        image.image,
+                        vk::ImageLayout::GENERAL,
+                        &[region],
+                    );
+                    let sampled = vk::ImageMemoryBarrier::default()
+                        .image(image.image)
+                        .subresource_range(color_range())
+                        .old_layout(vk::ImageLayout::GENERAL)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ);
+                    device.cmd_pipeline_barrier(
+                        command_buffer,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[sampled],
+                    );
+                }
                 // A native scene's CPU base initialization and imported DMA
                 // blend share one command buffer and one completed GPU fence.
                 // A transfer-write -> transfer-read barrier below orders this

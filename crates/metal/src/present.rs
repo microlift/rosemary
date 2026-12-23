@@ -2414,11 +2414,7 @@ fn filter_native_overlay_instances(
     overlays
         .iter()
         .filter(|overlay| !separate_views.contains(&overlay.view))
-        .map(|overlay| appkit::backing::GpuOverlay {
-            picture: std::sync::Arc::clone(&overlay.picture),
-            rect: overlay.rect,
-            view: overlay.view,
-        })
+        .cloned()
         .collect()
 }
 
@@ -2491,9 +2487,7 @@ impl StoreUpload {
                 .all(|(a, b)| a.layer == b.layer && a.rect == b.rect)
             && self.overlays.len() == overlays.len()
             && self.overlays.iter().zip(&overlays).all(|(a, b)| {
-                a.rect == b.rect
-                    && a.view == b.view
-                    && std::sync::Arc::ptr_eq(&a.picture, &b.picture)
+                a.rect == b.rect && a.view == b.view && a.picture.same_source(&b.picture)
             })
     }
 }
@@ -3105,12 +3099,10 @@ pub(crate) fn present_store_synchronous(
                 // Only the rejected producer needs an AppKit/WebKit CPU frame.
                 // A window-wide refusal would disable unrelated GPU-only views.
                 for overlay in overlays {
-                    if views.contains(&overlay.view) {
-                        appkit::backing::refuse_dmabuf_producer(
-                            window,
-                            overlay.view,
-                            &overlay.picture,
-                        );
+                    if views.contains(&overlay.view)
+                        && let appkit::backing::GpuPicture::Dmabuf(picture) = &overlay.picture
+                    {
+                        appkit::backing::refuse_dmabuf_producer(window, overlay.view, picture);
                     }
                 }
                 return store_failure_outcome(window);
@@ -3455,23 +3447,20 @@ mod drawable_pool_tests {
         let overlays = [
             appkit::backing::GpuOverlay {
                 view: 10,
-                picture: shared.clone(),
+                picture: appkit::backing::GpuPicture::Dmabuf(shared.clone()),
                 rect,
             },
             appkit::backing::GpuOverlay {
                 view: 20,
-                picture: shared.clone(),
+                picture: appkit::backing::GpuPicture::Dmabuf(shared.clone()),
                 rect,
             },
         ];
-        assert!(std::sync::Arc::ptr_eq(
-            &overlays[0].picture,
-            &overlays[1].picture
-        ));
+        assert!(overlays[0].picture.same_source(&overlays[1].picture));
         let kept = filter_native_overlay_instances(&overlays, &[20]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].view, 10);
-        assert!(std::sync::Arc::ptr_eq(&kept[0].picture, &shared));
+        assert!(kept[0].picture.same_source(&overlays[0].picture));
         assert_eq!(
             filter_native_overlay_instances(&overlays, &[10, 20]).len(),
             0
