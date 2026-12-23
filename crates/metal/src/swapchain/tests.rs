@@ -2489,6 +2489,36 @@ fn retained_backing_source_uses_direct_wsi_and_releases_after_gpu_copy() {
     sdl3::video::destroy_window(window);
 }
 
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn retiring_a_completed_direct_copy_releases_its_source() {
+    if isolate_vulkan_graphical_test("retiring_a_completed_direct_copy_releases_its_source") {
+        return;
+    }
+    let Some((window, gpu, mut state, image, frame)) = v10_fifo_fixture() else {
+        return;
+    };
+    let lease = BackingImageLease::new(gpu, image);
+    state.layers.push(8);
+    state.queue_direct(
+        8,
+        &frame,
+        PresentSource::from(&lease.image),
+        &mut SourceOwner(None),
+        Some(Arc::clone(&lease)),
+    );
+    state.flush_composite(window).expect("direct WSI copy");
+    let slot = state.direct.as_ref().unwrap().submitted_slot.unwrap();
+    gpu.wait(state.frames[slot].done).expect("copy complete");
+
+    // No further submission or drawable request should be needed.
+    state.retire_direct();
+    assert_eq!(Arc::strong_count(&lease), 1);
+    drop(state);
+    drop(lease);
+    sdl3::video::destroy_window(window);
+}
+
 /// Idle direct frames are snapshotted only after they are on screen, then
 /// their drawable can be returned without queuing another WSI presentation.
 #[test]
