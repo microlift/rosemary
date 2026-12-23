@@ -2002,9 +2002,6 @@ pub(crate) fn post_for(object: Id, name: &str) {
     }
     if !delegate.is_null() {
         let selector = delegate_selector(name);
-        let notification = foundation::notification::make(name, object, std::ptr::null_mut());
-        // SAFETY: a window delegate method is
-        // `void (id, SEL, NSNotification *)`.
         let sel = objc::sel::get(selector);
         // SAFETY: null or a live object this runtime allocated.
         let method = unsafe { objc::object::class_of(delegate) }.and_then(|c| c.method(sel));
@@ -2018,12 +2015,14 @@ pub(crate) fn post_for(object: Id, name: &str) {
             );
         }
         if let Some(method) = method {
-            // SAFETY: the prototype above.
-            unsafe {
+            let info = std::ptr::null_mut();
+            // SAFETY: a window delegate method is
+            // `void (id, SEL, NSNotification *)`.
+            foundation::notification::sending(name, object, info, |notification| unsafe {
                 let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
                     std::mem::transmute(method.implementation());
                 f(delegate, sel, notification);
-            }
+            });
         }
     }
     foundation::notification::post(name, object, std::ptr::null_mut());
@@ -2070,6 +2069,138 @@ fn delegate_selector(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Closing a dialog from its own key handler drops the view and the window
+    /// the key is still being delivered through.
+    #[test]
+    fn a_view_and_window_dropped_by_their_key_handler_live_until_the_pool_drains() {
+        use objc::sel::Sel;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        crate::bootstrap();
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        static FREED_IN_HANDLER: AtomicUsize = AtomicUsize::new(usize::MAX);
+        unsafe extern "C" fn key_down(view: Id, _sel: Sel, _event: Id) {
+            // SAFETY: the view is in the window the test made.
+            let window = unsafe { crate::view::window_of(view) };
+            // SAFETY: `-setContentView:` is `void (id, SEL, id)`.
+            unsafe {
+                objc::msg_send!(
+                    window,
+                    objc::sel::get("setContentView:"),
+                    std::ptr::null_mut() => Id; ()
+                );
+            }
+            objc::arc::release(view);
+            objc::arc::release(window);
+            FREED_IN_HANDLER.store(FREED.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        unsafe extern "C" fn dealloc(object: Id, _sel: Sel) {
+            FREED.fetch_add(1, Ordering::SeqCst);
+            objc::arc::finalize(object);
+        }
+        let make = |superclass, name: &std::ffi::CStr| {
+            let class =
+                objc::class::allocate_pair(objc::class::lookup(superclass), name, 0).unwrap();
+            class.add_method(
+                objc::sel::get("dealloc"),
+                dealloc as objc::class::Imp,
+                c"v16@0:8",
+            );
+            class.add_method(
+                objc::sel::get("keyDown:"),
+                key_down as objc::class::Imp,
+                c"v24@0:8@16",
+            );
+            objc::class::register_pair(class);
+            objc::object::create_instance(class, 0)
+        };
+        let window = make(c"NSWindow", c"DroppedByKeyWindow");
+        let view = make(c"NSView", c"DroppedByKeyView");
+        let pool = objc::arc::pool_push();
+        // SAFETY: `-setContentView:` and `-makeFirstResponder:` take one object.
+        unsafe {
+            objc::msg_send!(window, objc::sel::get("setContentView:"), view => Id; ());
+            objc::msg_send!(window, objc::sel::get("makeFirstResponder:"), view => Id; u8);
+        }
+        objc::arc::pool_pop(pool);
+
+        let pool = objc::arc::pool_push();
+        let event = nsevent::make(Fields {
+            kind: kind::KEY_DOWN,
+            window,
+            ..Fields::default()
+        });
+        route(window, event);
+        assert_eq!(FREED_IN_HANDLER.load(Ordering::SeqCst), 0);
+        assert_eq!(FREED.load(Ordering::SeqCst), 0);
+        objc::arc::pool_pop(pool);
+        assert_eq!(FREED.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_window_dropped_by_its_delegate_lives_until_observers_have_heard() {
+        use objc::sel::Sel;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        crate::bootstrap();
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        static FREED_WHEN_OBSERVED: AtomicUsize = AtomicUsize::new(usize::MAX);
+        unsafe extern "C" fn will_close(_delegate: Id, _sel: Sel, notification: Id) {
+            // SAFETY: `-object` is `id (id, SEL)`.
+            let window = unsafe { objc::msg_send!(notification, objc::sel::get("object"); Id) };
+            objc::arc::release(window);
+        }
+        unsafe extern "C" fn observed(_observer: Id, _sel: Sel, _notification: Id) {
+            FREED_WHEN_OBSERVED.store(FREED.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        unsafe extern "C" fn dealloc(object: Id, _sel: Sel) {
+            FREED.fetch_add(1, Ordering::SeqCst);
+            objc::arc::finalize(object);
+        }
+        let make = |superclass, name, methods: &[(&str, objc::class::Imp)]| {
+            let class =
+                objc::class::allocate_pair(objc::class::lookup(superclass), name, 0).unwrap();
+            for (selector, imp) in methods {
+                class.add_method(objc::sel::get(selector), *imp, c"v24@0:8@16");
+            }
+            objc::class::register_pair(class);
+            objc::object::create_instance(class, 0)
+        };
+        let window = make(
+            c"NSWindow",
+            c"DroppedByDelegateWindow",
+            &[("dealloc", dealloc as objc::class::Imp)],
+        );
+        let delegate = make(
+            c"NSObject",
+            c"DroppingDelegate",
+            &[
+                ("windowWillClose:", will_close as objc::class::Imp),
+                ("observed:", observed as objc::class::Imp),
+            ],
+        );
+        // SAFETY: the declared signatures.
+        unsafe {
+            objc::msg_send!(window, objc::sel::get("setDelegate:"), delegate => Id; ());
+            let center = objc::msg_send!(
+                objc::class::lookup(c"NSNotificationCenter").unwrap()
+                    as *const objc::class::Class as Id,
+                objc::sel::get("defaultCenter"); Id
+            );
+            let add: unsafe extern "C" fn(Id, Sel, Id, Sel, Id, Id) =
+                std::mem::transmute(objc::msg::entry());
+            add(
+                center,
+                objc::sel::get("addObserver:selector:name:object:"),
+                delegate,
+                objc::sel::get("observed:"),
+                std::ptr::null_mut(),
+                window,
+            );
+            objc::msg_send!(window, objc::sel::get("close"); ());
+        }
+        assert_eq!(FREED_WHEN_OBSERVED.load(Ordering::SeqCst), 0);
+        assert_eq!(FREED.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn one_mouse_move_reaches_every_tracking_area_owner_as_the_same_event() {
