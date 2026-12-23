@@ -163,6 +163,7 @@ pub const DID_END_LIVE_RESIZE: &str = "NSWindowDidEndLiveResizeNotification";
 
 /// `NSWindowStyleMask`.
 mod style {
+    pub const BORDERLESS: usize = 0;
     pub const TITLED: usize = 1;
     pub const CLOSABLE: usize = 1 << 1;
     pub const MINIATURIZABLE: usize = 1 << 2;
@@ -2203,6 +2204,64 @@ unsafe extern "C" fn convert_screen_to_base(receiver: Id, sel: Sel, point: NSPoi
     }
 }
 
+pub(crate) fn point_to_screen(window: Id, point: NSPoint) -> NSPoint {
+    // SAFETY: a window of this crate's.
+    unsafe { convert_base_to_screen(window, objc::sel::get("frame"), point) }
+}
+
+pub(crate) fn point_from_screen(window: Id, point: NSPoint) -> NSPoint {
+    // SAFETY: a window of this crate's.
+    unsafe { convert_screen_to_base(window, objc::sel::get("frame"), point) }
+}
+
+/// The window of this program's a drag at `point` on the screen is over, or
+/// null. The pointer looks through tooltips.
+pub(crate) fn frontmost_at(point: NSPoint) -> Id {
+    all()
+        .into_iter()
+        .filter(|window| {
+            is_shown(*window) && presentation(window_of(*window)) != Presentation::Tooltip
+        })
+        .filter(|window| {
+            // SAFETY: a window of this crate's.
+            let frame = unsafe { frame(*window, objc::sel::get("frame")) };
+            crate::geometry::contains(frame, point)
+        })
+        .max_by_key(|window| (window_of(*window).level, window_of(*window).ordered))
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// A see-through window above everything that the pointer looks through. The
+/// caller owns it.
+pub(crate) fn make_overlay(frame: NSRect) -> Id {
+    let class = objc::class::lookup(c"NSWindow").expect("declared before its methods");
+    let window = objc::object::create_instance(class, 0);
+    // SAFETY: this module's own methods, on a window made here.
+    unsafe {
+        init_with_content_rect(
+            window,
+            objc::sel::get("initWithContentRect:styleMask:backing:defer:"),
+            frame,
+            style::BORDERLESS,
+            BACKING_STORE_BUFFERED,
+            0,
+        );
+        set_level(
+            window,
+            objc::sel::get("setLevel:"),
+            window_level::SCREEN_SAVER,
+        );
+        set_opaque(window, objc::sel::get("setOpaque:"), 0);
+        let clear = objc::msg_send!(
+            objc::class::lookup(c"NSColor").expect("declared in `classes`")
+                as *const objc::class::Class as Id,
+            objc::sel::get("clearColor"); Id
+        );
+        set_background_color(window, objc::sel::get("setBackgroundColor:"), clear);
+    }
+    window
+}
+
 /// The rectangle forms of the two above: only the origin moves, because the two
 /// coordinate systems differ by a translation and nothing else.
 unsafe extern "C" fn convert_rect_from_screen(receiver: Id, sel: Sel, rect: NSRect) -> NSRect {
@@ -2987,6 +3046,7 @@ unsafe extern "C" fn order_out(receiver: Id, _sel: Sel, _sender: Id) {
 pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
     crate::event::forget_announced(receiver);
     crate::sheet::forget(receiver);
+    crate::drag::forget(receiver);
     children()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4862,10 +4922,6 @@ pub(crate) fn install() {
         "setAnimationBehavior:" => ignored_integer, c"v24@0:8q16";
         "setHasShadow:" => ignored_flag, c"v20@0:8c16";
         "setOneShot:" => ignored_flag, c"v20@0:8c16";
-        // Drag-and-drop from the host is not delivered; accepting the registration
-        // keeps SDL's window setup from failing on it.
-        "registerForDraggedTypes:" => ignored_object, c"v24@0:8@16";
-        "unregisterDraggedTypes" => ignored, c"v16@0:8";
         // The window is always presented in the host's colour space; SDL 1.2 sets sRGB.
         "setColorSpace:" => ignored_object, c"v24@0:8@16";
         // No shadow is drawn, so there is none to recompute.

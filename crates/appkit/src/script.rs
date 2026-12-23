@@ -12,6 +12,8 @@ pub const WINDOW_ENV: &str = "ROSEMARY_DEBUG_INPUT_WINDOW";
 /// whether it has put it anywhere at all.
 static POINTER: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
 static MOVED: AtomicBool = AtomicBool::new(false);
+/// The buttons `down` steps hold, as an SDL mask: a move with one held is a drag.
+static HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The pointer position the script last set, on the desktop, for callers that
 /// ask the window system where the cursor is rather than reading it off an
@@ -376,7 +378,7 @@ fn perform(action: &Action) {
                 y: *to_y,
                 dx,
                 dy,
-                buttons: 0,
+                buttons: HELD.load(Ordering::Relaxed),
             });
         }
         Action::Click { button, clicks } => {
@@ -436,6 +438,11 @@ fn perform(action: &Action) {
 }
 
 fn button_event(window: u32, button: u8, down: bool, clicks: i64, x: f32, y: f32) {
+    let mask = sdl3::mouse::mask(button);
+    match down {
+        true => HELD.fetch_or(mask, Ordering::Relaxed),
+        false => HELD.fetch_and(!mask, Ordering::Relaxed),
+    };
     crate::event::deliver(Event::MouseButton {
         window,
         button: button.into(),

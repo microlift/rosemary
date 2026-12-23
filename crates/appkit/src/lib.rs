@@ -44,6 +44,7 @@ mod define;
 pub mod dialog;
 mod displaylink;
 pub mod dock;
+mod drag;
 pub mod event;
 mod focus_ring;
 mod font;
@@ -151,6 +152,7 @@ pub fn bootstrap() {
         sheet::install();
         window_controller::install();
         view::install();
+        drag::install();
         layout::install();
         controls::install();
         animation::install();
