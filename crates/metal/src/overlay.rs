@@ -1,6 +1,6 @@
-//! Overlays drawn straight from dma-bufs: a web view's page, rendered on the
-//! GPU by its compositor, blended over the window's store without coming
-//! back to the CPU.
+//! Overlays drawn straight from dma-bufs: a web view's page or an OpenGL
+//! view's frame, rendered on the GPU by its producer, blended over the
+//! window's store without coming back to the CPU.
 //!
 //! The store is blitted into an image the pass can write, and each overlay
 //! is sampled and blended over it, source-over and premultiplied, as
@@ -9,12 +9,13 @@
 //! neither blend nor scale with filtering into one channel order from
 //! another.
 
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, Weak};
 
 use appkit::backing::{
-    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888,
-    DRM_FORMAT_XRGB8888, Dmabuf, GpuOverlay, Importer,
+    Canvas, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID,
+    DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, Dmabuf, DmabufPlane, DriverId,
+    GpuOverlay, GpuPicture, Importer,
 };
 use ash::vk;
 use rspirv::binary::Assemble;
@@ -78,7 +79,21 @@ pub(crate) fn importer() -> Option<Importer> {
             formats.push((code, modifier));
         }
     }
-    (!formats.is_empty()).then_some(Importer { device, formats })
+    let mut id = vk::PhysicalDeviceIDProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+    // SAFETY: a device of this instance, and structures that live across the
+    // query.
+    unsafe { instance.get_physical_device_properties2(gpu.physical, &mut properties) };
+    (!formats.is_empty()).then_some(Importer {
+        device,
+        formats,
+        allocate,
+        driver: DriverId {
+            device: id.device_uuid,
+            driver: id.driver_uuid,
+        },
+        share,
+    })
 }
 
 /// The modifiers `format` can be imported and sampled with.
@@ -112,15 +127,28 @@ fn modifiers(
                 .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
         })
         .map(|entry| entry.drm_format_modifier)
-        .filter(|&modifier| importable(instance, physical, format, modifier))
+        .filter(|&modifier| {
+            shareable(
+                instance,
+                physical,
+                format,
+                modifier,
+                vk::ImageUsageFlags::SAMPLED,
+                vk::ExternalMemoryFeatureFlags::IMPORTABLE,
+            )
+        })
         .collect()
 }
 
-fn importable(
+/// Whether an image of `format` and `modifier` for `usage` can be shared as a
+/// dma-buf in the way `feature` names.
+fn shareable(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     format: vk::Format,
     modifier: u64,
+    usage: vk::ImageUsageFlags,
+    feature: vk::ExternalMemoryFeatureFlags,
 ) -> bool {
     let mut drm = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
         .drm_format_modifier(modifier)
@@ -131,40 +159,448 @@ fn importable(
         .format(format)
         .ty(vk::ImageType::TYPE_2D)
         .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-        .usage(vk::ImageUsageFlags::SAMPLED)
+        .usage(usage)
         .push_next(&mut drm)
         .push_next(&mut external);
+    has_external(instance, physical, &info, feature)
+}
+
+/// Whether the device has `feature` for the external image `info` describes.
+fn has_external(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    info: &vk::PhysicalDeviceImageFormatInfo2,
+    feature: vk::ExternalMemoryFeatureFlags,
+) -> bool {
     let mut answer = vk::ExternalImageFormatProperties::default();
     let mut properties = vk::ImageFormatProperties2::default().push_next(&mut answer);
     // SAFETY: every structure lives across the query.
     let supported = unsafe {
-        instance.get_physical_device_image_format_properties2(physical, &info, &mut properties)
+        instance.get_physical_device_image_format_properties2(physical, info, &mut properties)
     };
     supported.is_ok()
         && answer
             .external_memory_properties
             .external_memory_features
-            .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+            .contains(feature)
 }
 
-/// A dma-buf made into an image, for as long as its picture lives.
-struct Imported {
+/// What a picture another API draws and this one samples is made for.
+const PRODUCED: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw(),
+);
+
+/// The GPU windows are presented with.
+fn presenter() -> Result<&'static Gpu, String> {
+    // SAFETY: the Metal framework's exported constructor, which has no
+    // preconditions.
+    let device = unsafe { crate::MTLCreateSystemDefaultDevice() };
+    crate::gpu_of_device(device).ok_or_else(|| "no GPU".into())
+}
+
+/// See [`Importer::allocate`]. The descriptor keeps the memory alive, so the
+/// image that chose its layout goes; [`import`] makes one to sample.
+fn allocate(width: u32, height: u32, fourcc: u32, modifiers: &[u64]) -> Result<Dmabuf, String> {
+    let gpu = presenter()?;
+    let instance = crate::vulkan::instance().ok_or("no Vulkan instance")?;
+    let support = gpu.dmabuf.as_ref().ok_or("the device shares no dma-bufs")?;
+    let (format, _) = sampled_as(fourcc).ok_or("a fourcc the pass does not sample")?;
+    let modifiers: Vec<u64> = modifiers
+        .iter()
+        .copied()
+        .filter(|&modifier| {
+            shareable(
+                instance,
+                gpu.physical,
+                format,
+                modifier,
+                PRODUCED,
+                vk::ExternalMemoryFeatureFlags::EXPORTABLE,
+            )
+        })
+        .collect();
+    if modifiers.is_empty() {
+        return Err("no modifier the device can export".into());
+    }
+    let failed = |what: &'static str| move |error: vk::Result| format!("{what}: {error:?}");
+    let mut list =
+        vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
+    let mut external = vk::ExternalMemoryImageCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    let info = picture_info((width, height), format, PRODUCED)
+        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .push_next(&mut external)
+        .push_next(&mut list);
+    let device = &gpu.device;
+    let (image, memory, _) = shared_image(gpu, &info, handle)?;
+    let fd = export_fd(support, *memory, handle)?;
+    let mut chosen = vk::ImageDrmFormatModifierPropertiesEXT::default();
+    // SAFETY: an image made with a list of modifiers.
+    unsafe {
+        ash::ext::image_drm_format_modifier::Device::new(instance, device)
+            .get_image_drm_format_modifier_properties(*image, &mut chosen)
+    }
+    .map_err(failed("vkGetImageDrmFormatModifierPropertiesEXT"))?;
+    let modifier = chosen.drm_format_modifier;
+    const PLANES: [vk::ImageAspectFlags; 4] = [
+        vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+        vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+        vk::ImageAspectFlags::MEMORY_PLANE_2_EXT,
+        vk::ImageAspectFlags::MEMORY_PLANE_3_EXT,
+    ];
+    let count = modifier_plane_count(instance, gpu.physical, format, modifier)
+        .ok_or("the chosen modifier is not listed")?;
+    let planes = PLANES
+        .into_iter()
+        .take(count as usize)
+        .map(|aspect| {
+            let plane = vk::ImageSubresource::default().aspect_mask(aspect);
+            // SAFETY: a memory plane the image's modifier has.
+            let layout = unsafe { device.get_image_subresource_layout(*image, plane) };
+            Ok(DmabufPlane {
+                fd: fd.try_clone().map_err(|error| error.to_string())?,
+                offset: u32::try_from(layout.offset).map_err(|error| error.to_string())?,
+                stride: u32::try_from(layout.row_pitch).map_err(|error| error.to_string())?,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Dmabuf {
+        width,
+        height,
+        fourcc,
+        modifier,
+        planes,
+        surface: None,
+    })
+}
+
+/// See [`Importer::share`]. The picture is what [`import`] finds the canvas's
+/// image by.
+fn share(width: u32, height: u32) -> Result<(Arc<Dmabuf>, Canvas), String> {
+    const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+    const HANDLE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+    // The other API may use the image in any of these ways.
+    let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+        | vk::ImageUsageFlags::SAMPLED
+        | vk::ImageUsageFlags::TRANSFER_SRC
+        | vk::ImageUsageFlags::TRANSFER_DST;
+    let gpu = presenter()?;
+    let instance = crate::vulkan::instance().ok_or("no Vulkan instance")?;
+    let support = gpu.dmabuf.as_ref().ok_or("the device shares no memory")?;
+    let semaphore_fd = support
+        .semaphore_fd
+        .as_ref()
+        .ok_or("the device shares no semaphores")?;
+    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(HANDLE);
+    let info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(FORMAT)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .push_next(&mut external);
+    if !has_external(
+        instance,
+        gpu.physical,
+        &info,
+        vk::ExternalMemoryFeatureFlags::EXPORTABLE,
+    ) {
+        return Err("the device shares no images".into());
+    }
+    let info = vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(SEMAPHORE_HANDLE);
+    let mut answer = vk::ExternalSemaphoreProperties::default();
+    // SAFETY: a device of this instance, and structures that live across the
+    // query.
+    unsafe {
+        instance.get_physical_device_external_semaphore_properties(gpu.physical, &info, &mut answer)
+    };
+    if !answer
+        .external_semaphore_features
+        .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+    {
+        return Err("the device shares no semaphores".into());
+    }
+    let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(HANDLE);
+    let info = picture_info((width, height), FORMAT, usage)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .push_next(&mut external);
+    let (image, memory, size) = shared_image(gpu, &info, HANDLE)?;
+    let memory_fd = export_fd(support, *memory, HANDLE)?;
+    let (ready, ready_fd) = shared_semaphore(gpu, semaphore_fd)?;
+    let (drawn, drawn_fd) = shared_semaphore(gpu, semaphore_fd)?;
+    // A Mac's GL view hides what is behind it whatever alpha it drew.
+    let fourcc = DRM_FORMAT_XBGR8888;
+    let (_, components) = sampled_as(fourcc).ok_or("a fourcc the pass does not sample")?;
+    let view = color_view(gpu, *image, FORMAT, components)?;
+    let device = &gpu.device;
+    let view = gpu::Guard::new(view, |view| {
+        // SAFETY: a view of this device's no work refers to.
+        unsafe { device.destroy_image_view(view, None) };
+    });
+    let canvas = Arc::new(CanvasImage {
+        gpu,
+        image: image.take(),
+        memory: memory.take(),
+        view: view.take(),
+        ready: ready.take(),
+        drawn: drawn.take(),
+    });
+    // The first frame waits for `ready` as every other does.
+    gpu.one_shot_synchronized(Arc::clone(&canvas), &[], &[canvas.ready], |_, _, _| {})?;
+    let picture = Arc::new(Dmabuf {
+        width,
+        height,
+        fourcc,
+        modifier: DRM_FORMAT_MOD_INVALID,
+        planes: Vec::new(),
+        surface: None,
+    });
+    IMPORTED.lock().expect("imported dma-bufs").push(Imported {
+        gpu,
+        picture: Arc::downgrade(&picture),
+        source: Source {
+            image: canvas.image,
+            view: canvas.view,
+            foreign: false,
+        },
+        memory: ImportedMemory::Canvas(Arc::clone(&canvas)),
+    });
+    Ok((
+        picture,
+        Canvas {
+            memory: memory_fd,
+            size,
+            ready: ready_fd,
+            drawn: drawn_fd,
+            publish: Box::new(move || canvas.publish()),
+        },
+    ))
+}
+
+/// An image another API of the driver's draws on, which stays this device's.
+struct CanvasImage {
     gpu: &'static Gpu,
-    picture: Weak<Dmabuf>,
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+    ready: vk::Semaphore,
+    drawn: vk::Semaphore,
+}
+
+impl CanvasImage {
+    /// See [`Canvas::publish`]. Takes the image over from the API that drew it,
+    /// for every later command to sample. Nothing gives it back: what it holds
+    /// is not wanted again.
+    fn publish(self: &Arc<Self>) -> Result<(), String> {
+        let gpu = self.gpu;
+        let taken = vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+            .dst_queue_family_index(gpu.queue_family)
+            .image(self.image)
+            .subresource_range(color_range());
+        // `ready` comes before the blends that read the image, but it is not
+        // drawn on again until they have let go of its picture.
+        gpu.one_shot_synchronized(
+            Arc::clone(self),
+            &[(self.drawn, vk::PipelineStageFlags::COMPUTE_SHADER)],
+            &[self.ready],
+            |device, commands, _| {
+                // SAFETY: commands the call owns, and an image of this device's.
+                unsafe {
+                    device.cmd_pipeline_barrier(
+                        commands,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[taken],
+                    )
+                };
+            },
+        )
+    }
+}
+
+impl Drop for CanvasImage {
+    fn drop(&mut self) {
+        let device = &self.gpu.device;
+        // SAFETY: objects of this device's, which every submission that names
+        // them keeps until it has finished.
+        unsafe {
+            device.destroy_semaphore(self.ready, None);
+            device.destroy_semaphore(self.drawn, None);
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+const SEMAPHORE_HANDLE: vk::ExternalSemaphoreHandleTypeFlags =
+    vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD;
+
+/// A semaphore, and the opaque handle another API knows it by.
+fn shared_semaphore(
+    gpu: &'static Gpu,
+    api: &ash::khr::external_semaphore_fd::Device,
+) -> Result<
+    (
+        gpu::Guard<vk::Semaphore, impl FnOnce(vk::Semaphore) + use<>>,
+        OwnedFd,
+    ),
+    String,
+> {
+    let device = &gpu.device;
+    let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(SEMAPHORE_HANDLE);
+    let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
+    // SAFETY: a well-formed create info on this live device.
+    let semaphore = unsafe { device.create_semaphore(&info, None) }
+        .map_err(|error| format!("vkCreateSemaphore: {error:?}"))?;
+    let semaphore = gpu::Guard::new(semaphore, |semaphore| {
+        // SAFETY: a semaphore of this device's no work refers to.
+        unsafe { device.destroy_semaphore(semaphore, None) };
+    });
+    let info = vk::SemaphoreGetFdInfoKHR::default()
+        .semaphore(*semaphore)
+        .handle_type(SEMAPHORE_HANDLE);
+    // SAFETY: a semaphore made for export as such a handle.
+    let fd = unsafe { api.get_semaphore_fd(&info) }
+        .map_err(|error| format!("vkGetSemaphoreFdKHR: {error:?}"))?;
+    // SAFETY: a new descriptor, which is the caller's.
+    Ok((semaphore, unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// The queue family dma-bufs come from and go back to.
+fn producers(gpu: &Gpu) -> u32 {
+    match gpu.dmabuf.as_ref().is_some_and(|support| support.foreign) {
+        true => vk::QUEUE_FAMILY_FOREIGN_EXT,
+        false => vk::QUEUE_FAMILY_EXTERNAL,
+    }
+}
+
+/// A 2D image of one level, layer and sample; the caller names its tiling.
+fn picture_info(
+    (width, height): (u32, u32),
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> vk::ImageCreateInfo<'static> {
+    vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+}
+
+/// An image in video memory of its own to export as `handle`, and the size of
+/// that.
+#[allow(clippy::type_complexity)]
+fn shared_image(
+    gpu: &'static Gpu,
+    info: &vk::ImageCreateInfo,
+    handle: vk::ExternalMemoryHandleTypeFlags,
+) -> Result<
+    (
+        gpu::Guard<vk::Image, impl FnOnce(vk::Image) + use<>>,
+        gpu::Guard<vk::DeviceMemory, impl FnOnce(vk::DeviceMemory) + use<>>,
+        u64,
+    ),
+    String,
+> {
+    let failed = |what: &'static str| move |error: vk::Result| format!("{what}: {error:?}");
+    let device = &gpu.device;
+    // SAFETY: a well-formed create info on this live device.
+    let image = unsafe { device.create_image(info, None) }.map_err(failed("vkCreateImage"))?;
+    let image = gpu::Guard::new(image, |image| {
+        // SAFETY: an image of this device's no work refers to.
+        unsafe { device.destroy_image(image, None) };
+    });
+    // SAFETY: the image was just created by this device.
+    let requirements = unsafe { device.get_image_memory_requirements(*image) };
+    let kind = gpu
+        .private_memory_type(requirements.memory_type_bits)
+        .ok_or("no memory type the image allows")?;
+    let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle);
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(*image);
+    let info = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(kind)
+        .push_next(&mut export)
+        .push_next(&mut dedicated);
+    // SAFETY: a well-formed allocate info for the image above.
+    let memory =
+        unsafe { device.allocate_memory(&info, None) }.map_err(failed("vkAllocateMemory"))?;
+    let memory = gpu::Guard::new(memory, |memory| {
+        // SAFETY: memory of this device's no work refers to.
+        unsafe { device.free_memory(memory, None) };
+    });
+    // SAFETY: fresh, unbound image and memory from this device.
+    unsafe { device.bind_image_memory(*image, *memory, 0) }.map_err(failed("vkBindImageMemory"))?;
+    Ok((image, memory, requirements.size))
+}
+
+fn export_fd(
+    support: &gpu::DmabufImport,
+    memory: vk::DeviceMemory,
+    handle: vk::ExternalMemoryHandleTypeFlags,
+) -> Result<OwnedFd, String> {
+    let info = vk::MemoryGetFdInfoKHR::default()
+        .memory(memory)
+        .handle_type(handle);
+    // SAFETY: memory allocated for export as such a handle.
+    let fd = unsafe { support.memory_fd.get_memory_fd(&info) }
+        .map_err(|error| format!("vkGetMemoryFdKHR: {error:?}"))?;
+    // SAFETY: a new descriptor, which is the caller's.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// What a blend samples a picture from.
+#[derive(Clone, Copy)]
+struct Source {
+    image: vk::Image,
+    view: vk::ImageView,
+    /// Whether another device or API holds it but for the length of a blend.
+    foreign: bool,
+}
+
+/// A picture as an image, for as long as the picture lives.
+struct Imported {
+    gpu: &'static Gpu,
+    picture: Weak<Dmabuf>,
+    source: Source,
+    memory: ImportedMemory,
+}
+
+enum ImportedMemory {
+    Dmabuf(vk::DeviceMemory),
+    /// Which owns the image and its view as well.
+    Canvas(Arc<CanvasImage>),
 }
 
 impl Imported {
     /// The caller has waited for every use of it.
     fn destroy(self) {
         let device = &self.gpu.device;
-        // SAFETY: objects of this device's that no pending work refers to.
-        unsafe {
-            device.destroy_image_view(self.view, None);
-            device.destroy_image(self.image, None);
-            device.free_memory(self.memory, None);
+        match self.memory {
+            // SAFETY: objects of this device's that no pending work refers to.
+            ImportedMemory::Dmabuf(memory) => unsafe {
+                device.destroy_image_view(self.source.view, None);
+                device.destroy_image(self.source.image, None);
+                device.free_memory(memory, None);
+            },
+            ImportedMemory::Canvas(canvas) => drop(canvas),
         }
     }
 }
@@ -207,10 +643,7 @@ pub(crate) fn fail_next_unsupported_dma_import_for_test() {
     INJECT_UNSUPPORTED_IMPORT_ONCE.store(true, std::sync::atomic::Ordering::Release);
 }
 
-fn import(
-    gpu: &'static Gpu,
-    picture: &Arc<Dmabuf>,
-) -> Result<(vk::Image, vk::ImageView), (ImportFailureKind, String)> {
+fn import(gpu: &'static Gpu, picture: &Arc<Dmabuf>) -> Result<Source, (ImportFailureKind, String)> {
     #[cfg(test)]
     TEST_IMPORT_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
@@ -232,7 +665,7 @@ fn import(
         .iter()
         .find(|entry| std::ptr::eq(entry.picture.as_ptr(), Arc::as_ptr(picture)))
     {
-        return Ok((found.image, found.view));
+        return Ok(found.source);
     }
     let made = make(gpu, picture).map_err(|error| {
         let kind = if error.kind == ImportFailureKind::UnsupportedProducer {
@@ -242,9 +675,9 @@ fn import(
         };
         (kind, error.reason)
     })?;
-    let handles = (made.image, made.view);
+    let source = made.source;
     imported.push(made);
-    Ok(handles)
+    Ok(source)
 }
 
 /// An IOSurface's memory imported as a buffer, for as long as the surface
@@ -570,22 +1003,34 @@ fn make(gpu: &'static Gpu, picture: &Arc<Dmabuf>) -> Result<Imported, ImportMake
     // SAFETY: fresh, unbound image and memory from this device.
     unsafe { device.bind_image_memory(*image, *memory, 0) }
         .map_err(|error| vk_import_error("vkBindImageMemory for a dma-buf", error))?;
-    let view_info = vk::ImageViewCreateInfo::default()
-        .image(*image)
+    let view = color_view(gpu, *image, format, components)?;
+    Ok(Imported {
+        gpu,
+        picture: Arc::downgrade(picture),
+        source: Source {
+            image: image.take(),
+            view,
+            foreign: true,
+        },
+        memory: ImportedMemory::Dmabuf(memory.take()),
+    })
+}
+
+fn color_view(
+    gpu: &Gpu,
+    image: vk::Image,
+    format: vk::Format,
+    components: vk::ComponentMapping,
+) -> Result<vk::ImageView, String> {
+    let info = vk::ImageViewCreateInfo::default()
+        .image(image)
         .view_type(vk::ImageViewType::TYPE_2D)
         .format(format)
         .components(components)
         .subresource_range(color_range());
     // SAFETY: a view of an image of this device's, bound to memory.
-    let view = unsafe { device.create_image_view(&view_info, None) }
-        .map_err(|error| format!("vkCreateImageView for a dma-buf failed with {error:?}"))?;
-    Ok(Imported {
-        gpu,
-        picture: Arc::downgrade(picture),
-        image: image.take(),
-        memory: memory.take(),
-        view,
-    })
+    unsafe { gpu.device.create_image_view(&info, None) }
+        .map_err(|error| format!("vkCreateImageView for a picture failed with {error:?}"))
 }
 
 /// Whether two descriptors name the same buffer.
@@ -918,9 +1363,52 @@ pub(crate) fn blend_with_store_init_owned<R: Send + 'static>(
 
     let mut refused = Vec::new();
     let mut placed = Vec::new();
+    let mut uploads = Vec::new();
     for overlay in overlays {
-        match import(gpu, &overlay.picture) {
-            Ok((image, view)) => placed.push((overlay, image, view)),
+        let picture = match &overlay.picture {
+            GpuPicture::Dmabuf(picture) => picture,
+            GpuPicture::Pixels(bgra) => {
+                let width =
+                    u32::try_from(overlay.rect.width).map_err(|_| "invalid overlay width")?;
+                let height =
+                    u32::try_from(overlay.rect.height).map_err(|_| "invalid overlay height")?;
+                if width == 0
+                    || height == 0
+                    || bgra.len() % 4 != 0
+                    || u64::from(width) * u64::from(height) != (bgra.len() / 4) as u64
+                {
+                    return Err("invalid BGRA overlay size".into());
+                }
+                let description = ImageDescription {
+                    format: vk::Format::B8G8R8A8_UNORM,
+                    usage: gpu::USAGE_SHADER_READ,
+                    ..target_description(width, height)
+                };
+                let image = gpu::Guard::new(gpu.create_image(&description)?, move |image| {
+                    gpu.destroy_image(image)
+                });
+                let staging =
+                    gpu::Guard::new(gpu.create_buffer(bgra.len() as u64)?, move |buffer| {
+                        gpu.destroy_buffer(buffer)
+                    });
+                // SAFETY: the fresh mapping and source both hold the full BGRA image.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bgra.as_ptr(), staging.contents, bgra.len())
+                };
+                placed.push((
+                    overlay,
+                    Source {
+                        image: image.image,
+                        view: image.view,
+                        foreign: false,
+                    },
+                ));
+                uploads.push((image, staging));
+                continue;
+            }
+        };
+        match import(gpu, picture) {
+            Ok(source) => placed.push((overlay, source)),
             Err((kind, reason)) => {
                 gpu::trace_once(format!(
                     "a dma-buf overlay was not imported ({kind:?}): {reason}"
@@ -934,10 +1422,10 @@ pub(crate) fn blend_with_store_init_owned<R: Send + 'static>(
         }
     }
     let device = &gpu.device;
-    for (at, (_, _, view)) in placed.iter().enumerate() {
-        let source = [vk::DescriptorImageInfo::default()
+    for (at, (_, source)) in placed.iter().enumerate() {
+        let sampled = [vk::DescriptorImageInfo::default()
             .sampler(pass.sampler)
-            .image_view(*view)
+            .image_view(source.view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let written = [vk::DescriptorImageInfo::default()
             .image_view(target.view)
@@ -947,7 +1435,7 @@ pub(crate) fn blend_with_store_init_owned<R: Send + 'static>(
                 .dst_set(pass.sets[at])
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&source),
+                .image_info(&sampled),
             vk::WriteDescriptorSet::default()
                 .dst_set(pass.sets[at])
                 .dst_binding(1)
@@ -958,23 +1446,61 @@ pub(crate) fn blend_with_store_init_owned<R: Send + 'static>(
         // use.
         unsafe { device.update_descriptor_sets(&writes, &[]) };
     }
-    let external = match gpu.dmabuf.as_ref().is_some_and(|support| support.foreign) {
-        true => vk::QUEUE_FAMILY_FOREIGN_EXT,
-        false => vk::QUEUE_FAMILY_EXTERNAL,
-    };
+    let external = producers(gpu);
     let (width, height) = (store.width, store.height);
     let producer_leases = placed
         .iter()
-        .map(|(overlay, _, _)| Arc::clone(&overlay.picture))
+        .filter_map(|(overlay, _)| match &overlay.picture {
+            GpuPicture::Dmabuf(picture) => Some(Arc::clone(picture)),
+            GpuPicture::Pixels(_) => None,
+        })
         .collect::<Vec<_>>();
     gpu.one_shot_owned(
-        (pass, producer_leases, retained),
+        (pass, producer_leases, retained, uploads),
         |device, command_buffer, resources| {
             let pass = &resources.0;
             // SAFETY: recording into the call's command buffer; the store and
             // target are in GENERAL from creation, and each imported image is
             // taken from its producer and handed back around its read.
             unsafe {
+                for (image, staging) in &resources.3 {
+                    let region = vk::BufferImageCopy::default()
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: image.width,
+                            height: image.height,
+                            depth: 1,
+                        });
+                    device.cmd_copy_buffer_to_image(
+                        command_buffer,
+                        staging.buffer,
+                        image.image,
+                        vk::ImageLayout::GENERAL,
+                        &[region],
+                    );
+                    let sampled = vk::ImageMemoryBarrier::default()
+                        .image(image.image)
+                        .subresource_range(color_range())
+                        .old_layout(vk::ImageLayout::GENERAL)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ);
+                    device.cmd_pipeline_barrier(
+                        command_buffer,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[sampled],
+                    );
+                }
                 // A native scene's CPU base initialization and imported DMA
                 // blend share one command buffer and one completed GPU fence.
                 // A transfer-write -> transfer-read barrier below orders this
@@ -1117,9 +1643,9 @@ pub(crate) fn blend_with_store_init_owned<R: Send + 'static>(
                         )],
                     );
                 }
-                let acquire: Vec<_> = placed
-                    .iter()
-                    .map(|(_, image, _)| ownership(*image, external, gpu.queue_family, true))
+                let foreign = || placed.iter().filter(|(_, source)| source.foreign);
+                let acquire: Vec<_> = foreign()
+                    .map(|(_, source)| ownership(source.image, external, gpu.queue_family, true))
                     .collect();
                 device.cmd_pipeline_barrier(
                     command_buffer,
@@ -1135,7 +1661,7 @@ pub(crate) fn blend_with_store_init_owned<R: Send + 'static>(
                     vk::PipelineBindPoint::COMPUTE,
                     pass.pipeline,
                 );
-                for (at, (overlay, _, _)) in placed.iter().enumerate() {
+                for (at, (overlay, _)) in placed.iter().enumerate() {
                     let rect = overlay.rect;
                     // The imported DMA allocation keeps its original dimensions
                     // and UV transform. Dispatch only the intersection with the
@@ -1207,9 +1733,8 @@ pub(crate) fn blend_with_store_init_owned<R: Send + 'static>(
                         )],
                     );
                 }
-                let release: Vec<_> = placed
-                    .iter()
-                    .map(|(_, image, _)| ownership(*image, gpu.queue_family, external, false))
+                let release: Vec<_> = foreign()
+                    .map(|(_, source)| ownership(source.image, gpu.queue_family, external, false))
                     .collect();
                 device.cmd_pipeline_barrier(
                     command_buffer,

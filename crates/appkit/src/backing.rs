@@ -45,6 +45,12 @@ impl Store {
         Store::new(width, height)
     }
 
+    #[cfg(test)]
+    pub(crate) fn fill_for_tests(&mut self, color: [u8; 4]) {
+        self.pixels.as_chunks_mut::<4>().0.fill(color);
+        self.touch();
+    }
+
     /// Allocate an initially clean premultiplied-BGRA backing store.
     pub fn new(width: u32, height: u32) -> Self {
         Store {
@@ -58,6 +64,10 @@ impl Store {
             changes: VecDeque::new(),
             alpha_class: AtomicU8::new(ALPHA_UNCLASSIFIED),
         }
+    }
+
+    pub(crate) fn instance(&self) -> u64 {
+        self.instance
     }
 
     pub fn generation(&self) -> u64 {
@@ -100,7 +110,7 @@ impl Store {
     /// work. Answered in the coordinates of what the store holds, which for a
     /// view's store is the view. Preserve disjoint rectangles: unioning six 1px changes at
     /// distant 6K positions would needlessly dirty megabytes of pixels.
-    fn damage_regions_since(&self, generation: u64) -> Option<Vec<Rect>> {
+    pub(crate) fn damage_regions_since(&self, generation: u64) -> Option<Vec<Rect>> {
         if generation >= self.generation {
             return None;
         }
@@ -1124,6 +1134,8 @@ pub const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 pub const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+/// No layout that another device or API could be told.
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 pub struct DmabufPlane {
     pub fd: std::os::fd::OwnedFd,
@@ -1131,10 +1143,28 @@ pub struct DmabufPlane {
     pub stride: u32,
 }
 
-/// An overlay the presenter draws from a dma-buf, over `rect` of the store
-/// in window pixels, source-over.
+/// Pixel overlays above a GPU picture must stay in presentation order.
+#[derive(Clone)]
+pub enum GpuPicture {
+    Dmabuf(std::sync::Arc<Dmabuf>),
+    /// Premultiplied BGRA at the clipped destination size.
+    Pixels(std::sync::Arc<Vec<u8>>),
+}
+
+impl GpuPicture {
+    pub fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Dmabuf(a), Self::Dmabuf(b)) => std::sync::Arc::ptr_eq(a, b),
+            (Self::Pixels(a), Self::Pixels(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// An overlay drawn source-over in window pixels.
+#[derive(Clone)]
 pub struct GpuOverlay {
-    pub picture: std::sync::Arc<Dmabuf>,
+    pub picture: GpuPicture,
     pub rect: Rect,
     /// Presenting NSView identity, not the allocation shared by its content.
     pub view: usize,
@@ -1148,6 +1178,42 @@ pub struct Importer {
     pub device: u64,
     /// DRM fourcc and modifier pairs it can sample.
     pub formats: Vec<(u32, u64)>,
+    pub allocate: Allocate,
+    pub driver: DriverId,
+    pub share: Share,
+}
+
+/// What every API of one driver calls it and the GPU it drives: only where
+/// both are the same can one import another's opaque handles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DriverId {
+    pub device: [u8; 16],
+    pub driver: [u8; 16],
+}
+
+/// Makes a picture on the presenter's GPU for another API to draw into, of a
+/// width, height and DRM fourcc, with one of the modifiers given.
+pub type Allocate = fn(u32, u32, u32, &[u64]) -> Result<Dmabuf, String>;
+
+/// Makes an opaque picture of a width and height on the presenter's GPU, and
+/// the canvas it is drawn on by an API that imports no dma-bufs. The picture
+/// has no planes: only the presenter that made it knows its memory.
+pub type Share = fn(u32, u32) -> Result<(std::sync::Arc<Dmabuf>, Canvas), String>;
+
+/// An R, G, B, A image in optimal tiling with memory of its own, by opaque
+/// handles of the driver [`Importer::driver`] names.
+pub struct Canvas {
+    pub memory: std::os::fd::OwnedFd,
+    pub size: u64,
+    /// A semaphore to wait for before drawing, which finds no contents.
+    pub ready: std::os::fd::OwnedFd,
+    /// A semaphore to signal once drawn, with the image left for a shader to
+    /// read. Every wait for `ready` has to be followed by it.
+    pub drawn: std::os::fd::OwnedFd,
+    /// Gives what is drawn to the presenter. Finished on return: a guest that
+    /// drew faster than its window is composited would keep the compositor on
+    /// new frames, and none would be presented.
+    pub publish: Box<dyn Fn() -> Result<(), String> + Send>,
 }
 
 /// Asks the presenter for its [`Importer`].
@@ -1165,6 +1231,19 @@ pub fn set_importer(query: ImporterQuery) {
 pub fn importer() -> Option<Importer> {
     let query = (*IMPORTER.lock().unwrap_or_else(|e| e.into_inner()))?;
     query()
+}
+
+static ON_A_GPU: Mutex<Option<fn() -> bool>> = Mutex::new(None);
+
+/// Let the presenter say whether it shows windows with a GPU, rather than not
+/// at all or with a software renderer.
+pub fn set_presents_on_a_gpu(query: fn() -> bool) {
+    *ON_A_GPU.lock().unwrap_or_else(|e| e.into_inner()) = Some(query);
+}
+
+pub(crate) fn presents_on_a_gpu() -> bool {
+    let query = *ON_A_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    query.is_some_and(|query| query())
 }
 
 /// A window whose last present went through the presenter, or whose
@@ -1272,7 +1351,7 @@ pub fn shows_dmabufs_for_view(sdl: sdl3::Window, view: usize) -> bool {
         .find(|(owner, _)| *owner == view)
         .and_then(|(_, overlay)| match &overlay.picture {
             Picture::Dmabuf(picture) => Some(std::sync::Arc::clone(picture)),
-            Picture::Pixels(_) => None,
+            Picture::Pixels(_) | Picture::Rendered(_) => None,
         });
     picture.is_none_or(|picture| !dmabuf_producer_refused(sdl, view, &picture))
 }
@@ -2732,6 +2811,52 @@ fn first_gpu_view(sdl: sdl3::Window, placed: &[Placed]) -> Option<usize> {
     })
 }
 
+pub(crate) fn holds_metal_layer(window: Id) -> bool {
+    // SAFETY: a window this crate made.
+    let sdl = unsafe { crate::window::sdl_window(window) };
+    place_tree(window, sdl)
+        .iter()
+        .any(|p| crate::layer::is_metal(crate::view::layer_of(p.view)))
+}
+
+/// Read back what the OpenGL views of `sdl`'s window show, before the contexts
+/// that can go: a view may not draw again.
+fn read_rendered_overlays(sdl: sdl3::Window) {
+    for (view, overlay) in OVERLAYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter_mut()
+    {
+        if let Picture::Rendered(frame) = &overlay.picture
+            && crate::view::overlay_frame(*view as Id).is_some_and(|at| at.window == sdl)
+            && let Some(pixels) = crate::opengl::compositor::pixels(sdl, frame)
+        {
+            overlay.picture = Picture::Pixels(pixels);
+        }
+    }
+}
+
+/// Hand a window shown with OpenGL to the presenter once a Metal layer is in
+/// it, which only the presenter draws.
+fn hand_over_metal_windows() {
+    let windows: Vec<usize> = WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .flatten()
+        .filter(|(window, state)| {
+            !state.holes.is_empty()
+                && crate::window::composited_with_opengl(**window as sdl3::Window)
+        })
+        .map(|(window, _)| *window)
+        .collect();
+    for window in windows {
+        let sdl = window as sdl3::Window;
+        read_rendered_overlays(sdl);
+        crate::window::rebuild_for_compositing(crate::window::window_for(sdl));
+    }
+}
+
 /// `placed[first]` when it is a [`GpuSurface`], whose background the
 /// underlay holds under the contents the scene shows.
 fn underlay_surface(placed: &[Placed], first: usize) -> Option<&Placed> {
@@ -3784,7 +3909,16 @@ pub(crate) fn shown_pixel_for_tests(window: Id, x: usize, y: usize) -> [u8; 4] {
     let sdl = unsafe { crate::window::sdl_window(window) };
     let stores = STORES.lock().unwrap();
     let store = &stores.as_ref().unwrap()[&(sdl as usize)];
-    let (composed, _) = compose(sdl, store);
+    if crate::window::composited_with_opengl(sdl) {
+        let (composed, _, rendered) = compose(sdl, store, false);
+        let shown = composed.as_ref().unwrap_or(store);
+        if crate::opengl::compositor::present(sdl, shown, &rendered) {
+            return crate::opengl::compositor::tests::shown_pixel(sdl, x, y).unwrap();
+        }
+        read_rendered_overlays(sdl);
+        crate::opengl::compositor::give_up(sdl);
+    }
+    let (composed, ..) = compose(sdl, store, false);
     let shown = composed.as_ref().unwrap_or(store);
     let at = (y * shown.width as usize + x) * 4;
     shown.pixels[at..at + 4].try_into().unwrap()
@@ -4502,6 +4636,7 @@ fn blackout_software_exterior(
 }
 
 fn present_dirty() {
+    hand_over_metal_windows();
     let presenter = *PRESENTER.lock().unwrap_or_else(|e| e.into_inner());
     let mut stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(stores) = stores.as_mut() else {
@@ -4514,9 +4649,18 @@ fn present_dirty() {
         let window = window as sdl3::Window;
         store.dirty = false;
         let backing = store;
-        let (composed, gpu_overlays) = compose(window, backing);
+        let opengl = crate::window::composited_with_opengl(window);
+        let (composed, gpu_overlays, rendered) = compose(window, backing, !opengl);
         let store = composed.as_ref().unwrap_or(backing);
         dump(window, store);
+        if opengl {
+            if !crate::opengl::compositor::present(window, store, &rendered) {
+                read_rendered_overlays(window);
+                crate::opengl::compositor::give_up(window);
+                backing.dirty = true;
+            }
+            continue;
+        }
         let holes = WINDOWS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4551,6 +4695,15 @@ fn present_dirty() {
         if crate::window::draws_with_opengl(window) {
             continue;
         }
+        // Pixel overlays still belong in a software fallback.
+        let fallback = gpu_overlays
+            .iter()
+            .any(|o| matches!(o.picture, GpuPicture::Pixels(_)))
+            .then(|| compose(window, backing, false).0);
+        let store = match &fallback {
+            Some(composed) => composed.as_ref().unwrap_or(backing),
+            None => store,
+        };
         let transparent = sdl3::video::window_flags(window) & sdl3::video::flags::TRANSPARENT != 0;
         let chrome = crate::decor::pixels(window).filter(|_| transparent);
         // A layer that draws into the surface itself keeps its last frame
@@ -4667,6 +4820,8 @@ pub enum Picture {
     Pixels(Vec<u8>),
     /// Drawn by the presenter; see [`shows_dmabufs`].
     Dmabuf(std::sync::Arc<Dmabuf>),
+    /// Drawn by [`crate::opengl::compositor`], in a window it shows.
+    Rendered(std::sync::Arc<crate::opengl::Rendered>),
 }
 
 /// Keyed by the view's address, in the order the overlays were first set.
@@ -4817,16 +4972,23 @@ fn place_of(view: Id) -> Option<(sdl3::Window, Rect)> {
 
 /// The store with every visible pixel overlay of `window` drawn over it, or
 /// `None` when there is nothing to draw and the store can be presented as it
-/// is; and the dma-buf overlays, which only the presenter can draw.
+/// is; the dma-buf overlays, which only the presenter can draw; and the
+/// OpenGL ones, which only `crate::opengl::compositor` can.
 #[cfg(test)]
 pub(crate) fn gpu_overlay_instances_for_tests(
     window: sdl3::Window,
     store: &Store,
 ) -> Vec<GpuOverlay> {
-    compose(window, store).1
+    compose(window, store, true).1
 }
 
-fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverlay>) {
+type Rendered = (std::sync::Arc<crate::opengl::Rendered>, Rect);
+
+fn compose(
+    window: sdl3::Window,
+    store: &Store,
+    include_dmabufs: bool,
+) -> (Option<Store>, Vec<GpuOverlay>, Vec<Rendered>) {
     // Back to front, as the last composite placed the views.
     let order: HashMap<usize, usize> = WINDOWS
         .lock()
@@ -4843,6 +5005,7 @@ fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverla
     stacked.sort_by_key(|(view, _)| order.get(view));
     let mut composed: Option<Store> = None;
     let mut gpu = Vec::new();
+    let mut rendered: Vec<Rendered> = Vec::new();
     let allowed = logical_pixel_bounds(
         window,
         Rect {
@@ -4875,8 +5038,11 @@ fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverla
             continue;
         }
         if let Picture::Dmabuf(picture) = &overlay.picture {
+            if !include_dmabufs {
+                continue;
+            }
             gpu.push(GpuOverlay {
-                picture: picture.clone(),
+                picture: GpuPicture::Dmabuf(picture.clone()),
                 view: view as usize,
                 // Keep original placement for texture sampling; the final
                 // Vulkan presentation masks pixels beyond the logical window.
@@ -4884,6 +5050,48 @@ fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverla
             });
             continue;
         }
+        if let Picture::Rendered(frame) = &overlay.picture {
+            // One left from before its window stopped being shown with OpenGL
+            // is replaced by the view's next frame.
+            if crate::window::composited_with_opengl(window) {
+                rendered.push((frame.clone(), original));
+            }
+            continue;
+        }
+        // Flattening these pixels into the store would put them behind the
+        // earlier frame. Include earlier uploads too for overlapping chains.
+        if gpu
+            .iter()
+            .any(|layer| !layer.rect.intersection(&original).is_empty())
+        {
+            // Keep the CPU path's nearest-neighbour scaling and clipping.
+            let rect = original.intersection(&allowed);
+            let mut layer = Store::new(rect.width as u32, rect.height as u32);
+            blend_overlay_clipped(
+                &mut layer,
+                overlay,
+                (original.x - rect.x) as i32,
+                (original.y - rect.y) as i32,
+                original.width as u32,
+                original.height as u32,
+                Rect { x: 0, y: 0, ..rect },
+            );
+            gpu.push(GpuOverlay {
+                view: view as usize,
+                rect,
+                picture: GpuPicture::Pixels(std::sync::Arc::new(layer.pixels)),
+            });
+            continue;
+        }
+        // What an OpenGL frame is under has to be blended with it, so it goes
+        // into the store as well, with every one it could be over.
+        let under = match rendered
+            .iter()
+            .any(|(_, rect)| !rect.intersection(&original).is_empty())
+        {
+            true => std::mem::take(&mut rendered),
+            false => Vec::new(),
+        };
         let target = composed.get_or_insert_with(|| Store {
             instance: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             width: store.width,
@@ -4896,6 +5104,25 @@ fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverla
             changes: VecDeque::new(),
             alpha_class: AtomicU8::new(ALPHA_UNCLASSIFIED),
         });
+        for (frame, rect) in under {
+            let Some(pixels) = crate::opengl::compositor::pixels(window, &frame) else {
+                continue;
+            };
+            let overlay = Overlay {
+                width: frame.width,
+                height: frame.height,
+                picture: Picture::Pixels(pixels),
+            };
+            blend_overlay_clipped(
+                target,
+                &overlay,
+                rect.x as i32,
+                rect.y as i32,
+                rect.width as u32,
+                rect.height as u32,
+                allowed,
+            );
+        }
         blend_overlay_clipped(
             target,
             overlay,
@@ -4906,7 +5133,7 @@ fn compose(window: sdl3::Window, store: &Store) -> (Option<Store>, Vec<GpuOverla
             allowed,
         );
     }
-    (composed, gpu)
+    (composed, gpu, rendered)
 }
 
 /// Draw `overlay` scaled into the rectangle at `left`, `top` of `store`,

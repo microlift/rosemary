@@ -603,11 +603,7 @@ fn rehome_popup_descendants(old: sdl3::Window, replacement: sdl3::Window) {
         let shown = window_of(object).shown != 0;
         let (x, y) = sdl3::video::window_position(child).unwrap_or((0, 0));
         let (width, height) = sdl3::video::window_size(child).unwrap_or((1, 1));
-        let api = if draws_with_opengl(child) {
-            Api::OpenGl
-        } else {
-            Api::Undecided
-        };
+        let api = api_of(child);
         let flags = (flags_for(window_of(object), api) & !sdl3::video::flags::BORDERLESS) | popup;
         let Some(new) =
             sdl3::video::create_popup_window(new_parent, x, y, width.max(1), height.max(1), flags)
@@ -622,12 +618,7 @@ fn rehome_popup_descendants(old: sdl3::Window, replacement: sdl3::Window) {
         // SDL's GL flag is not enough: AppKit separately tracks which window
         // surface belongs to a guest context. Transfer that ownership before
         // the original popup's teardown hook removes the old registration.
-        if api == Api::OpenGl {
-            OPENGL_WINDOWS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(new as usize);
-        }
+        note_api(new, api);
         window_of(object).sdl = new;
         // Rebind before SDL recursively destroys the old popup. Never try
         // to move a context that belongs to another rendering thread.
@@ -704,7 +695,8 @@ fn destroy_sdl_window(sdl: sdl3::Window) {
         OPENGL_WINDOWS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|window| *window != member as usize);
+            .retain(|(window, _)| *window != member as usize);
+        crate::opengl::compositor::forget(member);
         crate::backing::forget_window(member);
         crate::view::forget_metal_scene(member);
         crate::screen::forget_relative_pointer(member);
@@ -1833,7 +1825,7 @@ pub unsafe fn init_with_content_rect_for_tests(window: Id, rect: NSRect) -> bool
 /// rebuilt as an OpenGL one; see [`rebuild_for_opengl`].
 fn creation_flags(style_mask: usize, transparent: bool, api: Api) -> u64 {
     let mut flags = sdl3::video::flags::HIDDEN | sdl3::video::flags::HIGH_PIXEL_DENSITY;
-    if matches!(api, Api::OpenGl) {
+    if matches!(api, Api::OpenGl | Api::Composited) {
         flags |= sdl3::video::flags::OPENGL;
     }
     // Cocoa defaults a window with no graphics flag to OpenGL. Opt into Metal
@@ -1888,6 +1880,8 @@ enum Api {
     /// it draws with, and the one a Vulkan surface can be made for.
     Undecided,
     OpenGl,
+    /// OpenGL, drawn by this crate: see [`composited_with_opengl`].
+    Composited,
 }
 
 /// Whether `sdl` is a window the guest draws into with OpenGL.
@@ -1903,15 +1897,43 @@ enum Api {
 /// SDL sets that flag itself when the window surface it builds is drawn by a
 /// GL renderer (Wayland's is), and the store must still be presented there.
 pub fn draws_with_opengl(sdl: sdl3::Window) -> bool {
-    !sdl.is_null()
-        && OPENGL_WINDOWS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&(sdl as usize))
+    api_of(sdl) == Api::OpenGl
 }
 
-/// SDL windows made for [`Api::OpenGl`], by address.
-static OPENGL_WINDOWS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Whether `sdl` is a window [`crate::opengl::compositor`] shows, and nothing
+/// else may.
+pub(crate) fn composited_with_opengl(sdl: sdl3::Window) -> bool {
+    api_of(sdl) == Api::Composited
+}
+
+/// Leave `sdl` to SDL's own window surface from now on.
+pub(crate) fn stop_compositing_with_opengl(sdl: sdl3::Window) {
+    OPENGL_WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|entry| *entry != (sdl as usize, Api::Composited));
+}
+
+/// SDL windows made for an OpenGL [`Api`], by address.
+static OPENGL_WINDOWS: std::sync::Mutex<Vec<(usize, Api)>> = std::sync::Mutex::new(Vec::new());
+
+fn api_of(sdl: sdl3::Window) -> Api {
+    OPENGL_WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(window, _)| *window == sdl as usize)
+        .map_or(Api::Undecided, |(_, api)| *api)
+}
+
+fn note_api(sdl: sdl3::Window, api: Api) {
+    if api != Api::Undecided {
+        OPENGL_WINDOWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((sdl as usize, api));
+    }
+}
 
 /// Rebuild `receiver`'s SDL window as an OpenGL one, keeping the `NSWindow`.
 ///
@@ -1937,7 +1959,11 @@ pub fn rebuild_for_opengl(receiver: Id) -> bool {
 /// A direct GL window has no backing store for compositing partial views.
 pub(crate) fn rebuild_for_compositing(receiver: Id) -> bool {
     let window = window_of(receiver);
-    !draws_with_opengl(window.sdl) || remake(receiver, Api::Undecided, presentation(window))
+    let api = match crate::opengl::compositor::suits(receiver) {
+        true => Api::Composited,
+        false => Api::Undecided,
+    };
+    api_of(window.sdl) == api || remake(receiver, api, presentation(window))
 }
 
 /// Replace `receiver`'s SDL window with one made for `api` and `want`, keeping
@@ -1968,6 +1994,10 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
     let (x, y, _, _) = crate::geometry::rect_to_sdl(window.requested);
 
     let flags = flags_for(window, api);
+    if api == Api::Composited {
+        // Whatever a guest's format asked for, only its own surface needs.
+        sdl3::video::gl_reset_attributes();
+    }
     let new = match want.popup_flags() {
         Some(popup) => {
             let parent = popup_parent(receiver);
@@ -2001,12 +2031,7 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
         crate::icon::apply(new);
     }
     window.sdl = new;
-    if api == Api::OpenGl {
-        OPENGL_WINDOWS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(new as usize);
-    }
+    note_api(new, api);
     {
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
         for entry in windows.iter_mut() {
@@ -2766,10 +2791,7 @@ fn order_front(receiver: Id, make_key: bool) {
     // window its style mask and its level after making it, and reuses one
     // window as a dialog, then as a tooltip. A popup's parent has to be on the
     // screen, so a popup with nothing to hang off stays a toplevel.
-    let api = match draws_with_opengl(window.sdl) {
-        true => Api::OpenGl,
-        false => Api::Undecided,
-    };
+    let api = api_of(window.sdl);
     let transparency_changed = (flags_for(window, api) ^ sdl3::video::window_flags(window.sdl))
         & sdl3::video::flags::TRANSPARENT
         != 0;

@@ -4900,6 +4900,34 @@ mod tests {
         show(above, ABOVE);
         show(below, BELOW);
         assert_eq!(crate::backing::shown_pixel_for_tests(window, 32, 32), ABOVE);
+
+        // A GPU frame below the pixels must not cover them on presentation.
+        use crate::backing::{Dmabuf, GpuPicture, Overlay, Picture, Store};
+        let picture = std::sync::Arc::new(Dmabuf {
+            width: 1,
+            height: 1,
+            fourcc: crate::backing::DRM_FORMAT_XRGB8888,
+            modifier: crate::backing::DRM_FORMAT_MOD_INVALID,
+            planes: Vec::new(),
+            surface: None,
+        });
+        crate::backing::set_overlay(
+            below,
+            Overlay {
+                width: 1,
+                height: 1,
+                picture: Picture::Dmabuf(picture),
+            },
+        );
+        let sdl = unsafe { crate::window::sdl_window(window) };
+        let overlays = crate::backing::gpu_overlay_instances_for_tests(sdl, &Store::new(64, 64));
+        assert_eq!(overlays.len(), 2);
+        assert!(matches!(overlays[0].picture, GpuPicture::Dmabuf(_)));
+        let GpuPicture::Pixels(pixels) = &overlays[1].picture else {
+            panic!("missing foreground pixels")
+        };
+        assert_eq!(overlays[1].view, above as usize);
+        assert_eq!(&pixels[..4], &ABOVE);
     }
 
     /// A drawable larger than its layer, under a gravity other than `resize`,
@@ -7561,7 +7589,7 @@ mod tests {
         assert!(
             overlays
                 .iter()
-                .all(|overlay| std::sync::Arc::ptr_eq(&overlay.picture, &shared))
+                .all(|overlay| matches!(&overlay.picture, crate::backing::GpuPicture::Dmabuf(p) if std::sync::Arc::ptr_eq(p, &shared)))
         );
         // A 6K DMA source is accepted without a full CPU allocation and
         // must remain an independent top layer rather than being flattened.
