@@ -380,11 +380,10 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             let object = object_for(window);
             if !object.is_null() {
                 // Synchronous resize/move delegates may release their window.
-                objc::arc::retain(object);
+                let _held = objc::arc::Held::new(object);
                 if let Some(name) = window::window_state_changed(object) {
                     post_for(object, name);
                 }
-                objc::arc::release(object);
             }
         }
         // A program that keeps its own copy of where its window is - a Win32
@@ -508,6 +507,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             // A key popup over this window keeps key across the program
             // losing the host's focus and getting it back.
             let key = window::key_target(object);
+            let _held = [object, key, main_window()].map(objc::arc::Held::new);
             if !object.is_null() && gained {
                 if key == object {
                     window::set_key_window(object);
@@ -1180,6 +1180,12 @@ pub(crate) fn dispatch(window: Id, event: Id) {
     send_to_window(window, event);
 }
 
+/// Keep `object` until the pool around the event drains. A handler may drop the
+/// last other reference to its own view and window and return into them.
+pub(crate) fn keep_through_event(object: Id) {
+    objc::arc::autorelease(objc::arc::retain(object));
+}
+
 fn send_to_window(window: Id, event: Id) {
     let sel = objc::sel::get("sendEvent:");
     // SAFETY: `-sendEvent:` is `void (id, SEL, NSEvent *)`, and every window
@@ -1205,6 +1211,7 @@ pub(crate) fn route_from_application(event: Id) {
     if window.is_null() {
         return;
     }
+    keep_through_event(window);
     // A key equivalent is the menu's, offered before the key reaches the first
     // responder, and after an override of this method has seen the key.
     if fields.kind == kind::KEY_DOWN {
@@ -1410,6 +1417,7 @@ fn send_to_tracking_owner(area: Id, selector: &str, event: Id) {
         );
     }
     if let Some(method) = method {
+        keep_through_event(owner);
         // SAFETY: every tracking method is `void (id, SEL, NSEvent *)`.
         unsafe {
             let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
@@ -1426,6 +1434,7 @@ pub fn route(window: Id, event: Id) {
         return;
     };
     let sel = objc::sel::get(selector);
+    keep_through_event(window);
     let area = nsevent::tracking_area_of(event);
     if !area.is_null() {
         send_to_tracking_owner(area, selector, event);
@@ -1471,6 +1480,7 @@ pub fn route(window: Id, event: Id) {
             class.map_or("no class", |c| c.name_str()),
         );
     }
+    keep_through_event(responder);
     // SAFETY: every responder method here is `void (id, SEL, NSEvent *)`.
     unsafe {
         let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
@@ -1906,6 +1916,7 @@ pub(crate) fn announce_key(object: Id) {
         true => MAIN.swap(object as usize, std::sync::atomic::Ordering::AcqRel) as Id,
         false => object,
     };
+    let _held = [object, key, main].map(objc::arc::Held::new);
     if key != object && !key.is_null() {
         post_for(key, window::DID_RESIGN_KEY);
     }
@@ -1929,6 +1940,7 @@ pub(crate) fn announce_main(object: Id) {
     if main == object {
         return;
     }
+    let _held = [object, main].map(objc::arc::Held::new);
     if !main.is_null() {
         post_for(main, window::DID_RESIGN_MAIN);
     }
@@ -1949,6 +1961,7 @@ pub(crate) fn forget(slot: &std::sync::atomic::AtomicUsize, object: Id) -> bool 
 /// `object` stops being key and main, whichever it was: focus left it, or it
 /// left the screen.
 pub(crate) fn announce_resign(object: Id) {
+    let _held = objc::arc::Held::new(object);
     resign_key(object);
     resign_main(object);
     forget(&RESIGNED_MAIN, object);
@@ -1982,6 +1995,7 @@ pub(crate) fn forget_announced(object: Id) {
 /// Send the window notification `name` about `object` to its delegate and to
 /// observers.
 pub(crate) fn post_for(object: Id, name: &str) {
+    let _held = objc::arc::Held::new(object);
     let delegate = window::delegate_of(object);
     if tracing() {
         eprintln!("rosemary: appkit: {name}: window {object:p}, delegate {delegate:p}");

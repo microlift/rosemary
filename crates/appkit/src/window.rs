@@ -294,6 +294,7 @@ fn hand_key_on(leaving: &[Id]) {
     if next.is_null() {
         return;
     }
+    let _held = objc::arc::Held::new(next);
     // An inactive program's key window is announced once it is active again,
     // and raising one then would take the focus from another program.
     if !has_host_focus() {
@@ -1501,6 +1502,7 @@ pub(crate) fn refresh_idle_opengl_clip(sdl: sdl3::Window) {
 }
 
 fn set_fullscreen_frame(object: Id, rect: NSRect) {
+    let _held = objc::arc::Held::new(object);
     let Some(host) = host_frame(object) else {
         return;
     };
@@ -2821,6 +2823,7 @@ unsafe extern "C" fn make_key_window(receiver: Id, _sel: Sel) {
     {
         return;
     }
+    let _held = objc::arc::Held::new(receiver);
     become_key(receiver);
     // A popup is already above its parent, and SDL refuses to raise one.
     if presentation(window) == Presentation::Toplevel {
@@ -2901,6 +2904,7 @@ fn order_front(receiver: Id, make_key: bool) {
         sdl3::video::window_position(sdl),
         sdl3::video::window_size(sdl),
     );
+    let _held = objc::arc::Held::new(receiver);
     set_up_first_responder(receiver);
     if make_key && takes_key(receiver, want) {
         become_key(receiver);
@@ -3019,6 +3023,7 @@ unsafe extern "C" fn set_is_visible(receiver: Id, _sel: Sel, visible: u8) {
 
 unsafe extern "C" fn order_out(receiver: Id, _sel: Sel, _sender: Id) {
     trace!("{receiver:p} ordered out");
+    let _held = objc::arc::Held::new(receiver);
     let sdl = window_of(receiver).sdl;
     let is_popup = !sdl.is_null() && presentation_of_sdl(sdl) != Presentation::Toplevel;
     if !sdl.is_null() {
@@ -3110,6 +3115,7 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
 /// `-close`: the delegate hears `-windowWillClose:` while the window is still
 /// on screen, and the application then decides whether that was its last one.
 unsafe extern "C" fn close(receiver: Id, sel: Sel) {
+    let _held = objc::arc::Held::new(receiver);
     crate::event::post_for(receiver, WILL_CLOSE);
     // SAFETY: `-orderOut:` is `void (id, SEL, id)`.
     unsafe { order_out(receiver, sel, std::ptr::null_mut()) };
@@ -3121,6 +3127,7 @@ unsafe extern "C" fn perform_close(receiver: Id, _sel: Sel, _sender: Id) {
     if window_of(receiver).style_mask & style::CLOSABLE == 0 {
         return;
     }
+    let _held = objc::arc::Held::new(receiver);
     let should_close = objc::sel::get("windowShouldClose:");
     let target = [delegate_of(receiver), receiver]
         .into_iter()
