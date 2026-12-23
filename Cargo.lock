@@ -3246,6 +3246,7 @@ dependencies = [
  "machish",
  "objc",
  "prefix",
+ "rustls",
  "rustls-pki-types",
  "rustls-webpki",
  "webpki-roots",
