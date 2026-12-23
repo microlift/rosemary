@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -1053,6 +1053,10 @@ static WINDOWS: Mutex<Option<HashMap<usize, WindowState>>> = Mutex::new(None);
 
 /// Views sent `-setNeedsDisplay:`, by address, drawn at the next pump.
 static NEEDS_DISPLAY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Views with a layer somewhere in their layer trees that needs layout or
+/// display, though the view itself may not.
+static NEEDS_COMMIT: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
 // A partial request is authoritative only while no full-display request is
 // pending. All explicit geometry is in guest NSView point coordinates.
 static NEEDS_DISPLAY_RECTS: std::sync::LazyLock<Mutex<HashMap<usize, NSRect>>> =
@@ -1945,6 +1949,37 @@ fn draw_into(
     changed
 }
 
+/// Have the layers in `view`'s tree that need it laid out and displayed at the
+/// next pump.
+pub(crate) fn layers_need_commit(view: Id) {
+    NEEDS_COMMIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(view as usize);
+}
+
+/// Commit the layer trees waiting for it, once each: what a commit asks for
+/// is the next pump's.
+fn commit_layers() {
+    let count = NEEDS_COMMIT.lock().unwrap_or_else(|e| e.into_inner()).len();
+    for _ in 0..count {
+        // Taken one at a time, so that a view a commit frees is forgotten.
+        let Some(view) = NEEDS_COMMIT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_first()
+        else {
+            return;
+        };
+        let view = view as Id;
+        // SAFETY: a view recorded while live and forgotten on deallocation.
+        let window = unsafe { crate::view::window_of(view) };
+        if crate::window::is_shown(window) && !crate::view::is_hidden_or_has_hidden_ancestor(view) {
+            crate::layer::commit(crate::view::layer_of(view));
+        }
+    }
+}
+
 /// Mark a view for `-drawRect:` at the next pump.
 pub(crate) fn needs_display(view: Id) {
     let mut pending = NEEDS_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -2147,6 +2182,10 @@ pub(crate) fn forget(view: Id) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key);
+    NEEDS_COMMIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
     ANIMATING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2168,9 +2207,10 @@ pub(crate) fn forget(view: Id) {
 /// Draw `view` now, as `-display` does.
 ///
 /// A layer-backed view is displayed through its layer, as AppKit does it: a
-/// layer whose delegate implements `-displayLayer:` is sent `-display`, which
-/// hands the whole job to the delegate (Qt answers with an expose event and
-/// then sets the layer's `contents`); a view that answers `-wantsUpdateLayer`
+/// layer whose delegate implements `-displayLayer:` is sent `-setNeedsDisplay`,
+/// which it may pass on to its sublayers, and those that need it are displayed,
+/// which hands the whole job to the delegate (Qt answers with an expose event
+/// and then sets the layer's `contents`); a view that answers `-wantsUpdateLayer`
 /// with YES is sent `-updateLayer`. Every other view has `-drawRect:` sent with
 /// its focus locked, and what it draws is its layer's content.
 pub(crate) fn display_view(view: Id) {
@@ -2193,7 +2233,13 @@ pub(crate) fn display_view(view: Id) {
             && unsafe { objc::object::class_of(delegate) }
                 .is_some_and(|c| c.method(objc::sel::get("displayLayer:")).is_some());
         if displays {
-            send(layer, "display");
+            send(layer, "setNeedsDisplay");
+            // The layer asked for its view to be displayed, which this is.
+            NEEDS_DISPLAY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|pending| *pending != view as usize);
+            crate::layer::commit(layer);
             return;
         }
         // SAFETY: `-wantsUpdateLayer` is `BOOL (id, SEL)`.
@@ -2449,6 +2495,7 @@ pub fn pump() {
         }
     }
     DRAWING.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    commit_layers();
     damage_animating();
     for window in crate::window::all() {
         if crate::window::is_shown(window) {

@@ -1899,10 +1899,10 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
     }
     crate::layer::set_contents_gravity_for_placement(layer, contents_placement(receiver));
     send_object(receiver, "setLayer:", layer);
-    // `-setLayer:` may be overridden to refuse; the flag describes the layer
-    // the view ended up with.
+    // `-setLayer:` may be overridden to refuse, or to wrap the layer in one of
+    // its own as Qt does; the flag describes the layer the view ended up with.
     let view = view_of(receiver);
-    if view.layer == layer {
+    if !view.layer.is_null() {
         view.layer_backing |= BACKING_LAYER;
     }
 }
