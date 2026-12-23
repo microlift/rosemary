@@ -62,6 +62,11 @@ fn inline_count_in<'a>(object: Id, class: &crate::class::Class) -> Option<&'a At
     Some(unsafe { &*((object as *mut u8).add(offset) as *const AtomicUsize) })
 }
 
+/// Where an inline count is put once `-dealloc` is due, so that references
+/// taken and dropped inside it never look like the last one again. Above any
+/// count an immortal object reaches from `usize::MAX / 2`.
+const DEALLOCATING: usize = usize::MAX - usize::MAX / 4;
+
 /// Add a reference to an object counted in `word`.
 #[inline]
 fn retain_inline(object: Id, word: &AtomicUsize) {
@@ -70,16 +75,18 @@ fn retain_inline(object: Id, word: &AtomicUsize) {
     }
 }
 
-/// Acquire a reference from a non-owning registry. The last release changes
-/// the extra-reference count from zero to usize::MAX before invoking dealloc.
+/// Acquire a reference from a non-owning registry. The last release takes the
+/// extra-reference count from zero to `usize::MAX`, then [`DEALLOCATING`].
 ///
 /// # Safety
 /// The caller keeps the inline-counted object's storage allocated and its
 /// class stable through this call, even if deallocation has already begun.
 pub unsafe fn try_retain_inline(object: Id) -> bool {
     inline_count(object).is_some_and(|word| {
-        word.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .is_ok()
+        word.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < DEALLOCATING).then(|| n + 1)
+        })
+        .is_ok()
     })
 }
 
@@ -92,6 +99,7 @@ fn release_inline(word: &AtomicUsize) -> bool {
     }
     // Everything every other owner did happens before the deallocation.
     std::sync::atomic::fence(Ordering::Acquire);
+    word.store(DEALLOCATING, Ordering::Relaxed);
     true
 }
 
@@ -244,7 +252,10 @@ pub fn retain_count(object: Id) -> usize {
         return (refcount.count)(object);
     }
     if let Some(word) = inline_count(object) {
-        return 1 + word.load(Ordering::Acquire);
+        return match word.load(Ordering::Acquire) {
+            extra if extra >= DEALLOCATING => 0,
+            extra => 1 + extra,
+        };
     }
     1 + counts(object).get(&(object as usize)).copied().unwrap_or(0)
 }
@@ -393,6 +404,22 @@ fn no_pool() {
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
         eprintln!("rosemary: objc: autorelease with no pool in place; leaking");
+    }
+}
+
+/// A reference held across calls into the program, which may drop its own.
+/// Unlike an autoreleased one it may be taken on an object in its `-dealloc`.
+pub struct Held(Id);
+
+impl Held {
+    pub fn new(object: Id) -> Self {
+        Self(retain(object))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        release(self.0);
     }
 }
 
@@ -746,6 +773,11 @@ mod lifetime_tests {
     unsafe extern "C" fn inline_dealloc(object: Id, _sel: crate::sel::Sel) {
         // SAFETY: the inline word lives until finalize, even on the last release.
         assert!(!unsafe { try_retain_inline(object) });
+        // What posting a notification about the object does.
+        for _ in 0..2 {
+            retain(object);
+            release(object);
+        }
         INLINE_FREED.fetch_add(1, Ordering::SeqCst);
         finalize(object);
     }
