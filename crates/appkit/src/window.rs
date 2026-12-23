@@ -2724,7 +2724,8 @@ fn set_up_first_responder(receiver: Id) {
 }
 
 fn default_first_responder(receiver: Id) -> Id {
-    let content = content_view_of(receiver);
+    // Not the frame view above it, which never takes keys.
+    let content = window_of(receiver).content_view;
     if content.is_null() || crate::event::accepts_first_responder(content) {
         return content;
     }
@@ -6519,8 +6520,16 @@ mod tests {
         );
         objc::class::register_pair(accepting);
         let window_class = objc::class::lookup(c"NSWindow").expect("NSWindow");
-        for (class, takes_it) in [(view, false), (accepting, true)] {
+        for (class, framed, takes_it) in [
+            (view, true, false),
+            (accepting, false, true),
+            (accepting, true, true),
+        ] {
             let window = objc::object::create_instance(window_class, 0);
+            if framed {
+                install_frame_view(window);
+                assert!(!window_of(window).frame_view.is_null());
+            }
             let content = objc::object::create_instance(class, 0);
             // SAFETY: `-setContentView:` is `void (id, SEL, id)`.
             unsafe { set_content_view(window, objc::sel::get("setContentView:"), content) };
