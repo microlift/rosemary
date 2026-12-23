@@ -11,7 +11,7 @@
 use corefoundation::base::CFTypeRef;
 use corefoundation::callbacks::Policy;
 
-/// The proxy dictionary keys and the one proxy type this module names.
+/// The keys of a proxy's and of the system's dictionary, and the proxy types.
 pub const KEYS: &[(&str, &str)] = &[
     ("_kCFProxyTypeKey", "kCFProxyTypeKey"),
     ("_kCFProxyTypeNone", "kCFProxyTypeNone"),
@@ -19,6 +19,35 @@ pub const KEYS: &[(&str, &str)] = &[
     ("_kCFProxyPortNumberKey", "kCFProxyPortNumberKey"),
     ("_kCFProxyUsernameKey", "kCFProxyUsernameKey"),
     ("_kCFProxyPasswordKey", "kCFProxyPasswordKey"),
+    ("_kCFProxyTypeFTP", "kCFProxyTypeFTP"),
+    ("_kCFProxyTypeHTTP", "kCFProxyTypeHTTP"),
+    ("_kCFProxyTypeHTTPS", "kCFProxyTypeHTTPS"),
+    ("_kCFProxyTypeSOCKS", "kCFProxyTypeSOCKS"),
+    ("_kCFNetworkProxiesExceptionsList", "ExceptionsList"),
+    (
+        "_kCFNetworkProxiesExcludeSimpleHostnames",
+        "ExcludeSimpleHostnames",
+    ),
+    ("_kCFNetworkProxiesFTPEnable", "FTPEnable"),
+    ("_kCFNetworkProxiesFTPPort", "FTPPort"),
+    ("_kCFNetworkProxiesFTPProxy", "FTPProxy"),
+    ("_kCFNetworkProxiesHTTPEnable", "HTTPEnable"),
+    ("_kCFNetworkProxiesHTTPPort", "HTTPPort"),
+    ("_kCFNetworkProxiesHTTPProxy", "HTTPProxy"),
+    ("_kCFNetworkProxiesHTTPSEnable", "HTTPSEnable"),
+    ("_kCFNetworkProxiesHTTPSPort", "HTTPSPort"),
+    ("_kCFNetworkProxiesHTTPSProxy", "HTTPSProxy"),
+    (
+        "_kCFNetworkProxiesProxyAutoConfigEnable",
+        "ProxyAutoConfigEnable",
+    ),
+    (
+        "_kCFNetworkProxiesProxyAutoConfigURLString",
+        "ProxyAutoConfigURLString",
+    ),
+    ("_kCFNetworkProxiesSOCKSEnable", "SOCKSEnable"),
+    ("_kCFNetworkProxiesSOCKSPort", "SOCKSPort"),
+    ("_kCFNetworkProxiesSOCKSProxy", "SOCKSProxy"),
 ];
 
 fn key(text: &str) -> CFTypeRef {

@@ -306,6 +306,15 @@ unsafe extern "C" fn is_file_url(receiver: Id, _sel: Sel) -> u8 {
     u8::from(is_file)
 }
 
+/// `-startAccessingSecurityScopedResource`. No guest runs in an App Sandbox
+/// here, and outside one Apple's answers YES for any file URL.
+unsafe extern "C" fn start_accessing_security_scope(receiver: Id, sel: Sel) -> u8 {
+    // SAFETY: the receiver is an `NSURL`.
+    unsafe { is_file_url(receiver, sel) }
+}
+
+unsafe extern "C" fn stop_accessing_security_scope(_receiver: Id, _sel: Sel) {}
+
 fn autoreleased(text: &str) -> Id {
     let string = crate::string::from_str(text);
     // SAFETY: a string this call just created.
@@ -1216,6 +1225,8 @@ pub(crate) fn install() {
         "fragment" => fragment, c"@16@0:8";
         "resourceSpecifier" => resource_specifier, c"@16@0:8";
         "isFileURL" => is_file_url, c"c16@0:8";
+        "startAccessingSecurityScopedResource" => start_accessing_security_scope, c"c16@0:8";
+        "stopAccessingSecurityScopedResource" => stop_accessing_security_scope, c"v16@0:8";
         "hasDirectoryPath" => has_directory_path, c"c16@0:8";
         "fileSystemRepresentation" => file_system_representation, c"*16@0:8";
         "getFileSystemRepresentation:maxLength:" => get_file_system_representation, c"c32@0:8*16Q24";
