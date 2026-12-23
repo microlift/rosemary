@@ -1064,11 +1064,14 @@ pub(super) struct FunctionConstant {
 pub(super) unsafe extern "C" fn function_constants_dictionary(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an `RosemaryMTLFunction`.
     let function = unsafe { object::body_ref::<Function>(receiver) };
-    let lazy = function.air_module.and_then(|module| {
-        // SAFETY: the function's library is alive while the function holds it.
-        let library = unsafe { object::body_ref::<Library>(function.library) };
-        library.air_constants(module, &function.name)
-    });
+    let lazy = function
+        .air_module
+        .filter(|_| function.specialized.is_none())
+        .and_then(|module| {
+            // SAFETY: the function's library is alive while the function holds it.
+            let library = unsafe { object::body_ref::<Library>(function.library) };
+            library.air_constants(module, &function.name)
+        });
     let constants = lazy.as_deref().unwrap_or(function.constants.as_slice());
     let mut pairs = Vec::new();
     for constant in constants {
