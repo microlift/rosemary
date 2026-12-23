@@ -212,6 +212,17 @@ unsafe extern "C" fn double_click_interval(_class: Id, _sel: Sel) -> CGFloat {
     0.5
 }
 
+/// `+keyRepeatDelay` and `+keyRepeatInterval`, in seconds.
+///
+/// FIXME (ACCURACY): macOS's own defaults, not the user's keyboard settings.
+unsafe extern "C" fn key_repeat_delay(_class: Id, _sel: Sel) -> CGFloat {
+    0.5
+}
+
+unsafe extern "C" fn key_repeat_interval(_class: Id, _sel: Sel) -> CGFloat {
+    1.0 / 12.0
+}
+
 /// `+[NSEvent modifierFlags]`, which asks about the keyboard *now* rather than
 /// about an event. SDL is the only thing here that knows.
 unsafe extern "C" fn current_modifier_flags(_class: Id, _sel: Sel) -> u64 {
@@ -668,6 +679,8 @@ pub(crate) fn install() {
         "pressedMouseButtons" => pressed_mouse_buttons, c"Q16@0:8";
         "eventWithCGEvent:" => event_with_cg_event, c"@24@0:8^{__CGEvent=}16";
         "doubleClickInterval" => double_click_interval, c"d16@0:8";
+        "keyRepeatDelay" => key_repeat_delay, c"d16@0:8";
+        "keyRepeatInterval" => key_repeat_interval, c"d16@0:8";
         "isMouseCoalescingEnabled" => is_mouse_coalescing_enabled, c"c16@0:8";
         "setMouseCoalescingEnabled:" => set_mouse_coalescing_enabled, c"v20@0:8c16";
         // Nothing here tracks a swipe, so scrolling never turns into one.

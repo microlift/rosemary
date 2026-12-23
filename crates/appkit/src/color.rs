@@ -83,6 +83,16 @@ fn singleton(name: &str, red: f64, green: f64, blue: f64, alpha: f64) -> Id {
     color
 }
 
+/// The alphas of the fill tiers, `+systemFillColor` first: the 8-bit values
+/// macOS resolves them to, the same in both appearances.
+const FILL_ALPHA: [f64; 5] = [
+    25.0 / 255.0,
+    20.0 / 255.0,
+    12.0 / 255.0,
+    7.0 / 255.0,
+    2.0 / 255.0,
+];
+
 /// The named colours, as `(selector, r, g, b, a)`.
 ///
 /// The first group is the device colours, whose values are their names. The
@@ -148,6 +158,11 @@ static NAMED: &[(&str, f64, f64, f64, f64)] = &[
     ("secondaryLabelColor", 0.0, 0.0, 0.0, 0.5),
     ("tertiaryLabelColor", 0.0, 0.0, 0.0, 0.26),
     ("quaternaryLabelColor", 0.0, 0.0, 0.0, 0.1),
+    ("systemFillColor", 0.0, 0.0, 0.0, FILL_ALPHA[0]),
+    ("secondarySystemFillColor", 0.0, 0.0, 0.0, FILL_ALPHA[1]),
+    ("tertiarySystemFillColor", 0.0, 0.0, 0.0, FILL_ALPHA[2]),
+    ("quaternarySystemFillColor", 0.0, 0.0, 0.0, FILL_ALPHA[3]),
+    ("quinarySystemFillColor", 0.0, 0.0, 0.0, FILL_ALPHA[4]),
     ("placeholderTextColor", 0.0, 0.0, 0.0, 0.25),
     ("separatorColor", 0.0, 0.0, 0.0, 0.1),
     ("underPageBackgroundColor", 0.60, 0.60, 0.60, 1.0),
@@ -218,6 +233,11 @@ fn dark_variant(name: &str) -> Option<(f64, f64)> {
         "secondaryLabelColor" => Some((1.0, 0.5)),
         "tertiaryLabelColor" => Some((1.0, 0.26)),
         "quaternaryLabelColor" => Some((1.0, 0.1)),
+        "systemFillColor" => Some((1.0, FILL_ALPHA[0])),
+        "secondarySystemFillColor" => Some((1.0, FILL_ALPHA[1])),
+        "tertiarySystemFillColor" => Some((1.0, FILL_ALPHA[2])),
+        "quaternarySystemFillColor" => Some((1.0, FILL_ALPHA[3])),
+        "quinarySystemFillColor" => Some((1.0, FILL_ALPHA[4])),
         "placeholderTextColor" => Some((1.0, 0.25)),
         "separatorColor" => Some((1.0, 0.1)),
         "windowBackgroundColor" | "controlColor" | "headerColor" => Some((0.18, 1.0)),

@@ -6068,6 +6068,7 @@ pub mod video {
 
         pub const TEXT: c_int = 1;
         pub const CROSSHAIR: c_int = 3;
+        pub const PROGRESS: c_int = 4;
         pub const NWSE_RESIZE: c_int = 5;
         pub const NESW_RESIZE: c_int = 6;
         pub const EW_RESIZE: c_int = 7;
