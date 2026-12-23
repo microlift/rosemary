@@ -877,7 +877,7 @@ pub unsafe extern "C" fn mach_thread_np(thread: u64) -> u32 {
 
 /// `int pthread_yield_np(void)`, Darwin's spelling of `sched_yield`.
 pub unsafe extern "C" fn yield_np() -> i32 {
-    unsafe { libc::sched_yield() }
+    unsafe { crate::idle::sched_yield() }
 }
 
 pub fn apply_start_qos(class: u32, relative: i32) {
