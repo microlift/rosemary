@@ -25,16 +25,13 @@ pub(super) unsafe extern "C" fn new_default_library(receiver: Id, _sel: Sel) -> 
         report_library_error("Metal device has no Vulkan target profile");
         return std::ptr::null_mut();
     };
-    let (translated, input) = match translate_metallib(&bytes, target) {
-        Ok(result) => result,
+    match retain_metallib_library(receiver, &bytes, target) {
+        Ok(library) => library,
         Err(error) => {
             report_library_error(error);
-            return std::ptr::null_mut();
+            std::ptr::null_mut()
         }
-    };
-    let library = retain_library(receiver, translated, input, Some(target));
-    label_metallib(library, &bytes);
-    library
+    }
 }
 
 pub(super) unsafe extern "C" fn new_library_with_data(
@@ -62,13 +59,10 @@ fn library_from_metallib(receiver: Id, bytes: &[u8], error: *mut Id) -> Id {
     let Some(target) = (unsafe { target.as_ref() }) else {
         return fail_library(error, "Metal device has no Vulkan target profile");
     };
-    let (translated, input) = match translate_metallib(bytes, target) {
-        Ok(result) => result,
-        Err(failure) => return fail_library(error, &failure.to_string()),
-    };
-    let library = retain_library(receiver, translated, input, Some(target));
-    label_metallib(library, bytes);
-    library
+    match retain_metallib_library(receiver, bytes, target) {
+        Ok(library) => library,
+        Err(failure) => fail_library(error, &failure),
+    }
 }
 
 /// A library of the `.metallib` the guest names at `path`.
@@ -107,12 +101,12 @@ pub(super) unsafe extern "C" fn new_library_with_url(
     library_from_file(receiver, path, error)
 }
 
-/// Name a precompiled library's entries for `ROSEMARY_METAL_PROFILE` by the
-/// hash `ROSEMARY_MSL_OUT` files the library under, since precompiled
-/// shaders tend to share one entry name.
-fn label_metallib(library: Id, bytes: &[u8]) {
-    if library.is_null() || !crate::profile::enabled() {
-        return;
+/// Hash a precompiled library for `ROSEMARY_METAL_PROFILE`, saving its
+/// bytes under that hash for `ROSEMARY_MSL_OUT`, since precompiled shaders
+/// tend to share one entry name.
+fn metallib_profile_hash(bytes: &[u8]) -> Option<u64> {
+    if !crate::profile::enabled() {
+        return None;
     }
     let hash = fnv1a64(bytes);
     if let Some(directory) = std::env::var_os("ROSEMARY_MSL_OUT") {
@@ -121,10 +115,212 @@ fn label_metallib(library: Id, bytes: &[u8]) {
             let _ = std::fs::write(directory.join(format!("air-{hash:016x}.metallib")), bytes);
         }
     }
-    // SAFETY: a library just made by `retain_library`.
-    let library = unsafe { object::body::<Library>(library) };
-    for (index, entry) in library.translated.entries.iter().enumerate() {
-        crate::profile::label_entry(entry, format!("air-{hash:016x}#{index}:{}", entry.name));
+    Some(hash)
+}
+
+fn retain_metallib_library(
+    receiver: Id,
+    bytes: &[u8],
+    target: &'static metal_translate::TargetProfile,
+) -> Result<Id, String> {
+    let hash = metallib_profile_hash(bytes);
+    match retain_air_library(receiver, bytes, target, hash) {
+        Ok(library) => Ok(library),
+        Err(error) => {
+            // Metallibs without a usable function list still translate
+            // eagerly, as older readers accepted them.
+            report_library_error(format!(
+                "metallib metadata could not be used ({error}); translating eagerly"
+            ));
+            let (translated, input) =
+                translate_metallib(bytes, target).map_err(|error| error.to_string())?;
+            let library = retain_library(receiver, translated, input, Some(target));
+            if library.is_null() {
+                return Err(
+                    "a shader requires a feature the Vulkan device did not enable".to_string(),
+                );
+            }
+            if let Some(hash) = hash {
+                // SAFETY: the library just made.
+                let library = unsafe { object::body_ref::<Library>(library) };
+                for (index, entry) in library.translated.entries.iter().enumerate() {
+                    crate::profile::label_entry(
+                        entry,
+                        format!("air-{hash:016x}#{index}:{}", entry.name),
+                    );
+                }
+            }
+            Ok(library)
+        }
+    }
+}
+
+fn retain_air_library(
+    receiver: Id,
+    bytes: &[u8],
+    target: &'static metal_translate::TargetProfile,
+    hash: Option<u64>,
+) -> Result<Id, String> {
+    let modules = metal_translate::metallib_airs(bytes).map_err(|error| error.to_string())?;
+    let functions =
+        metal_translate::metallib_functions(bytes).map_err(|error| error.to_string())?;
+    let mut air: Vec<AirModule> = modules
+        .into_iter()
+        .map(|bitcode| AirModule {
+            bitcode: bitcode.to_vec(),
+            functions: Vec::new(),
+            translation: OnceLock::new(),
+        })
+        .collect();
+    for function in functions {
+        let Some(stage) = function.stage else {
+            return Err(format!(
+                "metallib function {} has no supported function type",
+                function.name
+            ));
+        };
+        let Some(module) = air.get_mut(function.module) else {
+            return Err(format!(
+                "metallib function {} names no bitcode module",
+                function.name
+            ));
+        };
+        module.functions.push(AirFunction {
+            name: function.name,
+            stage,
+        });
+    }
+    Ok(object::make(
+        c"RosemaryMTLLibrary",
+        Library {
+            translated: metal_translate::TranslatedLibrary {
+                entries: Vec::new(),
+                function_constants: Vec::new(),
+                function_reflection: Vec::new(),
+                rejected: Vec::new(),
+            },
+            air,
+            air_hash: hash,
+            input: None,
+            target: Some(target),
+            device: receiver,
+        },
+    ))
+}
+
+impl Library {
+    fn air_function(&self, name: &str) -> Option<(usize, metal_translate::ir::Stage)> {
+        self.air.iter().enumerate().find_map(|(module, functions)| {
+            functions
+                .functions
+                .iter()
+                .find(|function| function.name == name)
+                .map(|function| (module, function.stage))
+        })
+    }
+
+    fn ensure_air_module(
+        &self,
+        index: usize,
+    ) -> Result<&metal_translate::TranslatedLibrary, String> {
+        let module = self
+            .air
+            .get(index)
+            .ok_or_else(|| "the function has no owning AIR module".to_string())?;
+        let target = self
+            .target
+            .ok_or_else(|| "Metal library has no Vulkan target profile".to_string())?;
+        let hash = self.air_hash;
+        let translation = module.translation.get_or_init(|| {
+            let mut translated = metal_translate::translate_cached(
+                metal_translate::AirInput::Bitcode(&module.bitcode),
+                target,
+            )
+            .map_err(|error| error.to_string())?;
+            let mut rejected = Vec::new();
+            translated.entries.retain(|entry| {
+                let Some(requirement) = target.unsupported_requirement(&entry.required) else {
+                    return true;
+                };
+                rejected.push(metal_translate::RejectedEntry {
+                    name: entry.name.clone(),
+                    reason: format!(
+                        "entry point {} requires {requirement}, which the Vulkan device did not enable",
+                        entry.name
+                    ),
+                });
+                false
+            });
+            translated.rejected.extend(rejected);
+            if let Some(hash) = hash {
+                for entry in &translated.entries {
+                    crate::profile::label_entry(
+                        entry,
+                        format!("air-{hash:016x}#{index}:{}", entry.name),
+                    );
+                }
+            }
+            Ok(translated)
+        });
+        match translation {
+            Ok(translated) => Ok(translated),
+            Err(reason) => Err(reason.clone()),
+        }
+    }
+
+    pub(super) fn air_artifact(
+        &self,
+        module: usize,
+        name: &str,
+    ) -> Option<&'static metal_translate::EntryArtifact> {
+        let translated = match self.ensure_air_module(module) {
+            Ok(translated) => translated,
+            Err(reason) => {
+                report_library_error(format!("function {name} could not be translated: {reason}"));
+                return None;
+            }
+        };
+        let Some(entry) = translated.entries.iter().find(|entry| entry.name == name) else {
+            if let Some(rejected) = translated
+                .rejected
+                .iter()
+                .find(|rejected| rejected.name == name)
+            {
+                report_library_error(format!(
+                    "function {name} could not be translated: {}",
+                    rejected.reason
+                ));
+            } else {
+                report_library_error(format!(
+                    "function {name} is missing from its translated AIR module"
+                ));
+            }
+            return None;
+        };
+        // SAFETY: the translation lives in the library, which a function
+        // retains for as long as the artifact is used.
+        Some(unsafe { &*(entry as *const metal_translate::EntryArtifact) })
+    }
+
+    fn air_constants(
+        &self,
+        module: usize,
+        name: &str,
+    ) -> Option<Vec<metal_translate::FunctionConstantInfo>> {
+        let translated = match self.ensure_air_module(module) {
+            Ok(translated) => translated,
+            Err(reason) => {
+                report_library_error(format!("function {name} could not be translated: {reason}"));
+                return None;
+            }
+        };
+        Some(
+            translated
+                .function_reflection
+                .iter()
+                .find(|function| function.name == name)
+                .map_or_else(Vec::new, |function| function.constants.clone()),
+        )
     }
 }
 
@@ -210,6 +406,8 @@ pub(super) fn retain_library(
         c"RosemaryMTLLibrary",
         Library {
             translated,
+            air: Vec::new(),
+            air_hash: None,
             input,
             target,
             device,
@@ -313,7 +511,7 @@ pub(super) unsafe fn library_from_source(
     if crate::profile::enabled() {
         let hash = fnv1a64(source.as_bytes());
         // SAFETY: the library just made.
-        for entry in &unsafe { object::body::<Library>(library) }
+        for entry in &unsafe { object::body_ref::<Library>(library) }
             .translated
             .entries
         {
@@ -323,17 +521,38 @@ pub(super) unsafe fn library_from_source(
     library
 }
 
-fn function_definition(
-    library: &Library,
-    name: &str,
-) -> Option<metal_translate::FunctionReflection> {
+struct Definition {
+    name: String,
+    stage: metal_translate::ir::Stage,
+    base_entry: Option<usize>,
+    air_module: Option<usize>,
+    constants: Vec<metal_translate::FunctionConstantInfo>,
+}
+
+fn function_definition(library: &Library, name: &str) -> Option<Definition> {
+    if let Some((air_module, stage)) = library.air_function(name) {
+        return Some(Definition {
+            name: name.to_string(),
+            stage,
+            base_entry: None,
+            air_module: Some(air_module),
+            constants: Vec::new(),
+        });
+    }
     if matches!(&library.input, Some(LibraryInput::Msl(_))) {
-        return library
+        let reflection = library
             .translated
             .function_reflection
             .iter()
-            .find(|function| function.name == name)
-            .cloned();
+            .find(|function| function.name == name)?
+            .clone();
+        return Some(Definition {
+            name: reflection.name,
+            stage: reflection.stage,
+            base_entry: reflection.entry,
+            air_module: None,
+            constants: reflection.constants,
+        });
     }
     let (entry, artifact) = library
         .translated
@@ -347,12 +566,19 @@ fn function_definition(
         .iter()
         .find(|function| function.entry == Some(entry))
     {
-        return Some(reflection.clone());
+        return Some(Definition {
+            name: reflection.name.clone(),
+            stage: reflection.stage,
+            base_entry: reflection.entry,
+            air_module: None,
+            constants: reflection.constants.clone(),
+        });
     }
-    Some(metal_translate::FunctionReflection {
+    Some(Definition {
         name: artifact.name.clone(),
         stage: artifact.stage,
-        entry: Some(entry),
+        base_entry: Some(entry),
+        air_module: None,
         constants: Vec::new(),
     })
 }
@@ -364,7 +590,7 @@ pub(super) unsafe extern "C" fn new_function_with_name(receiver: Id, _sel: Sel, 
         return std::ptr::null_mut();
     };
     // SAFETY: an `RosemaryMTLLibrary`.
-    let library = unsafe { object::body::<Library>(receiver) };
+    let library = unsafe { object::body_ref::<Library>(receiver) };
     let Some(definition) = function_definition(library, name) else {
         report_rejected(library, name);
         return std::ptr::null_mut();
@@ -375,7 +601,8 @@ pub(super) unsafe extern "C" fn new_function_with_name(receiver: Id, _sel: Sel, 
             library: objc::arc::retain(receiver),
             name: definition.name,
             stage: definition.stage,
-            base_entry: definition.entry,
+            base_entry: definition.base_entry,
+            air_module: definition.air_module,
             constants: definition.constants,
             specialized: None,
         },
@@ -444,77 +671,97 @@ pub(super) unsafe fn function_with_constants(
         );
     };
     // SAFETY: an `RosemaryMTLLibrary`.
-    let library = unsafe { object::body::<Library>(receiver) };
+    let library = unsafe { object::body_ref::<Library>(receiver) };
     let Some(definition) = function_definition(library, name) else {
         return fail_library(error, &missing_function(&library.translated, name));
     };
-    // A library which declares no function constants has nothing to
-    // specialize: Metal ignores the values, and so does this.
-    let specialized = match (
-        library.translated.function_constants.is_empty(),
-        &library.input,
-        library.target,
-    ) {
-        (true, _, _) => None,
-        (false, Some(input), Some(target)) => {
-            let translated = match input {
-                LibraryInput::Air {
-                    modules,
-                    entry_modules,
-                } => {
-                    let Some(air) = definition
-                        .entry
-                        .and_then(|entry| entry_modules.get(entry))
-                        .and_then(|module| modules.get(*module))
-                    else {
-                        return fail_library(error, "the function has no owning AIR module");
-                    };
-                    metal_translate::translate_specialized_cached(
-                        metal_translate::AirInput::Bitcode(air),
-                        target,
-                        metal_translate::PassPipeline::from_env(),
-                        &values,
-                    )
-                }
-                LibraryInput::Msl(source) => source.specialize_cached(
+    let specialized = match definition.air_module {
+        Some(module) => {
+            let translated = match library.ensure_air_module(module) {
+                Ok(translated) => translated,
+                Err(reason) => return fail_library(error, &reason),
+            };
+            if translated.function_constants.is_empty() {
+                None
+            } else {
+                let Some(target) = library.target else {
+                    return fail_library(error, "Metal library has no Vulkan target profile");
+                };
+                let Some(bitcode) = library
+                    .air
+                    .get(module)
+                    .map(|module| module.bitcode.as_slice())
+                else {
+                    return fail_library(error, "the function has no owning AIR module");
+                };
+                let translated = metal_translate::translate_specialized_cached(
+                    metal_translate::AirInput::Bitcode(bitcode),
                     target,
                     metal_translate::PassPipeline::from_env(),
                     &values,
-                ),
-            };
-            match translated {
-                Ok(mut translated) => {
-                    let Some(position) = translated
-                        .entries
-                        .iter()
-                        .position(|entry| entry.name == name)
-                    else {
-                        return fail_library(error, &missing_function(&translated, name));
-                    };
-                    let entry = translated.entries.swap_remove(position);
-                    if let Some(requirement) = target.unsupported_requirement(&entry.required) {
-                        return fail_library(
-                            error,
-                            &format!(
-                                "entry point {name} requires {requirement}, which the Vulkan device did not enable"
-                            ),
-                        );
-                    }
-                    Some(entry)
-                }
-                Err(translation) => return fail_library(error, &translation.to_string()),
+                );
+                Some(match specialize_entry(translated, name, target) {
+                    Ok(entry) => entry,
+                    Err(reason) => return fail_library(error, &reason),
+                })
             }
         }
-        _ => None,
+        None => {
+            // A library which declares no function constants has nothing to
+            // specialize: Metal ignores the values, and so does this.
+            match (
+                library.translated.function_constants.is_empty(),
+                &library.input,
+                library.target,
+            ) {
+                (true, _, _) => None,
+                (false, Some(input), Some(target)) => {
+                    let translated = match input {
+                        LibraryInput::Air {
+                            modules,
+                            entry_modules,
+                        } => {
+                            let Some(air) = definition
+                                .base_entry
+                                .and_then(|entry| entry_modules.get(entry))
+                                .and_then(|module| modules.get(*module))
+                            else {
+                                return fail_library(
+                                    error,
+                                    "the function has no owning AIR module",
+                                );
+                            };
+                            metal_translate::translate_specialized_cached(
+                                metal_translate::AirInput::Bitcode(air),
+                                target,
+                                metal_translate::PassPipeline::from_env(),
+                                &values,
+                            )
+                        }
+                        LibraryInput::Msl(source) => source.specialize_cached(
+                            target,
+                            metal_translate::PassPipeline::from_env(),
+                            &values,
+                        ),
+                    };
+                    Some(match specialize_entry(translated, name, target) {
+                        Ok(entry) => entry,
+                        Err(reason) => return fail_library(error, &reason),
+                    })
+                }
+                _ => None,
+            }
+        }
     };
-    let base_entry = definition.entry;
+    let base_entry = definition.base_entry;
     let function = object::make(
         c"RosemaryMTLFunction",
         Function {
             library: objc::arc::retain(receiver),
-            name: definition.name,
+            name: definition.name.clone(),
             stage: definition.stage,
             base_entry,
+            air_module: definition.air_module,
             constants: Vec::new(),
             specialized,
         },
@@ -522,14 +769,42 @@ pub(super) unsafe fn function_with_constants(
     if crate::profile::enabled() {
         // SAFETY: the function just made, whose library is alive.
         let function = unsafe { object::body::<Function>(function) };
-        if let (Some(specialized), Some(base)) = (
-            &function.specialized,
-            base_entry.and_then(|entry| library.translated.entries.get(entry)),
-        ) {
-            crate::profile::label_specialized(specialized, base);
+        if let Some(specialized) = &function.specialized {
+            let base = base_entry
+                .and_then(|entry| library.translated.entries.get(entry))
+                .or_else(|| {
+                    definition
+                        .air_module
+                        .and_then(|module| library.air_artifact(module, &definition.name))
+                });
+            if let Some(base) = base {
+                crate::profile::label_specialized(specialized, base);
+            }
         }
     }
     function
+}
+
+fn specialize_entry(
+    translated: Result<metal_translate::TranslatedLibrary, metal_translate::TranslateError>,
+    name: &str,
+    target: &metal_translate::TargetProfile,
+) -> Result<metal_translate::EntryArtifact, String> {
+    let mut translated = translated.map_err(|error| error.to_string())?;
+    let Some(position) = translated
+        .entries
+        .iter()
+        .position(|entry| entry.name == name)
+    else {
+        return Err(missing_function(&translated, name));
+    };
+    let entry = translated.entries.swap_remove(position);
+    if let Some(requirement) = target.unsupported_requirement(&entry.required) {
+        return Err(format!(
+            "entry point {name} requires {requirement}, which the Vulkan device did not enable"
+        ));
+    }
+    Ok(entry)
 }
 
 /// Why `translated` has no entry point `name`.
@@ -552,20 +827,29 @@ fn missing_function(translated: &metal_translate::TranslatedLibrary, name: &str)
 /// `-[MTLLibrary functionNames]`: the entry points in declaration order.
 pub(super) unsafe extern "C" fn library_function_names(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an `RosemaryMTLLibrary`.
-    let library = unsafe { object::body::<Library>(receiver) };
-    let names: Vec<CFTypeRef> = match &library.input {
-        Some(LibraryInput::Msl(_)) => library
-            .translated
-            .function_reflection
+    let library = unsafe { object::body_ref::<Library>(receiver) };
+    let names: Vec<CFTypeRef> = if !library.air.is_empty() {
+        library
+            .air
             .iter()
+            .flat_map(|module| &module.functions)
             .map(|function| foundation::string::from_str(&function.name) as CFTypeRef)
-            .collect(),
-        _ => library
-            .translated
-            .entries
-            .iter()
-            .map(|entry| foundation::string::from_str(&entry.name) as CFTypeRef)
-            .collect(),
+            .collect()
+    } else {
+        match &library.input {
+            Some(LibraryInput::Msl(_)) => library
+                .translated
+                .function_reflection
+                .iter()
+                .map(|function| foundation::string::from_str(&function.name) as CFTypeRef)
+                .collect(),
+            _ => library
+                .translated
+                .entries
+                .iter()
+                .map(|entry| foundation::string::from_str(&entry.name) as CFTypeRef)
+                .collect(),
+        }
     };
     let array = corefoundation::collections::new_array(
         &names,
@@ -582,12 +866,12 @@ pub(super) unsafe extern "C" fn library_function_names(receiver: Id, _sel: Sel) 
 
 pub(super) unsafe extern "C" fn library_device(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an `RosemaryMTLLibrary`.
-    unsafe { object::body::<Library>(receiver) }.device
+    unsafe { object::body_ref::<Library>(receiver) }.device
 }
 
 pub(super) unsafe extern "C" fn function_name(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an `RosemaryMTLFunction`.
-    let function = unsafe { object::body::<Function>(receiver) };
+    let function = unsafe { object::body_ref::<Function>(receiver) };
     objc::arc::autorelease(foundation::string::from_str(&function.name))
 }
 
@@ -595,7 +879,7 @@ pub(super) unsafe extern "C" fn function_name(receiver: Id, _sel: Sel) -> Id {
 /// `Kernel`.
 pub(super) unsafe extern "C" fn function_type(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: an `RosemaryMTLFunction`.
-    let function = unsafe { object::body::<Function>(receiver) };
+    let function = unsafe { object::body_ref::<Function>(receiver) };
     match function.stage {
         metal_translate::ir::Stage::Vertex => 1,
         metal_translate::ir::Stage::Fragment => 2,
@@ -607,7 +891,7 @@ pub(super) unsafe extern "C" fn function_type(receiver: Id, _sel: Sel) -> u64 {
 /// input of a vertex function, from the translation's reflection.
 pub(super) unsafe extern "C" fn function_vertex_attributes(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an `RosemaryMTLFunction`.
-    let function = unsafe { object::body::<Function>(receiver) };
+    let function = unsafe { object::body_ref::<Function>(receiver) };
     // SAFETY: the function's library is alive while the function holds it.
     let inputs = match unsafe { function.artifact() } {
         Some(artifact) if artifact.stage == metal_translate::ir::Stage::Vertex => {
@@ -641,9 +925,9 @@ pub(super) unsafe extern "C" fn function_vertex_attributes(receiver: Id, _sel: S
 
 pub(super) unsafe extern "C" fn function_device(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an `RosemaryMTLFunction`.
-    let function = unsafe { object::body::<Function>(receiver) };
+    let function = unsafe { object::body_ref::<Function>(receiver) };
     // SAFETY: the library which vended the function.
-    unsafe { object::body::<Library>(function.library) }.device
+    unsafe { object::body_ref::<Library>(function.library) }.device
 }
 
 /// `MTLVertexAttribute`: one stage input a vertex function reads.
@@ -732,7 +1016,7 @@ pub(super) fn fnv1a64(bytes: &[u8]) -> u64 {
 
 /// `-[MTLLibrary dealloc]`.
 ///
-/// The translated modules and the AIR kept for function constants are Rust
+/// The translated modules and every AIR module, translated or not, are Rust
 /// allocations of this body's; a function made from the library retains it,
 /// so a library only reaches here once every function it vended has gone.
 pub(super) unsafe extern "C" fn library_dealloc(receiver: Id, _sel: Sel) {
@@ -740,6 +1024,13 @@ pub(super) unsafe extern "C" fn library_dealloc(receiver: Id, _sel: Sel) {
     let library = unsafe { object::body::<Library>(receiver) };
     for entry in &library.translated.entries {
         crate::profile::forget_entry(entry);
+    }
+    for module in &library.air {
+        if let Some(Ok(translated)) = module.translation.get() {
+            for entry in &translated.entries {
+                crate::profile::forget_entry(entry);
+            }
+        }
     }
     // SAFETY: the body was established by `object::make` and is not read again.
     unsafe { std::ptr::drop_in_place(library as *mut Library) };
@@ -772,9 +1063,18 @@ pub(super) struct FunctionConstant {
 /// `-[MTLFunction functionConstantsDictionary]`: name to `MTLFunctionConstant`.
 pub(super) unsafe extern "C" fn function_constants_dictionary(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an `RosemaryMTLFunction`.
-    let function = unsafe { object::body::<Function>(receiver) };
+    let function = unsafe { object::body_ref::<Function>(receiver) };
+    let lazy = function
+        .air_module
+        .filter(|_| function.specialized.is_none())
+        .and_then(|module| {
+            // SAFETY: the function's library is alive while the function holds it.
+            let library = unsafe { object::body_ref::<Library>(function.library) };
+            library.air_constants(module, &function.name)
+        });
+    let constants = lazy.as_deref().unwrap_or(function.constants.as_slice());
     let mut pairs = Vec::new();
-    for constant in &function.constants {
+    for constant in constants {
         let Some(data_type) = metal_translate::metal_data_type_of_encoding(&constant.encoding)
         else {
             report_library_error(format!(
