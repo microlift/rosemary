@@ -171,11 +171,7 @@ fn child_launches_use_rosemary_and_preserve_explicit_emulation() {
     let Some(path) = spawn_fixture() else {
         skip!("cannot build Mach-O spawn fixtures")
     };
-    let directory = std::path::Path::new(&path)
-        .parent()
-        .unwrap()
-        .to_str()
-        .unwrap();
+    let directory = &common::guest_spelling(std::path::Path::new(&path).parent().unwrap());
     for flags in [&[][..], &["--emulated"][..]] {
         for mode in [
             "spawn",
@@ -191,6 +187,10 @@ fn child_launches_use_rosemary_and_preserve_explicit_emulation() {
             "execle",
             "execl-many",
         ] {
+            // The rest start by forking, which Windows cannot do.
+            if cfg!(windows) && !["spawn", "spawnp", "fchdir"].contains(&mode) {
+                continue;
+            }
             let output = common::driver_command()
                 .env("ROSEMARY_PREFIX", "off")
                 .env_remove("ROSEMARY_STATS")
@@ -227,7 +227,9 @@ fn child_launches_use_rosemary_and_preserve_explicit_emulation() {
                     err.contains("region entr(ies)"),
                     "{mode}: --emulated lost: {err}"
                 );
-            } else if cfg!(target_os = "macos") || cfg!(target_arch = "x86_64") {
+            } else if common::HAS_NATIVE_BACKEND
+                && (cfg!(target_os = "macos") || cfg!(target_arch = "x86_64"))
+            {
                 assert!(
                     !err.contains("region entr(ies)"),
                     "{mode}: automatic native selection lost: {err}"
@@ -281,11 +283,8 @@ fn framework_tasks_preserve_emulation_cwd_and_redirected_stdio() {
     ) else {
         skip!("cannot build Objective-C task fixtures")
     };
-    let directory = std::path::Path::new(&child)
-        .parent()
-        .unwrap()
-        .to_str()
-        .unwrap();
+    let directory = &common::guest_spelling(std::path::Path::new(&child).parent().unwrap());
+    let child = &common::guest_spelling(std::path::Path::new(&child));
     for libc in ["native", "builtin"] {
         let output = common::driver_command()
             .env("ROSEMARY_PREFIX", "off")
@@ -299,7 +298,7 @@ fn framework_tasks_preserve_emulation_cwd_and_redirected_stdio() {
                 "ROSEMARY_FORWARD_ENV_VARS",
                 "ROSEMARY_STATS,ROSEMARY_TRACE_PREFIX",
             )
-            .args(["run", "--emulated", &parent, &child, directory])
+            .args(["run", "--emulated", &parent, child, directory])
             .output()
             .expect("run task fixture");
         let out = String::from_utf8_lossy(&output.stdout);

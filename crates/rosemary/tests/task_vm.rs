@@ -1,6 +1,9 @@
 //! One guest reading, writing and suspending another through Mach task ports,
 //! which the process server carries to the target's own service handler.
 
+// Both guests are one program that forks, which Windows cannot do.
+#![cfg(not(windows))]
+
 mod common;
 
 /// Self-contained, so it builds without an SDK as well as with one: a forked

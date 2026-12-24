@@ -1,3 +1,6 @@
+// The sampler reads threads through Mach.
+#![cfg(target_os = "macos")]
+
 mod common;
 
 use common::{profile_fixture, run_guest_env};

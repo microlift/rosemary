@@ -1161,7 +1161,7 @@ struct AB : A, B { };
 static void uncaught() { Trace t{"uncaught"}; throw Boom{1}; }
 
 static int compare(const void *a, const void *b) {
-    if (*(const int *)a == 9) throw Boom{2};
+    if (*(const int *)a == 9 || *(const int *)b == 9) throw Boom{2};
     return 0;
 }
 
@@ -2088,6 +2088,10 @@ pub fn tls_fixture() -> Option<String> {
         .clone()
 }
 
+/// Whether this host runs a slice of its own architecture without translating it.
+/// Windows' calling convention is not the one an x86-64 slice is compiled for.
+pub const HAS_NATIVE_BACKEND: bool = cfg!(not(windows));
+
 pub fn build_native(name: &str, source: &str) -> Option<String> {
     build_native_with(name, source, &[])
 }
@@ -2097,6 +2101,9 @@ pub fn build_native_with(name: &str, source: &str, extra: &[&str]) -> Option<Str
 }
 
 fn compile_native(name: &str, source: &str, extra: &[&str]) -> Option<String> {
+    if !HAS_NATIVE_BACKEND {
+        return None;
+    }
     let dir = fixture_dir();
     let src = dir.join(format!("{name}.c"));
     let out = dir.join(name);
@@ -2127,6 +2134,10 @@ pub fn run_native(path: &str) -> Option<(Option<i32>, String)> {
 
 /// [`run_native`], with arguments - for a fixture that selects a case by one.
 pub fn run_native_with(path: &str, args: &[&str]) -> Option<(Option<i32>, String)> {
+    // Wine on a Mac starts one and then waits for it forever.
+    if cfg!(windows) {
+        return None;
+    }
     let out = Command::new(path).args(args).output().ok()?;
     out.status.code().is_some().then(|| {
         (
@@ -2437,6 +2448,16 @@ pub fn run_guest_env(
     )
 }
 
+/// `path` as a guest without a prefix spells it.
+pub fn guest_spelling(path: &std::path::Path) -> String {
+    let path = libc::os::fs::absolute(path).expect("an absolute path");
+    prefix::ns::mount::Table::unrooted()
+        .to_guest(&path)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
 pub fn driver() -> &'static str {
     env!("CARGO_BIN_EXE_rosemary")
 }
@@ -2490,7 +2511,12 @@ pub fn run_guest_with(flags: &[&str], path: &str, args: &[&str]) -> (Option<i32>
     )
 }
 
+/// Whether `path` is one of a Mac's own programs, which this host can run.
 pub fn host_macho(path: &str) -> bool {
+    // Wine shows a Mac's files and starts its programs, and never sees them end.
+    if cfg!(windows) {
+        return false;
+    }
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };

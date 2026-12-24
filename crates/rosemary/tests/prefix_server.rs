@@ -159,9 +159,9 @@ fn prefix_paths_and_setid_credentials_survive_a_guest_spawn() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("prefix-server=ok"));
-        use std::os::unix::fs::MetadataExt;
+        use libc::os::fs::MetadataExt;
         assert_eq!(
-            std::fs::metadata(prefix.drive().join("private/tmp/accounting"))
+            libc::os::fs::metadata(prefix.drive().join("private/tmp/accounting"))
                 .unwrap()
                 .uid(),
             unsafe { libc::getuid() },
