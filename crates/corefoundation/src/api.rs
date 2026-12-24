@@ -3261,7 +3261,7 @@ pub unsafe extern "C" fn CFURLWriteBookmarkDataToFile(
         return 0;
     }
     if std::fs::symlink_metadata(&at).is_ok_and(|m| !m.is_dir()) {
-        let _ = std::fs::remove_file(&at);
+        let _ = libc::os::fs::remove_file(&at);
     }
     u8::from(libc::os::fs::symlink(prefix::ns::host_path(&target), &at).is_ok())
 }

@@ -44,9 +44,9 @@ fn copy_one(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
     let kind = meta.file_type();
     if kind.is_symlink() {
         if existing.is_some() {
-            std::fs::remove_file(to)?;
+            libc::os::fs::remove_file(to)?;
         }
-        libc::os::fs::symlink(std::fs::read_link(from)?, to)?;
+        libc::os::fs::symlink(libc::os::fs::read_link(from)?, to)?;
         return Ok(());
     }
     if kind.is_dir() {
@@ -196,6 +196,19 @@ mod tests {
         assert_eq!(error.errno(), Some(libc::EEXIST));
         clonefile(&dir.join("a"), &dir.join("c"), false).unwrap();
         assert_eq!(std::fs::read(dir.join("c")).unwrap(), b"a");
+    }
+
+    #[test]
+    fn a_copied_link_replaces_one_to_a_directory() {
+        let dir = scratch("link");
+        std::fs::create_dir_all(dir.join("A")).unwrap();
+        std::fs::create_dir_all(dir.join("B")).unwrap();
+        libc::os::fs::symlink("A", dir.join("Current")).unwrap();
+        libc::os::fs::symlink("B", dir.join("New")).unwrap();
+        copy_one(&dir.join("New"), &dir.join("Current"), DATA | NOFOLLOW_SRC).unwrap();
+        let target = libc::os::fs::read_link(dir.join("Current")).unwrap();
+        assert_eq!(target, Path::new("B"));
+        assert!(dir.join("A").is_dir());
     }
 
     #[test]
