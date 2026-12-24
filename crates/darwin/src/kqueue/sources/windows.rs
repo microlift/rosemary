@@ -7,7 +7,7 @@
 use libc::os::fd::{AsRawFd, OwnedFd};
 use libc::os::fs::MetadataExt;
 use std::ffi::c_int;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::*;
 
@@ -19,6 +19,7 @@ const LOOK_EVERY_NANOS: u64 = 50_000_000;
 /// What an `EVFILT_VNODE` registration compares.
 struct Seen {
     status: libc::stat,
+    /// Where the file is, when that is known.
     path: Option<PathBuf>,
 }
 
@@ -30,19 +31,23 @@ impl Seen {
         })
     }
 
-    /// What there is to compare now. A path that is gone is told of once.
-    fn again(&self, file: c_int) -> Result<Self, c_int> {
-        Ok(Seen {
+    /// What there is to compare now, and whether the file has left where it was.
+    ///
+    /// FIXME (ACCURACY): Wine keeps answering what a file was opened as. There a file
+    /// that has moved is lost sight of, and only the first move is told of.
+    fn again(&self, file: c_int) -> Result<(Self, bool), c_int> {
+        let is_here = |path: &PathBuf| leads_to(path, &self.status);
+        let path = self.path.clone().filter(is_here);
+        let moved = path.is_none() && self.path.is_some();
+        let now = Seen {
             status: status(file)?,
-            path: match self.moved() {
-                true => None,
-                false => self.path.clone(),
-            },
-        })
+            path: path.or_else(|| starnix::fd::path(file).filter(is_here)),
+        };
+        Ok((now, moved))
     }
 
     /// The notes that say how `now` differs from this.
-    fn notes(&self, now: &Seen) -> u32 {
+    fn notes(&self, now: &Seen, moved: bool) -> u32 {
         let (was, is) = (&self.status, &now.status);
         let modified = |s: &libc::stat| (s.st_mtime, s.st_mtime_nsec);
         let attributes = |s: &libc::stat| (s.st_mode, s.st_uid, s.st_gid);
@@ -62,19 +67,17 @@ impl Seen {
         if attributes(is) != attributes(was) {
             notes |= NOTE_ATTRIB;
         }
-        if is.st_nlink == was.st_nlink && self.moved() {
+        if is.st_nlink == was.st_nlink && moved {
             notes |= NOTE_RENAME;
         }
         notes
     }
+}
 
-    /// Whether the path leads elsewhere now. The file itself is not asked where it is:
-    /// Wine keeps answering what it was opened as.
-    fn moved(&self) -> bool {
-        let Some(path) = &self.path else { return false };
-        let file = (self.status.st_dev, self.status.st_ino);
-        !libc::os::fs::symlink_metadata(path).is_ok_and(|there| (there.dev(), there.ino()) == file)
-    }
+/// Whether `path` is that of the file with this status.
+fn leads_to(path: &Path, file: &libc::stat) -> bool {
+    libc::os::fs::symlink_metadata(path)
+        .is_ok_and(|there| (there.dev(), there.ino()) == (file.st_dev, file.st_ino))
 }
 
 /// What an `EVFILT_VNODE` registration keeps beside its timer.
@@ -90,10 +93,10 @@ impl VnodeWatch {
     /// revoked, which nothing here does.
     pub(super) fn collect(&mut self, timer: c_int) -> (u32, bool) {
         expirations(timer);
-        let Ok(now) = self.seen.again(self.file.as_raw_fd()) else {
+        let Ok((now, moved)) = self.seen.again(self.file.as_raw_fd()) else {
             return (0, false);
         };
-        let notes = self.seen.notes(&now);
+        let notes = self.seen.notes(&now, moved);
         self.seen = now;
         (notes, false)
     }
@@ -111,4 +114,36 @@ pub(super) fn vnode(guest: c_int, _kind: libc::mode_t) -> Result<(OwnedFd, Vnode
         absolute: false,
     })?;
     Ok((timer, VnodeWatch { file, seen }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_rename_of_a_watched_file_is_told_of_once() {
+        let directory = std::env::temp_dir().join(format!("vnode-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let names = ["a", "a.1", "a.2"].map(|name| directory.join(name));
+        std::fs::write(&names[0], "log").unwrap();
+        let file = std::fs::File::open(&names[0]).unwrap();
+        let look = |seen: Seen| {
+            let (now, moved) = seen.again(file.as_raw_fd()).unwrap();
+            (seen.notes(&now, moved) & NOTE_RENAME, now)
+        };
+        let mut seen = Seen::of(file.as_raw_fd()).unwrap();
+        for pair in names.windows(2) {
+            std::fs::rename(&pair[0], &pair[1]).unwrap();
+            let (first, now) = look(seen);
+            let (second, now) = look(now);
+            assert_eq!((first, second), (NOTE_RENAME, 0), "to {:?}", pair[1]);
+            if now.path.is_none() {
+                eprintln!("skipped the second: this host does not say where a file went");
+                break;
+            }
+            seen = now;
+        }
+        drop(file);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }
