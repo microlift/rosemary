@@ -55,6 +55,9 @@ pub struct MissingSymbol {
     /// diagnostic a program gets for an import nobody satisfied is "no code at
     /// 0x0" rather than the symbol's name. See `rosemary::Program`.
     pub stub_va: Option<Word>,
+    /// As in [`BindingRecord::addend`], for a driver that finds a provider later.
+    pub addend: i64,
+    pub kind: BindKind,
     /// Whether the image tolerates the absence.
     pub weak_import: bool,
 }

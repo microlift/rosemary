@@ -1411,6 +1411,8 @@ mod tests {
     #[test]
     fn only_the_imports_a_guest_would_fault_on_are_announced() {
         let report = LinkReport {
+            addend: 0,
+            kind: machish::fixups::BindKind::NonLazy,
             images: vec![ImageReport {
                 name: "a.out".to_string(),
                 missing: vec![
