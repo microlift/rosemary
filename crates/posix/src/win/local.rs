@@ -23,7 +23,7 @@ use super::errno::{Res, from_io};
 use super::fd::{Changes, Description, Object};
 use super::lock::{Held, Mutex};
 use super::poll::{Watchers, block_on};
-use super::socket::{Endpoint, Received, Socket, family_of, from_raw, raw};
+use super::socket::{Arrival, Endpoint, Received, Socket, family_of, from_raw, raw};
 use super::*;
 
 /// What Linux gives a Unix socket's buffer by default.
@@ -300,27 +300,77 @@ fn greeting(card: &Card) -> [u8; GREETING] {
     out
 }
 
-/// Reads the greeting of whoever just connected: its process id, if its secret is right.
-fn greeted(socket: &Socket, card: &Card) -> Res<pid_t> {
-    let mut said = [0; GREETING];
-    let mut len = 0;
-    let deadline = Instant::now() + GREETING_TIME;
-    while len < GREETING {
-        match socket.receive(&mut said[len..], 0, true) {
-            Err(EAGAIN) => block_on(socket, POLLIN, Some(deadline))?,
-            received => match received?.len {
-                0 => return Err(ECONNRESET),
-                more => len += more,
-            },
+/// Someone who has connected and not yet said who it is.
+struct Caller {
+    arrival: Arrival,
+    since: Instant,
+    said: [u8; GREETING],
+    len: usize,
+}
+
+impl Caller {
+    /// Reads on, and gives its process id once all is said and the secret is right.
+    fn listen(&mut self, card: &Card) -> Res<Option<pid_t>> {
+        while self.len < GREETING {
+            match self.arrival.read(&mut self.said[self.len..]) {
+                Ok(0) => return Err(ECONNRESET),
+                Ok(more) => self.len += more,
+                Err(EAGAIN) if self.since.elapsed() < GREETING_TIME => return Ok(None),
+                Err(errno) => return Err(errno),
+            }
+        }
+        let (secret, peer) = self.said.split_at(SECRET);
+        match (secret == card.secret.to_be_bytes(), peer.try_into()) {
+            (true, Ok(peer)) => Ok(Some(pid_t::from_be_bytes(peer))),
+            // Someone who found the port and not the file.
+            _ => Err(ECONNRESET),
         }
     }
-    let (secret, peer) = said.split_at(SECRET);
-    match secret == card.secret.to_be_bytes() {
-        true => peer
-            .try_into()
-            .map(pid_t::from_be_bytes)
-            .map_err(|_| ECONNRESET),
-        false => Err(ECONNRESET),
+}
+
+/// Who has connected to a listener and has not been accepted.
+#[derive(Default)]
+struct Callers {
+    unknown: VecDeque<Caller>,
+    known: VecDeque<(Arrival, pid_t)>,
+}
+
+impl Callers {
+    /// Anyone may connect to a port, so those who say nothing are only kept until so
+    /// many others have come.
+    const UNKNOWN: usize = 128;
+    /// How many may wait to be accepted before the rest are left in the port's backlog.
+    const KNOWN: usize = 128;
+
+    /// Takes in whoever has connected, and says whether more of them are known now.
+    fn look(&mut self, listener: &Socket, card: &Card) -> bool {
+        let before = self.known.len();
+        while self.known.len() < Self::KNOWN
+            && let Ok(arrival) = listener.arrival()
+        {
+            self.unknown.push_back(Caller {
+                arrival,
+                since: Instant::now(),
+                said: [0; GREETING],
+                len: 0,
+            });
+            self.hear(card);
+            if self.unknown.len() > Self::UNKNOWN {
+                self.unknown.pop_front();
+            }
+        }
+        self.hear(card);
+        self.known.len() > before
+    }
+
+    fn hear(&mut self, card: &Card) {
+        for mut caller in std::mem::take(&mut self.unknown) {
+            match caller.listen(card) {
+                Ok(None) => self.unknown.push_back(caller),
+                Ok(Some(peer)) => self.known.push_back((caller.arrival, peer)),
+                Err(_) => {}
+            }
+        }
     }
 }
 
@@ -492,6 +542,7 @@ struct Named {
     peer: Option<pid_t>,
     /// Whom a datagram socket is connected to.
     to: Mutex<Option<Recipient>>,
+    callers: Mutex<Callers>,
 }
 
 impl Named {
@@ -501,7 +552,28 @@ impl Named {
             bound: OnceLock::new(),
             peer,
             to: Mutex::new(None),
+            callers: Mutex::default(),
         }
+    }
+
+    /// The next to be accepted, if `take`, and whether there is one.
+    fn caller(&self, take: bool) -> (Option<(Arrival, pid_t)>, bool) {
+        let Some(bound) = self.bound.get() else {
+            return (None, false);
+        };
+        let mut callers = self.callers.lock();
+        let more = callers.look(&self.socket, &bound.card);
+        let any = !callers.known.is_empty();
+        let next = if take {
+            callers.known.pop_front()
+        } else {
+            None
+        };
+        drop(callers);
+        if more {
+            self.socket.watchers().notify_of(POLLIN);
+        }
+        (next, any)
     }
 
     fn inbox(&self) -> Option<&Arc<Inbox>> {
@@ -603,6 +675,12 @@ impl Drop for Named {
 
 impl Object for Named {
     fn readiness(&self) -> c_short {
+        if self.socket.is_listening() {
+            // First, as it resets the event that whoever comes sets again.
+            let other = self.socket.readiness() & !(POLLIN | POLLRDNORM);
+            let (_, any) = self.caller(false);
+            return other | if any { POLLIN | POLLRDNORM } else { 0 };
+        }
         let waiting = self
             .inbox()
             .is_some_and(|inbox| !inbox.channel.lock().messages.is_empty());
@@ -904,22 +982,26 @@ impl Endpoint for Local {
 
     fn accept(&self, nonblocking: bool) -> Res<(Box<dyn Object>, Vec<u8>)> {
         let named = self.named().ok_or(EINVAL)?;
-        let card = named.bound.get().ok_or(EINVAL)?.card;
-        loop {
-            let (socket, _) = named.socket.accept_socket(nonblocking)?;
-            // Someone who found the port and not the file.
-            let Ok(peer) = greeted(&socket, &card) else {
-                continue;
-            };
-            // Only a hint, which a peer that has closed may make fail.
-            let _ = socket.set_option(super::socket::IPPROTO_TCP, TCP_NODELAY, &raw(&1));
-            let accepted = Self::with(
-                self.kind,
-                Some(State::Named(Named::new(socket, Some(peer)))),
-            );
-            accepted.names()[0] = self.names()[0].clone();
-            return Ok((Box::new(accepted), name_of(&[])));
+        if !named.socket.is_listening() {
+            return Err(EINVAL);
         }
+        let deadline = self.deadline(0);
+        let (arrival, peer) = loop {
+            match named.caller(true) {
+                (Some(caller), _) => break caller,
+                _ if nonblocking => return Err(EAGAIN),
+                _ => block_on(self, POLLIN, deadline)?,
+            }
+        };
+        let socket = named.socket.welcome(arrival)?;
+        // Only a hint, which a peer that has closed may make fail.
+        let _ = socket.set_option(super::socket::IPPROTO_TCP, TCP_NODELAY, &raw(&1));
+        let accepted = Self::with(
+            self.kind,
+            Some(State::Named(Named::new(socket, Some(peer)))),
+        );
+        accepted.names()[0] = self.names()[0].clone();
+        Ok((Box::new(accepted), name_of(&[])))
     }
 
     fn send(

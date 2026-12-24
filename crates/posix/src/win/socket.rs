@@ -788,7 +788,53 @@ impl Endpoint for Socket {
     }
 }
 
+/// A connection just made to a listener, which its listener's event is set for.
+pub(crate) struct Arrival(ws::SOCKET);
+
+impl Drop for Arrival {
+    fn drop(&mut self) {
+        // SAFETY: this connection's own handle, closed once.
+        unsafe { ws::closesocket(self.0) };
+    }
+}
+
+impl Arrival {
+    /// Reads what there is, or fails with `EAGAIN`.
+    pub fn read(&self, out: &mut [u8]) -> Res<usize> {
+        // SAFETY: a buffer with its length. A socket with an event never waits.
+        let read = unsafe { ws::recv(self.0, out.as_mut_ptr(), out.len() as i32, 0) };
+        check(read).map(|read| read as usize)
+    }
+}
+
 impl Socket {
+    pub fn is_listening(&self) -> bool {
+        self.listening.load(Ordering::Acquire)
+    }
+
+    /// Takes a connection without waiting, to be looked into before it is accepted.
+    pub fn arrival(&self) -> Res<Arrival> {
+        let null = std::ptr::null_mut();
+        // SAFETY: a live socket, and no address asked for.
+        let socket = unsafe { ws::accept(self.socket, null, null.cast()) };
+        if socket == ws::INVALID_SOCKET {
+            return Err(last_socket());
+        }
+        let arrival = Arrival(socket);
+        let events = (ws::FD_READ | ws::FD_CLOSE) as i32;
+        // SAFETY: a live socket and event.
+        check(unsafe { ws::WSAEventSelect(socket, self.event, events) })?;
+        Ok(arrival)
+    }
+
+    /// The socket of an [`Arrival`] at this one.
+    pub fn welcome(&self, arrival: Arrival) -> Res<Socket> {
+        let socket = std::mem::ManuallyDrop::new(arrival).0;
+        let accepted = Socket::adopt(socket, self.family, self.kind, self.protocol)?;
+        accepted.idle.store(false, Ordering::Release);
+        Ok(accepted)
+    }
+
     pub fn accept_socket(&self, nonblocking: bool) -> Res<(Socket, Vec<u8>)> {
         let mut address = ws::SOCKADDR_STORAGE::default();
         let mut len = size_of_val(&address) as i32;

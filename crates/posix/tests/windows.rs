@@ -372,6 +372,36 @@ fn a_named_socket_knows_its_client() {
 }
 
 #[test]
+fn a_silent_stranger_does_not_hold_up_a_named_socket() {
+    use posix::os::net::{UnixListener, UnixStream};
+    use std::io::{Read, Write};
+    let path = scratch("strangers");
+    let listener = UnixListener::bind(path.to_str().unwrap()).unwrap();
+    let card = std::fs::read_to_string(path.to_str().unwrap()).unwrap();
+    let port: u16 = card.split(' ').nth(1).unwrap().parse().unwrap();
+    let strangers = [0; 3].map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap());
+    let start = Instant::now();
+    assert_eq!(ready(listener.as_raw_fd(), POLLIN, 50), 0);
+    listener.set_nonblocking(true).unwrap();
+    let nobody = listener.accept().map(drop).unwrap_err();
+    assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock);
+    listener.set_nonblocking(false).unwrap();
+    let name = path.clone();
+    let client = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        let mut client = UnixStream::connect(name.to_str().unwrap()).unwrap();
+        client.write_all(b"ping").unwrap();
+        client
+    });
+    let (mut server, _) = listener.accept().unwrap();
+    let mut question = [0; 4];
+    server.read_exact(&mut question).unwrap();
+    assert_eq!(&question, b"ping");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    drop((client.join().unwrap(), strangers));
+}
+
+#[test]
 fn polling_a_pipe_for_room_sends_its_reader_nothing() {
     use std::io::Read;
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
