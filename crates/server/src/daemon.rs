@@ -1,7 +1,7 @@
+use libc::os::fd::AsRawFd;
+use libc::os::net::{UnixListener, UnixStream};
 use std::ffi::OsString;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

@@ -517,7 +517,7 @@ mod tests {
 
     /// Two live processes: this one and the one that started it.
     fn two() -> (i32, i32) {
-        (me(), std::os::unix::process::parent_id() as i32)
+        (me(), libc::os::process::parent_id() as i32)
     }
 
     fn launch(registry: &mut Registry, app: Application, how: Launch) -> Option<i32> {
@@ -528,6 +528,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "under Wine the process that started this one is not one of Windows'"
+    )]
     fn opening_a_running_bundle_hands_the_launch_to_it() {
         let (first, second) = two();
         let mut registry = Registry::new();
@@ -538,6 +542,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "no shell")]
     fn a_launch_is_not_handed_to_an_instance_that_has_quit() {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let quit = child.id() as i32;
@@ -555,6 +560,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "under Wine the process that started this one is not one of Windows'"
+    )]
     fn a_new_instance_or_a_direct_run_is_another_application() {
         let (first, second) = two();
         let mut registry = Registry::new();
@@ -570,6 +579,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "under Wine the process that started this one is not one of Windows'"
+    )]
     fn copies_of_one_application_run_side_by_side() {
         let (first, second) = two();
         let mut registry = Registry::new();
@@ -589,6 +602,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "under Wine the process that started this one is not one of Windows'"
+    )]
     fn a_prohibited_application_is_one_per_identifier_even_with_new_instance() {
         let (first, second) = two();
         let mut registry = Registry::new();
@@ -613,6 +630,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "under Wine the process that started this one is not one of Windows'"
+    )]
     fn an_exec_into_another_image_is_no_longer_the_application() {
         let (first, second) = two();
         let mut registry = Registry::new();
@@ -682,6 +703,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "under Wine the process that started this one is not one of Windows'"
+    )]
     fn a_descendant_of_launchd_is_its_and_anyone_else_is_an_outsider() {
         let parent = host::process(me()).unwrap().ppid;
         let mut registry = Registry::new();

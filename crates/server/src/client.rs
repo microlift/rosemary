@@ -15,10 +15,10 @@
 //! another process ([`perform`]) go over a connection of the asking thread's
 //! own, so they neither hold the shared one nor hit its timeout.
 
+use libc::os::fd::IntoRawFd;
+use libc::os::net::UnixStream;
 use std::cell::{RefCell, UnsafeCell};
 use std::io;
-use std::os::fd::IntoRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
