@@ -478,6 +478,10 @@ unsafe extern "system" fn on_exception(pointers: *mut EXCEPTION_POINTERS) -> i32
             (*context).Rip += 1;
         }
         deliver(&thread, info, context);
+        // Nobody interrupts a thread for what its handler blocks.
+        if thread.signals.deferred.load(Ordering::SeqCst) == 0 {
+            deliver_all(&thread, context);
+        }
         EXCEPTION_CONTINUE_EXECUTION
     }
 }

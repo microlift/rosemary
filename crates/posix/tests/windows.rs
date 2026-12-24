@@ -590,6 +590,55 @@ fn a_blocked_signal_waits_until_it_is_let_through() {
 }
 
 #[test]
+fn a_signal_a_fault_handler_blocks_is_delivered_after_it() {
+    static ORDER: std::sync::Mutex<Vec<c_int>> = std::sync::Mutex::new(Vec::new());
+    static IN_FAULT: AtomicI32 = AtomicI32::new(0);
+    extern "C" fn on_fault(signo: c_int, _: *mut siginfo_t, state: *mut c_void) {
+        IN_FAULT.store(1, Ordering::SeqCst);
+        while IN_FAULT.load(Ordering::SeqCst) == 1 {
+            std::hint::spin_loop();
+        }
+        ORDER.lock().unwrap().push(signo);
+        let state = unsafe { &mut *state.cast::<ucontext_t>() };
+        state.uc_mcontext.gregs[REG_RIP as usize] += 2;
+    }
+    extern "C" fn on_signal(signo: c_int, _: *mut siginfo_t, _: *mut c_void) {
+        ORDER.lock().unwrap().push(signo);
+    }
+    /// Faults, then computes until the signal has come, with no call to notice it in.
+    extern "C" fn faulting(_: *mut c_void) -> *mut c_void {
+        unsafe {
+            std::arch::asm!(".byte 0x8b, 0x01", in("rcx") 0x2340usize, out("rax") _);
+        }
+        std::ptr::null_mut()
+    }
+    let _held = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    handle(SIGUSR1, on_signal, 0);
+    unsafe {
+        let mut action: sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_fault as *const () as usize;
+        action.sa_flags = SA_SIGINFO;
+        sigaddset(&mut action.sa_mask, SIGUSR1);
+        sigaction(SIGSEGV, &action, std::ptr::null_mut());
+        let mut thread = 0;
+        pthread_create(
+            &mut thread,
+            std::ptr::null(),
+            faulting,
+            std::ptr::null_mut(),
+        );
+        while IN_FAULT.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(pthread_kill(thread, SIGUSR1), 0);
+        IN_FAULT.store(2, Ordering::SeqCst);
+        pthread_join(thread, std::ptr::null_mut());
+        signal(SIGSEGV, SIG_DFL);
+    }
+    assert_eq!(*ORDER.lock().unwrap(), [SIGSEGV, SIGUSR1]);
+}
+
+#[test]
 fn a_library_handles_its_own_fault_before_the_program() {
     #[link(name = "kernel32")]
     unsafe extern "system" {
