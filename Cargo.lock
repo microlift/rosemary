@@ -2424,7 +2424,7 @@ dependencies = [
 [[package]]
 name = "microlift"
 version = "0.1.0"
-source = "git+https://github.com/microlift/microlift?rev=81782761af68cd6272336cd6724ee82ae9331aff#81782761af68cd6272336cd6724ee82ae9331aff"
+source = "git+https://github.com/microlift/microlift?rev=792d230de038af8822c4d68e11ba10e1454b8612#792d230de038af8822c4d68e11ba10e1454b8612"
 dependencies = [
  "capstone",
  "cranelift",
@@ -2442,6 +2442,7 @@ dependencies = [
  "target-lexicon 0.13.6",
  "thiserror 1.0.69",
  "wasmtime-internal-jit-icache-coherence",
+ "windows-sys 0.61.2",
  "yaxpeax-arch",
  "yaxpeax-arm",
 ]
