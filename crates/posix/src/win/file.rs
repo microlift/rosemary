@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_HANDLE_EOF, FILETIME, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, FILETIME, GENERIC_EXECUTE, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
@@ -894,9 +894,16 @@ pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, offset: off_t, len: o
 
 pub unsafe extern "C" fn fsync(fd: c_int) -> c_int {
     status(with_file(fd, |file| {
-        // SAFETY: a live handle. One opened only for reading has nothing to flush.
-        unsafe { FlushFileBuffers(file.handle) };
-        Ok(())
+        if file.kind == Kind::Character {
+            return Ok(());
+        }
+        // SAFETY: a live handle, and this thread's last-error value.
+        match unsafe { FlushFileBuffers(file.handle) != 0 || GetLastError() == ERROR_ACCESS_DENIED }
+        {
+            true => Ok(()),
+            // Not for access: one opened only for reading has nothing to flush.
+            false => Err(last()),
+        }
     }))
 }
 
