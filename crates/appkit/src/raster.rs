@@ -275,13 +275,16 @@ fn tiff(bytes: &[u8]) -> Option<Bitmap> {
 
 // zlib's one-shot inflate: the same copy of the library the guest's own zlib
 // imports are forwarded to, reached here by name rather than through a slot.
+#[cfg(windows)]
+use darwin::zlib::uncompress;
+#[cfg(not(windows))]
 #[link(name = "z")]
 unsafe extern "C" {
     fn uncompress(
         dest: *mut u8,
-        dest_len: *mut std::ffi::c_ulong,
+        dest_len: *mut libc::c_ulong,
         source: *const u8,
-        source_len: std::ffi::c_ulong,
+        source_len: libc::c_ulong,
     ) -> std::ffi::c_int;
 }
 
@@ -293,14 +296,14 @@ pub(crate) fn inflate(source: &[u8]) -> Option<Vec<u8>> {
     let mut capacity = source.len().saturating_mul(4).max(1024);
     loop {
         let mut out = vec![0u8; capacity];
-        let mut length = capacity as std::ffi::c_ulong;
+        let mut length = capacity as libc::c_ulong;
         // SAFETY: both buffers are live and their lengths are the ones passed.
         let status = unsafe {
             uncompress(
                 out.as_mut_ptr(),
                 &mut length,
                 source.as_ptr(),
-                source.len() as std::ffi::c_ulong,
+                source.len() as libc::c_ulong,
             )
         };
         match status {
@@ -406,7 +409,7 @@ fn png(bytes: &[u8]) -> Option<Bitmap> {
     // size is known exactly - which is what lets this use the one-shot
     // `uncompress` instead of driving a stream.
     let mut raw = vec![0u8; (stride + 1).checked_mul(height)?];
-    let mut produced = raw.len() as std::ffi::c_ulong;
+    let mut produced = raw.len() as libc::c_ulong;
     // SAFETY: `raw` has room for `produced` bytes and `deflated` is that many
     // valid bytes of input.
     let status = unsafe {
@@ -414,7 +417,7 @@ fn png(bytes: &[u8]) -> Option<Bitmap> {
             raw.as_mut_ptr(),
             &mut produced,
             deflated.as_ptr(),
-            deflated.len() as std::ffi::c_ulong,
+            deflated.len() as libc::c_ulong,
         )
     };
     if status != 0 || produced as usize != raw.len() {

@@ -38,7 +38,8 @@ pub enum Outcome {
 fn describe(bundle: &Path) -> Option<Application> {
     let layout = foundation::bundle::Layout::at(bundle)?;
     // One application however its path is spelled.
-    let canonical = std::fs::canonicalize(&layout.root).unwrap_or_else(|_| layout.root.clone());
+    let canonical =
+        libc::os::fs::canonicalize(&layout.root).unwrap_or_else(|_| layout.root.clone());
     let guest = prefix::ns::to_guest(&canonical).unwrap_or(canonical);
     let name = layout
         .display_name()

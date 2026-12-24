@@ -4669,7 +4669,7 @@ unsafe extern "C" fn remove_frame_using_name(_class: Id, _sel: Sel, name: Id) {
 fn rebase_saved_frame(frame: &mut NSRect, saved_screen: NSRect) {
     let screens = sdl3::video::displays()
         .into_iter()
-        .filter_map(|display| sdl3::video::display_usable_bounds(display))
+        .filter_map(sdl3::video::display_usable_bounds)
         .map(|b| crate::geometry::rect_from_sdl(b.x, b.y, b.w, b.h));
     let mut screens = screens.peekable();
     let Some(&fallback) = screens.peek() else {
@@ -5978,6 +5978,10 @@ mod tests {
     /// A guest NSOpenGLContext must keep its native context when its SDL popup
     /// is reparented by an unrelated parent window recreation.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows gives a hidden window no framebuffer to draw in"
+    )]
     fn gl_popup_rehome_preserves_guest_context_and_surface_ownership() {
         if !sdl3::isolated::run_here() {
             return;

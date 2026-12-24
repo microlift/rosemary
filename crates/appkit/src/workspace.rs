@@ -615,7 +615,7 @@ pub(crate) fn spawn_application(
     let cstring = |text: &str| std::ffi::CString::new(text).unwrap_or_default();
     let argv: Vec<std::ffi::CString> = arguments.iter().map(|a| cstring(a)).collect();
     let pid = darwin::spawn::spawn_application(&cstring(bundle), &argv, new_instance)
-        .map_err(std::io::Error::from_raw_os_error)?;
+        .map_err(libc::os::error::from_errno)?;
     // An application is not the launcher's to wait for, but its exit status
     // still has to be collected by somebody.
     std::thread::spawn(move || darwin::spawn::wait_child(pid, true));
