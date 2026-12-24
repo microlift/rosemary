@@ -1704,13 +1704,13 @@ crate::variadic! {
 
 /// [`malloc_printf`]'s arguments as a `va_list`.
 unsafe extern "C" fn malloc_vprintf(format: *const c_char, args: std::ffi::VaList) {
-    use crate::sprintf::vasprintf;
+    use crate::sprintf::rosemary_vasprintf;
     if format.is_null() {
         return;
     }
     let mut out: *mut c_char = std::ptr::null_mut();
     // SAFETY: the caller's format and arguments.
-    if unsafe { vasprintf(&mut out, format, args) } < 0 {
+    if unsafe { rosemary_vasprintf(&mut out, format, args) } < 0 {
         return;
     }
     // SAFETY: the host's NUL-terminated rendering, freed once reported.
