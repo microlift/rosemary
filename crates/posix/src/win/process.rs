@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr};
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use windows_sys::Win32::Foundation::{
@@ -17,11 +18,11 @@ use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess, GetCurrentProcessId,
-    GetExitCodeProcess, GetProcessTimes, GetStartupInfoW, INFINITE, OpenProcess,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    RegisterWaitForSingleObject, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
-    WT_EXECUTEONLYONCE, WaitForSingleObject,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess,
+    GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, GetStartupInfoW, INFINITE,
+    OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    RegisterWaitForSingleObject, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW,
+    TerminateProcess, UnregisterWaitEx, WT_EXECUTEONLYONCE, WaitForSingleObject,
 };
 
 use super::errno::{Res, check, last, returning, status};
@@ -438,8 +439,72 @@ fn any_ended() -> &'static Arc<Watchers> {
     ENDED.get_or_init(Default::default)
 }
 
-unsafe extern "system" fn on_end(pid: *mut c_void, _: bool) {
-    let pid = pid as usize as pid_t;
+/// What waits in Windows' thread pool for a child to end.
+struct EndWatch {
+    pid: pid_t,
+    /// This watch's own, since a child may be reaped before the pool has looked.
+    process: HANDLE,
+    /// The registration, once there is one, or [`Self::TOLD`] once the child has ended.
+    wait: AtomicPtr<c_void>,
+}
+
+impl EndWatch {
+    const TOLD: HANDLE = INVALID_HANDLE_VALUE;
+
+    fn start(pid: pid_t, process: HANDLE) -> Res<()> {
+        let mut own = std::ptr::null_mut();
+        // SAFETY: a live handle of this process, copied for this process.
+        check(unsafe {
+            let me = GetCurrentProcess();
+            DuplicateHandle(me, process, me, &mut own, 0, 0, DUPLICATE_SAME_ACCESS)
+        })?;
+        let watch = Box::into_raw(Box::new(EndWatch {
+            pid,
+            process: own,
+            wait: AtomicPtr::default(),
+        }));
+        let mut wait = std::ptr::null_mut();
+        // SAFETY: the callback has the watch until both it and this function are done
+        // with it, and whichever is last ends it.
+        unsafe {
+            let flags = WT_EXECUTEONLYONCE;
+            let done = Some(on_end as _);
+            if RegisterWaitForSingleObject(&mut wait, own, done, watch.cast(), INFINITE, flags) == 0
+            {
+                let errno = last();
+                drop(Box::from_raw(watch));
+                return Err(errno);
+            }
+            if (*watch).wait.swap(wait, Ordering::AcqRel) == Self::TOLD {
+                Self::end(watch, wait);
+            }
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// Nobody else may use `watch` any more, whose registration is `wait`.
+    unsafe fn end(watch: *mut Self, wait: HANDLE) {
+        // SAFETY: the caller's promise. This does not wait for the callback, which may
+        // be the caller.
+        unsafe {
+            UnregisterWaitEx(wait, std::ptr::null_mut());
+            drop(Box::from_raw(watch));
+        }
+    }
+}
+
+impl Drop for EndWatch {
+    fn drop(&mut self) {
+        // SAFETY: this watch's own handle.
+        unsafe { CloseHandle(self.process) };
+    }
+}
+
+unsafe extern "system" fn on_end(watch: *mut c_void, _: bool) {
+    let watch = watch.cast::<EndWatch>();
+    // SAFETY: the watch is this callback's until it says that it is done.
+    let pid = unsafe { (*watch).pid };
     if let Some(ended) = with_children(|children| children.get(&pid).map(|c| Arc::clone(&c.ended)))
     {
         ended.notify();
@@ -448,8 +513,16 @@ unsafe extern "system" fn on_end(pid: *mut c_void, _: bool) {
         SIGCHLD,
         [pid as u64 | u64::from(unsafe { getuid() }) << 32, 0],
     );
+    // SAFETY: as above.
+    unsafe {
+        let wait = (*watch).wait.swap(EndWatch::TOLD, Ordering::AcqRel);
+        if !wait.is_null() {
+            EndWatch::end(watch, wait);
+        }
+    }
 }
 
+/// Starts a program that does not run yet: its caller has [`run`] it.
 fn start(
     program: &std::path::Path,
     arguments: &[CString],
@@ -489,16 +562,23 @@ fn start(
             std::ptr::null(),
             std::ptr::null(),
             1,
-            CREATE_UNICODE_ENVIRONMENT,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
             environment.as_ptr().cast(),
             directory.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
             &info,
             &mut process,
         )
     })?;
-    // SAFETY: a handle this function has no use for.
-    unsafe { CloseHandle(process.hThread) };
     Ok(process)
+}
+
+/// Lets a process [`start`] made run.
+fn run(process: &PROCESS_INFORMATION) {
+    // SAFETY: its first thread, for which nobody has a use after this.
+    unsafe {
+        ResumeThread(process.hThread);
+        CloseHandle(process.hThread);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -755,17 +835,15 @@ pub unsafe extern "C" fn posix_spawn(
                     },
                 )
             });
-            let mut wait = std::ptr::null_mut();
-            // SAFETY: a handle `reap` closes only once it is signalled, by when this
-            // wait has nothing left to look at.
-            RegisterWaitForSingleObject(
-                &mut wait,
-                started.hProcess,
-                Some(on_end),
-                pid as usize as *const c_void,
-                INFINITE,
-                WT_EXECUTEONLYONCE,
-            );
+            if EndWatch::start(pid, started.hProcess).is_err() {
+                // Nobody would hear of its end, and it has done nothing yet.
+                with_children(|children| children.remove(&pid));
+                TerminateProcess(started.hProcess, 0);
+                CloseHandle(started.hThread);
+                CloseHandle(started.hProcess);
+                return Err(EAGAIN);
+            }
+            run(&started);
             Ok(pid)
         })()
     };
@@ -800,6 +878,7 @@ pub unsafe extern "C" fn execve(
     };
     match started {
         Ok(started) => {
+            run(&started);
             let mut code = 0;
             // SAFETY: the new process's handle.
             unsafe {
