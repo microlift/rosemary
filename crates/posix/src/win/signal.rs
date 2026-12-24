@@ -20,10 +20,6 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, GetThreadContext, RtlCaptureContext,
     RtlRestoreContext, SetThreadContext,
 };
-use windows_sys::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    GetModuleHandleExW, GetModuleHandleW,
-};
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, ResumeThread, Sleep,
@@ -31,6 +27,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::errno::{Res, check, last, returning, status};
+use super::library;
 use super::lock::{Deferred, Held, Mutex};
 use super::thread::Thread;
 use super::*;
@@ -437,18 +434,6 @@ fn accessible(address: usize) -> bool {
     is_mapped(address as u64) || super::memory::mapping_access(address).is_some()
 }
 
-/// Whether `pc` is in a loaded library, and not in the program.
-fn in_library(pc: u64) -> bool {
-    const FLAGS: u32 =
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-    let mut module = std::ptr::null_mut();
-    // SAFETY: an address that is only looked up; null names the program.
-    unsafe {
-        GetModuleHandleExW(FLAGS, pc as *const u16, &mut module) != 0
-            && module != GetModuleHandleW(std::ptr::null())
-    }
-}
-
 unsafe extern "system" fn on_exception(pointers: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: what Windows passes a vectored handler.
     unsafe {
@@ -470,12 +455,24 @@ unsafe extern "system" fn on_exception(pointers: *mut EXCEPTION_POINTERS) -> i32
             // A system library may be ready for its own. No other code here is, and
             // Windows looks for one that is by unwinding frames that generated code
             // does not describe.
-            if code == EXCEPTION_STACK_OVERFLOW || in_library((*(*pointers).ContextRecord).Rip) {
+            if code == EXCEPTION_STACK_OVERFLOW
+                || library::contains((*(*pointers).ContextRecord).Rip)
+            {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             terminate(info.si_signo);
         }
         let context = (*pointers).ContextRecord;
+        // The program protects its own memory to be told of who touches it, a library
+        // included.
+        let address = info.fields[4] as usize;
+        if (*(*pointers).ExceptionRecord).ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+            && library::contains((*context).Rip)
+            && !super::memory::may_be_reserved(address)
+            && library::is_ready(&*context)
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         if (*(*pointers).ExceptionRecord).ExceptionCode == EXCEPTION_BREAKPOINT {
             // The processor reports a breakpoint once past it; Windows steps back.
             (*context).Rip += 1;

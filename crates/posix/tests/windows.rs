@@ -590,6 +590,26 @@ fn a_blocked_signal_waits_until_it_is_let_through() {
 }
 
 #[test]
+fn a_library_handles_its_own_fault_before_the_program() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn IsBadReadPtr(at: *const c_void, len: usize) -> i32;
+    }
+    static CAUGHT: AtomicI32 = AtomicI32::new(0);
+    extern "C" fn handler(_: c_int, _: *mut siginfo_t, _: *mut c_void) {
+        CAUGHT.fetch_add(1, Ordering::Relaxed);
+        unsafe { _exit(1) };
+    }
+    let _held = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    handle(SIGSEGV, handler, 0);
+    unsafe {
+        assert_eq!(IsBadReadPtr(0x2340 as *const c_void, 4), 1);
+        signal(SIGSEGV, SIG_DFL);
+    }
+    assert_eq!(CAUGHT.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn a_signal_interrupts_another_thread_running_or_waiting() {
     static COUNT: AtomicI32 = AtomicI32::new(0);
     static STOP: AtomicI32 = AtomicI32::new(0);

@@ -758,6 +758,16 @@ pub fn mapping_access(at: usize) -> Option<c_int> {
     (info.State == MEM_COMMIT || reserved).then(|| page_access(&info))
 }
 
+/// Whether `at` is in a mapping made here, or may be: the table may be in use.
+pub(crate) fn may_be_reserved(at: usize) -> bool {
+    let Some(info) = query(at) else {
+        return false;
+    };
+    RESERVATIONS
+        .try_lock()
+        .is_none_or(|table| table.contains_key(&(info.AllocationBase as usize)))
+}
+
 /// The lowest and highest addresses a program can have mapped.
 pub fn address_limits() -> Range<usize> {
     let mut info = SYSTEM_INFO::default();

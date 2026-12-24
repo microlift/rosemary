@@ -19,6 +19,7 @@ pub(crate) mod errno;
 mod event;
 mod fd;
 mod file;
+mod library;
 mod local;
 mod locale;
 mod lock;
