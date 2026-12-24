@@ -1951,6 +1951,7 @@ pub mod video {
         pub const CORE: i32 = 0x0001;
         pub const COMPATIBILITY: i32 = 0x0002;
     }
+        pub const CONTEXT_FLAGS: i32 = 19;
 
     /// The `SDL_EventType` values this tree acts on.
     pub mod event_type {
@@ -1961,6 +1962,9 @@ pub mod video {
         pub const DISPLAY_DESKTOP_MODE_CHANGED: u32 = 0x155;
         pub const DISPLAY_CURRENT_MODE_CHANGED: u32 = 0x156;
         pub const WINDOW_EXPOSED: u32 = 0x204;
+    /// The `SDL_GLContextFlag` this tree asks for.
+    pub const FORWARD_COMPATIBLE_CONTEXT: i32 = 0x0002;
+
         pub const WINDOW_MOVED: u32 = 0x205;
         pub const WINDOW_RESIZED: u32 = 0x206;
         pub const WINDOW_PIXEL_SIZE_CHANGED: u32 = 0x207;

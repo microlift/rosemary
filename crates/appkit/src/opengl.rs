@@ -515,7 +515,10 @@ fn apply(format: Id) -> bool {
 /// Ask SDL for a core profile of `major.minor`.
 fn request_core(major: i32, minor: i32) -> bool {
     use sdl3::video::attr;
-    sdl3::video::gl_set_attribute(attr::CONTEXT_PROFILE_MASK, sdl3::video::profile::CORE)
+    // As every core context on a Mac is, and as a Mac's own driver, which is under
+    // Wine there, insists.
+    sdl3::video::gl_set_attribute(attr::CONTEXT_FLAGS, sdl3::video::FORWARD_COMPATIBLE_CONTEXT)
+        && sdl3::video::gl_set_attribute(attr::CONTEXT_PROFILE_MASK, sdl3::video::profile::CORE)
         && sdl3::video::gl_set_attribute(attr::CONTEXT_MAJOR_VERSION, major)
         && sdl3::video::gl_set_attribute(attr::CONTEXT_MINOR_VERSION, minor)
 }
