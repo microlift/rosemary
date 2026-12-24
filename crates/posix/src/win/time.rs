@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Time::{
 
 use super::errno::{Res, check, returning, status};
 use super::file::{to_unix, units};
-use super::lock::Mutex;
+use super::zone::Zone;
 use super::*;
 
 const NANOS: i64 = 1_000_000_000;
@@ -260,11 +260,11 @@ pub unsafe extern "C" fn sleep(seconds: c_uint) -> c_uint {
     }
 }
 
-const DAY: i64 = 24 * 60 * 60;
+pub(super) const DAY: i64 = 24 * 60 * 60;
 
 /// Days from 1970 to a proleptic Gregorian date, by Howard Hinnant's algorithm, whose
 /// year starts in March.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(super) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = year - i64::from(month <= 2);
     let era = year.div_euclid(400);
     let of_era = year.rem_euclid(400);
@@ -287,6 +287,11 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
         shifted - 9
     };
     (year + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// The year of a day counted from 1970.
+pub(super) fn year_of(days: i64) -> i64 {
+    civil_from_days(days).0
 }
 
 fn broken_down(time: time_t) -> Res<tm> {
@@ -351,33 +356,19 @@ fn zone(year: u16) -> TIME_ZONE_INFORMATION {
     zone
 }
 
-/// A zone's abbreviation. Windows has only long names, whose initials are the usual
-/// abbreviation where there is one.
 fn zone_name(name: &[u16]) -> *const c_char {
-    use std::collections::HashMap;
-    use std::ffi::{CStr, CString};
-    static NAMES: Mutex<Option<HashMap<String, &'static CStr>>> = Mutex::new(None);
-    let name = super::path::from_wide(name).to_string_lossy().into_owned();
-    let mut names = NAMES.lock();
-    names
-        .get_or_insert_default()
-        .entry(name)
-        .or_insert_with_key(|name| {
-            let short: String = match name.contains(' ') {
-                true => name
-                    .split(' ')
-                    .filter_map(|word| word.chars().next())
-                    .collect(),
-                false => name.clone(),
-            };
-            let short = CString::new(short).unwrap_or_default();
-            // There are as many as there are zones.
-            Box::leak(short.into_boxed_c_str())
-        })
-        .as_ptr()
+    super::zone::abbreviation(&super::path::from_wide(name).to_string_lossy())
 }
 
 fn local(time: time_t) -> Res<tm> {
+    if let Some(zone) = Zone::chosen() {
+        let (period, summer) = zone.at(time);
+        let mut out = broken_down(time.checked_add(period.offset).ok_or(EOVERFLOW)?)?;
+        out.tm_isdst = c_int::from(summer);
+        out.tm_gmtoff = period.offset;
+        out.tm_zone = period.name.as_ptr();
+        return Ok(out);
+    }
     let utc = system_time(&broken_down(time)?);
     let zone = zone(utc.wYear);
     let mut there = SYSTEMTIME::default();
@@ -456,6 +447,11 @@ pub unsafe extern "C" fn mktime(time: *mut tm) -> time_t {
     unsafe {
         let wall = seconds_of(&*time);
         let result = broken_down(wall).and_then(|normal| {
+            if let Some(zone) = Zone::chosen() {
+                let seconds = zone.time_of(wall, (*time).tm_isdst);
+                *time = local(seconds)?;
+                return Ok(seconds);
+            }
             let there = system_time(&normal);
             let mut utc = SYSTEMTIME::default();
             check(TzSpecificLocalTimeToSystemTime(
@@ -492,6 +488,12 @@ pub static mut tzname: [*mut c_char; 2] = [c"GMT".as_ptr().cast_mut(); 2];
 pub unsafe extern "C" fn tzset() {
     // SAFETY: an object of this frame, and variables whose readers POSIX has wait.
     unsafe {
+        if let Some(zone) = Zone::chosen() {
+            let (standard, summer) = zone.periods();
+            timezone = -standard.offset;
+            tzname = [standard, summer.unwrap_or(standard)].map(|p| p.name.as_ptr().cast_mut());
+            return;
+        }
         let mut now = std::mem::zeroed();
         localtime_r(&time(std::ptr::null_mut()), &mut now);
         let zone = zone((now.tm_year + 1900) as u16);

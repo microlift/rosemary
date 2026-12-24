@@ -41,6 +41,7 @@ mod time;
 mod types;
 mod user;
 mod wide;
+mod zone;
 
 pub use consts::*;
 pub use copy::copy_checked;
