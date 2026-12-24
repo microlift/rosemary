@@ -21,8 +21,10 @@ const SLOT: usize = 16;
 /// Integer argument registers of the host's C convention, in argument order.
 #[cfg(target_arch = "aarch64")]
 pub const ARGUMENT_REGISTERS: usize = 8;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 pub const ARGUMENT_REGISTERS: usize = 6;
+#[cfg(all(target_arch = "x86_64", windows))]
+pub const ARGUMENT_REGISTERS: usize = 4;
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub const ARGUMENT_REGISTERS: usize = 0;
 
@@ -142,11 +144,14 @@ fn stub(register: usize, page: usize) -> [u8; SLOT] {
     code
 }
 
-/// One stub loading the `register`th SysV integer argument, its pair `page` bytes
+/// One stub loading the `register`th integer argument, its pair `page` bytes
 /// behind it.
 #[cfg(target_arch = "x86_64")]
 fn stub(register: usize, page: usize) -> [u8; SLOT] {
-    // rdi, rsi, rdx, rcx, r8, r9 as ModRM register numbers.
+    // As ModRM register numbers: rcx, rdx, r8, r9, or rdi, rsi, rdx, rcx, r8, r9.
+    #[cfg(windows)]
+    const REGISTERS: [u8; ARGUMENT_REGISTERS] = [1, 2, 8, 9];
+    #[cfg(not(windows))]
     const REGISTERS: [u8; ARGUMENT_REGISTERS] = [7, 6, 2, 1, 8, 9];
     const REX_W: u8 = 0x48;
     const REX_R: u8 = 0x04;

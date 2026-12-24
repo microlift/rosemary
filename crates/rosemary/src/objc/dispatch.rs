@@ -2203,7 +2203,12 @@ mod tests {
             agg.host_class(),
             Ok(crate::abi::aggregate::HostClass::Integer { words: 2 })
         );
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(windows)]
+        assert_eq!(
+            agg.host_class(),
+            Ok(crate::abi::aggregate::HostClass::Indirect)
+        );
+        #[cfg(all(target_arch = "x86_64", not(windows)))]
         assert_eq!(
             agg.host_class(),
             Ok(crate::abi::aggregate::HostClass::Eightbytes {

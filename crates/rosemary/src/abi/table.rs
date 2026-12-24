@@ -5346,6 +5346,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows passes structs through pointers, which lifted code does not"
+    )]
     fn aggregate_imports_use_the_table_without_shims() {
         use crate::abi::{Classification, classify};
         for abi in aggregate_signatures() {
