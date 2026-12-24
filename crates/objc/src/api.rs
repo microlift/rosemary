@@ -1385,7 +1385,10 @@ macro_rules! with_return_address {
         #[cfg(target_arch = "x86_64")]
         #[unsafe(naked)]
         pub unsafe extern "C" fn $name(object: Id) -> Id {
-            core::arch::naked_asm!("mov rsi, [rsp]", "jmp {target}", target = sym $target)
+            #[cfg(not(windows))]
+            core::arch::naked_asm!("mov rsi, [rsp]", "jmp {target}", target = sym $target);
+            #[cfg(windows)]
+            core::arch::naked_asm!("mov rdx, [rsp]", "jmp {target}", target = sym $target);
         }
         #[cfg(target_arch = "aarch64")]
         #[unsafe(naked)]

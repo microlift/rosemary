@@ -458,7 +458,7 @@ unsafe extern "C" fn msg_send() {
 }
 
 /// [`msg_send`] for x86-64, where this runtime is cross-built.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 #[unsafe(naked)]
 unsafe extern "C" fn msg_send() {
     // rdi = receiver, rsi = selector, rdx/rcx/r8/r9 and xmm0-7 the rest, and rax
@@ -556,7 +556,7 @@ unsafe extern "C" fn msg_send() {
 /// `rdx` rather than `rdi` and `rsi`. Everything else - the spill, the restore,
 /// the tail jump - is the same, because the implementation is entered with the
 /// registers the call site set, buffer included.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 #[unsafe(naked)]
 unsafe extern "C" fn msg_send_stret() {
     core::arch::naked_asm!(
@@ -700,12 +700,25 @@ pub fn entry_super2_stret() -> *const c_void {
     }
 }
 
+#[cfg(windows)]
+mod win64;
+#[cfg(windows)]
+use win64::{
+    forward_to_first_word, msg_send, msg_send_stret, msg_send_super, msg_send_super_stret,
+    msg_send_super2, msg_send_super2_stret,
+};
+#[cfg(windows)]
+pub(crate) use win64::{
+    msg_send_fixup, msg_send_stret_fixup, msg_send_super2_fixup, msg_send_super2_stret_fixup,
+};
+
 /// The two `Super` trampolines, which differ only in which lookup they call.
 ///
 /// Each is [`msg_send`] with two changes: the receiver is `[x0]`/`[rdi]` rather
 /// than the first argument itself, and it is put back into the argument register
 /// after the lookup - the implementation is entered as if it had been sent
 /// directly.
+#[cfg(not(windows))]
 macro_rules! super_trampoline {
     ($name:ident, $lookup:ident) => {
         #[cfg(target_arch = "aarch64")]
@@ -755,7 +768,7 @@ macro_rules! super_trampoline {
             )
         }
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(windows)))]
         #[unsafe(naked)]
         unsafe extern "C" fn $name() {
             core::arch::naked_asm!(
@@ -815,13 +828,15 @@ macro_rules! super_trampoline {
     };
 }
 
+#[cfg(not(windows))]
 super_trampoline!(msg_send_super, lookup_super);
+#[cfg(not(windows))]
 super_trampoline!(msg_send_super2, lookup_super2);
 
 /// The `_stret` spellings of the two above, which exist only on x86-64: the
 /// return buffer takes `rdi`, so the `objc_super` is in `rsi` and the selector
 /// in `rdx`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 macro_rules! super_stret_trampoline {
     ($name:ident, $lookup:ident) => {
         #[unsafe(naked)]
@@ -883,9 +898,9 @@ macro_rules! super_stret_trampoline {
     };
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 super_stret_trampoline!(msg_send_super_stret, lookup_super);
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 super_stret_trampoline!(msg_send_super2_stret, lookup_super2);
 
 /// Guest `objc_class` structures standing for classes of this runtime, keyed by
@@ -936,6 +951,7 @@ extern "C" fn unalias_class_c(addr: usize) -> usize {
 ///
 /// `$class` is the operand holding the receiver (or `objc_super.class`), which
 /// is translated through [`ALIASES`] when it falls in their range.
+#[cfg(not(windows))]
 macro_rules! fixup_trampoline {
     ($name:ident, $sel:literal, $class:literal, $target:ident) => {
         #[cfg(target_arch = "x86_64")]
@@ -998,14 +1014,18 @@ macro_rules! fixup_trampoline {
 }
 
 // `objc_super` is `{receiver, class}`; a super send's class is its second word.
+#[cfg(not(windows))]
 fixup_trampoline!(msg_send_fixup, "rsi", "rdi", msg_send);
+#[cfg(not(windows))]
 fixup_trampoline!(msg_send_stret_fixup, "rdx", "rsi", msg_send_stret);
+#[cfg(not(windows))]
 fixup_trampoline!(
     msg_send_super2_fixup,
     "rsi",
     "qword ptr [rdi + 8]",
     msg_send_super2
 );
+#[cfg(not(windows))]
 fixup_trampoline!(
     msg_send_super2_stret_fixup,
     "rdx",
@@ -1023,7 +1043,7 @@ pub fn entry_forward_to_first_word() -> *const c_void {
     forward_to_first_word as *const c_void
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 #[unsafe(naked)]
 unsafe extern "C" fn forward_to_first_word() {
     core::arch::naked_asm!(
