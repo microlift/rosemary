@@ -391,8 +391,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("a temp directory");
         let path = dir.join("existing");
         std::fs::write(&path, b"x").expect("a file to open");
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .expect("a mode of its own");
+        libc::os::fs::set_mode(&path, 0o600).expect("a mode of its own");
         let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
 
         // SAFETY: as above; the third argument is the stale register this shim
@@ -402,7 +401,7 @@ mod tests {
         // SAFETY: a descriptor this test just opened.
         unsafe { libc::close(fd) };
 
-        assert_eq!(permissions(&path), 0o600);
+        assert_eq!(permissions(&path), libc::os::fs::kept_mode(0o600, false));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -527,8 +526,8 @@ mod tests {
 
     /// A file's permission bits.
     fn permissions(path: &std::path::Path) -> u32 {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
+        use libc::os::fs::PermissionsExt;
+        libc::os::fs::metadata(path)
             .expect("the file exists")
             .permissions()
             .mode()

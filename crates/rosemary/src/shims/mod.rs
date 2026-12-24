@@ -26,6 +26,8 @@ pub mod printf;
 pub mod process;
 pub mod pthread;
 pub mod runtime;
+#[cfg(windows)]
+pub mod shimmed;
 pub mod stackprobe;
 pub mod stdio;
 pub mod sysvsem;

@@ -1,10 +1,16 @@
-use core::ffi::{c_int, c_void};
+#[cfg(not(windows))]
+use core::ffi::c_int;
+use core::ffi::c_void;
 
 use microlift::arch::x86_64::context::RegisterContext;
 
 use crate::abi::{Callbacks, GuestMemory, Result};
 use crate::shims::bind;
 
+/// Windows' C library has none, so this is the one a guest's `exit` runs.
+#[cfg(windows)]
+use darwin::bsd::posix::cxa_atexit as __cxa_atexit;
+#[cfg(not(windows))]
 unsafe extern "C" {
     /// libsystem's own, spelled `___cxa_atexit` in the Mach-O.
     fn __cxa_atexit(func: *const (), arg: *mut c_void, dso: *const ()) -> c_int;

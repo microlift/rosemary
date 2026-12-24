@@ -650,6 +650,9 @@ pub(crate) struct HostProviders {
     eager: machish::resolve::SyntheticDylib,
     /// What only lifted code is given. See [`crate::shims::ldt`].
     emulation: machish::resolve::SyntheticDylib,
+    /// See [`crate::shims::shimmed`].
+    #[cfg(windows)]
+    shimmed: machish::resolve::SyntheticDylib,
     native: NativeDylibProvider,
 }
 
@@ -696,6 +699,8 @@ impl HostProviders {
             opengl: crate::gl::provider(),
             eager: eager_binding_shims(),
             emulation: crate::shims::ldt::emulation_provider(),
+            #[cfg(windows)]
+            shimmed: crate::shims::shimmed::provider(),
             native,
         }
     }
@@ -722,6 +727,8 @@ impl HostProviders {
         providers.push(&self.openal);
         providers.push(&self.eager);
         providers.push(&self.emulation);
+        #[cfg(windows)]
+        providers.push(&self.shimmed);
         // Last, and only when the host's own libraries are allowed to answer at
         // all: under `darwin::strict` an import this tree does not implement goes
         // unbound and is named by `announce_unbound_imports` instead.
