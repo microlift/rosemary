@@ -603,11 +603,11 @@ impl Gpu {
         let levels = description.levels.max(1);
         let layers = description.layers.max(1);
         // Metal's new textures read as zeros; a reused heap range does not.
-        let reused = memory
-            .as_ref()
-            .and_then(|memory| memory.1)
-            .is_some_and(|(_, allocation)| !allocation.pristine);
-        let zeros = match reused && block_extent(description.format) != (1, 1) {
+        let stale = memory.as_ref().is_some_and(|memory| {
+            let reused = memory.1.is_some_and(|(_, allocation)| !allocation.pristine);
+            reused || !self.fresh_images_are_zero
+        });
+        let zeros = match stale && block_extent(description.format) != (1, 1) {
             true => Some(self.zero_source()?),
             false => None,
         };
@@ -649,7 +649,7 @@ impl Gpu {
                     &[barrier],
                 )
             };
-            if reused {
+            if stale {
                 gpu.zero_image(batch, *image, description, range, zeros);
             }
             Ok(())

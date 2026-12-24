@@ -6523,9 +6523,10 @@ fn a_new_texture_reads_zero_over_a_range_texels_were_written_to() {
             let clean = make();
             // SAFETY: a texture this test made.
             let image = unsafe { &object::body::<resource::Texture>(clean).image };
+            // A driver may want each image in memory of its own.
             reused |= image
                 .heap
-                .is_some_and(|(_, allocation)| !allocation.pristine);
+                .is_none_or(|(_, allocation)| !allocation.pristine);
             // SAFETY: as above.
             unsafe { get_bytes(clean, [0, 0, SIZE, SIZE], &mut read, row_bytes) };
             assert!(

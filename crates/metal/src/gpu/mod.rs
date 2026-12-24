@@ -156,6 +156,9 @@ pub struct Gpu {
     /// does: Metal's `hasUnifiedMemory`, which decides whether a managed
     /// buffer needs a copy of its own in device memory.
     pub(crate) unified_memory: bool,
+    /// Whether an image in memory the driver has only just handed over reads as zeros,
+    /// as Metal promises and Vulkan does not.
+    fresh_images_are_zero: bool,
     /// Whether the device reports what each memory heap has left
     /// (`VK_EXT_memory_budget`).
     memory_budget: bool,
@@ -960,6 +963,14 @@ impl Gpu {
         let unified_memory = unified_memory
             && !TEST_WITHOUT_UNIFIED_MEMORY.load(std::sync::atomic::Ordering::Acquire);
 
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut versions = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // A Vulkan older than the structure leaves it as it is.
+        // SAFETY: the physical device belongs to this live instance; the chain lives here.
+        unsafe { instance.get_physical_device_properties2(physical, &mut versions) };
+        // Apple's drivers fill a private texture with magenta.
+        let fresh_images_are_zero = driver.driver_id != vk::DriverId::MOLTENVK;
+
         let depth_stencil_resolve = resolve_support.map(|support| DepthStencilResolve {
             renderpass2: depth_stencil_resolve_extension
                 .then(|| ash::khr::create_renderpass2::Device::new(instance, &device)),
@@ -1021,6 +1032,7 @@ impl Gpu {
             memory,
             limits: properties.limits,
             unified_memory,
+            fresh_images_are_zero,
             memory_budget,
             layouts: Mutex::new(HashMap::new()),
             render_passes: Mutex::new(Default::default()),
