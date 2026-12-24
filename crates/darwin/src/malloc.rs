@@ -61,10 +61,10 @@
 #![cfg(not(target_os = "macos"))]
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
+use std::sync::Once;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicUsize, Ordering,
 };
-use std::sync::{Once, OnceLock};
 
 use libmimalloc_sys as mi;
 
@@ -1704,9 +1704,7 @@ crate::variadic! {
 
 /// [`malloc_printf`]'s arguments as a `va_list`.
 unsafe extern "C" fn malloc_vprintf(format: *const c_char, args: std::ffi::VaList) {
-    unsafe extern "C" {
-        fn vasprintf(out: *mut *mut c_char, format: *const c_char, ap: std::ffi::VaList) -> c_int;
-    }
+    use crate::sprintf::vasprintf;
     if format.is_null() {
         return;
     }
@@ -2533,7 +2531,7 @@ pub extern "C" fn malloc_enter_process_memory_limit_warn_mode() {}
 
 /// `void malloc_memory_event_handler(unsigned long event)`: pressure relief
 /// for every zone, whatever the event.
-pub extern "C" fn malloc_memory_event_handler(_event: std::ffi::c_ulong) {
+pub extern "C" fn malloc_memory_event_handler(_event: libc::c_ulong) {
     // SAFETY: every registered zone, greedily.
     unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
 }
@@ -2790,7 +2788,7 @@ mod tests {
     /// Run `test` in a child process, which libmalloc's report of a memory
     /// error must end.
     fn aborts_in_child(test: &str, report: &str) {
-        use std::os::unix::process::ExitStatusExt;
+        use libc::os::process::ExitStatusExt;
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("malloc::tests::{test}"), "--nocapture"])
             .env(CHILD, test)
@@ -3618,6 +3616,7 @@ mod tests {
     /// The fork handlers take the registry lock and every zone's, and give
     /// them back on both sides.
     #[test]
+    #[cfg_attr(windows, ignore = "no fork")]
     fn fork_handlers_lock_and_release_every_zone() {
         in_child("fork_handlers_child");
     }

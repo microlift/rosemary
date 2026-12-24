@@ -1,8 +1,6 @@
 use std::ffi::{VaList, c_char, c_int, c_void};
 
-unsafe extern "C" {
-    fn vasprintf(out: *mut *mut c_char, format: *const c_char, ap: VaList) -> c_int;
-}
+use crate::sprintf::vasprintf;
 
 /// `int asl_vlog(aslclient, aslmsg, int level, const char *format, va_list)`, sent to
 /// the host's logger as `syslog` would be: ASL's levels are syslog's priorities.
