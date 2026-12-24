@@ -237,7 +237,7 @@ pub unsafe extern "C" fn FindFolder(
     found_volume: *mut i16,
     found_directory: *mut i32,
 ) -> i16 {
-    use std::os::unix::fs::MetadataExt;
+    use libc::os::fs::MetadataExt;
     let mut reference = [0_u8; FS_REF_BYTES];
     // SAFETY: storage for a whole `FSRef`.
     let status = unsafe { FSFindFolder(volume, kind, create, reference.as_mut_ptr().cast()) };
@@ -248,7 +248,7 @@ pub unsafe extern "C" fn FindFolder(
     let Some(path) = (unsafe { load(reference.as_ptr().cast()) }) else {
         return FNF_ERR as i16;
     };
-    let Ok(metadata) = std::fs::metadata(&path) else {
+    let Ok(metadata) = libc::os::fs::metadata(&path) else {
         return DIR_NF_ERR as i16;
     };
     if !found_volume.is_null() {
@@ -282,7 +282,7 @@ pub unsafe extern "C" fn FSPathMakeRef(
         return PARAM_ERR;
     };
     let path = prefix::ns::host_path(text);
-    let directory = match std::fs::metadata(&path) {
+    let directory = match libc::os::fs::metadata(&path) {
         Ok(metadata) => metadata.is_dir(),
         Err(_) if darwin::images::virtual_directory(text) => true,
         Err(_) => return FNF_ERR,
@@ -490,7 +490,7 @@ mod tests {
     /// see nothing else about the eighty bytes.
     #[test]
     fn a_reference_round_trips_and_compares_equal() {
-        let dir = std::env::temp_dir();
+        let dir = prefix::ns::to_guest(&libc::os::fs::temp_dir()).unwrap();
         let path = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
         let mut first = [0_u8; FS_REF_BYTES];
         let mut second = [0_u8; FS_REF_BYTES];
@@ -865,10 +865,10 @@ static VOLUMES: Mutex<Option<Vec<Volume>>> = Mutex::new(None);
 /// whichever question is asked first and so that a caller walking the volumes
 /// by index finds one at index 1 - which is where the walk starts.
 fn volumes(held: &mut Option<Vec<Volume>>) -> &mut Vec<Volume> {
-    use std::os::unix::fs::MetadataExt;
+    use libc::os::fs::MetadataExt;
     let table = held.get_or_insert_with(Vec::new);
     if table.is_empty()
-        && let Ok(metadata) = std::fs::metadata("/")
+        && let Ok(metadata) = libc::os::fs::metadata("/")
     {
         table.push(Volume {
             device: metadata.dev(),
@@ -884,10 +884,10 @@ fn volumes(held: &mut Option<Vec<Volume>>) -> &mut Vec<Volume> {
 /// definition - a mount point is exactly where the device number changes - and
 /// it needs no second view of the filesystem to be kept in step with the first.
 fn mount_point(path: &std::path::Path, device: u64) -> PathBuf {
-    use std::os::unix::fs::MetadataExt;
+    use libc::os::fs::MetadataExt;
     let mut at = path.to_path_buf();
     while let Some(parent) = at.parent().map(PathBuf::from) {
-        match std::fs::metadata(&parent) {
+        match libc::os::fs::metadata(&parent) {
             Ok(metadata) if metadata.dev() == device => at = parent,
             _ => break,
         }
@@ -1019,7 +1019,7 @@ pub unsafe extern "C" fn FSGetCatalogInfo(
         );
         return PARAM_ERR as i16;
     }
-    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+    let Ok(metadata) = libc::os::fs::symlink_metadata(&path) else {
         return FNF_ERR as i16;
     };
     if !catalog_info.is_null() && which != 0 {
@@ -1055,8 +1055,13 @@ pub unsafe extern "C" fn FSGetCatalogInfo(
 /// metadata; the ones the Mac keeps and this host does not - the Finder's own
 /// sixteen bytes, a backup date - are zero, which is what an unset one is
 /// there too.
-fn fill(out: &mut CatalogInfo, which: u32, path: &std::path::Path, metadata: &std::fs::Metadata) {
-    use std::os::unix::fs::MetadataExt;
+fn fill(
+    out: &mut CatalogInfo,
+    which: u32,
+    path: &std::path::Path,
+    metadata: &libc::os::fs::Metadata,
+) {
+    use libc::os::fs::MetadataExt;
 
     if which & info::NODE_FLAGS != 0 {
         out.node_flags = match metadata.is_dir() {
@@ -1076,7 +1081,7 @@ fn fill(out: &mut CatalogInfo, which: u32, path: &std::path::Path, metadata: &st
     if which & info::PARENT_DIR_ID != 0 {
         out.parent_dir_id = path
             .parent()
-            .and_then(|parent| std::fs::metadata(parent).ok())
+            .and_then(|parent| libc::os::fs::metadata(parent).ok())
             .map_or(0, |parent| parent.ino() as u32);
     }
     // The Mac keeps a creation date and this host does not always; `birthtime`

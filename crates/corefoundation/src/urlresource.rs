@@ -246,8 +246,12 @@ const PACKAGE_EXTENSIONS: &[&str] = &[
 /// for their documents; with no such database here, a package or file whose
 /// extension only an application declares is a plain package, or has the
 /// dynamic identifier [`crate::uti`] makes for its extension.
-fn type_identifier(guest: &str, path: &std::path::Path, metadata: &std::fs::Metadata) -> String {
-    use std::os::unix::fs::PermissionsExt;
+fn type_identifier(
+    guest: &str,
+    path: &std::path::Path,
+    metadata: &libc::os::fs::Metadata,
+) -> String {
+    use libc::os::fs::PermissionsExt;
     let extension = path
         .extension()
         .and_then(|e| e.to_str())
@@ -320,8 +324,8 @@ fn volume_of(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn device_of(path: &std::path::Path) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|m| m.dev())
+    use libc::os::fs::MetadataExt;
+    libc::os::fs::metadata(path).ok().map(|m| m.dev())
 }
 
 /// The total and available bytes of the filesystem holding `path`.
@@ -353,7 +357,7 @@ pub fn property(guest: &str, key: &str) -> Option<CFTypeRef> {
     };
     // `symlink_metadata`, because every question here is about the name the URL
     // holds rather than about what a symlink points at.
-    let metadata = || std::fs::symlink_metadata(path).ok();
+    let metadata = || libc::os::fs::symlink_metadata(path).ok();
     Some(match key {
         NAME | LOCALIZED_NAME => {
             // No localised display name: a `.localized` folder's strings are
@@ -385,7 +389,7 @@ pub fn property(guest: &str, key: &str) -> Option<CFTypeRef> {
         IS_SYMBOLIC_LINK => crate::collections::boolean(metadata()?.is_symlink()),
         FILE_SIZE => number(metadata()?.len()),
         TOTAL_FILE_ALLOCATED_SIZE => {
-            use std::os::unix::fs::MetadataExt;
+            use libc::os::fs::MetadataExt;
             let metadata = metadata()?;
             if metadata.is_dir() {
                 return None;
@@ -395,7 +399,7 @@ pub fn property(guest: &str, key: &str) -> Option<CFTypeRef> {
         // Equal for two URLs naming one file, and only then: the device and
         // inode, as Apple's own identifier is built from.
         FILE_RESOURCE_IDENTIFIER => {
-            use std::os::unix::fs::MetadataExt;
+            use libc::os::fs::MetadataExt;
             let metadata = metadata()?;
             let mut bytes = metadata.dev().to_le_bytes().to_vec();
             bytes.extend_from_slice(&metadata.ino().to_le_bytes());
@@ -420,7 +424,7 @@ pub fn property(guest: &str, key: &str) -> Option<CFTypeRef> {
             crate::string::from_bytes(name.as_bytes(), false)
         }
         FILE_RESOURCE_TYPE => {
-            use std::os::unix::fs::FileTypeExt;
+            use libc::os::fs::FileTypeExt;
             let kind = metadata()?.file_type();
             let name = if kind.is_dir() {
                 TYPE_DIRECTORY
@@ -661,13 +665,13 @@ pub unsafe extern "C" fn CFURLCreateFromFileSystemRepresentationRelativeToBase(
     // SAFETY: the caller states the bytes are readable.
     let bytes = unsafe { std::slice::from_raw_parts(buffer, length as usize) };
     let path = String::from_utf8_lossy(bytes);
-    let base_path = (!std::path::Path::new(&*path).is_absolute())
+    let base_path = (!path.starts_with('/'))
         .then(|| unsafe { crate::url::as_url(base) }.and_then(|b| b.file_path()))
         .flatten();
     match base_path {
         Some(base_path) => {
-            let joined = std::path::Path::new(&base_path).join(&*path);
-            crate::url::new_file_url(&joined.to_string_lossy(), is_directory != 0)
+            let joined = format!("{}/{path}", base_path.trim_end_matches('/'));
+            crate::url::new_file_url(&joined, is_directory != 0)
         }
         // SAFETY: the caller's buffer, as above.
         None => unsafe {
@@ -717,7 +721,7 @@ pub unsafe extern "C" fn CFURLCreateDataAndPropertiesFromResource(
         return 0;
     };
     if data.is_null() {
-        let exists = std::fs::metadata(prefix::ns::host_path(&path)).is_ok();
+        let exists = libc::os::fs::metadata(prefix::ns::host_path(&path)).is_ok();
         set_error(if exists { 0 } else { NOT_FOUND });
         return Boolean::from(exists);
     }
@@ -840,7 +844,7 @@ impl Enumerator {
             if self.options & options::SKIP_INVISIBLES != 0 && is_hidden(&path) {
                 continue;
             }
-            let is_dir = std::fs::metadata(&path).is_ok_and(|m| m.is_dir());
+            let is_dir = libc::os::fs::metadata(&path).is_ok_and(|m| m.is_dir());
             let guest = match dir {
                 "/" => format!("/{name}"),
                 _ => format!("{}/{name}", dir.trim_end_matches('/')),
@@ -1109,7 +1113,7 @@ mod tests {
 
     #[test]
     fn a_dotfile_is_hidden_and_an_app_is_a_package() {
-        let dir = std::env::temp_dir().join("rosemary-urlresource");
+        let dir = libc::os::fs::temp_dir().join("rosemary-urlresource");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Thing.app")).expect("a package to look at");
         std::fs::write(dir.join(".secret"), b"x").expect("a dotfile to look at");
@@ -1128,7 +1132,7 @@ mod tests {
     /// capacity of it is not zero - the two answers `QStorageInfo` is made of.
     #[test]
     fn a_path_has_a_volume_with_a_capacity() {
-        let volume = volume_of(&std::env::temp_dir());
+        let volume = volume_of(&libc::os::fs::temp_dir());
         assert!(volume.is_dir(), "{volume:?}");
         let (total, available) = capacity(&volume).expect("a mounted filesystem has a size");
         assert!(total > 0, "a volume with no bytes at all");
@@ -1136,15 +1140,16 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "every file may be run")]
     fn items_have_finders_type_identifiers() {
         crate::bootstrap();
-        let dir = std::env::temp_dir().join(format!("rosemary-types-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-types-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Thing.app")).expect("an app");
         std::fs::create_dir_all(dir.join("Plain")).expect("a folder");
         std::fs::write(dir.join("notes.txt"), b"x").expect("a text file");
         std::fs::write(dir.join("blob"), b"x").expect("a file without an extension");
-        std::os::unix::fs::symlink("notes.txt", dir.join("link")).expect("a symlink");
+        libc::os::fs::symlink("notes.txt", dir.join("link")).expect("a symlink");
         let type_of = |name: &str| {
             let guest = dir.join(name).to_str().expect("UTF-8").to_string();
             let value = property(&guest, TYPE_IDENTIFIER).expect("a type identifier");
@@ -1171,6 +1176,7 @@ mod tests {
     }
 
     fn walk(dir: &std::path::Path, options: u64) -> Vec<String> {
+        let dir = prefix::ns::to_guest(dir).expect("a guest spelling");
         let url = crate::url::new_file_url(dir.to_str().expect("UTF-8"), true);
         // SAFETY: a file URL this test made.
         let enumerator = unsafe {
@@ -1202,7 +1208,8 @@ mod tests {
     #[test]
     fn a_directory_enumerator_lists_and_descends() {
         crate::bootstrap();
-        let dir = std::env::temp_dir().join(format!("rosemary-enumerate-{}", std::process::id()));
+        let dir =
+            libc::os::fs::temp_dir().join(format!("rosemary-enumerate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub/deeper")).expect("a tree");
         std::fs::create_dir_all(dir.join("Thing.app/Contents")).expect("a package");

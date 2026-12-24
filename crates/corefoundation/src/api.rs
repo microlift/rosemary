@@ -3263,7 +3263,7 @@ pub unsafe extern "C" fn CFURLWriteBookmarkDataToFile(
     if std::fs::symlink_metadata(&at).is_ok_and(|m| !m.is_dir()) {
         let _ = std::fs::remove_file(&at);
     }
-    u8::from(std::os::unix::fs::symlink(prefix::ns::host_path(&target), &at).is_ok())
+    u8::from(libc::os::fs::symlink(prefix::ns::host_path(&target), &at).is_ok())
 }
 
 /// `CFDataRef CFURLCreateBookmarkDataFromFile(CFAllocatorRef, CFURLRef, CFErrorRef *)`
@@ -3277,7 +3277,7 @@ pub unsafe extern "C" fn CFURLCreateBookmarkDataFromFile(
     let Some((_, at)) = url_paths(file) else {
         return std::ptr::null();
     };
-    let Ok(target) = std::fs::read_link(&at) else {
+    let Ok(target) = libc::os::fs::read_link(&at) else {
         return std::ptr::null();
     };
     let guest = prefix::ns::to_guest(&target).unwrap_or(target);
@@ -3383,17 +3383,15 @@ pub unsafe extern "C" fn CFURLCreateWithFileSystemPathRelativeToBase(
     let Ok(path) = std::str::from_utf8(&path_bytes) else {
         return std::ptr::null();
     };
-    if std::path::Path::new(path).is_absolute() {
+    if path.starts_with('/') {
         return crate::url::new_file_url(path, directory != 0);
     }
     let Some(base_path) = (unsafe { crate::url::as_url(base) }).and_then(|base| base.file_path())
     else {
         return crate::url::new_file_url(path, directory != 0);
     };
-    let joined = std::path::Path::new(&base_path).join(path);
-    joined.to_str().map_or(std::ptr::null(), |path| {
-        crate::url::new_file_url(path, directory != 0)
-    })
+    let joined = format!("{}/{path}", base_path.trim_end_matches('/'));
+    crate::url::new_file_url(&joined, directory != 0)
 }
 
 pub unsafe extern "C" fn CFURLCreateWithString(

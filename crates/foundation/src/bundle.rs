@@ -193,7 +193,7 @@ impl Layout {
         // that does not exist. Symlinks are kept, as `_NSGetExecutablePath`
         // keeps them: a `.app` linked in from elsewhere looks for its data
         // beside the link, not beside its target.
-        let absolute = std::path::absolute(executable).ok();
+        let absolute = libc::os::fs::absolute(executable).ok();
         let executable = absolute.as_deref().unwrap_or(executable);
         let macos = executable.parent()?;
         if macos.file_name()? != "MacOS" {
@@ -227,7 +227,7 @@ impl Layout {
     /// `.bundle` with a resource beside its binary in `MacOS` has no other way
     /// to say which one it is.
     pub fn at(root: &Path) -> Option<Layout> {
-        let absolute = root.canonicalize().ok();
+        let absolute = libc::os::fs::canonicalize(root).ok();
         let root = absolute.as_deref().unwrap_or(root);
         let contents = root.join("Contents");
         if !contents.is_dir() {
@@ -1311,6 +1311,7 @@ mod tests {
     /// named after it, at the top level as a framework's is; one it does not
     /// know is no bundle at all.
     #[test]
+    #[cfg_attr(windows, ignore = "needs a prefix, where / is no drive")]
     fn a_provided_framework_is_a_bundle_with_its_executable_at_the_top() {
         darwin::images::install(darwin::images::Loader {
             virtual_directory: |path| {
@@ -1356,7 +1357,7 @@ mod tests {
 
     #[test]
     fn package_info_prefers_pkginfo_then_the_plist_then_the_extension() {
-        let root = std::env::temp_dir().join("rosemary-bundle-package-info");
+        let root = libc::os::fs::temp_dir().join("rosemary-bundle-package-info");
         let _ = std::fs::remove_dir_all(&root);
         let make = |name: &str, plist: Option<&str>, pkg: Option<&str>| {
             let contents = root.join(name).join("Contents");
@@ -1382,7 +1383,7 @@ mod tests {
 
     /// Build a bundle-shaped directory, since the claim is about shape.
     fn scratch(name: &str, info: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("rosemary-bundle-{name}"));
+        let root = libc::os::fs::temp_dir().join(format!("rosemary-bundle-{name}"));
         let _ = std::fs::remove_dir_all(&root);
         let app = root.join("Thing.app");
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
@@ -1462,21 +1463,21 @@ mod tests {
 
     #[test]
     fn a_framework_version_directory_is_a_bundle_at_its_own_path() {
-        let root = std::env::temp_dir().join("rosemary-bundle-framework");
+        let root = libc::os::fs::temp_dir().join("rosemary-bundle-framework");
         let _ = std::fs::remove_dir_all(&root);
         let version = root.join("Thing.framework/Versions/1.0");
         std::fs::create_dir_all(version.join("Resources")).unwrap();
         std::fs::write(version.join("Resources/Info.plist"), INFO).unwrap();
         std::fs::write(version.join("Thing"), b"").unwrap();
-        std::os::unix::fs::symlink("1.0", root.join("Thing.framework/Versions/Current")).unwrap();
-        std::os::unix::fs::symlink(
+        libc::os::fs::symlink("1.0", root.join("Thing.framework/Versions/Current")).unwrap();
+        libc::os::fs::symlink(
             "Versions/Current/Resources",
             root.join("Thing.framework/Resources"),
         )
         .unwrap();
 
         let layout = Layout::at(&version).expect("a bundle");
-        assert_eq!(layout.root, version.canonicalize().unwrap());
+        assert_eq!(layout.root, libc::os::fs::canonicalize(&version).unwrap());
         assert_eq!(layout.executable, layout.root.join("Thing"));
         assert_eq!(layout.identifier(), Some("com.example.thing"));
         assert!(layout.resource("Info", "plist").is_some());
