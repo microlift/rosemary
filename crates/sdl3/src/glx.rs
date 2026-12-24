@@ -5,7 +5,8 @@
 //! one to share with may be current on another. GLX takes it as an argument.
 
 use crate::{GlContext, Window, video};
-use std::ffi::{CStr, c_int, c_long, c_uchar, c_ulong, c_void};
+use libc::c_ulong;
+use std::ffi::{CStr, c_int, c_long, c_uchar, c_void};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 

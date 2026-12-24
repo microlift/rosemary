@@ -252,6 +252,14 @@ mod tests {
             // SAFETY: each caller names the prototype GL declares.
             unsafe { std::mem::transmute_copy(&found) }
         }
+        // A compatibility context may be older than the language below.
+        const SHADING_LANGUAGE_VERSION: u32 = 0x8B8C;
+        let string: unsafe extern "C" fn(u32) -> *const std::ffi::c_char = get(c"glGetString");
+        // SAFETY: a context is current, whose answer is a C string.
+        let version = unsafe { CStr::from_ptr(string(SHADING_LANGUAGE_VERSION)) };
+        if version.to_bytes() < b"1.50".as_slice() {
+            return;
+        }
         let create: unsafe extern "C" fn(u32) -> u32 = get(c"glCreateShader");
         let compile: unsafe extern "C" fn(u32) = get(c"glCompileShader");
         let status: unsafe extern "C" fn(u32, u32, *mut i32) = get(c"glGetShaderiv");

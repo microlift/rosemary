@@ -230,8 +230,11 @@ mod tests {
         let window = video::create_window(c"test", 1, 1, flags).expect("GL window");
         let main = video::gl_create_context(window).expect("GL context");
         let panel = video::gl_create_context(window).expect("GL context");
-        let is_array: unsafe extern "C" fn(u32) -> u8 =
-            unsafe { std::mem::transmute(video::gl_proc_address(c"glIsVertexArray").unwrap()) };
+        // Core since OpenGL 3.0, which the default context may be older than.
+        let Some(is_array) = video::gl_proc_address(c"glIsVertexArray") else {
+            return;
+        };
+        let is_array: unsafe extern "C" fn(u32) -> u8 = unsafe { std::mem::transmute(is_array) };
         let (mut mains, mut panels) = (0, 0);
         unsafe {
             assert!(video::gl_make_current(window, main));

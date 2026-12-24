@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 mod cocoa;
 pub mod compositor;
 pub mod desktop;
+#[cfg(not(windows))]
 mod glx;
 #[cfg(any(test, feature = "test-support"))]
 pub mod isolated;
@@ -19,6 +20,8 @@ pub mod wayland;
 pub mod wayland_mask;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod wayland_overlay;
+#[cfg(windows)]
+mod wgl;
 pub mod x11_mask;
 
 pub mod init {
@@ -427,6 +430,8 @@ fn library() -> Option<*mut c_void> {
     static HANDLE: OnceLock<usize> = OnceLock::new();
     let handle = *HANDLE.get_or_init(|| {
         for name in [
+            #[cfg(windows)]
+            c"SDL3.dll",
             c"libSDL3.so.0",
             c"libSDL3.so",
             c"libSDL3.0.dylib",
@@ -665,7 +670,10 @@ pub fn available() -> bool {
 }
 
 pub fn refusal() -> &'static str {
-    "this host has no SDL3: install it from your package manager"
+    match cfg!(windows) {
+        true => "this host has no SDL3: put SDL3.dll beside rosemary.exe",
+        false => "this host has no SDL3: install it from your package manager",
+    }
 }
 
 /// SDL's last error, for a diagnostic.
@@ -1943,7 +1951,9 @@ pub mod video {
         pub const ACCELERATED_VISUAL: i32 = 15;
         pub const CONTEXT_MAJOR_VERSION: i32 = 17;
         pub const CONTEXT_MINOR_VERSION: i32 = 18;
+        pub const CONTEXT_FLAGS: i32 = 19;
         pub const CONTEXT_PROFILE_MASK: i32 = 20;
+        pub const SHARE_WITH_CURRENT_CONTEXT: i32 = 21;
     }
 
     /// `SDL_GLProfile`.
@@ -1951,7 +1961,9 @@ pub mod video {
         pub const CORE: i32 = 0x0001;
         pub const COMPATIBILITY: i32 = 0x0002;
     }
-        pub const CONTEXT_FLAGS: i32 = 19;
+
+    /// The `SDL_GLContextFlag` this tree asks for.
+    pub const FORWARD_COMPATIBLE_CONTEXT: i32 = 0x0002;
 
     /// The `SDL_EventType` values this tree acts on.
     pub mod event_type {
@@ -1962,9 +1974,6 @@ pub mod video {
         pub const DISPLAY_DESKTOP_MODE_CHANGED: u32 = 0x155;
         pub const DISPLAY_CURRENT_MODE_CHANGED: u32 = 0x156;
         pub const WINDOW_EXPOSED: u32 = 0x204;
-    /// The `SDL_GLContextFlag` this tree asks for.
-    pub const FORWARD_COMPATIBLE_CONTEXT: i32 = 0x0002;
-
         pub const WINDOW_MOVED: u32 = 0x205;
         pub const WINDOW_RESIZED: u32 = 0x206;
         pub const WINDOW_PIXEL_SIZE_CHANGED: u32 = 0x207;
@@ -4559,6 +4568,9 @@ pub mod video {
         share: GlContext,
         version: Option<(i32, i32, i32)>,
     ) -> Result<GlContext, String> {
+        #[cfg(windows)]
+        return crate::wgl::create_shared(window, share, version);
+        #[cfg(not(windows))]
         match host_is_x11() && !egl::in_use() {
             true => crate::glx::create_shared(window, share, version),
             false => egl::create_shared_for(window, share, version),
@@ -4889,8 +4901,8 @@ pub mod video {
                 let path = (devices.query_device)(device as *mut c_void, DRM_RENDER_NODE_FILE);
                 (!path.is_null()).then(|| CStr::from_ptr(path))
             }?;
-            let node = std::fs::metadata(path.to_str().ok()?).ok()?;
-            Some(std::os::unix::fs::MetadataExt::rdev(&node))
+            let node = libc::os::fs::metadata(path.to_str().ok()?).ok()?;
+            Some(libc::os::fs::MetadataExt::rdev(&node))
         }
 
         /// The modifiers a dma-buf of `fourcc` can have for GL to draw into
@@ -4938,7 +4950,7 @@ pub mod video {
 
         /// One plane of a dma-buf.
         pub struct Plane<'a> {
-            pub fd: std::os::fd::BorrowedFd<'a>,
+            pub fd: libc::os::fd::BorrowedFd<'a>,
             pub offset: u32,
             pub stride: u32,
         }
@@ -4956,7 +4968,7 @@ pub mod video {
                 modifier: u64,
                 planes: &[Plane<'_>],
             ) -> Result<Image, String> {
-                use std::os::fd::AsRawFd;
+                use libc::os::fd::AsRawFd;
                 let (Some(egl), Some(images), Some((display, _))) =
                     (egl(), dmabuf_images(), display_and_config())
                 else {
@@ -5030,6 +5042,7 @@ pub mod video {
             (!display.is_null()).then_some((display, config))
         }
 
+        #[cfg(not(windows))]
         /// Whether SDL's GL is EGL-backed, once it has made a GL window.
         pub(super) fn in_use() -> bool {
             display_and_config().is_some()
@@ -5144,6 +5157,9 @@ pub mod video {
     /// A GL entry point by name, which is how the `gl*` imports are satisfied.
     pub fn gl_proc_address(name: &CStr) -> Option<*mut c_void> {
         let f = api()?.SDL_GL_GetProcAddress?;
+        #[cfg(windows)]
+        let found = crate::wgl::proc_address(f, name);
+        #[cfg(not(windows))]
         // SAFETY: a NUL-terminated name.
         let found = unsafe { f(name.as_ptr()) };
         (!found.is_null()).then_some(found)
