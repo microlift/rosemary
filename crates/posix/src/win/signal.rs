@@ -768,7 +768,7 @@ fn send_to_process(info: siginfo_t) {
     }
     let taker = super::thread::all()
         .into_iter()
-        .find(|thread| thread.signals.mask() & wanted == 0);
+        .find(|thread| thread.signals.mask() & wanted == 0 && !thread.ended());
     match taker {
         Some(thread) => send_to(&thread, info),
         None => PROCESS_PENDING.add(info),
@@ -780,9 +780,9 @@ pub(crate) fn from_outside(signo: c_int, fields: [u64; 2]) {
     let mut info = info(signo, SI_KERNEL);
     info.fields[..2].copy_from_slice(&fields);
     let me = unsafe { super::thread::gettid() } as u32;
-    let taker = super::thread::all()
-        .into_iter()
-        .find(|thread| thread.id != me && thread.signals.mask() & bit(signo) == 0);
+    let taker = super::thread::all().into_iter().find(|thread| {
+        thread.id != me && thread.signals.mask() & bit(signo) == 0 && !thread.ended()
+    });
     match taker {
         Some(thread) => send_to(&thread, info),
         None => PROCESS_PENDING.add(info),
