@@ -526,6 +526,14 @@ pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
 }
 
+pub fn reserve(fd: RawFd, offset: libc::off_t, length: libc::off_t) -> io::Result<()> {
+    // SAFETY: takes no pointer.
+    match unsafe { libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, offset, length) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 pub fn errno_location() -> *mut libc::c_int {
     // SAFETY: takes no argument and returns this thread's own slot.
     unsafe { libc::__errno_location() }

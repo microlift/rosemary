@@ -203,6 +203,27 @@ pub fn host_symbol(name: &str) -> Option<u64> {
     (!found.is_null()).then(|| found as usize as u64)
 }
 
+/// [`host_symbol`], from the host's own libSystem alone. A macOS host has the
+/// frameworks this runtime links loaded too, and the default search finds them.
+fn host_libsystem_symbol(name: &str) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let c = CString::new(name).ok()?;
+        // SAFETY: a library every process has loaded, so this only takes a
+        // reference, and a null-terminated name.
+        let found = unsafe {
+            let system = libc::dlopen(c"/usr/lib/libSystem.B.dylib".as_ptr(), libc::RTLD_NOLOAD);
+            if system.is_null() {
+                return None;
+            }
+            libc::dlsym(system, c.as_ptr())
+        };
+        (!found.is_null()).then(|| found as usize as u64)
+    }
+    #[cfg(not(target_os = "macos"))]
+    host_symbol(name)
+}
+
 /// Make sure the libraries a guest's imports come out of are loaded before
 /// anything asks for a symbol.
 ///
@@ -238,18 +259,19 @@ fn load_host_libraries() {
 /// `None` has two causes that a caller may want to tell apart - the name is
 /// [`divergent`], or nothing anywhere defines it - and [`refusal`] says which.
 pub fn symbol(symbol: &str) -> Option<u64> {
-    implemented_variant(symbol, implemented).or_else(|| guest_host_symbol(symbol))
+    implemented_variant(symbol, implemented).or_else(|| guest_host_symbol(symbol, host_symbol))
 }
 
 /// [`symbol`] as libSystem's own image answers it: this crate's modules and the
 /// host fallback, without the providers [`register_provider`] added. A `dlsym`
 /// on a libSystem handle must not find a framework's names.
 pub fn own_symbol(symbol: &str) -> Option<u64> {
-    implemented_variant(symbol, own).or_else(|| guest_host_symbol(symbol))
+    implemented_variant(symbol, own).or_else(|| guest_host_symbol(symbol, host_libsystem_symbol))
 }
 
-/// The host's definition of `symbol`, unless a guest may not be handed it.
-fn guest_host_symbol(symbol: &str) -> Option<u64> {
+/// The host's definition of `symbol`, by `find`, unless a guest may not be
+/// handed it.
+fn guest_host_symbol(symbol: &str, find: fn(&str) -> Option<u64>) -> Option<u64> {
     let name = base_name(symbol);
     if divergent::contains(name)
         || strict::enabled()
@@ -258,7 +280,7 @@ fn guest_host_symbol(symbol: &str) -> Option<u64> {
     {
         return None;
     }
-    host_symbol(name)
+    find(name)
 }
 
 /// Refuse, in a host resolver, every name this crate never lets fall through

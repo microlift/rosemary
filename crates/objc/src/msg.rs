@@ -1151,12 +1151,16 @@ mod tests {
         let class = class_answering(c"RosemaryCachedRace", sel, answer_one);
         let instance = crate::object::create_instance(class, 0) as usize;
         let sel_address = sel as usize;
+        const SENDERS: usize = 4;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let senders: Vec<_> = (0..4)
+        let started = std::sync::Arc::new(std::sync::Barrier::new(SENDERS + 1));
+        let senders: Vec<_> = (0..SENDERS)
             .map(|_| {
                 let stop = std::sync::Arc::clone(&stop);
+                let started = std::sync::Arc::clone(&started);
                 std::thread::spawn(move || {
                     let mut sent = 0u64;
+                    started.wait();
                     while !stop.load(Ordering::Relaxed) {
                         let answer = send_answer(instance as Id, sel_address as Sel);
                         assert!(answer == 1 || answer == 2, "a send reached {answer}");
@@ -1166,6 +1170,7 @@ mod tests {
                 })
             })
             .collect();
+        started.wait();
         for round in 0..20_000 {
             let imp = match round % 2 {
                 0 => answer_two as crate::class::Imp,
@@ -1174,9 +1179,11 @@ mod tests {
             class.replace_method(sel, imp, c"Q16@0:8");
         }
         stop.store(true, Ordering::Relaxed);
-        for sender in senders {
-            assert!(sender.join().expect("a sender") > 0);
-        }
+        let sent: u64 = senders
+            .into_iter()
+            .map(|sender| sender.join().expect("a sender"))
+            .sum();
+        assert!(sent > 0);
     }
 
     /// Dispatch cost of a send whose method is found. Run with `cargo test

@@ -230,6 +230,9 @@ fn pid() -> i32 {
 
 /// How long a process waits for a server it launched to start listening.
 const STARTUP: Duration = Duration::from_secs(5);
+/// How long a process waits for an idle server to leave before giving up on a
+/// successor. Longer than an empty launchd takes to exit.
+const SUCCESSION: Duration = Duration::from_secs(10);
 /// How long after a failure before trying again.
 const RETRY: Duration = Duration::from_secs(2);
 
@@ -261,6 +264,48 @@ fn open(config: &Config, launch: bool) -> io::Result<Client> {
     }
 }
 
+/// Check in on a fresh connection, if this process has said who it is.
+fn introduce(client: &mut Client, checkin: Option<&mut Checkin>) -> io::Result<()> {
+    let Some(checkin) = checkin else {
+        return Ok(());
+    };
+    checkin.pid = pid();
+    match client.call(&Request::Checkin(checkin.clone()))? {
+        // From now on this process is who the server says, and a later
+        // checkin - a `fork` child's, or one after the server restarted
+        // - says so rather than inheriting afresh.
+        Reply::CheckedIn {
+            server_pid,
+            credentials,
+            launchd,
+            image,
+        } => {
+            LAUNCHD.store(launchd, Ordering::Relaxed);
+            SERVER_PID.store(server_pid, Ordering::Relaxed);
+            IMAGE.store(image, Ordering::Relaxed);
+            checkin.credentials = credentials;
+            checkin.fresh = false;
+            checkin.setid = Default::default();
+            Ok(())
+        }
+        Reply::Leaving => Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "the last server is still shutting down",
+        )),
+        Reply::Refused(why) => Err(io::Error::other(why)),
+        _ => Err(io::Error::other("unexpected reply to a checkin")),
+    }
+}
+
+/// Whether `error` is what a server that left, or is leaving, gives a process
+/// that had just reached it.
+fn left(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+    )
+}
+
 /// Make sure `session` has a connection that is this process's own, checking
 /// in on a fresh one.
 fn ensure(session: &mut Session, launch: bool) -> Option<()> {
@@ -282,32 +327,20 @@ fn ensure(session: &mut Session, launch: bool) -> Option<()> {
     if session.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
         return None;
     }
-    let attempt = open(config, launch).and_then(|mut client| {
-        if let Some(checkin) = &mut session.checkin {
-            checkin.pid = pid();
-            match client.call(&Request::Checkin(checkin.clone()))? {
-                // From now on this process is who the server says, and a later
-                // checkin - a `fork` child's, or one after the server restarted
-                // - says so rather than inheriting afresh.
-                Reply::CheckedIn {
-                    server_pid,
-                    credentials,
-                    launchd,
-                    image,
-                } => {
-                    LAUNCHD.store(launchd, Ordering::Relaxed);
-                    SERVER_PID.store(server_pid, Ordering::Relaxed);
-                    IMAGE.store(image, Ordering::Relaxed);
-                    checkin.credentials = credentials;
-                    checkin.fresh = false;
-                    checkin.setid = Default::default();
-                }
-                Reply::Refused(why) => return Err(io::Error::other(why)),
-                _ => return Err(io::Error::other("unexpected reply to a checkin")),
+    let deadline = Instant::now() + SUCCESSION;
+    let attempt = loop {
+        let attempt = open(config, launch).and_then(|mut client| {
+            introduce(&mut client, session.checkin.as_mut())?;
+            Ok(client)
+        });
+        match attempt {
+            // Its successor is started once it is gone.
+            Err(e) if launch && left(&e) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
             }
+            attempt => break attempt,
         }
-        Ok(client)
-    });
+    };
     match attempt {
         Ok(client) => {
             session.client = Some(client);

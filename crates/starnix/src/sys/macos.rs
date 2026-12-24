@@ -696,6 +696,11 @@ pub fn folds_case(directory: &CStr) -> bool {
     unsafe { libc::pathconf(directory.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
 }
 
+// `F_PREALLOCATE` counts from the end of the file, not from an offset.
+pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub fn errno_location() -> *mut libc::c_int {
     // SAFETY: takes no argument and returns this thread's own slot.
     unsafe { libc::__error() }
@@ -716,11 +721,18 @@ fn xattr_options(follow: bool) -> libc::c_int {
     if follow { 0 } else { libc::XATTR_NOFOLLOW }
 }
 
+/// Darwin answers the length of a value for a null buffer only: an empty one is
+/// too short for it, and refused with `ERANGE`.
+fn xattr_buffer(buf: &mut [u8]) -> *mut libc::c_void {
+    match buf.is_empty() {
+        true => std::ptr::null_mut(),
+        false => buf.as_mut_ptr().cast(),
+    }
+}
+
 pub fn xattr_get_fd(fd: RawFd, name: &CStr, buf: &mut [u8]) -> io::Result<usize> {
     // SAFETY: a NUL-terminated name and a buffer of its own length.
-    xattr_result(unsafe {
-        libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0)
-    })
+    xattr_result(unsafe { libc::fgetxattr(fd, name.as_ptr(), xattr_buffer(buf), buf.len(), 0, 0) })
 }
 
 pub fn xattr_get_path(path: &CStr, name: &CStr, buf: &mut [u8], follow: bool) -> io::Result<usize> {
@@ -729,7 +741,7 @@ pub fn xattr_get_path(path: &CStr, name: &CStr, buf: &mut [u8], follow: bool) ->
         libc::getxattr(
             path.as_ptr(),
             name.as_ptr(),
-            buf.as_mut_ptr().cast(),
+            xattr_buffer(buf),
             buf.len(),
             0,
             xattr_options(follow),

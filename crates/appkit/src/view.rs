@@ -4848,6 +4848,10 @@ mod tests {
     /// Whichever was last given a picture: a view that takes a new surface
     /// gives its overlay up and sets it again.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
     fn overlapping_overlays_are_stacked_as_their_views_are() {
         const BELOW: [u8; 4] = [0, 0, 255, 255];
         const ABOVE: [u8; 4] = [0, 255, 0, 255];

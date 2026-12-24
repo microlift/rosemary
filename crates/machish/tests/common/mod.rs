@@ -23,53 +23,46 @@ pub fn is_mach_o(bytes: &[u8]) -> bool {
     )
 }
 
-/// Where compiled fixtures are cached.
-fn fixture_dir() -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fixtures");
+/// Compile `source` into an x86_64 Mach-O called `name` and return its bytes.
+///
+/// In a directory of its own: tests run at once, and two that share a fixture
+/// would otherwise write and read the same file.
+fn compile(name: &str, extension: &str, source: &str, flags: &[&str]) -> Option<Vec<u8>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "fixture-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&dir).expect("create fixture dir");
-    dir
+    let src = dir.join(format!("{name}.{extension}"));
+    let out = dir.join(name);
+    let built = std::fs::write(&src, source).is_ok()
+        && Command::new("cc")
+            .args(["-arch", "x86_64"])
+            .args(flags)
+            .arg("-o")
+            .arg(&out)
+            .arg(&src)
+            .status()
+            .is_ok_and(|status| status.success());
+    let bytes = built.then(|| std::fs::read(&out).ok()).flatten();
+    let _ = std::fs::remove_dir_all(&dir);
+    bytes
 }
 
 /// Whether this host can build x86_64 Mach-O binaries.
 pub fn can_build_x86_64() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| {
-        let dir = fixture_dir();
-        let src = dir.join("probe.c");
-        if std::fs::write(&src, "int main(void){return 0;}").is_err() {
-            return false;
-        }
-        Command::new("cc")
-            .args(["-arch", "x86_64", "-o"])
-            .arg(dir.join("probe"))
-            .arg(&src)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    })
+    *OK.get_or_init(|| compile("probe", "c", "int main(void){return 0;}", &[]).is_some())
 }
 
 pub fn build_x86_64(name: &str, source: &str, extra: &[&str]) -> Option<Vec<u8>> {
     if !can_build_x86_64() {
         return None;
     }
-    let dir = fixture_dir();
-    let src = dir.join(format!("{name}.c"));
-    let out = dir.join(name);
-    std::fs::write(&src, source).ok()?;
-
-    let status = Command::new("cc")
-        .args(["-arch", "x86_64"])
-        .args(extra)
-        .arg("-o")
-        .arg(&out)
-        .arg(&src)
-        .status()
-        .ok()?;
-    if !status.success() {
-        return None;
-    }
-    std::fs::read(&out).ok()
+    compile(name, "c", source, extra)
 }
 
 pub fn can_build_objc_x86_64() -> bool {
@@ -87,23 +80,8 @@ pub fn build_objc_x86_64_flags(name: &str, source: &str, extra: &[&str]) -> Opti
     if !can_build_x86_64() {
         return None;
     }
-    let dir = fixture_dir();
-    let src = dir.join(format!("{name}.m"));
-    let out = dir.join(name);
-    std::fs::write(&src, source).ok()?;
-
-    let status = Command::new("cc")
-        .args(["-arch", "x86_64", "-framework", "Foundation"])
-        .args(extra)
-        .arg("-o")
-        .arg(&out)
-        .arg(&src)
-        .status()
-        .ok()?;
-    if !status.success() {
-        return None;
-    }
-    std::fs::read(&out).ok()
+    let flags = [&["-framework", "Foundation"], extra].concat();
+    compile(name, "m", source, &flags)
 }
 
 /// Skip the calling test with an explanatory note.

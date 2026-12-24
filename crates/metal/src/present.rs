@@ -3810,8 +3810,9 @@ fn window_teardown_between_readback_identity_lookup_and_publish_never_queues_sta
     use std::time::Duration;
 
     // SDL has one process-wide video owner, which must also perform real
-    // window destruction. Isolate it from other libtest video owners.
-    if !sdl3::isolated::run_here() {
+    // window destruction. Isolate it from other libtest video owners. The dummy
+    // driver, as Cocoa makes windows only on the main thread.
+    if !sdl3::isolated::run_here_with_dummy_video() {
         return;
     }
 

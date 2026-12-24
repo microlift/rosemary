@@ -2584,6 +2584,21 @@ mod tests {
         (n, got[0])
     }
 
+    /// Sends this process `host`, delivered before this returns.
+    fn send_self(host: c_int) {
+        // A macOS queue sees what is sent to the process, never to one thread.
+        // Elsewhere the handler does the counting, and only a signal to this
+        // thread is sure to have run it by now.
+        // SAFETY: the caller has made sure the signal is harmless.
+        unsafe {
+            if cfg!(target_os = "macos") {
+                libc::kill(libc::getpid(), host);
+            } else {
+                libc::pthread_kill(libc::pthread_self(), host);
+            }
+        }
+    }
+
     /// A signal whose default action is to do nothing is still reported, with
     /// the number of deliveries since the last report.
     #[test]
@@ -2599,11 +2614,8 @@ mod tests {
         };
         assert_eq!(collect(queue, Some(&add)).0, 0, "nothing delivered yet");
         let host = crate::signal::signal_to_host(SIGWINCH).expect("a host signal");
-        // SAFETY: a signal this process takes by default as a no-op.
-        unsafe {
-            libc::pthread_kill(libc::pthread_self(), host);
-            libc::pthread_kill(libc::pthread_self(), host);
-        }
+        send_self(host);
+        send_self(host);
         let (n, event) = collect(queue, None);
         assert_eq!(n, 1);
         assert_eq!(event.ident, SIGWINCH as usize);
@@ -2631,8 +2643,7 @@ mod tests {
             ..Kevent::default()
         };
         assert_eq!(collect(queue, Some(&change)).0, 0);
-        // SAFETY: ignored, so this returns.
-        unsafe { libc::pthread_kill(libc::pthread_self(), host) };
+        send_self(host);
         let (n, event) = collect(queue, None);
         assert_eq!((n, event.data), (1, 1));
 
@@ -3774,7 +3785,20 @@ mod tests {
             ext: [0, 500],
             ..Kevent64::default()
         };
-        assert_eq!(kevent64_one(queue.0, &[timer], 0).0, 0);
+        // No room for an event: the timer may well have fired already.
+        // SAFETY: one change and no events.
+        let n = unsafe {
+            kevent64(
+                queue.0,
+                &raw const timer,
+                1,
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(n, 0);
         let limit = libc::timespec {
             tv_sec: 2,
             tv_nsec: 0,
@@ -3793,10 +3817,9 @@ mod tests {
             )
         };
         assert_eq!(n, 1);
-        assert_eq!(
-            (event.ident, event.filter, event.data),
-            (2, EVFILT_TIMER, 1)
-        );
+        assert_eq!((event.ident, event.filter), (2, EVFILT_TIMER));
+        // Darwin counts every interval that passed before the event was read.
+        assert!(event.data >= 1);
         let remove = Kevent64 {
             flags: EV_DELETE,
             ..timer

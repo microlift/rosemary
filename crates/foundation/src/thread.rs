@@ -1573,6 +1573,9 @@ mod tests {
 
     #[test]
     fn a_detached_block_runs_on_a_thread_of_its_own() {
+        // Before the block's thread ends, or this thread's object may be made
+        // where that one's was.
+        let (here, main) = (current(), main());
         let block = crate::block::fake::block(block_body as *const c_void);
         // SAFETY: `+detachNewThreadWithBlock:` is `void (id, SEL, id)`.
         unsafe {
@@ -1584,8 +1587,8 @@ mod tests {
         };
         wait_until("the block", || BLOCK_RAN_ON.load(Ordering::SeqCst) != 0);
         let ran_on = BLOCK_RAN_ON.load(Ordering::SeqCst) as Id;
-        assert_ne!(ran_on, current());
-        assert_ne!(ran_on, main());
+        assert_ne!(ran_on, here);
+        assert_ne!(ran_on, main);
     }
 
     #[test]

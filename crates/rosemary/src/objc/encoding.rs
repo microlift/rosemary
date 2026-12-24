@@ -307,6 +307,10 @@ fn group(b: &[u8], at: &mut usize, depth: usize) -> Result<Aggregate, &'static s
             skip_quoted(b, at);
             continue;
         }
+        if c == b'b' {
+            bitfields(b, at, &mut agg)?;
+            continue;
+        }
         let member = one_member(b, at, depth)?;
         place(&mut agg, &member)?;
     }
@@ -326,6 +330,52 @@ fn one_member(b: &[u8], at: &mut usize, depth: usize) -> Result<Aggregate, &'sta
                 align: width,
                 leaves: vec![Leaf { ty, offset: 0 }],
             })
+        }
+    }
+}
+
+/// The bits in the `unsigned int` a run of bitfields is taken to be declared as.
+const BITFIELD_UNIT: u32 = u32::BITS;
+
+/// A run of `b<width>` members, appended to `agg` as the words it fills.
+///
+/// FIXME (ACCURACY): the encoding drops the declared type, which decides the
+/// run's alignment and padding. `unsigned int`, which `NSDecimal` uses, is
+/// assumed; a run that does not fill whole ones is refused.
+fn bitfields(b: &[u8], at: &mut usize, agg: &mut Aggregate) -> Result<(), &'static str> {
+    const PARTIAL: &str = "a run of bitfields does not fill whole words, so its layout is unknown";
+    let word = Aggregate {
+        size: width_of(T::UnsignedWord),
+        align: width_of(T::UnsignedWord),
+        leaves: vec![Leaf {
+            ty: T::UnsignedWord,
+            offset: 0,
+        }],
+    };
+    let mut used = 0u32;
+    loop {
+        match b.get(*at) {
+            Some(b'"') => skip_quoted(b, at),
+            Some(b'b') => {
+                *at += 1;
+                let mut width = 0u32;
+                while let Some(digit) = b.get(*at).filter(|c| c.is_ascii_digit()) {
+                    width = width
+                        .saturating_mul(10)
+                        .saturating_add(u32::from(digit - b'0'));
+                    *at += 1;
+                }
+                used = used.saturating_add(width);
+                if width == 0 || used > BITFIELD_UNIT {
+                    return Err(PARTIAL);
+                }
+                if used == BITFIELD_UNIT {
+                    place(agg, &word)?;
+                    used = 0;
+                }
+            }
+            _ if used == 0 => return Ok(()),
+            _ => return Err(PARTIAL),
         }
     }
 }
@@ -461,12 +511,27 @@ mod tests {
     }
 
     #[test]
+    fn a_run_of_bitfields_is_the_word_it_fills() {
+        // `-[NSDecimalNumber decimalValue]`, as Apple encodes it.
+        let sig = signature("{?=b8b4b1b1b18[8S]}16@0:8").expect("decimalValue");
+        let Shape::Struct(decimal) = &sig.shapes[0] else {
+            panic!("NSDecimal is a structure")
+        };
+        assert_eq!((decimal.size, decimal.align), (20, 4));
+        assert_eq!(decimal.leaves.len(), 9);
+        assert_eq!(decimal.leaves[0].ty, T::UnsignedWord);
+        assert_eq!(decimal.leaves[1].offset, 4);
+    }
+
+    #[test]
     fn every_refusal_names_what_it_is_refusing() {
         for (encoding, needle) in [
             ("v@:(u=id)", "union"),
             ("v@:{S=}", "no members"),
             ("D@:", "long double"),
             ("v@:b3", "bitfield"),
+            ("v@:{S=b3}", "bitfields"),
+            ("v@:{S=b16b20b28}", "bitfields"),
             ("?@:", "unknown"),
             ("", "empty"),
             ("v@:z", "unrecognised"),

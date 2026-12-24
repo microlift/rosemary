@@ -81,18 +81,22 @@ mod tests {
     /// other.
     #[test]
     fn a_registered_allocator_is_the_one_that_is_called() {
-        use std::sync::atomic::AtomicU32;
+        use std::cell::Cell;
 
-        static ALLOCATED: AtomicU32 = AtomicU32::new(0);
-        static FREED: AtomicU32 = AtomicU32::new(0);
+        // Only this thread's calls are counted: every other test's reach the
+        // registered allocator too while it is in place.
+        std::thread_local! {
+            static ALLOCATED: Cell<u32> = const { Cell::new(0) };
+            static FREED: Cell<u32> = const { Cell::new(0) };
+        }
 
         unsafe extern "C" fn counting_malloc(size: usize) -> *mut c_void {
-            ALLOCATED.fetch_add(1, Ordering::Relaxed);
+            let _ = ALLOCATED.try_with(|n| n.set(n.get() + 1));
             // SAFETY: the host's own, with the caller's size.
             unsafe { libc::malloc(size) }
         }
         unsafe extern "C" fn counting_free(block: *mut c_void) {
-            FREED.fetch_add(1, Ordering::Relaxed);
+            let _ = FREED.try_with(|n| n.set(n.get() + 1));
             // SAFETY: a block `counting_malloc` returned.
             unsafe { libc::free(block) };
         }
@@ -105,8 +109,8 @@ mod tests {
         assert!(is_registered());
         // SAFETY: a size this test asks for and immediately frees.
         unsafe { guest_free(guest_malloc(32)) };
-        assert_eq!(ALLOCATED.load(Ordering::Relaxed), 1);
-        assert_eq!(FREED.load(Ordering::Relaxed), 1);
+        assert_eq!(ALLOCATED.get(), 1);
+        assert_eq!(FREED.get(), 1);
         register(was_malloc, was_free);
     }
 }

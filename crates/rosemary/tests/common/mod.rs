@@ -29,8 +29,50 @@ pub fn can_build_x86_64() -> bool {
     })
 }
 
+/// The fixture `name`, made by `build` the first time this process asks for it.
+/// Tests run at once, and one that rebuilt a fixture would take it from under
+/// another that is running it.
+fn build_once(
+    name: &str,
+    source: &str,
+    flags: &[&str],
+    build: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    struct Fixture {
+        recipe: (String, Vec<String>),
+        built: OnceLock<Option<String>>,
+    }
+    static FIXTURES: Mutex<Option<HashMap<String, Arc<Fixture>>>> = Mutex::new(None);
+
+    let recipe = (
+        source.to_string(),
+        flags.iter().map(|f| f.to_string()).collect(),
+    );
+    let fixture = FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default()
+        .entry(name.to_string())
+        .or_insert_with(|| {
+            Arc::new(Fixture {
+                recipe: recipe.clone(),
+                built: OnceLock::new(),
+            })
+        })
+        .clone();
+    assert!(fixture.recipe == recipe, "two fixtures are named {name}");
+    fixture.built.get_or_init(build).clone()
+}
+
 /// Compile `source` into an x86_64 Mach-O and return its path.
 pub fn build_x86_64(name: &str, source: &str, extra: &[&str]) -> Option<String> {
+    let flags = [&["-arch", "x86_64"], extra].concat();
+    build_once(name, source, &flags, || compile_x86_64(name, source, extra))
+}
+
+fn compile_x86_64(name: &str, source: &str, extra: &[&str]) -> Option<String> {
     if !can_build_x86_64() {
         return None;
     }
@@ -2051,6 +2093,10 @@ pub fn build_native(name: &str, source: &str) -> Option<String> {
 }
 
 pub fn build_native_with(name: &str, source: &str, extra: &[&str]) -> Option<String> {
+    build_once(name, source, extra, || compile_native(name, source, extra))
+}
+
+fn compile_native(name: &str, source: &str, extra: &[&str]) -> Option<String> {
     let dir = fixture_dir();
     let src = dir.join(format!("{name}.c"));
     let out = dir.join(name);
@@ -2404,6 +2450,17 @@ pub fn test_prefix() -> String {
         .join(format!("rosemary-test-prefix-{name}"))
         .to_string_lossy()
         .into_owned()
+}
+
+/// A prefix whose Darwin base is `arch`'s, for a guest that needs an image out
+/// of it, or `None` where that base is not cached: a test does not download one.
+pub fn prefix_with_base(arch: &str) -> Option<String> {
+    let directory = format!("{}-{arch}", test_prefix());
+    let created = driver_command()
+        .args(["prefix", "create", &directory, "--arch", arch])
+        .output()
+        .expect("running the driver");
+    created.status.success().then_some(directory)
 }
 
 /// [`Command`] for the driver, isolated from this user's prefix.

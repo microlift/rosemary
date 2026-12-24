@@ -16,9 +16,9 @@ pub fn run_here() -> bool {
     run_here_with_env(&[])
 }
 
-/// Isolate a clipboard-only test from both libtest threads and the host's real
-/// desktop clipboard. SDL's dummy video backend keeps clipboard contents local
-/// to the subprocess; parallel text tests cannot overwrite each other's data.
+/// As [`run_here`], on SDL's dummy video backend: for a test of clipboard
+/// contents, which it keeps local to the subprocess, or one that must have a
+/// window, which Cocoa makes only on the main thread and libtest is not on it.
 pub fn run_here_with_dummy_video() -> bool {
     run_here_with_env(&[("SDL_VIDEODRIVER", "dummy")])
 }

@@ -213,6 +213,14 @@ fn run(mode: &str, engine: &str) {
         skip!("cannot build Mach-O OpenGL fixture")
     }
     let path = fixture().expect("compile the OpenGL fixture");
+    // GLU is an image of the base, for one architecture.
+    let arch = match engine {
+        "--native" => std::env::consts::ARCH,
+        _ => "x86_64",
+    };
+    let Some(prefix) = common::prefix_with_base(arch) else {
+        skip!("no {arch} Darwin base is cached")
+    };
     let output = common::driver_command()
         .args([
             "run",
@@ -227,7 +235,7 @@ fn run(mode: &str, engine: &str) {
         ])
         .env("ROSEMARY_OBJC", "builtin")
         .env("ROSEMARY_BUNDLED", "1")
-        .env("ROSEMARY_PREFIX", "off")
+        .env("ROSEMARY_PREFIX", prefix)
         .env("ROSEMARY_LIBC", "builtin")
         .output()
         .unwrap();

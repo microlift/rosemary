@@ -504,16 +504,18 @@ mod tests {
         assert_eq!(r, -1);
     }
 
-    /// What makes holding the object necessary: unheld, a replacement's id
-    /// is the original's.
+    /// What makes holding the object necessary: unheld, a later object gets a
+    /// freed one's id. How many are freed in between depends on xnu's per-CPU
+    /// caches, so this looks for any of them.
     #[test]
     fn unheld_object_ids_are_recycled() {
         const ATTEMPTS: usize = 1024;
         let host = map_shared(0, HOST_PAGE);
+        let mut freed = Vec::new();
         let recycled = (0..ATTEMPTS).any(|_| {
-            let before = host_identity(host, HOST_PAGE);
-            recycle(host, HOST_PAGE);
-            host_identity(host, HOST_PAGE) == before
+            freed.push(host_identity(host, HOST_PAGE).unwrap());
+            map_shared(host, HOST_PAGE);
+            freed.contains(&host_identity(host, HOST_PAGE).unwrap())
         });
         assert!(recycled);
     }

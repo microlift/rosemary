@@ -1047,6 +1047,20 @@ mod tests {
         }
     }
 
+    /// Whether the write end is closed now, or soon: a process another test
+    /// spawned inherits these descriptors, and holds them until it exits.
+    fn writer_closes(probe: RawFd) -> bool {
+        const PATIENCE_MS: libc::c_int = 30_000;
+        let mut poll = libc::pollfd {
+            fd: probe,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one live `pollfd`.
+        unsafe { libc::poll(&mut poll, 1, PATIENCE_MS) };
+        writer_closed(probe)
+    }
+
     fn writer_closed(probe: RawFd) -> bool {
         let mut byte = 0u8;
         // SAFETY: reads at most one byte into a local.
@@ -1067,7 +1081,7 @@ mod tests {
         assert_eq!(t.host(7), Err(libc::EBADF));
         assert!(!writer_closed(probe));
         drop(t);
-        assert!(writer_closed(probe));
+        assert!(writer_closes(probe));
         // SAFETY: closes descriptors this test owns.
         unsafe {
             libc::close(probe);
@@ -1156,7 +1170,7 @@ mod tests {
         child.close(1).unwrap();
         assert!(!writer_closed(probe), "entry 5 still names it");
         t.close(5).unwrap();
-        assert!(writer_closed(probe));
+        assert!(writer_closes(probe));
         // SAFETY: closes a descriptor this test owns.
         unsafe { libc::close(probe) };
     }

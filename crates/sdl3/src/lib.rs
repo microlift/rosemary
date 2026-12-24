@@ -5490,7 +5490,7 @@ pub mod video {
     #[cfg(test)]
     #[test]
     fn destroyed_window_cannot_requeue_vulkan_initialization_after_metadata_lookup() {
-        if !crate::isolated::run_here() {
+        if !crate::isolated::run_here_with_dummy_video() {
             return;
         }
         let window = create_window(c"late Vulkan initialization", 120, 90, 0).unwrap();
@@ -5553,7 +5553,7 @@ pub mod video {
     #[cfg(test)]
     #[test]
     fn frozen_popup_family_rejects_late_children_and_vulkan_initializers() {
-        if !crate::isolated::run_here() {
+        if !crate::isolated::run_here_with_dummy_video() {
             return;
         }
         let parent = create_window(c"SDL family reservation", 120, 90, 0).unwrap();
@@ -5591,6 +5591,10 @@ pub mod video {
 
     #[cfg(test)]
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
     fn parent_destruction_retires_popup_identity_and_waits_for_child_surface_token() {
         if !crate::isolated::run_here() {
             return;

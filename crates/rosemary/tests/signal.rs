@@ -396,12 +396,13 @@ int main(void) {
     redirect = 0;
 
     sa.sa_sigaction = loop_fault;
-    sigaction(SIGSEGV, &sa, 0);
+    sigaction(SIGBUS, &sa, 0);
     /* The larger of the two hosts' pages, so both fault at the same element. */
     const long region = 16384;
     char *two = mmap(0, 2 * region, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     for (long i = 0; i < region / 8; i++) ((long *)two)[i] = i;
-    munmap(two + region, region);
+    /* Not unmapped: another thread could map something there before the loop does. */
+    mprotect(two + region, region, PROT_NONE);
     if (!sigsetjmp(out, 1)) printf("sum %ld\n", sum((long *)two, region / 4));
 
     sa.sa_sigaction = leave;
@@ -434,7 +435,7 @@ signal 11 11 code 1 addr 30 rip 0 trapno 14 err 4 faultvaddr 30
 rbx 22 r12 44 r13 33 r14 55 r15 66 rsp 0 rbp-rsp 80 xmm6 55
 landed 42
 after: rbx 77 sum 187
-loop: signal 11 rip 35 rax 7ff000 rcx -2047 rdx 800 rsi 1000 r9 7ff000
+loop: signal 10 rip 35 rax 7ff000 rcx -2047 rdx 800 rsi 1000 r9 7ff000
 left: blocked 0
 ";
 
