@@ -26,14 +26,30 @@ fn system_cache() -> &'static FcFontCache {
     CACHE.get_or_init(build_cache)
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "windows",
-    target_os = "android"
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 fn build_cache() -> FcFontCache {
     FcFontCache::build()
+}
+
+/// rust-fontconfig looks in Windows' own font folders, and a font can be installed from
+/// anywhere: all of Wine's are.
+#[cfg(windows)]
+fn build_cache() -> FcFontCache {
+    let cache = FcFontCache::build();
+    let known: std::collections::HashSet<String> = cache
+        .list()
+        .iter()
+        .filter_map(|(_, id)| match cache.get_font_by_id(id) {
+            Some(OwnedFontSource::Disk(font)) => Some(font.path.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    for path in crate::installed::fonts() {
+        if !known.contains(&path.to_ascii_lowercase()) {
+            add_file(&cache, std::path::Path::new(&path));
+        }
+    }
+    cache
 }
 
 /// rust-fontconfig only scans the hosts above, so parse the usual Unix font
@@ -45,7 +61,7 @@ fn build_cache() -> FcFontCache {
     target_os = "android"
 )))]
 fn build_cache() -> FcFontCache {
-    use rust_fontconfig::{FcFallbackConfig, FcFontPath, OperatingSystem};
+    use rust_fontconfig::{FcFallbackConfig, OperatingSystem};
     let os = OperatingSystem::current();
     let cache = FcFontCache::default().with_fallback_config(FcFallbackConfig::os_defaults(os));
     let mut pending = rust_fontconfig::config::font_directories(os);
@@ -54,29 +70,31 @@ fn build_cache() -> FcFontCache {
             continue;
         };
         for path in entries.flatten().map(|entry| entry.path()) {
-            if path.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let path = path.to_string_lossy();
-            for (pattern, font) in
-                rust_fontconfig::FcParseFontBytes(&bytes, &path).unwrap_or_default()
-            {
-                cache.insert_builder_font(
-                    pattern,
-                    FcFontPath {
-                        path: path.to_string(),
-                        font_index: font.font_index,
-                        bytes_hash: 0,
-                    },
-                );
+            match path.is_dir() {
+                true => pending.push(path),
+                false => add_file(&cache, &path),
             }
         }
     }
     cache
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
+fn add_file(cache: &FcFontCache, path: &std::path::Path) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let path = path.to_string_lossy();
+    for (pattern, font) in rust_fontconfig::FcParseFontBytes(&bytes, &path).unwrap_or_default() {
+        cache.insert_builder_font(
+            pattern,
+            rust_fontconfig::FcFontPath {
+                path: path.to_string(),
+                font_index: font.font_index,
+                bytes_hash: 0,
+            },
+        );
+    }
 }
 
 /// The host's faces, listed once.

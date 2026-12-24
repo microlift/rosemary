@@ -670,6 +670,7 @@ dependencies = [
  "ab_glyph_rasterizer",
  "owned_ttf_parser",
  "rust-fontconfig",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
