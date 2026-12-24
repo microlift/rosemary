@@ -659,6 +659,69 @@ fn a_library_handles_its_own_fault_before_the_program() {
 }
 
 #[test]
+fn a_signal_keeps_the_upper_halves_of_wide_registers() {
+    static COUNT: AtomicI32 = AtomicI32::new(0);
+    static STOP: AtomicI32 = AtomicI32::new(0);
+    extern "C" fn handler(_: c_int, _: *mut siginfo_t, _: *mut c_void) {
+        unsafe { std::arch::asm!("vzeroall", out("ymm0") _, out("ymm1") _, out("ymm15") _) };
+        COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+    /// How often `ymm15` was not what it was set to.
+    #[target_feature(enable = "avx")]
+    fn spin() -> u64 {
+        let ones = [u64::MAX; 4];
+        let mut now = [0u64; 4];
+        let mut bad = 0;
+        while STOP.load(Ordering::Relaxed) == 0 {
+            unsafe {
+                std::arch::asm!(
+                    "vmovdqu ymm15, [{ones}]",
+                    "2: dec {n}",
+                    "jnz 2b",
+                    "vmovdqu [{now}], ymm15",
+                    ones = in(reg) &ones,
+                    now = in(reg) &mut now,
+                    n = inout(reg) 100_000u64 => _,
+                    out("ymm15") _,
+                );
+            }
+            bad += u64::from(now != ones);
+        }
+        bad
+    }
+    extern "C" fn spinning(_: *mut c_void) -> *mut c_void {
+        unsafe { spin() as *mut c_void }
+    }
+    if !std::arch::is_x86_feature_detected!("avx") {
+        eprintln!("skipped: no AVX here");
+        return;
+    }
+    let _held = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    handle(SIGUSR2, handler, 0);
+    unsafe {
+        let mut thread = 0;
+        pthread_create(
+            &mut thread,
+            std::ptr::null(),
+            spinning,
+            std::ptr::null_mut(),
+        );
+        for sent in 1..=20 {
+            pthread_kill(thread, SIGUSR2);
+            let start = Instant::now();
+            while COUNT.load(Ordering::SeqCst) != sent {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+        }
+        STOP.store(1, Ordering::Relaxed);
+        let mut bad = std::ptr::null_mut();
+        pthread_join(thread, &mut bad);
+        assert_eq!(bad as usize, 0);
+    }
+}
+
+#[test]
 fn a_signal_interrupts_another_thread_running_or_waiting() {
     static COUNT: AtomicI32 = AtomicI32::new(0);
     static STOP: AtomicI32 = AtomicI32::new(0);

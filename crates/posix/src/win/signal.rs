@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, CONTEXT_ALL_AMD64, EXCEPTION_CONTINUE_EXECUTION,
-    EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, GetThreadContext, RtlCaptureContext,
-    RtlRestoreContext, SetThreadContext,
+    AddVectoredExceptionHandler, CONTEXT, CONTEXT_ALL_AMD64, CONTEXT_CONTROL_AMD64,
+    EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    GetEnabledXStateFeatures, GetThreadContext, RtlCaptureContext, RtlRestoreContext,
+    SetThreadContext,
 };
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows_sys::Win32::System::Threading::{
@@ -491,6 +492,8 @@ pub(crate) fn handle_exceptions() {
     static HANDLER: std::sync::Once = std::sync::Once::new();
     // SAFETY: a handler that lives as long as the process.
     HANDLER.call_once(|| unsafe {
+        let wide = GetEnabledXStateFeatures() & u64::from(Wide::PARTS);
+        HAS_WIDE.store(wide != 0, Ordering::Relaxed);
         AddVectoredExceptionHandler(1, Some(on_exception));
     });
 }
@@ -548,9 +551,58 @@ pub(crate) fn raise_here(signo: c_int) {
     deliver_pending();
 }
 
-/// Where a thread interrupted while running continues: delivers its signals, then goes
-/// back to what it was doing.
+/// The registers a `CONTEXT` has no members for, as `xsave` writes them: the upper
+/// halves of `YMM`, and AVX-512's.
+#[repr(C, align(64))]
+struct Wide([u8; Wide::SIZE]);
+
+impl Wide {
+    /// Up to the end of `ZMM31`, the last of them.
+    const SIZE: usize = 2688;
+    /// Where `xsave` says what it wrote, for which it has to find zeros.
+    const HEADER: usize = 512;
+    /// AVX, and the three parts of AVX-512.
+    const PARTS: u32 = 1 << 2 | 0b111 << 5;
+}
+
+/// Whether `xsave` may be used, which `arrive` has no register to ask in.
+static HAS_WIDE: AtomicBool = AtomicBool::new(false);
+
+/// Where a thread interrupted while running continues: has [`arrived`] called with what
+/// `redirect` could not save.
+///
+/// The state fits in the page below the stack pointer, so no guard page is skipped.
+#[unsafe(naked)]
 unsafe extern "C" fn arrive() -> ! {
+    std::arch::naked_asm!(
+        "cld",
+        "lea rcx, [rsp - {size}]",
+        "and rcx, -64",
+        // With what the Win64 ABI has a caller leave for the callee.
+        "lea rsp, [rcx - 32]",
+        "cmp byte ptr [rip + {has}], 0",
+        "je 2f",
+        "xor eax, eax",
+        "lea rdi, [rcx + {header}]",
+        "mov r8, rcx",
+        "mov ecx, 8",
+        "rep stosq",
+        "mov rcx, r8",
+        "mov eax, {parts}",
+        "xor edx, edx",
+        "xsave64 [rcx]",
+        "2: call {arrived}",
+        "ud2",
+        size = const Wide::SIZE,
+        header = const Wide::HEADER,
+        parts = const Wide::PARTS,
+        has = sym HAS_WIDE,
+        arrived = sym arrived,
+    )
+}
+
+/// Delivers an interrupted thread's signals, then goes back to what it was doing.
+unsafe extern "C" fn arrived(wide: *const Wide) -> ! {
     // SAFETY: the state `redirect` left, which is this thread's until `arriving` is
     // cleared. After that another signal may interrupt it here too.
     unsafe {
@@ -560,6 +612,16 @@ unsafe extern "C" fn arrive() -> ! {
         let mut context = *thread.signals.interrupted.get();
         thread.signals.arriving.store(false, Ordering::SeqCst);
         deliver_all(thread, &mut context);
+        if HAS_WIDE.load(Ordering::Relaxed) {
+            // The last thing, as nothing from here on uses any of them.
+            std::arch::asm!(
+                "xrstor64 [{}]",
+                in(reg) wide,
+                in("eax") Wide::PARTS,
+                in("edx") 0,
+                options(nostack, readonly),
+            );
+        }
         RtlRestoreContext(&context, std::ptr::null());
         std::process::abort()
     }
@@ -596,7 +658,7 @@ fn redirect(thread: &Thread) {
     let calls = system_calls();
     let signals = &thread.signals;
     let mut context = CONTEXT {
-        ContextFlags: CONTEXT_ALL_AMD64,
+        ContextFlags: CONTEXT_CONTROL_AMD64,
         ..Default::default()
     };
     // SAFETY: a live handle. While the thread is stopped nothing here may take a lock
@@ -612,11 +674,14 @@ fn redirect(thread: &Thread) {
             && signals.deferred.load(Ordering::SeqCst) == 0
             && !signals.arriving.swap(true, Ordering::SeqCst)
         {
-            signals.interrupted.get().write(context);
+            let interrupted = signals.interrupted.get();
+            (*interrupted).ContextFlags = CONTEXT_ALL_AMD64;
             // As after a `call`: eight short of a multiple of sixteen.
             context.Rsp = ((context.Rsp - RED_ZONE - HOME) & !0xf) - RETURN_ADDRESS;
             context.Rip = arrive as *const () as u64;
-            if SetThreadContext(thread.handle, &context) == 0 {
+            if GetThreadContext(thread.handle, interrupted) == 0
+                || SetThreadContext(thread.handle, &context) == 0
+            {
                 signals.arriving.store(false, Ordering::SeqCst);
             }
         }
