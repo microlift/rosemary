@@ -39,7 +39,7 @@ const RESERVED: &str = ":*?\"<>|";
 const PRIVATE: u32 = 0xf000;
 
 /// `path` with the separators and names Win32 takes.
-fn to_win32(path: &str) -> String {
+pub(crate) fn to_win32(path: &str) -> String {
     // A verbatim path takes no `/`, and any other takes either.
     let path = path.replace('/', r"\");
     let (start, names) = match path.as_bytes() {
@@ -83,14 +83,18 @@ pub(crate) fn from_win32(path: &str) -> String {
         .collect()
 }
 
+/// `path` without `\\?\`, which [`wide`] puts back where it is needed.
+fn plain(path: &OsStr) -> String {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(VERBATIM_UNC) {
+        Some(share) => format!(r"\\{share}"),
+        None => text.strip_prefix(VERBATIM).unwrap_or(&text).to_string(),
+    }
+}
+
 /// `path` as this workspace spells one: without `\\?\`, and with `/`.
 pub(crate) fn to_posix(path: &OsStr) -> String {
-    let text = path.to_string_lossy();
-    let text = match text.strip_prefix(VERBATIM_UNC) {
-        Some(share) => format!("//{share}"),
-        None => text.strip_prefix(VERBATIM).unwrap_or(&text).to_string(),
-    };
-    from_win32(&text).replace('\\', "/")
+    from_win32(&plain(path)).replace('\\', "/")
 }
 
 /// NUL-terminated UTF-16 for a Win32 call, verbatim where it is too long to be
@@ -113,7 +117,7 @@ pub(crate) fn from_wide(text: &[u16]) -> OsString {
     OsString::from_wide(&text[..len])
 }
 
-/// Where the file `handle` has open is now.
+/// Where the file `handle` has open is now, as Win32 spells it.
 pub(crate) fn of_handle(handle: HANDLE) -> Res<PathBuf> {
     let mut buffer = vec![0u16; MAX_PATH];
     loop {
@@ -129,7 +133,7 @@ pub(crate) fn of_handle(handle: HANDLE) -> Res<PathBuf> {
         match len {
             0 => return Err(last()),
             len if len < buffer.len() => {
-                return Ok(PathBuf::from(to_posix(&from_wide(&buffer[..len]))));
+                return Ok(PathBuf::from(plain(&from_wide(&buffer[..len]))));
             }
             len => buffer.resize(len + 1, 0),
         }

@@ -67,5 +67,5 @@ pub use user::*;
 pub use wide::*;
 
 pub(crate) use file::{device_name, kept_mode, make_symlink};
-pub(crate) use path::to_posix;
+pub(crate) use path::{to_posix, to_win32};
 pub(crate) use process::{end, signal_of};

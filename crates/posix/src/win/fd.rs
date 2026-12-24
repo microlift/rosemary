@@ -237,7 +237,8 @@ pub fn open_descriptors() -> Vec<c_int> {
 pub fn descriptor_path(fd: c_int) -> Option<std::path::PathBuf> {
     let description = get(fd).ok()?;
     let file = description.object.as_file()?;
-    super::path::of_handle(file.handle()).ok()
+    let path = super::path::of_handle(file.handle()).ok()?;
+    Some(super::path::to_posix(path.as_os_str()).into())
 }
 
 /// Takes `fd` out of the table.

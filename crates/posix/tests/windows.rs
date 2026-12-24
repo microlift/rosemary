@@ -860,6 +860,30 @@ fn a_name_win32_reserves_is_an_ordinary_one() {
 }
 
 #[test]
+fn a_directory_with_a_reserved_name_is_used_by_its_descriptor() {
+    let path = scratch("Notes: 2026.");
+    let inside = CString::new(format!("{}/in", path.to_str().unwrap())).unwrap();
+    unsafe {
+        assert_eq!(mkdir(path.as_ptr(), 0o755), 0, "{}", errno());
+        let directory = open(path.as_ptr(), O_RDONLY | O_DIRECTORY);
+        assert!(directory >= 0, "{}", errno());
+        let fd = openat(directory, c"in".as_ptr(), O_CREAT | O_WRONLY, 0o600);
+        assert!(fd >= 0, "{}", errno());
+        assert_eq!(fchmod(fd, 0o400), 0, "{}", errno());
+        assert_eq!(fchmod(fd, 0o600), 0, "{}", errno());
+        close(fd);
+        assert_eq!(access(inside.as_ptr(), F_OK), 0, "{}", errno());
+        let listing = fdopendir(directory);
+        assert!(!listing.is_null(), "{}", errno());
+        closedir(listing);
+    }
+    let path = path.to_str().unwrap();
+    assert!(posix::os::fs::metadata(path).unwrap().is_dir());
+    assert!(posix::os::fs::symlink_metadata(path).unwrap().is_dir());
+    posix::os::fs::open_directory(path).unwrap();
+}
+
+#[test]
 fn a_link_to_nothing_is_still_a_link() {
     unsafe {
         let link = scratch("dangling");

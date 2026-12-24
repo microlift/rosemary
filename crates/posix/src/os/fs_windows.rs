@@ -60,12 +60,12 @@ impl Metadata {
     }
 }
 
-/// What `std` is asked about for `path`: any directory does for `/dev`, which is
-/// on no drive.
-fn on_disk(path: &Path) -> &Path {
+/// What `std` is asked about for `path`: the name it has on the disk. Any directory
+/// does for `/dev`, which is on no drive.
+fn on_disk(path: &Path) -> PathBuf {
     match path == Path::new("/dev") {
-        true => Path::new("/"),
-        false => path,
+        true => PathBuf::from("/"),
+        false => crate::win::to_win32(&path.to_string_lossy()).into(),
     }
 }
 
@@ -116,7 +116,7 @@ pub fn file_metadata(file: &File) -> Result<Metadata> {
 pub fn open_directory(path: impl AsRef<Path>) -> Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     let flags = windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-    OpenOptionsExt::custom_flags(File::options().read(true), flags).open(path)
+    OpenOptionsExt::custom_flags(File::options().read(true), flags).open(on_disk(path.as_ref()))
 }
 
 /// Waits until what was made, renamed or removed in the directory `path` will last.
@@ -128,7 +128,7 @@ pub fn sync_directory(_path: impl AsRef<Path>) -> Result<()> {
 
 /// `std::fs::read_link`, spelled as the link was made.
 pub fn read_link(path: impl AsRef<Path>) -> Result<PathBuf> {
-    let target = std::fs::read_link(path)?;
+    let target = std::fs::read_link(on_disk(path.as_ref()))?;
     Ok(PathBuf::from(crate::win::to_posix(target.as_os_str())))
 }
 
@@ -222,7 +222,7 @@ pub fn set_file_mode(file: &File, mode: u32) -> Result<()> {
 }
 
 pub fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> Result<()> {
-    crate::win::make_symlink(target.as_ref(), link.as_ref())
+    crate::win::make_symlink(&on_disk(target.as_ref()), &on_disk(link.as_ref()))
 }
 
 pub trait MetadataExt {
