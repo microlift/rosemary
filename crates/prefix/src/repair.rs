@@ -1,7 +1,7 @@
+use libc::os::fs::DirBuilderExt;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::format::manifest::{Kind, Manifest};
@@ -55,7 +55,7 @@ pub fn lock(prefix: &Prefix) -> io::Result<File> {
         .truncate(false)
         .write(true)
         .open(prefix.control().join("lock"))?;
-    use std::os::fd::AsRawFd;
+    use libc::os::fd::AsRawFd;
     // SAFETY: a descriptor this function owns.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(io::Error::last_os_error());
@@ -123,7 +123,7 @@ pub fn apply(
                 Some(staged)
             }
             Kind::Symlink { target } => {
-                std::os::unix::fs::symlink(target, &staged)?;
+                libc::os::fs::symlink(target, &staged)?;
                 Some(staged)
             }
         };
@@ -153,7 +153,7 @@ pub fn apply(
         match (&entry.kind, staged) {
             (Kind::Directory { mode, .. }, _) => {
                 if problem.kind == Difference::Mode {
-                    std::fs::set_permissions(&at, std::fs::Permissions::from_mode(*mode))?;
+                    libc::os::fs::set_mode(&at, *mode)?;
                 } else {
                     match std::fs::DirBuilder::new().mode(*mode).create(&at) {
                         Ok(()) => {}
@@ -161,7 +161,7 @@ pub fn apply(
                         Err(e) => return Err(annotate(e, &at)),
                     }
                     // The umask may have taken bits off.
-                    std::fs::set_permissions(&at, std::fs::Permissions::from_mode(*mode))?;
+                    libc::os::fs::set_mode(&at, *mode)?;
                 }
             }
             (_, Some(staged)) => {
@@ -185,7 +185,7 @@ pub fn retire(root: &Path, old: &Manifest, new: &Manifest) -> io::Result<Vec<Str
             continue;
         }
         let at = host(root, &entry.path);
-        let Ok(meta) = std::fs::symlink_metadata(&at) else {
+        let Ok(meta) = libc::os::fs::symlink_metadata(&at) else {
             continue;
         };
         let unchanged = match &entry.kind {
@@ -209,7 +209,7 @@ pub fn retire(root: &Path, old: &Manifest, new: &Manifest) -> io::Result<Vec<Str
         let result = match meta.is_dir() {
             // Only if empty: anything left inside is somebody's.
             true => std::fs::remove_dir(&at),
-            false => std::fs::remove_file(&at),
+            false => libc::os::fs::remove_file(&at),
         };
         if result.is_ok() {
             removed.push(entry.path.clone());
@@ -222,21 +222,21 @@ pub fn retire(root: &Path, old: &Manifest, new: &Manifest) -> io::Result<Vec<Str
 /// this filesystem allows.
 fn materialise(source: &Path, dest: &Path, mode: u32, hardlinks: bool) -> io::Result<Method> {
     if reflink(source, dest).is_ok() {
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode))?;
+        libc::os::fs::set_mode(dest, mode)?;
         return Ok(Method::Reflink);
     }
-    let _ = std::fs::remove_file(dest);
+    let _ = libc::os::fs::remove_file(dest);
     if hardlinks && std::fs::hard_link(source, dest).is_ok() {
         return Ok(Method::Hardlink);
     }
     std::fs::copy(source, dest).map_err(|e| annotate(e, source))?;
-    std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode))?;
+    libc::os::fs::set_mode(dest, mode)?;
     Ok(Method::Copy)
 }
 
 #[cfg(target_os = "linux")]
 fn reflink(source: &Path, dest: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
+    use libc::os::fd::AsRawFd;
     // `_IOW(0x94, 9, int)`, from <linux/fs.h>.
     const FICLONE: u32 = 0x4004_9409;
     let from = File::open(source)?;
@@ -329,12 +329,8 @@ mod tests {
         std::fs::write(root.join("usr/lib/data.txt"), b"broken").unwrap();
         std::fs::remove_file(root.join("usr/lib/libA.dylib")).unwrap();
         std::fs::remove_file(root.join("usr/lib/libB.dylib")).unwrap();
-        std::os::unix::fs::symlink("/etc/passwd", root.join("usr/lib/libB.dylib")).unwrap();
-        std::fs::set_permissions(
-            root.join("usr/share/doc/readme"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
+        libc::os::fs::symlink("/etc/passwd", root.join("usr/lib/libB.dylib")).unwrap();
+        libc::os::fs::set_mode(root.join("usr/share/doc/readme"), 0o600).unwrap();
         std::fs::remove_dir_all(root.join("usr/share/doc")).unwrap();
         std::fs::write(root.join("usr/share/doc"), b"a file where a directory was").unwrap();
         std::fs::write(root.join("usr/lib/mine.dylib"), b"mine").unwrap();
@@ -365,7 +361,7 @@ mod tests {
         let elsewhere = at.join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         std::fs::remove_dir_all(root.join("usr/lib")).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, root.join("usr/lib")).unwrap();
+        libc::os::fs::symlink(&elsewhere, root.join("usr/lib")).unwrap();
 
         let problems = compare(&root, &manifest, true, &Scope::All).unwrap();
         apply(&prefix, &root, &manifest, &base, &problems, false).unwrap();
@@ -376,14 +372,14 @@ mod tests {
 
     #[test]
     fn hardlinks_share_the_cached_inode() {
-        use std::os::unix::fs::MetadataExt;
+        use libc::os::fs::MetadataExt;
         let (at, prefix, manifest, base) = prefix_with_base("repair-hardlink");
         let root = prefix.drive();
         let problems = compare(&root, &manifest, true, &Scope::All).unwrap();
         let outcome = apply(&prefix, &root, &manifest, &base, &problems, true).unwrap();
         if outcome.methods.contains(&Method::Hardlink) {
-            let a = std::fs::metadata(root.join("usr/lib/data.txt")).unwrap();
-            let b = std::fs::metadata(base.join("usr/lib/data.txt")).unwrap();
+            let a = libc::os::fs::metadata(root.join("usr/lib/data.txt")).unwrap();
+            let b = libc::os::fs::metadata(base.join("usr/lib/data.txt")).unwrap();
             assert_eq!(a.ino(), b.ino());
         }
         let _ = std::fs::remove_dir_all(&at);

@@ -6,9 +6,9 @@
 //! a directory for the guest asks here, once per directory, what to add and
 //! what to leave out.
 
+use libc::os::ffi::OsStrExt;
+use libc::os::fs::MetadataExt;
 use std::ffi::{CString, OsStr};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use super::mount::Table;
@@ -64,7 +64,7 @@ pub fn listing_of(directory: &Path) -> Option<Listing> {
     if table.is_identity() {
         return None;
     }
-    let metadata = std::fs::metadata(directory).ok()?;
+    let metadata = libc::os::fs::metadata(directory).ok()?;
     build(table, metadata.dev(), metadata.ino())
 }
 
@@ -74,7 +74,7 @@ fn build(table: &Table, dev: u64, ino: u64) -> Option<Listing> {
         let Some(parent) = table.to_host(point.parent) else {
             continue;
         };
-        let Ok(parent) = std::fs::metadata(parent) else {
+        let Ok(parent) = libc::os::fs::metadata(parent) else {
             continue;
         };
         if (parent.dev(), parent.ino()) != (dev, ino) {
@@ -86,7 +86,7 @@ fn build(table: &Table, dev: u64, ino: u64) -> Option<Listing> {
         }
         // Followed, as opening it would be. A target that is not there is not
         // shown: the guest would be told `ENOENT` for the name anyway.
-        let Ok(target) = std::fs::metadata(point.host) else {
+        let Ok(target) = libc::os::fs::metadata(point.host) else {
             continue;
         };
         let Ok(name) = CString::new(OsStr::new(point.name).as_bytes()) else {
@@ -103,7 +103,7 @@ fn build(table: &Table, dev: u64, ino: u64) -> Option<Listing> {
 
 /// The `DT_*` value for a file type.
 fn kind(file: std::fs::FileType) -> u8 {
-    use std::os::unix::fs::FileTypeExt;
+    use libc::os::fs::FileTypeExt;
     match file {
         f if f.is_dir() => libc::DT_DIR,
         f if f.is_file() => libc::DT_REG,
@@ -134,7 +134,7 @@ mod tests {
     }
 
     fn of(table: &Table, host: &Path) -> Option<Listing> {
-        let metadata = std::fs::metadata(host).expect("the listed directory");
+        let metadata = libc::os::fs::metadata(host).expect("the listed directory");
         build(table, metadata.dev(), metadata.ino())
     }
 
@@ -144,7 +144,7 @@ mod tests {
         let table = Table::rooted(&root, "user", None);
         let listing = of(&table, &root).expect("the root has a mount point");
         assert!(listing.hides(b"dev"));
-        let dev = std::fs::metadata("/dev").expect("/dev");
+        let dev = libc::os::fs::metadata("/dev").expect("/dev");
         assert_eq!(
             listing.shown(),
             [Shown {
@@ -158,6 +158,7 @@ mod tests {
 
     /// The prefix's own placeholder is left out, and nothing is shown in its
     /// place: the escape hatch is reachable only by name.
+    #[cfg_attr(windows, ignore = "the host is a volume for each drive")]
     #[test]
     fn volumes_hides_the_host_mount() {
         let root = prefix("volumes");
@@ -173,7 +174,7 @@ mod tests {
     #[test]
     fn a_file_mount_is_shown_through_a_symlinked_parent() {
         let root = prefix("etc");
-        std::os::unix::fs::symlink("private/etc", root.join("etc")).expect("a symlink");
+        libc::os::fs::symlink("private/etc", root.join("etc")).expect("a symlink");
         let host = tempfile_target(&root);
         let table = table_with_file(&root, &host);
         let listing = of(&table, &root.join("etc")).expect("a file mount point");

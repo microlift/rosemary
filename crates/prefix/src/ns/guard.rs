@@ -1,6 +1,6 @@
+use libc::os::ffi::OsStrExt;
 use std::collections::HashSet;
 use std::ffi::CStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -23,7 +23,7 @@ fn guard() -> Option<&'static Guard> {
         let provisioned = crate::provision::load(prefix).ok()?;
         let drive = prefix.drive();
         let mut drives = vec![drive.clone()];
-        if let Ok(resolved) = std::fs::canonicalize(&drive)
+        if let Ok(resolved) = libc::os::fs::canonicalize(&drive)
             && resolved != drive
         {
             drives.push(resolved);
@@ -102,7 +102,7 @@ impl Guard {
         }
         let parent = lexical.parent()?;
         let name = lexical.file_name()?;
-        let resolved = std::fs::canonicalize(parent).ok()?.join(name);
+        let resolved = libc::os::fs::canonicalize(parent).ok()?.join(name);
         self.owned_path(&resolved)
     }
 
@@ -111,7 +111,7 @@ impl Guard {
             let Ok(rest) = host.strip_prefix(drive) else {
                 continue;
             };
-            let path = format!("/{}", rest.to_str()?);
+            let path = format!("/{}", super::slashed(rest)?);
             if self.owned.contains(&path) {
                 return Some(path);
             }
@@ -121,7 +121,8 @@ impl Guard {
 }
 
 fn absolute(dirfd: libc::c_int, path: &Path) -> Option<PathBuf> {
-    if path.is_absolute() {
+    // `/dev` is rooted on a host where it is on no drive, and so not absolute.
+    if path.has_root() {
         return Some(path.to_path_buf());
     }
     if dirfd == libc::AT_FDCWD {

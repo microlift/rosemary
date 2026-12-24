@@ -1,4 +1,9 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
+
+/// Where the guest finds the host's own files.
+const HOST_VOLUME: &str = "/Volumes/Host";
+/// Whether two spellings of a host path that differ in case are one path.
+const HOST_FOLDS_CASE: bool = cfg!(windows);
 
 /// One guest directory and the host directory it is.
 #[derive(Debug, Clone)]
@@ -29,6 +34,16 @@ impl Table {
     /// The empty table: a guest path is a host path.
     pub fn identity() -> Table {
         Table::default()
+    }
+
+    /// The table for a process with no prefix: the identity where a host path
+    /// is one a guest can hold, and the host's volumes where, as on Windows, it
+    /// starts with a drive.
+    pub fn unrooted() -> Table {
+        match host_volumes() {
+            volumes if volumes.iter().any(|m| m.host != Path::new("/")) => Table::new(volumes),
+            _ => Table::identity(),
+        }
     }
 
     /// The table for a prefix whose guest `/` is `root`.
@@ -69,16 +84,8 @@ impl Table {
                 listed: true,
                 directory: false,
             },
-            // Unlisted, so a program that walks `/Volumes` - a backup tool, a
-            // "clean up old files" pass, a recursive delete gone wrong - never
-            // wanders onto the host's whole filesystem.
-            Mount {
-                guest: "/Volumes/Host".to_string(),
-                host: PathBuf::from("/"),
-                listed: false,
-                directory: true,
-            },
         ];
+        mounts.extend(host_volumes());
         mounts.extend(files.iter().map(|(guest, host)| Mount {
             guest: guest.to_string(),
             host: host.to_path_buf(),
@@ -112,7 +119,7 @@ impl Table {
         let mut aliases = Vec::new();
         for entry in entries.flatten() {
             let (Ok(target), Some(name)) = (
-                std::fs::read_link(entry.path()),
+                libc::os::fs::read_link(entry.path()),
                 entry.file_name().to_str().map(str::to_owned),
             ) else {
                 continue;
@@ -166,12 +173,21 @@ impl Table {
         // getcwd and descriptor paths may resolve symlinked host directories.
         // Keep both spellings so /var and /private/var name the same guest path.
         for mount in mounts {
-            if let Ok(host) = std::fs::canonicalize(&mount.host)
+            // Without a drive it is the name of a device Windows has no file for.
+            if mount.host.is_absolute()
+                && let Ok(host) = libc::os::fs::canonicalize(&mount.host)
                 && host != mount.host
             {
                 by_host.push(Mount { host, ..mount });
             }
         }
+        by_host.retain_mut(|m| match normalise_host(&m.host) {
+            Some(host) => {
+                m.host = PathBuf::from(host);
+                true
+            }
+            None => false,
+        });
         by_host.sort_by_key(|m| std::cmp::Reverse(m.host.as_os_str().len()));
         Table { by_guest, by_host }
     }
@@ -289,12 +305,12 @@ impl Table {
     /// the guest was never supposed to see, and handing it over unchanged would
     /// be the leak this table is here to prevent.
     pub fn to_guest(&self, host: &Path) -> Option<PathBuf> {
-        let host = host.to_str()?;
-        let normalised = normalise(host)?;
-        let mount = self
-            .by_host
-            .iter()
-            .find(|m| m.host.to_str().is_some_and(|root| under(&normalised, root)))?;
+        let normalised = normalise_host(host)?;
+        let mount = self.by_host.iter().find(|m| {
+            m.host
+                .to_str()
+                .is_some_and(|root| under_host(&normalised, root))
+        })?;
         let root = mount.host.to_str()?;
         let rest = &normalised[trimmed(root).len()..];
         Some(join(Path::new(&mount.guest), rest))
@@ -321,15 +337,36 @@ pub struct MountPoint<'a> {
 /// it means once symlinks are involved, and a table that collapsed it lexically
 /// would answer about a different directory than the kernel would.
 fn normalise(path: &str) -> Option<String> {
-    let path = Path::new(path);
-    if !path.is_absolute() {
+    let mut out = String::new();
+    for part in path.strip_prefix('/')?.split('/') {
+        if !matches!(part, "" | ".") {
+            out.push('/');
+            out.push_str(part);
+        }
+    }
+    Some(match out.is_empty() {
+        true => "/".to_string(),
+        false => out,
+    })
+}
+
+/// [`normalise`] for a host path: `C:\Users` is `C:/Users`, and `C:\` is `C:`.
+fn normalise_host(path: &Path) -> Option<String> {
+    if !path.has_root() {
         return None;
     }
     let mut out = String::new();
     for part in path.components() {
         match part {
             Component::RootDir | Component::CurDir => continue,
-            Component::Prefix(_) => return None,
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                    out.push(char::from(letter.to_ascii_uppercase()));
+                    out.push(':');
+                }
+                // A network share is on no volume there is a mount for.
+                _ => return None,
+            },
             Component::ParentDir => {
                 out.push('/');
                 out.push_str("..");
@@ -373,6 +410,32 @@ fn parent(guest: &str) -> &str {
     }
 }
 
+/// Each root of the host's filesystem, as a directory of [`HOST_VOLUME`].
+///
+/// Unlisted, so a program that walks `/Volumes` - a backup tool, a "clean up
+/// old files" pass, a recursive delete gone wrong - never wanders onto the
+/// host's whole filesystem.
+fn host_volumes() -> Vec<Mount> {
+    starnix::fs::roots()
+        .into_iter()
+        .map(|root| Mount {
+            guest: match root.name.is_empty() {
+                true => HOST_VOLUME.to_string(),
+                false => format!("{HOST_VOLUME}/{}", root.name),
+            },
+            host: root.path,
+            listed: false,
+            directory: true,
+        })
+        .collect()
+}
+
+/// [`under`] for normalised host paths.
+fn under_host(path: &str, root: &str) -> bool {
+    under(path, root)
+        || HOST_FOLDS_CASE && under(&path.to_ascii_lowercase(), &root.to_ascii_lowercase())
+}
+
 /// Whether the normalised `path` is `root` or something inside it.
 ///
 /// Whole components only, so `/dev` does not claim `/device`.
@@ -393,11 +456,18 @@ fn trimmed(root: &str) -> &str {
 }
 
 /// `root` with `rest`, which is either empty or begins with a separator.
+///
+/// Joined with `/` on every host, since `root` may be a guest directory.
 fn join(root: &Path, rest: &str) -> PathBuf {
-    match rest.strip_prefix('/') {
-        Some(relative) if !relative.is_empty() => root.join(relative),
-        _ => root.to_path_buf(),
+    let Some(relative) = rest.strip_prefix('/').filter(|r| !r.is_empty()) else {
+        return root.to_path_buf();
+    };
+    let mut joined = root.as_os_str().to_owned();
+    if !joined.as_encoded_bytes().ends_with(b"/") {
+        joined.push("/");
     }
+    joined.push(relative);
+    PathBuf::from(joined)
 }
 
 #[cfg(test)]
@@ -455,6 +525,7 @@ mod tests {
 
     /// Every host path has a guest spelling, which is what makes `to_guest`
     /// total - and what lets a guest run from outside its own prefix.
+    #[cfg(unix)]
     #[test]
     fn a_host_path_outside_the_prefix_is_named_under_volumes() {
         assert_eq!(
@@ -476,9 +547,9 @@ mod tests {
         let at = std::env::temp_dir().join(format!("rosemary-mount-alias-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&at);
         std::fs::create_dir_all(at.join("real")).unwrap();
-        std::os::unix::fs::symlink("real", at.join("alias")).unwrap();
+        libc::os::fs::symlink("real", at.join("alias")).unwrap();
         let table = Table::with(&at.join("alias"), []);
-        let physical = std::fs::canonicalize(at.join("real")).unwrap();
+        let physical = libc::os::fs::canonicalize(at.join("real")).unwrap();
         assert_eq!(
             table.to_guest(&physical.join("file")),
             Some(PathBuf::from("/file"))
@@ -524,6 +595,7 @@ mod tests {
     /// What `-bundlePath` and the rest of `NSBundle` depend on: a guest joins
     /// onto the path it was given to find its own files, so the spelling it is
     /// given has to be one that maps back to the same place.
+    #[cfg(unix)]
     #[test]
     fn a_bundles_paths_survive_being_joined_onto() {
         let table = table();
@@ -567,7 +639,7 @@ mod tests {
         let at = std::env::temp_dir().join(format!("rosemary-mount-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&at);
         std::fs::create_dir_all(at.join("private/etc")).unwrap();
-        std::os::unix::fs::symlink("private/etc", at.join("etc")).unwrap();
+        libc::os::fs::symlink("private/etc", at.join("etc")).unwrap();
         let table = Table::rooted(&at, "user", None);
         assert_eq!(
             table.to_host("/etc/resolv.conf"),
@@ -614,6 +686,7 @@ mod tests {
 
     /// The kernel would resolve a `..` out of a mount against the host
     /// directory behind it, so the climb out is the table's to resolve.
+    #[cfg(unix)]
     #[test]
     fn parent_of_a_mount_point_is_the_guest_parent() {
         let table = Table::rooted(
@@ -649,6 +722,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_mount_named_below_another_directory_is_noticed() {
         let table = table();
@@ -657,6 +731,7 @@ mod tests {
         assert!(!table.names_mount_elsewhere("/Users/u/Hostess"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_relative_walk_into_a_mount_crosses_it() {
         let table = table();
@@ -667,6 +742,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_relative_climb_out_of_a_mount_lands_in_its_guest_parent() {
         let table = table();
@@ -689,6 +765,7 @@ mod tests {
     }
 
     /// The escape hatch is reachable by name and nowhere else.
+    #[cfg(unix)]
     #[test]
     fn the_host_volume_is_not_listed() {
         let table = table();
@@ -700,6 +777,30 @@ mod tests {
         assert_eq!(
             table.to_host("/Volumes/Host/etc"),
             Some(PathBuf::from("/etc"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn each_drive_is_a_directory_of_the_host_volume() {
+        let table = Table::rooted(Path::new(r"C:\prefix\root"), "user", None);
+        for (host, guest) in [
+            (
+                r"C:\Windows\notepad.exe",
+                "/Volumes/Host/C/Windows/notepad.exe",
+            ),
+            (r"\\?\C:\Windows", "/Volumes/Host/C/Windows"),
+            (r"c:/PREFIX/root/usr", "/usr"),
+        ] {
+            assert_eq!(table.to_guest(Path::new(host)), Some(PathBuf::from(guest)));
+        }
+        let host = table.to_host("/Volumes/Host/C/Windows").unwrap();
+        assert_eq!(host.to_str(), Some("C:/Windows"));
+        let unrooted = Table::unrooted();
+        assert_eq!(unrooted.to_host("/usr/lib"), None);
+        assert_eq!(
+            unrooted.to_guest(Path::new(r"C:\")),
+            Some(PathBuf::from("/Volumes/Host/C"))
         );
     }
 
