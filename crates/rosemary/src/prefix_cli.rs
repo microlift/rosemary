@@ -28,7 +28,7 @@ usage: rosemary prefix create [PREFIX] [--arch ARCH] [--spec FILE] [--bundle FIL
 /// `$XDG_DATA_HOME/rosemary/prefixes/default`, falling back to
 /// `$HOME/.local/share/...`.
 pub fn default_prefix() -> Option<PathBuf> {
-    prefix::layout::default_directory(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+    prefix::layout::default_directory(std::env::var_os("XDG_DATA_HOME"), libc::os::fs::home())
 }
 
 /// What `ROSEMARY_PREFIX_SETUP` says to do when the base has to be downloaded.

@@ -692,7 +692,7 @@ fn stage(which: usize) {
 /// `gettid` rather than anything in `std`: the answer is needed inside a signal
 /// handler, where the only calls allowed are the async-signal-safe ones.
 fn thread_id() -> i32 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     unsafe {
         libc::gettid()
     }
@@ -702,7 +702,7 @@ fn thread_id() -> i32 {
     unsafe {
         libc::pthread_getthreadid_np()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(target_os = "macos")]
     // SAFETY: as above; Darwin spells it `pthread_mach_thread_np(self)`, and
     // the port number is as good an identity as the kernel's own tid.
     unsafe {
@@ -1129,6 +1129,16 @@ fn host_frame(context: *mut libc::c_void) -> Option<(u64, u64, Option<u64>)> {
     let mc = unsafe { &(*(context as *const libc::ucontext_t)).uc_mcontext };
     // x86-64 has no link register.
     Some((mc.mc_rbp as u64, mc.mc_rsp as u64, None))
+}
+
+/// As above. Windows fills in no `mcontext_t`; what it has is asked for whole.
+#[cfg(windows)]
+fn host_frame(context: *mut libc::c_void) -> Option<(u64, u64, Option<u64>)> {
+    const RBP: usize = 5;
+    const RSP: usize = 4;
+    // SAFETY: the third argument of an `SA_SIGINFO` handler.
+    let machine = unsafe { starnix::signal::context(context) }?.machine;
+    Some((machine.gpr[RBP], machine.gpr[RSP], None))
 }
 
 /// The frame pointer, stack pointer and return address the fault interrupted.

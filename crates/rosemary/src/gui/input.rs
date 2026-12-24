@@ -1,4 +1,5 @@
-use std::ffi::{c_ulong, c_void};
+use libc::c_ulong;
+use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 

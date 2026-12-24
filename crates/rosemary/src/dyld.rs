@@ -744,11 +744,11 @@ fn launch_dependency_named(path: &str) -> Option<u64> {
     if let Some(image) = images.iter().find(|i| i.path == path) {
         return Some(image.header);
     }
-    let wanted = std::fs::canonicalize(path).ok()?;
+    let wanted = libc::os::fs::canonicalize(path).ok()?;
     let canonical = CANONICAL.get_or_init(|| {
         images
             .iter()
-            .map(|i| std::fs::canonicalize(&i.path).ok())
+            .map(|i| libc::os::fs::canonicalize(&i.path).ok())
             .collect()
     });
     let index = canonical.iter().position(|c| c.as_ref() == Some(&wanted))?;
@@ -799,7 +799,7 @@ pub fn set_executable_header(va: u64) {
 /// Record where the guest executable came from, and where it landed.
 pub fn set_executable_path(path: &str, slide: u64) {
     // Symlinks kept, as `Layout::enclosing` keeps them.
-    let absolute = std::path::absolute(path)
+    let absolute = libc::os::fs::absolute(path)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| path.to_string());
     *EXECUTABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some((absolute, slide));
@@ -810,7 +810,7 @@ fn names_main_executable(path: &str) -> bool {
     let Some(executable) = executable_host_path() else {
         return false;
     };
-    let canonical = |path: &str| std::fs::canonicalize(path).ok();
+    let canonical = |path: &str| libc::os::fs::canonicalize(path).ok();
     resolve_path(path)
         .and_then(|resolved| canonical(&resolved))
         .is_some_and(|resolved| canonical(&executable) == Some(resolved))
@@ -1767,7 +1767,7 @@ fn resolve_path(path: &str) -> Option<String> {
     candidates
         .into_iter()
         .flat_map(|c| [prefix::ns::host_path(&c), std::path::PathBuf::from(c)])
-        .filter_map(|c| std::fs::canonicalize(&c).ok())
+        .filter_map(|c| libc::os::fs::canonicalize(&c).ok())
         .map(|p| p.to_string_lossy().into_owned())
         .next()
 }
@@ -2615,7 +2615,7 @@ fn loaded_handle(path: &str) -> Option<u64> {
     let main = MAIN_HEADER.load(Ordering::Acquire);
     if main != 0
         && let Some((executable, _)) = EXECUTABLE.lock().unwrap_or_else(|e| e.into_inner()).clone()
-        && std::fs::canonicalize(&executable).is_ok_and(|p| p.to_string_lossy() == resolved)
+        && libc::os::fs::canonicalize(&executable).is_ok_and(|p| p.to_string_lossy() == resolved)
     {
         return Some(main);
     }
@@ -3494,7 +3494,18 @@ pub(crate) mod entry {
     }
 
     /// As the aarch64 `dlsym`: the return address is on top of the stack.
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(windows)]
+    #[unsafe(naked)]
+    pub unsafe extern "C" fn dlsym() {
+        core::arch::naked_asm!(
+            "mov r8, [rsp]",
+            "jmp {from}",
+            from = sym dlsym_from,
+        )
+    }
+
+    /// As the aarch64 `dlsym`: the return address is on top of the stack.
+    #[cfg(not(any(target_arch = "aarch64", windows)))]
     #[unsafe(naked)]
     pub unsafe extern "C" fn dlsym() {
         core::arch::naked_asm!(

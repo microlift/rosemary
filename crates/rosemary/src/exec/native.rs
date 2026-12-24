@@ -538,7 +538,10 @@ unsafe fn invalidate_icache(start: *mut u8, len: usize) {
         }
         unsafe { sys_icache_invalidate(start as *mut core::ffi::c_void, len) };
     }
-    #[cfg(not(target_os = "macos"))]
+    // Windows runs this on x86-64 alone, which sees its own writes.
+    #[cfg(windows)]
+    let _ = (start, len);
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         unsafe extern "C" {
             fn __clear_cache(start: *mut core::ffi::c_char, end: *mut core::ffi::c_char);
