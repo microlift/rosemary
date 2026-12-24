@@ -5,12 +5,22 @@
 //! its pages a caller still has mapped is recorded here: unmapping some of them
 //! decommits those, and the reservation goes with the last. A page mapped `PROT_NONE`
 //! and never given anything else is left uncommitted.
+//!
+//! Windows promises memory for all that is committed, and refuses what it could not
+//! keep that promise for. Darwin and Linux let a program map far more than it uses, so
+//! pages Windows refuses are put off, and committed as they are first touched.
+//!
+//! FIXME (ACCURACY): a program cannot run on a stack whose pages were put off, since
+//! Windows reports a fault on the stack it happened on.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::MutexGuard;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, GetLastError, HANDLE,
+};
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
@@ -39,7 +49,13 @@ struct Reservation {
     backing: Backing,
     /// Pages mapped now, as disjoint, non-adjacent ranges by start.
     mapped: BTreeMap<usize, usize>,
+    /// Where Windows would not commit pages, by start: the end, and the access they are
+    /// to have. Some of them may have been committed since.
+    put_off: BTreeMap<usize, (usize, c_int)>,
 }
+
+/// Whether any page has been put off, so that most programs never look.
+static ANY_PUT_OFF: AtomicBool = AtomicBool::new(false);
 
 impl Reservation {
     fn new(len: usize, backing: Backing) -> Self {
@@ -47,7 +63,54 @@ impl Reservation {
             len,
             backing,
             mapped: BTreeMap::new(),
+            put_off: BTreeMap::new(),
         }
+    }
+
+    /// Commits `range` with `prot`, now or as its pages are touched.
+    fn commit(&mut self, range: &Range<usize>, prot: c_int) -> Res<()> {
+        self.forget_put_off(range);
+        match commit(range, prot) {
+            Err(Refused::Limit) => {
+                self.put_off(range, prot);
+                Ok(())
+            }
+            other => other.map_err(|_| ENOMEM),
+        }
+    }
+
+    fn put_off(&mut self, range: &Range<usize>, prot: c_int) {
+        self.forget_put_off(range);
+        self.put_off.insert(range.start, (range.end, prot));
+        ANY_PUT_OFF.store(true, Ordering::Release);
+    }
+
+    fn forget_put_off(&mut self, range: &Range<usize>) {
+        for (part, prot) in self.put_off_in(&(0..usize::MAX)) {
+            if part.start >= range.end || part.end <= range.start {
+                continue;
+            }
+            self.put_off.remove(&part.start);
+            if part.start < range.start {
+                self.put_off.insert(part.start, (range.start, prot));
+            }
+            if part.end > range.end {
+                self.put_off.insert(range.end, (part.end, prot));
+            }
+        }
+    }
+
+    /// The parts of `range` that were put off.
+    fn put_off_in(&self, range: &Range<usize>) -> Vec<(Range<usize>, c_int)> {
+        let mut found: Vec<_> = self
+            .put_off
+            .range(..range.end)
+            .rev()
+            .take_while(|&(_, &(end, _))| end > range.start)
+            .map(|(&start, &(end, prot))| (start.max(range.start)..end.min(range.end), prot))
+            .collect();
+        found.reverse();
+        found
     }
 
     /// Whether every page of `range` is mapped.
@@ -165,7 +228,14 @@ fn runs(range: Range<usize>) -> impl Iterator<Item = (Range<usize>, MEMORY_BASIC
     })
 }
 
-fn commit(range: &Range<usize>, prot: c_int) -> Res<()> {
+/// Why Windows did not commit pages.
+enum Refused {
+    /// It could not promise that there will be memory for them.
+    Limit,
+    Other,
+}
+
+fn commit(range: &Range<usize>, prot: c_int) -> Result<(), Refused> {
     if prot == PROT_NONE || range.is_empty() {
         return Ok(());
     }
@@ -178,10 +248,56 @@ fn commit(range: &Range<usize>, prot: c_int) -> Res<()> {
             protection(prot),
         )
     };
-    match at.is_null() {
-        true => Err(ENOMEM),
-        false => Ok(()),
+    if !at.is_null() {
+        return Ok(());
     }
+    // SAFETY: reads this thread's last-error value.
+    match unsafe { GetLastError() } {
+        ERROR_COMMITMENT_LIMIT | ERROR_NOT_ENOUGH_MEMORY => Err(Refused::Limit),
+        _ => Err(Refused::Other),
+    }
+}
+
+/// Commits what was put off in `range`, as far as there is memory for it. For whatever
+/// is about to be reached by the kernel, which does not fault as a program does.
+pub(crate) fn settle(range: Range<usize>) {
+    if range.is_empty() || !ANY_PUT_OFF.load(Ordering::Acquire) {
+        return;
+    }
+    let pages = range.start & !(PAGE - 1)..range.end.div_ceil(PAGE).saturating_mul(PAGE);
+    let table = reservations();
+    for (base, part) in parts(&table, &pages) {
+        for (part, prot) in table[&base].put_off_in(&part) {
+            for (run, info) in runs(part) {
+                // Committing a page again would undo what `mprotect` made of it.
+                if info.State == MEM_RESERVE {
+                    let _ = commit(&run, prot);
+                }
+            }
+        }
+    }
+}
+
+/// Commits the pages about `at` if they were put off, and says whether an access that
+/// needs `wanted` can now be made again.
+pub(crate) fn settle_fault(at: usize, wanted: c_int) -> bool {
+    if !ANY_PUT_OFF.load(Ordering::Acquire) {
+        return false;
+    }
+    let was_put_off = |at: usize| {
+        let page = at & !(PAGE - 1);
+        let table = reservations();
+        parts(&table, &(page..page.saturating_add(PAGE)))
+            .iter()
+            .any(|(base, part)| !table[base].put_off_in(part).is_empty())
+    };
+    if query(at).is_none_or(|info| info.State == MEM_FREE) || !was_put_off(at) {
+        return false;
+    }
+    let granule = at & !(GRANULE - 1);
+    settle(granule..granule + GRANULE);
+    // Another thread may have been first, which is as good.
+    query(at).is_some_and(|info| page_access(&info) & wanted == wanted)
 }
 
 fn protect(range: &Range<usize>, flags: PAGE_PROTECTION_FLAGS) -> Res<()> {
@@ -216,6 +332,7 @@ fn unmap(table: &mut BTreeMap<usize, Reservation>, range: &Range<usize>) -> Res<
     for (base, part) in parts(table, range) {
         let reservation = table.get_mut(&base).expect("just listed");
         reservation.remove(part.clone());
+        reservation.forget_put_off(&part);
         let backing = reservation.backing;
         if reservation.mapped.is_empty() {
             table.remove(&base);
@@ -477,11 +594,14 @@ fn place(
                     offset: c.offset + (part.start - range.start) as u64,
                     ..c
                 });
-                let written = filled.map_or(prot, |_| PROT_READ | PROT_WRITE);
-                commit(&part, written)?;
-                if let Some(contents) = filled {
-                    fill(&part, contents)?;
-                    protect(&part, protection(prot))?;
+                match filled {
+                    None => reservation.commit(&part, prot)?,
+                    Some(contents) => {
+                        reservation.forget_put_off(&part);
+                        commit(&part, PROT_READ | PROT_WRITE).map_err(|_| ENOMEM)?;
+                        fill(&part, contents)?;
+                        protect(&part, protection(prot))?;
+                    }
                 }
             }
             Backing::PrivateView => {
@@ -592,12 +712,15 @@ pub unsafe extern "C" fn mprotect(addr: *mut c_void, len: size_t, prot: c_int) -
         return 0;
     }
     status(range_of(addr, len).and_then(|range| {
-        let table = reservations();
+        let mut table = reservations();
         for (run, info) in runs(range) {
             let flags = match (info.State, info.Type) {
                 (MEM_FREE, _) => return Err(ENOMEM),
                 (MEM_RESERVE, _) => {
-                    commit(&run, prot)?;
+                    match table.get_mut(&(info.AllocationBase as usize)) {
+                        Some(reservation) => reservation.commit(&run, prot)?,
+                        None => commit(&run, prot).map_err(|_| ENOMEM)?,
+                    }
                     continue;
                 }
                 (_, MEM_PRIVATE) => protection(prot),
@@ -624,7 +747,7 @@ pub unsafe extern "C" fn madvise(addr: *mut c_void, len: size_t, advice: c_int) 
         if advice != MADV_DONTNEED {
             return Ok(());
         }
-        let _table = reservations();
+        let mut table = reservations();
         for (run, info) in runs(range) {
             if info.State != MEM_COMMIT || info.Type != MEM_PRIVATE {
                 continue;
@@ -634,7 +757,9 @@ pub unsafe extern "C" fn madvise(addr: *mut c_void, len: size_t, advice: c_int) 
             unsafe {
                 check(VirtualFree(start, len, MEM_DECOMMIT))?;
                 if VirtualAlloc(start, len, MEM_COMMIT, info.Protect).is_null() {
-                    return Err(ENOMEM);
+                    // Someone else has the memory by now.
+                    let owner = table.get_mut(&(info.AllocationBase as usize));
+                    owner.ok_or(ENOMEM)?.put_off(&run, page_access(&info));
                 }
             }
         }
@@ -663,9 +788,10 @@ pub unsafe extern "C" fn msync(addr: *mut c_void, len: size_t, _flags: c_int) ->
                 (MEM_FREE, _) if !answers(&run) => return Err(ENOMEM),
                 // Mapped without access, or part of a reservation and not mapped.
                 (MEM_RESERVE, _) => {
-                    let table = reservations();
-                    let owner = table.get(&(info.AllocationBase as usize));
-                    let mapped = owner.is_some_and(|reservation| reservation.covers(&run));
+                    // Not held for `answers`, whose fault looks at the table too.
+                    let mapped = reservations()
+                        .get(&(info.AllocationBase as usize))
+                        .is_some_and(|reservation| reservation.covers(&run));
                     if !mapped && !answers(&run) {
                         return Err(ENOMEM);
                     }
@@ -735,15 +861,32 @@ pub struct Mapping {
     pub image: bool,
 }
 
+/// `range`, whose pages are not committed, in parts of one access each.
+fn uncommitted(reservation: &Reservation, range: Range<usize>) -> Vec<(Range<usize>, c_int)> {
+    let mut found = Vec::new();
+    let mut at = range.start;
+    for (part, prot) in reservation.put_off_in(&range) {
+        if at < part.start {
+            found.push((at..part.start, PROT_NONE));
+        }
+        at = part.end;
+        found.push((part, prot));
+    }
+    if at < range.end {
+        found.push((at..range.end, PROT_NONE));
+    }
+    found
+}
+
 /// Every mapping of this process, in address order. Address space that is reserved
 /// and not mapped through this layer is left out.
 pub fn mappings() -> Vec<Mapping> {
     let table = reservations();
     let mut found: Vec<Mapping> = Vec::new();
     for (run, info) in runs(0..usize::MAX) {
-        let listed = |range: Range<usize>| Mapping {
+        let listed = |(range, prot): (Range<usize>, c_int)| Mapping {
             range,
-            prot: page_access(&info),
+            prot,
             shared: info.Type == MEM_MAPPED,
             image: info.Type == MEM_IMAGE,
         };
@@ -755,9 +898,13 @@ pub fn mappings() -> Vec<Mapping> {
                     .iter()
                     .map(|(&start, &end)| start.max(run.start)..end.min(run.end))
                     .filter(|range| range.start < range.end)
+                    .flat_map(|range| match info.State {
+                        MEM_COMMIT => vec![(range, page_access(&info))],
+                        _ => uncommitted(reservation, range),
+                    })
                     .map(listed),
             ),
-            (MEM_COMMIT, None) => found.push(listed(run)),
+            (MEM_COMMIT, None) => found.push(listed((run, page_access(&info)))),
             _ => {}
         }
     }
@@ -768,12 +915,16 @@ pub fn mappings() -> Vec<Mapping> {
 pub fn mapping_access(at: usize) -> Option<c_int> {
     let info = query(at)?;
     let table = RESERVATIONS.try_lock();
+    if info.State == MEM_COMMIT {
+        return Some(page_access(&info));
+    }
     let page = at & !(PAGE - 1);
-    let reserved = table
-        .as_ref()
-        .and_then(|table| table.get(&(info.AllocationBase as usize)))
-        .is_some_and(|r| r.overlaps(&(page..page + PAGE)));
-    (info.State == MEM_COMMIT || reserved).then(|| page_access(&info))
+    let page = page..page + PAGE;
+    let reservation = table.as_ref()?.get(&(info.AllocationBase as usize))?;
+    let put_off = reservation.put_off_in(&page);
+    reservation
+        .overlaps(&page)
+        .then(|| put_off.first().map_or(PROT_NONE, |&(_, prot)| prot))
 }
 
 /// Whether `at` is in a mapping made here, or may be: the table may be in use.
@@ -799,6 +950,72 @@ mod tests {
     use super::*;
 
     const LEN: usize = 1 << 20;
+
+    /// A mapping as it is once Windows has refused to commit it, which a test cannot
+    /// have it do.
+    fn refused(prot: c_int) -> Range<usize> {
+        let at = map(0, LEN, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, None).unwrap();
+        let mut table = reservations();
+        let reservation = table.get_mut(&at).unwrap();
+        reservation.put_off(&(at..at + LEN), prot);
+        at..at + LEN
+    }
+
+    fn committed(at: usize) -> bool {
+        query(at).unwrap().State == MEM_COMMIT
+    }
+
+    #[test]
+    fn pages_put_off_are_committed_as_they_are_touched() {
+        super::super::signal::handle_exceptions();
+        let range = refused(PROT_READ | PROT_WRITE);
+        let far = range.start + LEN / 2;
+        let listed = mappings().into_iter().find(|m| m.range.contains(&far));
+        assert_eq!(listed.unwrap().prot, PROT_READ | PROT_WRITE);
+        // SAFETY: this test's own pages.
+        unsafe {
+            (far as *mut u32).write_volatile(7);
+            assert_eq!((far as *const u32).read_volatile(), 7);
+        }
+        assert!(committed(far) && !committed(range.start));
+        // SAFETY: as above.
+        assert_eq!(unsafe { munmap(range.start as *mut c_void, LEN) }, 0);
+    }
+
+    #[test]
+    fn a_read_fills_pages_that_were_put_off() {
+        let range = refused(PROT_READ | PROT_WRITE);
+        let mut ends = [0; 2];
+        // SAFETY: this test's own pages and descriptors.
+        unsafe {
+            assert_eq!(pipe2(ends.as_mut_ptr(), O_CLOEXEC), 0);
+            assert_eq!(write(ends[1], b"data".as_ptr().cast(), 4), 4);
+            let out = (range.start + LEN / 2) as *mut c_void;
+            assert_eq!(read(ends[0], out, 4), 4);
+            assert_eq!(out.cast::<[u8; 4]>().read(), *b"data");
+            close(ends[0]);
+            close(ends[1]);
+            munmap(range.start as *mut c_void, LEN);
+        }
+    }
+
+    #[test]
+    fn protection_changed_before_a_page_is_touched_holds() {
+        let range = refused(PROT_READ | PROT_WRITE);
+        let at = range.start as *mut c_void;
+        // SAFETY: this test's own pages.
+        unsafe { assert_eq!(mprotect(at, PAGE, PROT_NONE), 0) };
+        assert!(!settle_fault(range.start, PROT_READ));
+        let next = range.start + PAGE;
+        assert!(settle_fault(next, PROT_READ | PROT_WRITE));
+        // SAFETY: as above.
+        unsafe { assert_eq!(mprotect(next as *mut c_void, PAGE, PROT_READ), 0) };
+        assert!(settle_fault(next, PROT_READ));
+        assert!(!settle_fault(next, PROT_WRITE));
+        // SAFETY: as above.
+        unsafe { munmap(at, LEN) };
+        assert!(!settle_fault(next, PROT_READ));
+    }
 
     #[test]
     fn a_mapping_that_fails_leaves_nothing_reserved() {

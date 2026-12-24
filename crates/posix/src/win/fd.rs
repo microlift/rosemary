@@ -368,8 +368,12 @@ pub(crate) unsafe fn bytes<'a>(at: *const c_void, len: usize) -> Res<&'a [u8]> {
     match at.is_null() {
         true if len != 0 => Err(EFAULT),
         true => Ok(&[]),
-        // SAFETY: the caller's promise.
-        false => Ok(unsafe { std::slice::from_raw_parts(at.cast(), len) }),
+        false => {
+            let start = at as usize;
+            super::memory::settle(start..start.saturating_add(len));
+            // SAFETY: the caller's promise.
+            Ok(unsafe { std::slice::from_raw_parts(at.cast(), len) })
+        }
     }
 }
 
@@ -379,8 +383,12 @@ pub(crate) unsafe fn bytes_mut<'a>(at: *mut c_void, len: usize) -> Res<&'a mut [
     match at.is_null() {
         true if len != 0 => Err(EFAULT),
         true => Ok(&mut []),
-        // SAFETY: the caller's promise.
-        false => Ok(unsafe { std::slice::from_raw_parts_mut(at.cast(), len) }),
+        false => {
+            let start = at as usize;
+            super::memory::settle(start..start.saturating_add(len));
+            // SAFETY: the caller's promise.
+            Ok(unsafe { std::slice::from_raw_parts_mut(at.cast(), len) })
+        }
     }
 }
 

@@ -438,6 +438,18 @@ fn accessible(address: usize) -> bool {
 unsafe extern "system" fn on_exception(pointers: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: what Windows passes a vectored handler.
     unsafe {
+        let record = &*(*pointers).ExceptionRecord;
+        if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION {
+            let [access, address, ..] = record.ExceptionInformation;
+            let wanted = match access {
+                ACCESS_WRITE => PROT_WRITE,
+                ACCESS_FETCH => PROT_EXEC,
+                _ => PROT_READ,
+            };
+            if super::memory::settle_fault(address, wanted) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
         if (*(*pointers).ExceptionRecord).ExceptionCode == EXCEPTION_ACCESS_VIOLATION
             && super::copy::resume(&mut *(*pointers).ContextRecord)
         {
