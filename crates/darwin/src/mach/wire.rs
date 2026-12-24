@@ -102,15 +102,25 @@ fn named(address: Address, suffix: &str) -> std::io::Result<(libc::sockaddr_un, 
 /// BSD hosts bind a filesystem socket in Rosemary's private runtime directory.
 #[cfg(not(target_os = "linux"))]
 fn socket_path(address: Address) -> std::io::Result<std::path::PathBuf> {
-    Ok(server::location::private_runtime_directory("mach")?.join(format!("{address:016x}")))
+    Ok(directory()?.join(format!("{address:016x}")))
 }
 
 #[cfg(not(target_os = "linux"))]
 fn senders_path(address: Address) -> std::io::Result<std::path::PathBuf> {
-    Ok(
-        server::location::private_runtime_directory("mach")?
-            .join(format!("{address:016x}.senders")),
-    )
+    Ok(directory()?.join(format!("{address:016x}.senders")))
+}
+
+/// Checked once: a directory that is this user's alone stays so, and every send asks.
+#[cfg(not(target_os = "linux"))]
+fn directory() -> std::io::Result<&'static std::path::Path> {
+    static DIRECTORY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    match DIRECTORY.get() {
+        Some(directory) => Ok(directory),
+        None => {
+            let made = server::location::private_runtime_directory("mach")?;
+            Ok(DIRECTORY.get_or_init(|| made))
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -268,6 +278,9 @@ impl Receiver {
         #[cfg(target_os = "linux")]
         if let Err(error) = pass_credentials(fd) {
             // SAFETY: the descriptor opened above, which nothing else holds.
+        // Something may have cleaned it away since it was last seen.
+        #[cfg(not(target_os = "linux"))]
+        server::location::prepare(directory()?)?;
             unsafe { libc::close(fd) };
             return Err(error);
         }
