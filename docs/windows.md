@@ -64,6 +64,7 @@ Processes:
 * There are no process groups, sessions, pseudo-terminals, FIFOs or System V semaphores, and `ITIMER_REAL` is the
   only interval timer.
 * Descriptors and Mach messages cannot be sent to another process.
+* Priorities can only be lowered, to one of a few levels, and only the caller's own.
 * A cancelled thread stops only at `pthread_testcancel`, not in the calls POSIX makes cancellation points. A stack given for a new thread is ignored.
 
 Files:
@@ -73,12 +74,21 @@ Files:
 * `MAP_FIXED` over a shared mapping unmaps it first. If another thread takes the address in between, it fails with
   `ENOMEM`.
 * A file that is mapped cannot be replaced or removed.
+* A process's standard output opened for appending cannot be made to stop, or be used to truncate the file.
+* A lock from `fcntl` belongs to its descriptor: two of one process conflict, and closing one leaves the other's.
 * `\` separates paths and cannot be part of a name.
 * Making a symbolic link needs Developer Mode or the privilege for it on Windows itself.
-* `kqueue` watches files by looking every 50 ms.
+* `kqueue` watches files by looking every 50 ms. Under Wine only a file's first rename is reported.
+
+Memory:
+
+* Windows promises memory for all that is mapped writable. What it refuses is committed as it is touched, so a guest
+  can map more than there is, but such pages cannot be a thread's stack.
 
 Other:
 
+* `TZ` is read in its POSIX form (`EST5EDT,M3.2.0,M11.1.0`). A name such as `Europe/Paris` is taken for UTC. Without
+  `TZ` the zone is Windows' own.
 * Only the `C` and `C.UTF-8` locales exist.
 * OpenGL drawn before its window is first shown is lost.
 * The host's Steam client cannot be reached.
