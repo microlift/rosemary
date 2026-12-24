@@ -23,7 +23,7 @@ pub(super) fn base_directory() -> Option<PathBuf> {
     base_directory_from(
         std::env::var_os(DIRECTORY_VARIABLE),
         std::env::var_os("XDG_CACHE_HOME"),
-        std::env::var_os("HOME"),
+        libc::os::fs::home(),
     )
 }
 

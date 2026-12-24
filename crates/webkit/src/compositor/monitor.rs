@@ -7,7 +7,7 @@
 //! real vblank at the real rate; one it cannot match leaves it on a timer
 //! fixed at 60 Hz.
 
-use std::os::fd::{AsFd, BorrowedFd};
+use libc::os::fd::{AsFd, BorrowedFd};
 
 use smithay::reexports::drm::control::{Device as ControlDevice, connector};
 

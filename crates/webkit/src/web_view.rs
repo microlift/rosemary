@@ -1657,7 +1657,10 @@ unsafe extern "C" fn load_file_url(receiver: Id, sel: Sel, url: Id, access: Id) 
 }
 
 fn file_within_access(file: &std::path::Path, root: &std::path::Path) -> bool {
-    let (Ok(file), Ok(root)) = (file.canonicalize(), root.canonicalize()) else {
+    let (Ok(file), Ok(root)) = (
+        libc::os::fs::canonicalize(file),
+        libc::os::fs::canonicalize(root),
+    ) else {
         return false;
     };
     file.is_file() && (file == root || (root.is_dir() && file.starts_with(root)))
@@ -2234,7 +2237,7 @@ mod tests {
         #[cfg(unix)]
         {
             let link = allowed.join("escape.html");
-            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            libc::os::fs::symlink(&outside, &link).unwrap();
             assert!(!file_within_access(&link, &allowed));
         }
         std::fs::remove_dir_all(root).unwrap();

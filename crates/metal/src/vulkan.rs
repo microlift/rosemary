@@ -379,7 +379,11 @@ fn load_entry() -> Result<(Entry, Option<CString>), String> {
         // that knows nothing of this instance and finds no surface functions.
         // Opening the same soname again hands back the copy loaded here.
         let mut failures = Vec::new();
-        for name in ["libvulkan.so.1", "libvulkan.so"] {
+        const NAMES: &[&str] = match cfg!(windows) {
+            true => &["vulkan-1.dll"],
+            false => &["libvulkan.so.1", "libvulkan.so"],
+        };
+        for name in NAMES {
             match load_library(std::ffi::OsStr::new(name)) {
                 Ok((entry, library)) => return Ok((entry, Some(library))),
                 Err(reason) => failures.push(reason),
