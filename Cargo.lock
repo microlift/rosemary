@@ -168,9 +168,9 @@ dependencies = [
  "foundation",
  "gamecontroller",
  "iosurface",
- "libc",
  "objc",
  "owned_ttf_parser",
+ "posix",
  "prefix",
  "sdl3",
  "serde",
@@ -809,7 +809,7 @@ dependencies = [
  "corefoundation",
  "darwin",
  "exports",
- "libc",
+ "posix",
  "sdl3",
  "static_init",
 ]
@@ -827,8 +827,8 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
  "icu_segmenter",
- "libc",
  "objc",
+ "posix",
  "prefix",
  "sdl3",
  "starnix",
@@ -861,8 +861,8 @@ dependencies = [
  "darwin",
  "exports",
  "foundation",
- "libc",
  "objc",
+ "posix",
  "prefix",
 ]
 
@@ -887,8 +887,8 @@ dependencies = [
  "corefoundation",
  "darwin",
  "exports",
- "libc",
  "objc",
+ "posix",
  "sdl3",
 ]
 
@@ -1180,13 +1180,13 @@ dependencies = [
  "exports",
  "fancy-regex",
  "getrandom 0.3.4",
- "libc",
  "libffi",
  "libm",
  "libmimalloc-sys",
  "machish",
  "md-5",
  "objc",
+ "posix",
  "posix-regex",
  "prefix",
  "rc2",
@@ -1479,8 +1479,8 @@ dependencies = [
  "darwin",
  "exports",
  "fancy-regex",
- "libc",
  "objc",
+ "posix",
  "prefix",
  "starnix",
  "static_init",
@@ -1927,8 +1927,8 @@ dependencies = [
 name = "hypervisor"
 version = "0.6.1"
 dependencies = [
- "libc",
  "machish",
+ "posix",
  "starnix",
  "static_init",
 ]
@@ -2140,8 +2140,8 @@ version = "0.6.1"
 dependencies = [
  "corefoundation",
  "exports",
- "libc",
  "objc",
+ "posix",
  "sdl3",
 ]
 
@@ -2152,8 +2152,8 @@ dependencies = [
  "corefoundation",
  "darwin",
  "exports",
- "libc",
  "objc",
+ "posix",
  "starnix",
 ]
 
@@ -2338,7 +2338,7 @@ checksum = "173eb56ebc9c6be115dcacdefc557bd5f7d3692ea44e98dcfc0bd257c6292ab9"
 name = "machish"
 version = "0.6.1"
 dependencies = [
- "libc",
+ "posix",
 ]
 
 [[package]]
@@ -2396,9 +2396,9 @@ dependencies = [
  "foundation",
  "half",
  "iosurface",
- "libc",
  "metal_translate",
  "objc",
+ "posix",
  "prefix",
  "rspirv",
  "sdl3",
@@ -2413,8 +2413,8 @@ version = "0.6.1"
 dependencies = [
  "ash",
  "half",
- "libc",
  "llvm-bitcode",
+ "posix",
  "rspirv",
  "sha2 0.11.3",
 ]
@@ -2556,7 +2556,7 @@ name = "objc"
 version = "0.6.1"
 dependencies = [
  "exports",
- "libc",
+ "posix",
  "starnix",
  "static_init",
 ]
@@ -2631,7 +2631,7 @@ dependencies = [
  "corefoundation",
  "exports",
  "iosurface",
- "libc",
+ "posix",
  "sdl3",
  "static_init",
 ]
@@ -2786,6 +2786,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "posix"
+version = "0.6.1"
+dependencies = [
+ "libc",
+ "libmimalloc-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "posix-regex"
 version = "0.1.4"
 
@@ -2820,7 +2829,7 @@ name = "prefix"
 version = "0.6.1"
 dependencies = [
  "flate2",
- "libc",
+ "posix",
  "rustls-pki-types",
  "sha2 0.11.3",
  "starnix",
@@ -3062,7 +3071,6 @@ dependencies = [
  "iced-x86",
  "iokit",
  "iosurface",
- "libc",
  "machish",
  "metal",
  "microlift",
@@ -3072,6 +3080,7 @@ dependencies = [
  "openal",
  "opencl",
  "opengl",
+ "posix",
  "prefix",
  "sdl3",
  "security",
@@ -3228,7 +3237,7 @@ dependencies = [
 name = "sdl3"
 version = "0.6.1"
 dependencies = [
- "libc",
+ "posix",
  "server",
  "starnix",
  "static_init",
@@ -3312,7 +3321,7 @@ dependencies = [
 name = "server"
 version = "0.6.1"
 dependencies = [
- "libc",
+ "posix",
  "starnix",
 ]
 
@@ -3446,7 +3455,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "starnix"
 version = "0.6.1"
 dependencies = [
- "libc",
+ "posix",
  "rustix 1.1.6",
  "static_init",
 ]
@@ -4149,8 +4158,8 @@ dependencies = [
  "darwin",
  "exports",
  "foundation",
- "libc",
  "objc",
+ "posix",
  "prefix",
  "sdl3",
  "smithay",
