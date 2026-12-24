@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Why a guest thread is going idle, which says how soon it will be back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,9 +57,33 @@ unsafe extern "C" fn nanosleep(requested: *const libc::timespec, left: *mut libc
     unsafe { libc::nanosleep(requested, left) }
 }
 
-unsafe extern "C" fn sched_yield() -> i32 {
+const PATIENCE: u32 = 200;
+const WORKED: Duration = Duration::from_micros(5);
+const NAP: Duration = Duration::from_micros(50);
+
+thread_local! {
+    static STREAK: Cell<(u32, Option<Instant>)> = const { Cell::new((0, None)) };
+}
+
+pub(crate) unsafe extern "C" fn sched_yield() -> i32 {
     reached(Idle::Yield);
-    unsafe { libc::sched_yield() }
+    let (yields, last) = STREAK.get();
+    let fruitless = last.is_some_and(|at| at.elapsed() < WORKED);
+
+    let yields = if fruitless {
+        yields.saturating_add(1)
+    } else {
+        0
+    };
+
+    if yields < PATIENCE {
+        unsafe { libc::sched_yield() };
+    } else {
+        std::thread::sleep(NAP);
+    }
+
+    STREAK.set((yields, Some(Instant::now())));
+    0
 }
 
 exports::exports! {
@@ -69,5 +95,45 @@ exports::exports! {
     functions in crate::library::SYSTEM_PTHREAD {
         "sched_yield" => sched_yield,
         "pthread_join" => crate::pthread::join,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cpu_time() -> Duration {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    }
+
+    fn work(length: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < length {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[test]
+    fn a_thread_that_only_yields_leaves_the_cpu() {
+        let (wall, cpu) = (Instant::now(), cpu_time());
+        while wall.elapsed() < Duration::from_millis(500) {
+            unsafe { sched_yield() };
+        }
+        let used = cpu_time() - cpu;
+        assert!(used < Duration::from_millis(100), "used {used:?} of 500 ms");
+    }
+
+    #[test]
+    fn a_thread_that_works_between_yields_never_naps() {
+        for _ in 0..PATIENCE * 3 {
+            work(WORKED * 2);
+            unsafe { sched_yield() };
+            assert_eq!(STREAK.get().0, 0);
+        }
     }
 }
