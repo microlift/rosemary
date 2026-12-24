@@ -911,7 +911,8 @@ fn tile_close_button(object: Id) -> Option<(NSPoint, CGFloat)> {
     // SAFETY: `-_closeButtonOrigin` is `NSPoint (id, SEL)`, and `-frame` is
     // this file's.
     let tiled = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSPoint = std::mem::transmute(objc::msg::entry());
+        let f: unsafe extern "C" fn(Id, Sel) -> NSPoint =
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         (
             f(window.frame_view, objc::sel::get("_closeButtonOrigin")),
             frame(object, objc::sel::get("frame")).size.height,

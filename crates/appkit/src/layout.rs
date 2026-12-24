@@ -224,7 +224,8 @@ fn intrinsic_content_size(view: Id) -> Option<NSSize> {
     class.method(sel)?;
     // SAFETY: `NSSize (id, SEL)`, two doubles returned in registers.
     Some(unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSSize = std::mem::transmute(objc::msg::entry());
+        let f: unsafe extern "C" fn(Id, Sel) -> NSSize =
+            std::mem::transmute(objc::msg::entry_returning::<NSSize>());
         f(view, sel)
     })
 }

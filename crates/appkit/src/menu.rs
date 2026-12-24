@@ -812,7 +812,8 @@ unsafe extern "C" fn pop_up_context_menu(_class: Id, _sel: Sel, menu: Id, event:
     };
     // SAFETY: `-locationInWindow` is `NSPoint (id, SEL)` on an event.
     let point = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSPoint = std::mem::transmute(objc::msg::entry());
+        let f: unsafe extern "C" fn(Id, Sel) -> NSPoint =
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         f(event, objc::sel::get("locationInWindow"))
     };
     track_at(menu, window, point);
@@ -838,7 +839,7 @@ unsafe extern "C" fn pop_up_positioning_item(
             // SAFETY: `-convertPointFromScreen:` is `NSPoint (id, SEL, NSPoint)`.
             let point = unsafe {
                 let f: unsafe extern "C" fn(Id, Sel, NSPoint) -> NSPoint =
-                    std::mem::transmute(objc::msg::entry());
+                    std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
                 f(window, objc::sel::get("convertPointFromScreen:"), location)
             };
             (window, point)
@@ -847,7 +848,7 @@ unsafe extern "C" fn pop_up_positioning_item(
         // `NSPoint (id, SEL, NSPoint, NSView *)`.
         false => unsafe {
             let f: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
-                std::mem::transmute(objc::msg::entry());
+                std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
             let point = f(
                 view,
                 objc::sel::get("convertPoint:toView:"),

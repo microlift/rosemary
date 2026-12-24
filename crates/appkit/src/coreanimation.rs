@@ -4583,7 +4583,8 @@ pub(crate) mod tests {
     fn send<A, R>(receiver: Id, selector: &str, argument: A) -> R {
         // SAFETY: each test sends a selector whose prototype is `(id, SEL, A)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, A) -> R = std::mem::transmute(objc::msg::entry());
+            let f: unsafe extern "C" fn(Id, Sel, A) -> R =
+                std::mem::transmute(objc::msg::entry_returning::<R>());
             f(receiver, objc::sel::get(selector), argument)
         }
     }

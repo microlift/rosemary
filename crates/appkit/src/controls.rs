@@ -191,7 +191,8 @@ pub(crate) fn required_size(v: Id) -> Option<NSSize> {
 fn send_size(receiver: Id, sel: &str) -> NSSize {
     // SAFETY: `NSSize (id, SEL)`, two doubles returned in registers.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSSize = std::mem::transmute(objc::msg::entry());
+        let f: unsafe extern "C" fn(Id, Sel) -> NSSize =
+            std::mem::transmute(objc::msg::entry_returning::<NSSize>());
         f(receiver, objc::sel::get(sel))
     }
 }
@@ -1431,7 +1432,8 @@ unsafe extern "C" fn button_draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
     // SAFETY: `-size` answers an `NSSize`, and the draw call is the prototype
     // `NSImage` declares for it.
     unsafe {
-        let size: unsafe extern "C" fn(Id, Sel) -> NSSize = std::mem::transmute(objc::msg::entry());
+        let size: unsafe extern "C" fn(Id, Sel) -> NSSize =
+            std::mem::transmute(objc::msg::entry_returning::<NSSize>());
         let natural = size(image, objc::sel::get("size"));
         if natural.width <= 0.0 || natural.height <= 0.0 {
             return;
@@ -2271,7 +2273,8 @@ unsafe extern "C" fn image_view_draw_rect(receiver: Id, _sel: Sel, _dirty: NSRec
     // SAFETY: `-size` answers an `NSSize`, and the draw call is the prototype
     // `NSImage` declares for it.
     unsafe {
-        let size: unsafe extern "C" fn(Id, Sel) -> NSSize = std::mem::transmute(objc::msg::entry());
+        let size: unsafe extern "C" fn(Id, Sel) -> NSSize =
+            std::mem::transmute(objc::msg::entry_returning::<NSSize>());
         let natural = size(image, objc::sel::get("size"));
         if natural.width <= 0.0 || natural.height <= 0.0 {
             return;
@@ -2484,7 +2487,7 @@ unsafe extern "C" fn button_with_image(
         // SAFETY: `-size` is `NSSize (id, SEL)`, and `-setFrameSize:` its mirror.
         unsafe {
             let size: unsafe extern "C" fn(Id, Sel) -> NSSize =
-                std::mem::transmute(objc::msg::entry());
+                std::mem::transmute(objc::msg::entry_returning::<NSSize>());
             let size = size(image, objc::sel::get("size"));
             let set: unsafe extern "C" fn(Id, Sel, NSSize) =
                 std::mem::transmute(objc::msg::entry());
@@ -2504,7 +2507,7 @@ unsafe extern "C" fn image_view_with_image(class: Id, _sel: Sel, image: Id) -> I
         // SAFETY: `-size` is `NSSize (id, SEL)`, and `-setFrameSize:` its mirror.
         unsafe {
             let size: unsafe extern "C" fn(Id, Sel) -> NSSize =
-                std::mem::transmute(objc::msg::entry());
+                std::mem::transmute(objc::msg::entry_returning::<NSSize>());
             let size = size(image, objc::sel::get("size"));
             let set: unsafe extern "C" fn(Id, Sel, NSSize) =
                 std::mem::transmute(objc::msg::entry());
@@ -2809,7 +2812,8 @@ unsafe extern "C" fn control_size_to_fit(receiver: Id, _sel: Sel) {
     // SAFETY: `-intrinsicContentSize` is `NSSize (id, SEL)` and `-setFrameSize:`
     // `void (id, SEL, NSSize)`, both on every view.
     unsafe {
-        let size: unsafe extern "C" fn(Id, Sel) -> NSSize = std::mem::transmute(objc::msg::entry());
+        let size: unsafe extern "C" fn(Id, Sel) -> NSSize =
+            std::mem::transmute(objc::msg::entry_returning::<NSSize>());
         let size = size(receiver, objc::sel::get("intrinsicContentSize"));
         if size.width <= 0.0 || size.height <= 0.0 {
             return;

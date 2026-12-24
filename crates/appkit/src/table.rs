@@ -587,9 +587,9 @@ unsafe extern "C" fn mouse_down(receiver: Id, _sel: Sel, event: Id) {
     // `NSInteger`, and `-convertPoint:fromView:` is the view's own.
     let (point, clicks) = unsafe {
         let location: unsafe extern "C" fn(Id, Sel) -> NSPoint =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         let convert: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         let count: unsafe extern "C" fn(Id, Sel) -> isize = std::mem::transmute(objc::msg::entry());
         (
             convert(

@@ -395,6 +395,15 @@ pub fn entry_stret() -> *const c_void {
     }
 }
 
+/// The entry point for a message whose method returns the C type `R`: which of
+/// [`entry`] and [`entry_stret`] that is differs by host for the same type.
+pub fn entry_returning<R>() -> *const c_void {
+    match crate::send::returns_through_memory::<R>() {
+        true => entry_stret(),
+        false => entry(),
+    }
+}
+
 /// The trampoline itself.
 ///
 /// Naked rather than assembled separately so that the symbol is Rust's to name:

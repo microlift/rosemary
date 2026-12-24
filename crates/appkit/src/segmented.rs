@@ -279,9 +279,9 @@ unsafe extern "C" fn mouse_down(receiver: Id, _sel: Sel, event: Id) {
     // `-convertPoint:fromView:` is the view's own.
     let point = unsafe {
         let location: unsafe extern "C" fn(Id, Sel) -> NSPoint =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         let convert: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         convert(
             receiver,
             objc::sel::get("convertPoint:fromView:"),

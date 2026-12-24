@@ -1944,7 +1944,7 @@ mod tests {
                 std::mem::transmute(objc::msg::entry());
             set(container, objc::sel::get("setSize:"), size);
             let get: unsafe extern "C" fn(Id, Sel) -> NSSize =
-                std::mem::transmute(objc::msg::entry());
+                std::mem::transmute(objc::msg::entry_returning::<NSSize>());
             get(container, objc::sel::get("size"))
         };
         assert_eq!((read.width, read.height), (size.width, size.height));

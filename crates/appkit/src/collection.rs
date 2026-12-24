@@ -77,7 +77,8 @@ fn send_set_bool(receiver: Id, sel: &str, value: bool) {
 fn send_rect(receiver: Id, sel: &str) -> NSRect {
     // SAFETY: `NSRect (id, SEL)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSRect = std::mem::transmute(objc::msg::entry());
+        let f: unsafe extern "C" fn(Id, Sel) -> NSRect =
+            std::mem::transmute(objc::msg::entry_returning::<NSRect>());
         f(receiver, objc::sel::get(sel))
     }
 }
@@ -732,7 +733,8 @@ fn lay_out(view: Id) {
     send_word(layout, "prepareLayout");
     // SAFETY: `NSSize (id, SEL)`.
     let content = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSSize = std::mem::transmute(objc::msg::entry());
+        let f: unsafe extern "C" fn(Id, Sel) -> NSSize =
+            std::mem::transmute(objc::msg::entry_returning::<NSSize>());
         f(layout, objc::sel::get("collectionViewContentSize"))
     };
     // A document view at least fills the clip view it is in.
@@ -1136,9 +1138,9 @@ unsafe extern "C" fn mouse_down(receiver: Id, _sel: Sel, event: Id) {
     // `-convertPoint:fromView:` is the view's own.
     let point = unsafe {
         let location: unsafe extern "C" fn(Id, Sel) -> NSPoint =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         let convert: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         convert(
             receiver,
             objc::sel::get("convertPoint:fromView:"),

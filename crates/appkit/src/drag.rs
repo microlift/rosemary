@@ -379,7 +379,7 @@ impl ImageWindow {
         // SAFETY: `-size` is `NSSize (id, SEL)` on an image.
         let size: NSSize = unsafe {
             let f: unsafe extern "C" fn(Id, Sel) -> NSSize =
-                std::mem::transmute(objc::msg::entry());
+                std::mem::transmute(objc::msg::entry_returning::<NSSize>());
             f(drag.image, objc::sel::get("size"))
         };
         if crate::event::tracing() {

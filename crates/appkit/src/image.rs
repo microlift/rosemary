@@ -150,7 +150,7 @@ fn settled_size(receiver: Id) -> NSSize {
         // SAFETY: `-size` is `NSSize (id, SEL)` on a representation.
         image.size = unsafe {
             let f: unsafe extern "C" fn(Id, Sel) -> NSSize =
-                std::mem::transmute(objc::msg::entry());
+                std::mem::transmute(objc::msg::entry_returning::<NSSize>());
             f(*first as Id, objc::sel::get("size"))
         };
     }
