@@ -1477,6 +1477,18 @@ unsafe extern "C" fn control_base_writing_direction(receiver: Id, _sel: Sel) -> 
         .wrapping_add(WRITING_DIRECTION_NATURAL)
 }
 
+/// `NSUserInterfaceLayoutDirectionRightToLeft`.
+const RIGHT_TO_LEFT: isize = 1;
+
+/// `-[NSControl setUserInterfaceLayoutDirection:]`, which its cell shares.
+/// Unlike `NSView`'s, any value but right to left is left to right.
+/// FIXME (ACCURACY): kept, not applied: controls draw left to right.
+unsafe extern "C" fn control_set_layout_direction(receiver: Id, sel: Sel, direction: isize) {
+    // SAFETY: the same receiver and selector.
+    unsafe { crate::props::set_integer(receiver, sel, usize::from(direction == RIGHT_TO_LEFT)) };
+    crate::backing::needs_display(receiver);
+}
+
 unsafe extern "C" fn control_set_tag(receiver: Id, _sel: Sel, tag: isize) {
     write(buttons(), receiver, slot::TAG, tag as usize);
 }
@@ -2926,6 +2938,7 @@ pub(crate) fn install() {
         "setUsesSingleLineMode:" => crate::props::set_bool, c"v20@0:8c16";
         "baseWritingDirection" => control_base_writing_direction, c"q16@0:8";
         "setBaseWritingDirection:" => control_set_base_writing_direction, c"v24@0:8q16";
+        "setUserInterfaceLayoutDirection:" => control_set_layout_direction, c"v24@0:8q16";
         // Kept only: no tool tip shows a truncated title.
         "allowsExpansionToolTips" => crate::props::get_bool, c"c16@0:8";
         "setAllowsExpansionToolTips:" => crate::props::set_bool, c"v20@0:8c16";

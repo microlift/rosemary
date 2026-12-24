@@ -181,6 +181,10 @@ pub(crate) fn new_cell(matrix: Id) -> Id {
                 ("isBordered", "setBordered:"),
                 ("allowsMixedState", "setAllowsMixedState:"),
                 ("alignment", "setAlignment:"),
+                (
+                    "userInterfaceLayoutDirection",
+                    "setUserInterfaceLayoutDirection:",
+                ),
             ] {
                 let value = get(prototype, getter);
                 match getter {

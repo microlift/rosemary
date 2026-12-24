@@ -131,6 +131,8 @@ const FORWARDED: &[&str] = &[
     "setImagePosition:",
     "imageScaling",
     "setImageScaling:",
+    "userInterfaceLayoutDirection",
+    "setUserInterfaceLayoutDirection:",
     "allowsMixedState",
     "setAllowsMixedState:",
     "nextState",
@@ -404,6 +406,10 @@ fn copy_configuration(from: Id, to: Id) {
         ("imagePosition", "setImagePosition:"),
         ("bezelStyle", "setBezelStyle:"),
         ("alignment", "setAlignment:"),
+        (
+            "userInterfaceLayoutDirection",
+            "setUserInterfaceLayoutDirection:",
+        ),
         ("lineBreakMode", "setLineBreakMode:"),
         ("maximumNumberOfLines", "setMaximumNumberOfLines:"),
         ("controlSize", "setControlSize:"),
@@ -1197,6 +1203,33 @@ mod tests {
             assert_eq!(foundation::string::bytes(title), b"Remember me");
         }
         objc::arc::release(cell);
+    }
+
+    #[test]
+    fn a_button_and_its_cell_share_a_layout_direction() {
+        crate::bootstrap();
+        const GETTER: &str = "userInterfaceLayoutDirection";
+        const SETTER: &str = "setUserInterfaceLayoutDirection:";
+        let class = objc::class::lookup(c"NSButton").expect("NSButton");
+        let button = objc::object::create_instance(class, 0);
+        // SAFETY: each selector is one a button and its cell answer, with the
+        // argument and return types used here.
+        unsafe {
+            let cell = send(button, "cell") as Id;
+            assert_eq!(send(cell, GETTER), 0);
+            send_word(cell, SETTER, 1);
+            assert_eq!(send(cell, GETTER), 1);
+            assert_eq!(send(button, GETTER), 1);
+            let copy = send(cell, "copy") as Id;
+            assert_eq!(send(copy, GETTER), 1);
+            objc::arc::release(copy);
+            send_word(button, SETTER, 0);
+            assert_eq!(send(cell, GETTER), 0);
+            // Only right to left itself is right to left.
+            send_word(cell, SETTER, 7);
+            assert_eq!(send(cell, GETTER), 0);
+        }
+        objc::arc::release(button);
     }
 
     #[test]
