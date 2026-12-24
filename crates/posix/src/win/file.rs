@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_HANDLE_EOF, ERROR_LOCK_VIOLATION, FILETIME, GENERIC_EXECUTE, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_HANDLE_EOF, FILETIME, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
@@ -19,6 +19,7 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 
+use super::advisory;
 use super::errno::{Res, check, count, from_io, last, returning, status};
 use super::fd::{Changes, Object, READY, get, open_object};
 use super::lock::{Held, Mutex};
@@ -54,7 +55,7 @@ fn from_unix(time: timespec) -> FILETIME {
     }
 }
 
-fn overlapped(offset: u64) -> OVERLAPPED {
+pub(crate) fn overlapped(offset: u64) -> OVERLAPPED {
     OVERLAPPED {
         Anonymous: OVERLAPPED_0 {
             Anonymous: OVERLAPPED_0_0 {
@@ -104,6 +105,7 @@ pub(crate) struct File {
     owned: bool,
     kind: Kind,
     append: bool,
+    locks: advisory::Locks,
     /// Held while the file pointer is somewhere other than the caller left it.
     pointer: Mutex<()>,
 }
@@ -134,6 +136,7 @@ impl File {
             owned,
             kind,
             append,
+            locks: advisory::Locks::new(handle),
             pointer: Mutex::new(()),
         }
     }
@@ -227,8 +230,7 @@ impl File {
 
     /// `F_GETLK`, `F_SETLK` and `F_SETLKW`.
     ///
-    /// FIXME (ACCURACY): Windows holds a lock by handle, so one process's locks on a
-    /// file conflict through two descriptors, and unlocking part of a range fails.
+    /// FIXME (ACCURACY): Windows does not say whose lock is in the way.
     pub fn lock(&self, command: c_int, lock: &mut flock) -> Res<c_int> {
         let base = match c_int::from(lock.l_whence) {
             SEEK_SET => 0,
@@ -236,54 +238,30 @@ impl File {
             SEEK_END => file_size(self.handle)? as i64,
             _ => return Err(EINVAL),
         };
-        let start = u64::try_from(base + lock.l_start).map_err(|_| EINVAL)?;
-        let len = match lock.l_len {
-            0 => u64::MAX - start,
-            len => u64::try_from(len).map_err(|_| EINVAL)?,
+        let start = base.checked_add(lock.l_start).ok_or(EOVERFLOW)?;
+        let start = u64::try_from(start).map_err(|_| EINVAL)?;
+        let end = match lock.l_len {
+            0 => u64::MAX,
+            len => start + u64::try_from(len).map_err(|_| EINVAL)?,
         };
-        let kind = c_int::from(lock.l_type);
-        let mut position = overlapped(start);
-        let mut take = |flags| {
-            // SAFETY: an offset that outlives the call.
-            check(unsafe {
-                LockFileEx(
-                    self.handle,
-                    flags,
-                    0,
-                    len as u32,
-                    (len >> 32) as u32,
-                    &mut position,
-                )
-            })
+        let range = advisory::away(start..end)?;
+        let kind = match c_int::from(lock.l_type) {
+            F_RDLCK => Some(advisory::Kind::Shared),
+            F_WRLCK => Some(advisory::Kind::Exclusive),
+            F_UNLCK => None,
+            _ => return Err(EINVAL),
         };
-        let exclusive = match kind {
-            F_WRLCK => LOCKFILE_EXCLUSIVE_LOCK,
-            _ => 0,
-        };
-        let release = || {
-            // SAFETY: a range of this file.
-            unsafe {
-                UnlockFile(
-                    self.handle,
-                    start as u32,
-                    (start >> 32) as u32,
-                    len as u32,
-                    (len >> 32) as u32,
-                )
-            }
-        };
-        match command {
-            F_GETLK => {
-                if take(exclusive | LOCKFILE_FAIL_IMMEDIATELY).is_ok() {
-                    release();
+        match (command, kind) {
+            (F_GETLK, Some(kind)) => {
+                if !self.locks.is_refused(range, kind)? {
                     lock.l_type = F_UNLCK as c_short;
                 }
             }
-            _ if kind == F_UNLCK => {
-                release();
-            }
-            F_SETLK => take(exclusive | LOCKFILE_FAIL_IMMEDIATELY).map_err(|_| EAGAIN)?,
-            _ => take(exclusive)?,
+            (F_GETLK, None) => return Err(EINVAL),
+            (F_SETLKW, Some(kind)) => self
+                .locks
+                .wait(|locks| locks.set(range.clone(), Some(kind)))?,
+            _ => self.locks.set(range, kind)?,
         }
         Ok(0)
     }
@@ -926,28 +904,17 @@ pub unsafe extern "C" fn sync() {}
 
 pub unsafe extern "C" fn flock(fd: c_int, operation: c_int) -> c_int {
     status(with_file(fd, |file| {
-        let mut position = overlapped(0);
-        // SAFETY: the whole file, on a live handle, with an offset that outlives it.
-        unsafe {
-            if operation & LOCK_UN != 0 {
-                UnlockFileEx(file.handle, 0, u32::MAX, u32::MAX, &mut position);
-                return Ok(());
-            }
-            let mut flags = 0;
-            if operation & LOCK_EX != 0 {
-                flags |= LOCKFILE_EXCLUSIVE_LOCK;
-            }
-            if operation & LOCK_NB != 0 {
-                flags |= LOCKFILE_FAIL_IMMEDIATELY;
-            }
-            if LockFileEx(file.handle, flags, 0, u32::MAX, u32::MAX, &mut position) == 0 {
-                return Err(match GetLastError() {
-                    ERROR_LOCK_VIOLATION => EWOULDBLOCK,
-                    _ => last(),
-                });
-            }
+        let kind = match operation & !LOCK_NB {
+            LOCK_SH => advisory::Kind::Shared,
+            LOCK_EX => advisory::Kind::Exclusive,
+            LOCK_UN => return file.locks.set_whole(None),
+            _ => return Err(EINVAL),
+        };
+        let set = |locks: &advisory::Locks| locks.set_whole(Some(kind));
+        match operation & LOCK_NB {
+            0 => file.locks.wait(set),
+            _ => set(&file.locks),
         }
-        Ok(())
     }))
 }
 

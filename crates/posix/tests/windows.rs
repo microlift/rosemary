@@ -710,6 +710,24 @@ fn a_child_has_the_descriptors_it_was_given() {
 }
 
 #[test]
+fn a_file_of_std_is_unlocked_and_relocked_through_its_descriptor() {
+    let path = scratch("std-lock");
+    let open = || std::fs::File::create(path.to_str().unwrap()).unwrap();
+    let (file, other) = (open(), open());
+    // Asked for each time, as a program does.
+    let lock = |file: &std::fs::File, how| unsafe { flock(file.as_raw_fd(), how | LOCK_NB) };
+    assert_eq!(lock(&file, LOCK_EX), 0);
+    assert_eq!(lock(&other, LOCK_SH), -1);
+    assert_eq!(lock(&file, LOCK_SH), 0);
+    assert_eq!(lock(&other, LOCK_SH), 0);
+    assert_eq!(lock(&other, LOCK_UN), 0);
+    let copy = file.try_clone().unwrap();
+    assert_eq!(lock(&file, LOCK_UN), 0);
+    assert_eq!(lock(&other, LOCK_EX), 0);
+    drop(copy);
+}
+
+#[test]
 fn a_time_is_formatted_and_read_back() {
     unsafe {
         let when: time_t = 1_709_210_096; // Thursday 29 February 2024, 12:34:56 UTC.
@@ -881,6 +899,85 @@ fn a_directory_with_a_reserved_name_is_used_by_its_descriptor() {
     assert!(posix::os::fs::metadata(path).unwrap().is_dir());
     assert!(posix::os::fs::symlink_metadata(path).unwrap().is_dir());
     posix::os::fs::open_directory(path).unwrap();
+}
+
+fn lock(fd: c_int, command: c_int, kind: c_int, start: off_t, len: off_t) -> Result<c_int, c_int> {
+    let mut lock = flock {
+        l_type: kind as c_short,
+        l_whence: SEEK_SET as c_short,
+        l_start: start,
+        l_len: len,
+        l_pid: 0,
+    };
+    match unsafe { fcntl(fd, command, &raw mut lock) } {
+        -1 => Err(errno()),
+        _ => Ok(c_int::from(lock.l_type)),
+    }
+}
+
+#[test]
+fn a_file_lock_is_converted_split_and_released() {
+    let path = scratch("locked");
+    unsafe {
+        let one = open(path.as_ptr(), O_RDWR | O_CREAT, 0o600);
+        let two = open(path.as_ptr(), O_RDWR);
+        assert_eq!(put(one, b"0123456789"), 10);
+        let set = |fd, kind, start, len| lock(fd, F_SETLK, kind, start, len);
+
+        // Shared by both, so neither can have it alone, or loses its share by asking.
+        set(one, F_RDLCK, 0, 10).unwrap();
+        set(two, F_RDLCK, 0, 10).unwrap();
+        assert_eq!(set(one, F_WRLCK, 0, 10), Err(EAGAIN));
+        set(one, F_UNLCK, 0, 0).unwrap();
+        assert_eq!(set(one, F_WRLCK, 0, 10), Err(EAGAIN));
+        set(two, F_UNLCK, 0, 0).unwrap();
+
+        set(one, F_RDLCK, 0, 10).unwrap();
+        set(one, F_WRLCK, 0, 10).unwrap();
+        assert_eq!(set(two, F_RDLCK, 3, 1), Err(EAGAIN));
+        // A lock keeps nobody from the file itself.
+        assert_eq!(pread(two, [0u8; 4].as_mut_ptr().cast(), 4, 0), 4);
+        assert_eq!(put(two, b"ab"), 2);
+
+        // The middle alone, and the ends stay.
+        set(one, F_UNLCK, 4, 2).unwrap();
+        set(two, F_WRLCK, 4, 2).unwrap();
+        assert_eq!(set(two, F_RDLCK, 3, 1), Err(EAGAIN));
+        assert_eq!(set(two, F_RDLCK, 6, 1), Err(EAGAIN));
+        assert_eq!(lock(one, F_GETLK, F_RDLCK, 0, 4), Ok(F_UNLCK));
+        assert_eq!(lock(one, F_GETLK, F_RDLCK, 0, 5), Ok(F_RDLCK));
+
+        // Exclusive to shared, in part.
+        set(one, F_RDLCK, 0, 2).unwrap();
+        set(two, F_RDLCK, 0, 2).unwrap();
+        assert_eq!(set(two, F_RDLCK, 2, 1), Err(EAGAIN));
+        set(one, F_UNLCK, 0, 0).unwrap();
+        set(two, F_WRLCK, 0, 0).unwrap();
+        close(one);
+        close(two);
+    }
+}
+
+#[test]
+fn a_whole_file_lock_is_upgraded_and_waited_for() {
+    let path = scratch("flocked");
+    unsafe {
+        let one = open(path.as_ptr(), O_RDWR | O_CREAT, 0o600);
+        let two = open(path.as_ptr(), O_RDWR);
+        assert_eq!(flock(one, LOCK_SH), 0);
+        assert_eq!(flock(one, LOCK_EX), 0);
+        assert_eq!(flock(two, LOCK_SH | LOCK_NB), -1);
+        assert_eq!(errno(), EWOULDBLOCK);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| flock(two, LOCK_EX));
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!waiter.is_finished());
+            assert_eq!(flock(one, LOCK_UN), 0);
+            assert_eq!(waiter.join().unwrap(), 0);
+        });
+        close(one);
+        close(two);
+    }
 }
 
 #[test]

@@ -9,6 +9,7 @@
 //! valid for what the call reads or writes, a string is NUL-terminated, and an object
 //! was made by the call that makes one.
 
+mod advisory;
 pub(crate) mod borrowed;
 mod consts;
 mod copy;

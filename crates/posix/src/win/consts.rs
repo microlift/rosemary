@@ -272,6 +272,7 @@ pub const IN_MOVE_SELF: c_uint = 0x800;
 pub const IN_NONBLOCK: c_int = 0x800;
 pub const IN_ONLYDIR: c_uint = 0x1000000;
 pub const IN_UNMOUNT: c_uint = 0x2000;
+pub const LOCK_SH: c_int = 1;
 pub const LOCK_EX: c_int = 2;
 pub const LOCK_NB: c_int = 4;
 pub const LOCK_UN: c_int = 8;
