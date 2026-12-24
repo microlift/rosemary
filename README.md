@@ -142,6 +142,9 @@ and may result in inconsistencies, and web views (`WKWebView`) are not available
 yet, since the WebKit compositor is built on Linux's smithay. Bug reports are
 welcome, they are generally a sign of unportable code.
 
+Rosemary can be cross-compiled for Windows with `cargo xwin`, and runs there or
+under Wine with some limitations; see [docs/windows.md](docs/windows.md).
+
 Development from a macOS host can also use the configured Debian container:
 
 ```sh
