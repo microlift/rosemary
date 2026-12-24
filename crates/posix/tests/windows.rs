@@ -721,6 +721,48 @@ fn a_signal_keeps_the_upper_halves_of_wide_registers() {
     }
 }
 
+/// The highest of many handles made at once, which rises by those left open. Wine does
+/// not count a process's handles.
+fn highest_handle() -> usize {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    let made: Vec<_> = (0..64)
+        .map(|_| unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) })
+        .collect();
+    let highest = made.iter().map(|&handle| handle as usize).max().unwrap();
+    for handle in made {
+        unsafe { CloseHandle(handle) };
+    }
+    highest
+}
+
+#[test]
+fn a_joined_thread_leaves_nothing_open() {
+    extern "C" fn nothing(_: *mut c_void) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    const THREADS: usize = 1000;
+    /// What handles are multiples of.
+    const STEP: usize = 4;
+    let before = highest_handle();
+    for _ in 0..THREADS {
+        unsafe {
+            let mut thread = 0;
+            assert_eq!(
+                pthread_create(&mut thread, std::ptr::null(), nothing, std::ptr::null_mut()),
+                0
+            );
+            pthread_join(thread, std::ptr::null_mut());
+        }
+    }
+    // Some are only noticed later, and other tests open handles meanwhile.
+    let left = highest_handle().saturating_sub(before) / STEP;
+    assert!(
+        left < THREADS / 2,
+        "{left} handles left by {THREADS} threads"
+    );
+}
+
 #[test]
 fn a_signal_interrupts_another_thread_running_or_waiting() {
     static COUNT: AtomicI32 = AtomicI32::new(0);

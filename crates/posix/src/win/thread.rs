@@ -126,28 +126,64 @@ impl Drop for Ending {
 thread_local! {
     static CURRENT: OnceCell<Ending> = const { OnceCell::new() };
     /// The same record, where a signal's handler can find it without the above being
-    /// made, and after it is gone.
+    /// made, and after it is gone. [`STARTED`] keeps it.
     static RECORD: Cell<*const Thread> = const { Cell::new(std::ptr::null()) };
 }
 
 /// The calling thread's record, if it has one yet. Allocates nothing.
 pub(crate) fn existing() -> Option<&'static Thread> {
-    // SAFETY: `RECORD` is null or a reference counted by `RECORDS` below.
+    // SAFETY: `RECORD` is null or what `STARTED` keeps for as long as this thread runs.
     unsafe { RECORD.get().as_ref() }
+}
+
+/// The records of the threads that [`RECORD`] points to one for. A destructor that runs
+/// after `CURRENT`'s may still ask who it is running on, so each stays until its thread
+/// has ended, which is looked for as others start.
+static STARTED: Mutex<Vec<Arc<Thread>>> = Mutex::new(Vec::new());
+
+/// Has [`STARTED`] keep `thread`, and no longer what has ended.
+fn keep(thread: &Arc<Thread>) {
+    /// How many there are before the first look.
+    const FEW: usize = 32;
+    static LOOK_AT: AtomicUsize = AtomicUsize::new(FEW);
+    let mut started = STARTED.lock();
+    started.push(Arc::clone(thread));
+    let mut ended = Vec::new();
+    // As many again have to start before the next look, so that one costs little.
+    if started.len() >= LOOK_AT.load(Ordering::Relaxed) {
+        ended = started.extract_if(.., |thread| thread.ended()).collect();
+        LOOK_AT.store((started.len() * 2).max(FEW), Ordering::Relaxed);
+    }
+    drop(started);
+    for thread in ended.iter().filter(|t| t.detached.load(Ordering::Acquire)) {
+        // One detached just as it ended is still there.
+        forget(thread);
+    }
+}
+
+/// Takes `thread` out of the table, unless its id is another's by now.
+fn forget(thread: &Arc<Thread>) {
+    with_threads(|threads| {
+        if threads
+            .get(&thread.id)
+            .is_some_and(|t| Arc::ptr_eq(t, thread))
+        {
+            threads.remove(&thread.id);
+        }
+    });
 }
 
 fn adopt(thread: &Arc<Thread>) {
     thread.note_stack();
-    // Never given back: a destructor that runs after `CURRENT`'s may still ask who it
-    // is running on.
-    RECORD.set(Arc::into_raw(Arc::clone(thread)));
+    keep(thread);
+    RECORD.set(Arc::as_ptr(thread));
     let _ = CURRENT.try_with(|current| current.set(Ending(Arc::clone(thread))));
 }
 
 /// The calling thread's record, made if this is the first anyone has asked.
 pub(crate) fn current() -> Arc<Thread> {
     if let Some(record) = existing() {
-        // SAFETY: a pointer from `Arc::into_raw`, whose count is never given back.
+        // SAFETY: a pointer from an `Arc` that `STARTED` keeps while this thread runs.
         return unsafe {
             Arc::increment_strong_count(record);
             Arc::from_raw(record)
