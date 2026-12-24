@@ -8,6 +8,7 @@ mod once;
 pub mod raw;
 mod rwlock;
 mod sched;
+mod stacks;
 pub mod sync;
 
 #[cfg(test)]
@@ -597,9 +598,7 @@ pub unsafe extern "C" fn get_stacksize_np(thread: u64) -> u64 {
     unsafe { stack_of(thread) }.map_or(0, |(_, size)| size as u64)
 }
 
-/// The stacks of threads that run on another than the one the host started them on.
-static MOVED_STACKS: std::sync::RwLock<Vec<(u64, core::ops::Range<u64>)>> =
-    std::sync::RwLock::new(Vec::new());
+static MOVED_STACKS: stacks::Stacks = stacks::Stacks::new();
 
 /// Record that the calling thread runs on `stack` instead of the stack the host
 /// started it on, until [`forget_stack`].
@@ -611,20 +610,13 @@ static MOVED_STACKS: std::sync::RwLock<Vec<(u64, core::ops::Range<u64>)>> =
 /// is the top, so the old answer walks it off the end of the new stack.
 pub fn set_stack(stack: core::ops::Range<u64>) {
     // SAFETY: always safe to call.
-    let me = thread_bits(unsafe { libc::pthread_self() });
-    let mut stacks = MOVED_STACKS.write().unwrap_or_else(|e| e.into_inner());
-    stacks.retain(|(thread, _)| *thread != me);
-    stacks.push((me, stack));
+    MOVED_STACKS.set(thread_bits(unsafe { libc::pthread_self() }), stack);
 }
 
 /// Undo the calling thread's [`set_stack`], before its `pthread_t` can be another's.
 pub fn forget_stack() {
     // SAFETY: always safe to call.
-    let me = thread_bits(unsafe { libc::pthread_self() });
-    MOVED_STACKS
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(thread, _)| *thread != me);
+    MOVED_STACKS.forget(thread_bits(unsafe { libc::pthread_self() }));
 }
 
 /// Map all of the calling (main) thread's stack, as Darwin's exec does, and
@@ -693,12 +685,7 @@ pub fn commit_main_stack() {
 
 /// The stack `thread` was moved to, if it was.
 fn moved_stack(thread: u64) -> Option<core::ops::Range<u64>> {
-    let thread = thread_bits(thread_of(thread));
-    MOVED_STACKS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find_map(|(moved, stack)| (*moved == thread).then(|| stack.clone()))
+    MOVED_STACKS.get(thread_bits(thread_of(thread)))
 }
 
 /// The `(lowest address, size)` of `thread`'s stack, out of the host's
