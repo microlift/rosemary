@@ -140,6 +140,8 @@ pub mod wait_word;
 pub mod xattr;
 pub mod xlocale;
 pub mod xpc;
+#[cfg(windows)]
+pub mod zlib;
 
 /// The environment a guest's `main` receives as `envp`, as `NAME=VALUE`.
 ///
@@ -395,6 +397,8 @@ static DEFAULT_MODULES: &[exports::Module] = &[
 
 /// Builtin libc modules shared by macOS and non-macOS hosts.
 static SHARED_MODULES: &[exports::Module] = &[
+    #[cfg(windows)]
+    zlib::MODULE,
     pthread::MODULE,
     stdio::MODULE,
     clock::MODULE,

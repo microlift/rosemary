@@ -1197,6 +1197,7 @@ dependencies = [
  "sha2 0.11.3",
  "starnix",
  "static_init",
+ "zlib-rs",
 ]
 
 [[package]]
