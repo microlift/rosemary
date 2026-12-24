@@ -316,6 +316,9 @@ pub unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut args: ...) -> c_in
                 get(fd).map(|d| {
                     let kept = d.flags() & !SETTABLE;
                     d.flags.store(kept | flags & SETTABLE, Ordering::Relaxed);
+                    if let Some(file) = d.object.as_file() {
+                        file.set_append(flags & O_APPEND != 0);
+                    }
                     0
                 })
             }

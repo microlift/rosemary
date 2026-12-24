@@ -3,7 +3,7 @@
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, FILETIME, GENERIC_EXECUTE, GENERIC_READ,
@@ -104,7 +104,7 @@ pub(crate) struct File {
     /// Whether closing this closes the handle.
     owned: bool,
     kind: Kind,
-    append: bool,
+    append: AtomicBool,
     locks: advisory::Locks,
     /// Held while the file pointer is somewhere other than the caller left it.
     pointer: Mutex<()>,
@@ -135,7 +135,7 @@ impl File {
             handle,
             owned,
             kind,
-            append,
+            append: AtomicBool::new(append),
             locks: advisory::Locks::new(handle),
             pointer: Mutex::new(()),
         }
@@ -143,6 +143,11 @@ impl File {
 
     pub fn handle(&self) -> HANDLE {
         self.handle
+    }
+
+    /// Whether to write at the end of the file from now on.
+    pub fn set_append(&self, append: bool) {
+        self.append.store(append, Ordering::Relaxed);
     }
 
     fn pointer(&self) -> Held<std::sync::MutexGuard<'_, ()>> {
@@ -333,7 +338,8 @@ impl Object for File {
     fn write(&self, data: &[u8], _nonblocking: bool) -> Res<usize> {
         let _held = self.pointer();
         // Both halves all ones means the end of the file, wherever that is by then.
-        let position = (self.append && self.kind == Kind::Regular).then_some(u64::MAX);
+        let position =
+            (self.append.load(Ordering::Relaxed) && self.kind == Kind::Regular).then_some(u64::MAX);
         self.write_with(data, position)
     }
 

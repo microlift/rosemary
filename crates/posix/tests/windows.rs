@@ -652,10 +652,8 @@ fn child() {
     unsafe { _exit(23) };
 }
 
-#[test]
-fn a_child_has_the_descriptors_it_was_given() {
-    let [question, asker] = pipe_pair();
-    let [answers, answer] = pipe_pair();
+/// Starts [`child`] with each `(from, to)` of `descriptors`.
+fn start_child(descriptors: &[(c_int, c_int)]) -> pid_t {
     let program = std::env::current_exe().unwrap();
     let program = CString::new(program.to_str().unwrap()).unwrap();
     let filter = c"child";
@@ -672,13 +670,13 @@ fn a_child_has_the_descriptors_it_was_given() {
         .collect();
     let mut envp: Vec<_> = variables.iter().map(|v| v.as_ptr().cast_mut()).collect();
     envp.push(std::ptr::null_mut());
+    let mut pid = 0;
     unsafe {
         let mut actions = std::mem::zeroed();
         posix_spawn_file_actions_init(&mut actions);
-        // Done in order, and `answer` may itself be 9 beside other tests.
-        posix_spawn_file_actions_adddup2(&mut actions, answer.as_raw_fd(), 1);
-        posix_spawn_file_actions_adddup2(&mut actions, question.as_raw_fd(), 9);
-        let mut pid = 0;
+        for &(from, to) in descriptors {
+            posix_spawn_file_actions_adddup2(&mut actions, from, to);
+        }
         let status = posix_spawn(
             &mut pid,
             program.as_ptr(),
@@ -689,17 +687,28 @@ fn a_child_has_the_descriptors_it_was_given() {
         );
         assert_eq!(status, 0);
         posix_spawn_file_actions_destroy(&mut actions);
-        put(asker.as_raw_fd(), b"for the child");
-        drop(answer);
-        let mut said = Vec::new();
-        loop {
-            match take(answers.as_raw_fd(), 256) {
-                part if part.is_empty() => break,
-                part => said.extend(part),
-            }
+    }
+    pid
+}
+
+#[test]
+fn a_child_has_the_descriptors_it_was_given() {
+    let [question, asker] = pipe_pair();
+    let [answers, answer] = pipe_pair();
+    // Done in order, and `answer` may itself be 9 beside other tests.
+    let pid = start_child(&[(answer.as_raw_fd(), 1), (question.as_raw_fd(), 9)]);
+    put(asker.as_raw_fd(), b"for the child");
+    drop(answer);
+    let mut said = Vec::new();
+    loop {
+        match take(answers.as_raw_fd(), 256) {
+            part if part.is_empty() => break,
+            part => said.extend(part),
         }
-        let said = String::from_utf8_lossy(&said).into_owned();
-        let mut status = 0;
+    }
+    let said = String::from_utf8_lossy(&said).into_owned();
+    let mut status = 0;
+    unsafe {
         assert_eq!(waitpid(pid, &mut status, 0), pid);
         assert!(said.contains("from the child"), "{said:?}, {status:#x}");
         assert!(WIFEXITED(status));
@@ -707,6 +716,25 @@ fn a_child_has_the_descriptors_it_was_given() {
         assert_eq!(waitpid(pid, &mut status, 0), -1);
         assert_eq!(errno(), ECHILD);
     }
+}
+
+#[test]
+fn a_child_goes_on_appending_to_its_output() {
+    let path = scratch("log");
+    std::fs::write(path.to_str().unwrap(), "before\n").unwrap();
+    let [question, asker] = pipe_pair();
+    put(asker.as_raw_fd(), b"for the child");
+    unsafe {
+        let log = open(path.as_ptr(), O_WRONLY | O_APPEND);
+        let pid = start_child(&[(log, 1), (question.as_raw_fd(), 9)]);
+        close(log);
+        let mut status = 0;
+        assert_eq!(waitpid(pid, &mut status, 0), pid);
+        assert_eq!(WEXITSTATUS(status), 23);
+    }
+    let log = std::fs::read_to_string(path.to_str().unwrap()).unwrap();
+    assert!(log.starts_with("before\n"), "{log:?}");
+    assert!(log.contains("from the child"), "{log:?}");
 }
 
 #[test]
@@ -977,6 +1005,28 @@ fn a_whole_file_lock_is_upgraded_and_waited_for() {
         });
         close(one);
         close(two);
+    }
+}
+
+#[test]
+fn append_mode_is_turned_on_and_off_by_fcntl() {
+    let path = scratch("appended");
+    unsafe {
+        let fd = open(path.as_ptr(), O_RDWR | O_CREAT, 0o600);
+        assert_eq!(put(fd, b"abcd"), 4);
+        assert_eq!(fcntl(fd, F_SETFL, O_APPEND), 0);
+        lseek(fd, 0, SEEK_SET);
+        put(fd, b"ef");
+        assert_eq!(fcntl(fd, F_SETFL, 0), 0);
+        lseek(fd, 0, SEEK_SET);
+        put(fd, b"X");
+        assert_eq!(fsync(fd), 0, "{}", errno());
+        close(fd);
+        let fd = open(path.as_ptr(), O_RDONLY);
+        assert_eq!(take(fd, 16), b"Xbcdef");
+        // Nothing to flush, which is no failure.
+        assert_eq!(fsync(fd), 0, "{}", errno());
+        close(fd);
     }
 }
 

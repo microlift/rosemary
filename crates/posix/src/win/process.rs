@@ -9,7 +9,10 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, HANDLE, HANDLE_FLAG_INHERIT,
     INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, GetFileType};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, FILE_WRITE_DATA,
+    GetFileType,
+};
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
@@ -126,9 +129,37 @@ fn is_write_end(handle: HANDLE) -> bool {
             == windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED
 }
 
+/// The flags and handles of the block this process was started with, by descriptor.
+fn startup_block() -> Vec<(u8, HANDLE)> {
+    let mut info = STARTUPINFOW::default();
+    // SAFETY: a writable structure, and the block it names, as long as it says.
+    unsafe {
+        GetStartupInfoW(&mut info);
+        let size = usize::from(info.cbReserved2);
+        const COUNT: usize = size_of::<c_int>();
+        if info.lpReserved2.is_null() || size < COUNT {
+            return Vec::new();
+        }
+        let block = std::slice::from_raw_parts(info.lpReserved2, size);
+        let count = c_int::from_ne_bytes([block[0], block[1], block[2], block[3]]) as usize;
+        if count > block::LIMIT || size < COUNT + count * (1 + size_of::<HANDLE>()) {
+            return Vec::new();
+        }
+        let flags = &block[COUNT..][..count];
+        let handles = block[COUNT + count..].as_ptr().cast::<HANDLE>();
+        let handle = |fd| handles.add(fd).read_unaligned();
+        flags
+            .iter()
+            .enumerate()
+            .map(|(fd, &flags)| (flags, handle(fd)))
+            .collect()
+    }
+}
+
 /// The descriptors this process was started with.
 pub(crate) fn inherited() -> Vec<(c_int, Arc<Description>)> {
     let mut found = Vec::new();
+    let block = startup_block();
     let standard = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
     for (fd, which) in standard.into_iter().enumerate() {
         // SAFETY: names one of the three.
@@ -136,10 +167,13 @@ pub(crate) fn inherited() -> Vec<(c_int, Arc<Description>)> {
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             continue;
         }
+        let append = block
+            .get(fd)
+            .is_some_and(|(flags, _)| flags & block::APPEND != 0);
         // One handle may stand for two of them, and `std` uses all three, so each
         // descriptor has its own.
         if let Ok(own) = duplicate(handle, false)
-            && let Some(description) = adopt(own, false, Some(fd != STDIN_FILENO as usize))
+            && let Some(description) = adopt(own, append, Some(fd != STDIN_FILENO as usize))
         {
             found.push((fd as c_int, description));
         }
@@ -148,37 +182,25 @@ pub(crate) fn inherited() -> Vec<(c_int, Arc<Description>)> {
         // SAFETY: a handle this process was given.
         unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
     }
-    let mut info = STARTUPINFOW::default();
-    // SAFETY: a writable structure, and the block it names, as long as it says.
-    unsafe {
-        GetStartupInfoW(&mut info);
-        let size = usize::from(info.cbReserved2);
-        const COUNT: usize = size_of::<c_int>();
-        if info.lpReserved2.is_null() || size < COUNT {
-            return found;
-        }
-        let block = std::slice::from_raw_parts(info.lpReserved2, size);
-        let count = c_int::from_ne_bytes([block[0], block[1], block[2], block[3]]) as usize;
-        if size < COUNT + count * (1 + size_of::<HANDLE>()) {
-            return found;
-        }
-        let flags = &block[COUNT..][..count];
-        let handles = block[COUNT + count..].as_ptr().cast::<HANDLE>();
-        for (fd, &flags) in flags.iter().enumerate().skip(standard.len()) {
-            let handle = handles.add(fd).read_unaligned();
-            if flags & block::OPEN != 0
-                && let Some(description) = adopt(handle, flags & block::APPEND != 0, None)
-            {
-                // It is this process's own from here, and not for its children.
-                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
-                found.push((fd as c_int, description));
-            }
+    for (fd, (flags, handle)) in block.into_iter().enumerate().skip(standard.len()) {
+        if flags & block::OPEN != 0
+            && let Some(description) = adopt(handle, flags & block::APPEND != 0, None)
+        {
+            // It is this process's own from here, and not for its children.
+            // SAFETY: as above.
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+            found.push((fd as c_int, description));
         }
     }
     found
 }
 
 pub(crate) fn duplicate(handle: HANDLE, inherit: bool) -> Res<HANDLE> {
+    duplicate_with(handle, inherit, None)
+}
+
+/// [`duplicate`] with `access`, or the same as `handle` has.
+fn duplicate_with(handle: HANDLE, inherit: bool, access: Option<u32>) -> Res<HANDLE> {
     let mut out = std::ptr::null_mut();
     // SAFETY: a writable handle.
     check(unsafe {
@@ -188,9 +210,9 @@ pub(crate) fn duplicate(handle: HANDLE, inherit: bool) -> Res<HANDLE> {
             handle,
             me,
             &mut out,
-            0,
+            access.unwrap_or(0),
             inherit.into(),
-            DUPLICATE_SAME_ACCESS,
+            access.map_or(DUPLICATE_SAME_ACCESS, |_| 0),
         )
     })?;
     Ok(out)
@@ -212,6 +234,16 @@ impl Drop for Lent {
 impl Lent {
     fn lend(&mut self, handle: HANDLE) -> Res<HANDLE> {
         let handle = duplicate(handle, true)?;
+        self.0.push(handle);
+        Ok(handle)
+    }
+
+    /// [`Self::lend`] a handle to a file that writes at its end, whoever uses it.
+    ///
+    /// FIXME (ACCURACY): the child cannot turn that off, or truncate the file by it.
+    fn lend_appending(&mut self, handle: HANDLE) -> Res<HANDLE> {
+        const ACCESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE & !FILE_WRITE_DATA;
+        let handle = duplicate_with(handle, true, Some(ACCESS))?;
         self.0.push(handle);
         Ok(handle)
     }
@@ -263,7 +295,17 @@ impl Plan {
             description
                 .object
                 .inherit(description.flags() & O_NONBLOCK != 0)?;
-            handles[fd] = lent.lend(handle)?;
+            // `std` and most programs write to these without a look at the flags.
+            let appends = description.flags() & O_APPEND != 0
+                && matches!(fd as c_int, STDOUT_FILENO | STDERR_FILENO)
+                && description.object.as_file().is_some();
+            handles[fd] = match appends {
+                true => lent
+                    .lend_appending(handle)
+                    // Its handle may not allow it, as one from another program's block.
+                    .or_else(|_| lent.lend(handle))?,
+                false => lent.lend(handle)?,
+            };
             // SAFETY: a live handle.
             let kind = match unsafe { GetFileType(handle) } {
                 FILE_TYPE_PIPE => block::PIPE,
