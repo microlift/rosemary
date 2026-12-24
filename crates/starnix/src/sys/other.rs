@@ -22,8 +22,9 @@ pub mod memory {
     pub(crate) use crate::memory::no_dma_buf as dma_buf;
 }
 
+use libc::os::error::ErrorExt;
+use libc::os::fd::RawFd;
 use std::io;
-use std::os::fd::RawFd;
 use std::path::PathBuf;
 
 use crate::process::{Audit, Descriptor, Footprint, Identity, Process, Region, Thread, Usage};
@@ -33,7 +34,7 @@ use crate::system::{CpuTicks, Memory, Swap};
 fn exists(pid: i32) -> bool {
     // SAFETY: signal zero only checks that the pid can be signalled.
     unsafe { libc::kill(pid, 0) == 0 }
-    || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    || io::Error::last_os_error().errno() == Some(libc::EPERM)
 }
 
 fn unsupported() -> io::Error {

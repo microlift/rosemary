@@ -1,6 +1,6 @@
 //! Unix-domain sockets.
 
-use std::os::fd::AsRawFd;
+use libc::os::fd::AsRawFd;
 
 use crate::sys;
 
@@ -23,7 +23,7 @@ mod tests {
 
     #[test]
     fn a_socket_pair_is_this_user_at_both_ends() {
-        let (one, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (one, _other) = libc::os::net::UnixStream::pair().unwrap();
         let peer = peer(&one).unwrap();
         // SAFETY: the identity getters have no preconditions.
         assert_eq!(peer.uid, unsafe { libc::geteuid() });

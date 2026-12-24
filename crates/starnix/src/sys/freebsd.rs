@@ -15,13 +15,13 @@ pub mod memory {
 
     pub(crate) use crate::memory::no_dma_buf as dma_buf;
 
-    pub fn object() -> std::io::Result<std::os::fd::OwnedFd> {
-        use std::os::fd::FromRawFd;
+    pub fn object() -> std::io::Result<libc::os::fd::OwnedFd> {
+        use libc::os::fd::FromRawFd;
         // SAFETY: a NUL-terminated name, which only labels the object.
         match unsafe { libc::memfd_create(c"rosemary-memory-object".as_ptr(), libc::MFD_CLOEXEC) } {
             -1 => Err(std::io::Error::last_os_error()),
             // SAFETY: a descriptor the call just opened.
-            fd => Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }),
+            fd => Ok(unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) }),
         }
     }
 
@@ -536,7 +536,7 @@ fn xattr_name(name: &CStr) -> io::Result<&CStr> {
         Some(rest) if rest.len() > 1 => {
             Ok(CStr::from_bytes_with_nul(rest).map_err(|_| io::ErrorKind::InvalidInput)?)
         }
-        _ => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+        _ => Err(libc::os::error::from_errno(libc::EOPNOTSUPP)),
     }
 }
 
@@ -576,7 +576,7 @@ fn xattr_get(file: XattrFile<'_>, name: &CStr, buf: &mut [u8]) -> io::Result<usi
         return Ok(length);
     }
     if length > buf.len() {
-        return Err(io::Error::from_raw_os_error(libc::ERANGE));
+        return Err(libc::os::error::from_errno(libc::ERANGE));
     }
     // SAFETY: a buffer of its own length.
     xattr_result(unsafe { xattr_read(file, name, buf.as_mut_ptr().cast(), buf.len()) })

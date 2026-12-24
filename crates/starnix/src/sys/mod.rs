@@ -17,6 +17,11 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{CAN_FORK, detach, roots, start_detached};
+
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 mod sysctl;
 
@@ -28,10 +33,28 @@ pub use ifmedia::link_medium;
 #[cfg(target_os = "linux")]
 mod procmap;
 
+#[cfg(any(target_os = "linux", windows))]
+mod ucontext;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+
 #[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
 mod kinfo;
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    windows
+)))]
 mod other;
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    windows
+)))]
 pub use other::*;

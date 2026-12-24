@@ -126,7 +126,7 @@ pub(crate) fn vnodes(bytes: &[u8]) -> io::Result<VNodes> {
 #[cold]
 #[inline(never)]
 fn invalid() -> io::Error {
-    io::Error::from_raw_os_error(libc::EINVAL)
+    libc::os::error::from_errno(libc::EINVAL)
 }
 
 #[cfg(test)]

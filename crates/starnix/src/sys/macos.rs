@@ -90,10 +90,10 @@ pub mod memory {
     }
 }
 
+use libc::os::fd::RawFd;
+use libc::os::fs::MetadataExt;
 use std::ffi::{CStr, c_int, c_void};
 use std::io;
-use std::os::fd::RawFd;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 

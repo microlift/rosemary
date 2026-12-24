@@ -10,8 +10,8 @@
 
 use core::ffi::{c_int, c_void};
 use core::ptr::NonNull;
+use libc::os::fd::{AsRawFd, OwnedFd};
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
 
 use crate::sys;
 
@@ -73,7 +73,7 @@ pub fn mapped(address: usize) -> bool {
 /// for it or a mapping of it does.
 pub fn object(len: u64) -> io::Result<OwnedFd> {
     let fd = sys::memory::object()?;
-    let len = libc::off_t::try_from(len).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+    let len = libc::off_t::try_from(len).map_err(|_| libc::os::error::from_errno(libc::EFBIG))?;
     // SAFETY: a descriptor this call just opened.
     match unsafe { libc::ftruncate(fd.as_raw_fd(), len) } {
         0 => Ok(fd),
@@ -202,8 +202,9 @@ fn fault(address: usize, offset: usize) -> Fault {
 /// no other process uses, unlinked as soon as it is open.
 #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
 pub(crate) mod named {
+    use libc::os::error::ErrorExt;
+    use libc::os::fd::{FromRawFd, OwnedFd};
     use std::io;
-    use std::os::fd::{FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     pub fn object() -> io::Result<OwnedFd> {
@@ -227,7 +228,7 @@ pub(crate) mod named {
             };
             if fd < 0 {
                 match io::Error::last_os_error() {
-                    e if e.raw_os_error() == Some(libc::EEXIST) => continue,
+                    e if e.errno() == Some(libc::EEXIST) => continue,
                     e => return Err(e),
                 }
             }
@@ -244,6 +245,7 @@ pub(crate) mod named {
 /// The copy any host can do: through a pipe, whose `write` and `read` answer
 /// `EFAULT` for a bad buffer where a plain copy would fault. One page at a time,
 /// so a short copy names the page that stopped it and never fills the pipe.
+#[cfg(not(windows))]
 pub(crate) mod piped {
     use core::ffi::c_void;
 
@@ -481,6 +483,7 @@ mod tests {
         unsafe { libc::munmap(at.cast(), 2 * page) };
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn the_pipe_fallback_agrees() {
         let (at, page) = map_before_a_hole(libc::PROT_READ);

@@ -3,9 +3,9 @@
 pub mod memory;
 pub mod signal;
 
+use libc::os::fd::{BorrowedFd, RawFd};
+use libc::os::fs::MetadataExt;
 use std::io;
-use std::os::fd::{BorrowedFd, RawFd};
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 

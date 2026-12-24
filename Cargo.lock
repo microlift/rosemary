@@ -3458,6 +3458,7 @@ dependencies = [
  "posix",
  "rustix 1.1.6",
  "static_init",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
