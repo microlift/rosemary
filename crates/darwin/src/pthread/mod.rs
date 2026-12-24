@@ -558,7 +558,7 @@ pub unsafe extern "C" fn cancel(thread: u64) -> i32 {
 ///
 /// `thread` is a `pthread_t` this process issued.
 pub unsafe extern "C" fn get_stackaddr_np(thread: u64) -> u64 {
-    if let Some(stack) = moved_main_stack(thread) {
+    if let Some(stack) = moved_stack(thread) {
         return stack.end;
     }
     #[cfg(target_os = "macos")]
@@ -577,7 +577,7 @@ pub unsafe extern "C" fn get_stackaddr_np(thread: u64) -> u64 {
 ///
 /// As [`get_stackaddr_np`].
 pub unsafe extern "C" fn get_stacksize_np(thread: u64) -> u64 {
-    if let Some(stack) = moved_main_stack(thread) {
+    if let Some(stack) = moved_stack(thread) {
         return stack.end - stack.start;
     }
     #[cfg(target_os = "macos")]
@@ -587,21 +587,34 @@ pub unsafe extern "C" fn get_stacksize_np(thread: u64) -> u64 {
     unsafe { stack_of(thread) }.map_or(0, |(_, size)| size as u64)
 }
 
-/// The main thread's `pthread_t` and the stack the runtime moved it onto.
-static MAIN_STACK: std::sync::OnceLock<(u64, core::ops::Range<u64>)> = std::sync::OnceLock::new();
+/// The stacks of threads that run on another than the one the host started them on.
+static MOVED_STACKS: std::sync::RwLock<Vec<(u64, core::ops::Range<u64>)>> =
+    std::sync::RwLock::new(Vec::new());
 
-/// Record that the calling thread - the process's main one - is about to run on
-/// `stack` instead of the stack the host started it on.
+/// Record that the calling thread runs on `stack` instead of the stack the host
+/// started it on, until [`forget_stack`].
 ///
 /// An `LC_UNIXTHREAD` program is entered on a stack the runtime laid its
-/// arguments out on, and the host's attributes still describe the old one. A
-/// conservative collector (Mono's Boehm) scans from its stack pointer up to
-/// what `pthread_get_stackaddr_np` says is the top, so the old answer walks it
-/// off the end of the new stack.
-pub fn set_main_stack(stack: core::ops::Range<u64>) {
+/// arguments out on, an emulated thread's frames are on one of their own, and the
+/// host's attributes still describe the old one. A conservative collector (Mono's
+/// Boehm) scans from its stack pointer up to what `pthread_get_stackaddr_np` says
+/// is the top, so the old answer walks it off the end of the new stack.
+pub fn set_stack(stack: core::ops::Range<u64>) {
     // SAFETY: always safe to call.
     let me = thread_bits(unsafe { libc::pthread_self() });
-    let _ = MAIN_STACK.set((me, stack));
+    let mut stacks = MOVED_STACKS.write().unwrap_or_else(|e| e.into_inner());
+    stacks.retain(|(thread, _)| *thread != me);
+    stacks.push((me, stack));
+}
+
+/// Undo the calling thread's [`set_stack`], before its `pthread_t` can be another's.
+pub fn forget_stack() {
+    // SAFETY: always safe to call.
+    let me = thread_bits(unsafe { libc::pthread_self() });
+    MOVED_STACKS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(thread, _)| *thread != me);
 }
 
 /// Map all of the calling (main) thread's stack, as Darwin's exec does, and
@@ -663,15 +676,19 @@ pub fn commit_main_stack() {
             )
         };
         if mapped as u64 == bottom {
-            set_main_stack(bottom..top);
+            set_stack(bottom..top);
         }
     }
 }
 
-/// The moved stack, when `thread` is the main thread and it was moved.
-fn moved_main_stack(thread: u64) -> Option<core::ops::Range<u64>> {
-    let (main, stack) = MAIN_STACK.get()?;
-    (thread_bits(thread_of(thread)) == *main).then(|| stack.clone())
+/// The stack `thread` was moved to, if it was.
+fn moved_stack(thread: u64) -> Option<core::ops::Range<u64>> {
+    let thread = thread_bits(thread_of(thread));
+    MOVED_STACKS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find_map(|(moved, stack)| (*moved == thread).then(|| stack.clone()))
 }
 
 /// The `(lowest address, size)` of `thread`'s stack, out of the host's

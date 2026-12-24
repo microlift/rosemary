@@ -35,7 +35,6 @@ pub mod zlib;
 
 pub mod coremedia;
 pub mod iokit;
-#[cfg(target_os = "macos")]
 pub mod machthread;
 
 /// Not gated: `NSLog`'s two complications are a variadic tail and an `NSString`
@@ -160,19 +159,7 @@ pub(crate) use bind;
 fn platform_shim_for(name: &str) -> Option<Shim> {
     component::shim_for(name)
         .or_else(|| coremedia::shim_for(name))
-        .or_else(|| macos_shim_for(name))
-}
-
-/// The macOS-only families, which do not exist on a host with no CoreFoundation
-/// and no Mach.
-#[cfg(target_os = "macos")]
-fn macos_shim_for(name: &str) -> Option<Shim> {
-    machthread::shim_for(name)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn macos_shim_for(_name: &str) -> Option<Shim> {
-    None
+        .or_else(|| machthread::shim_for(name))
 }
 
 /// The families that may call into the guest, on either host.
