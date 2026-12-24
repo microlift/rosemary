@@ -384,6 +384,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the C library has no environ")]
     fn allow_everything_reopens_the_denied_set() {
         let mut p = NativeDylibProvider::system();
         p.allow_everything();
