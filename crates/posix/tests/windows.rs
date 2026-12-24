@@ -982,6 +982,27 @@ fn a_child_goes_on_appending_to_its_output() {
 }
 
 #[test]
+fn a_thread_and_the_process_have_priorities_of_their_own() {
+    let me = unsafe { getpid() } as id_t;
+    std::thread::spawn(move || unsafe {
+        assert_eq!(setpriority(PRIO_PROCESS, 0, 10), 0);
+        assert_eq!(getpriority(PRIO_PROCESS, 0), 10);
+        assert_eq!(getpriority(PRIO_PROCESS, me), 0);
+        assert_eq!((setpriority(PRIO_PROCESS, 0, -5), errno()), (-1, EACCES));
+    })
+    .join()
+    .unwrap();
+    unsafe {
+        use windows_sys::Win32::System::Threading::*;
+        assert_eq!(getpriority(PRIO_PROCESS, 0), 0);
+        assert_eq!(setpriority(PRIO_PROCESS, me, 19), 0);
+        let class = GetPriorityClass(GetCurrentProcess());
+        assert_eq!(setpriority(PRIO_PROCESS, me, 0), 0);
+        assert_eq!(class, IDLE_PRIORITY_CLASS);
+    }
+}
+
+#[test]
 fn a_file_of_std_is_unlocked_and_relocked_through_its_descriptor() {
     let path = scratch("std-lock");
     let open = || std::fs::File::create(path.to_str().unwrap()).unwrap();

@@ -98,7 +98,9 @@ pub fn detach() -> std::io::Result<()> {
     starnix::process::detach()?;
     // SAFETY: plain system calls on this process.
     unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, BACKGROUND_NICE);
+        // By its id, since 0 is only the calling thread on a host whose threads do not
+        // pass their priority on.
+        libc::setpriority(libc::PRIO_PROCESS, std::process::id(), BACKGROUND_NICE);
         // Where the system has a background band, the build runs in it, as a
         // translation daemon would, rather than competing with the run it serves.
         #[cfg(target_os = "macos")]

@@ -1,7 +1,7 @@
 //! The machine, its limits, and its terminals.
 
 use std::ffi::{CStr, VaList};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Console as con;
@@ -13,7 +13,11 @@ use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_ME
 use windows_sys::Win32::System::SystemInformation::{
     ComputerNameDnsHostname, GetComputerNameExW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, IDLE_PRIORITY_CLASS,
+    NORMAL_PRIORITY_CLASS, SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+};
 
 use super::errno::{Res, check, returning, status};
 use super::*;
@@ -262,16 +266,80 @@ pub unsafe extern "C" fn getrusage(who: c_int, out: *mut rusage) -> c_int {
     status(usage.map(|usage| unsafe { out.write(usage) }))
 }
 
-/// Priorities are not POSIX's here, so there is only the ordinary one.
-pub unsafe extern "C" fn getpriority(_: c_uint, _: id_t) -> c_int {
-    0
+/// What a nice value may be.
+const NICE: std::ops::RangeInclusive<c_int> = -20..=19;
+/// From here on a process is to have only what others leave.
+const NICE_BACKGROUND: c_int = 10;
+
+/// What this process was last given, which Windows keeps only the class of.
+static PROCESS_NICE: AtomicI32 = AtomicI32::new(0);
+
+thread_local! {
+    static THREAD_NICE: std::cell::Cell<c_int> = const { std::cell::Cell::new(0) };
 }
 
-pub unsafe extern "C" fn setpriority(_: c_uint, _: id_t, priority: c_int) -> c_int {
-    status(match priority {
-        0 => Ok(()),
-        _ => Err(EPERM),
-    })
+enum Target {
+    Thread,
+    Process,
+}
+
+/// What `who` names. As on Linux that is a thread when it is 0, and
+/// here the whole process when it is this one's id.
+///
+/// FIXME (ACCURACY): no other process, group or user can be named, and a new thread
+/// begins at 0 and not at its maker's.
+fn target(which: c_uint, who: id_t) -> Res<Target> {
+    // SAFETY: it asks nothing of its caller.
+    let me = unsafe { getpid() } as id_t;
+    match (which, who) {
+        (PRIO_PROCESS, 0) => Ok(Target::Thread),
+        (PRIO_PROCESS, who) if who == me => Ok(Target::Process),
+        _ => Err(ESRCH),
+    }
+}
+
+pub unsafe extern "C" fn getpriority(which: c_uint, who: id_t) -> c_int {
+    let nice = target(which, who).map(|target| match target {
+        Target::Thread => THREAD_NICE.get(),
+        Target::Process => PROCESS_NICE.load(Ordering::Relaxed),
+    });
+    returning(nice, -1)
+}
+
+/// FIXME (ACCURACY): Windows has a handful of priorities below the ordinary one, so
+/// near nice values are the same. Those above it are refused, as for lack of privilege.
+pub unsafe extern "C" fn setpriority(which: c_uint, who: id_t, priority: c_int) -> c_int {
+    let nice = priority.clamp(*NICE.start(), *NICE.end());
+    let set = || {
+        if nice < 0 {
+            return Err(EACCES);
+        }
+        match target(which, who)? {
+            Target::Process => {
+                let class = match nice {
+                    0 => NORMAL_PRIORITY_CLASS,
+                    1..NICE_BACKGROUND => BELOW_NORMAL_PRIORITY_CLASS,
+                    _ => IDLE_PRIORITY_CLASS,
+                };
+                // SAFETY: this process, and one of the classes.
+                check(unsafe { SetPriorityClass(GetCurrentProcess(), class) })?;
+                PROCESS_NICE.store(nice, Ordering::Relaxed);
+            }
+            Target::Thread => {
+                let level = match nice {
+                    0 => THREAD_PRIORITY_NORMAL,
+                    1..NICE_BACKGROUND => THREAD_PRIORITY_BELOW_NORMAL,
+                    _ if nice == *NICE.end() => THREAD_PRIORITY_IDLE,
+                    _ => THREAD_PRIORITY_LOWEST,
+                };
+                // SAFETY: the calling thread, and one of the levels.
+                check(unsafe { SetThreadPriority(GetCurrentThread(), level) })?;
+                THREAD_NICE.set(nice);
+            }
+        }
+        Ok(())
+    };
+    status(set())
 }
 
 pub fn makedev(major: c_uint, minor: c_uint) -> dev_t {
@@ -609,16 +677,16 @@ pub unsafe extern "C" fn ptsname_r(_: c_int, _: *mut c_char, _: size_t) -> c_int
     ENOTTY
 }
 
-/// Windows orders processes in classes, of which a process may leave its own; what it
-/// is given is what `getpriority` reads back.
 pub unsafe extern "C" fn nice(more: c_int) -> c_int {
     // SAFETY: neither asks anything of its caller.
     unsafe {
-        let now = getpriority(PRIO_PROCESS, 0);
-        let nice = (now + more).clamp(-20, 19);
-        match setpriority(PRIO_PROCESS, 0, nice) {
+        let me = getpid() as id_t;
+        let nice = getpriority(PRIO_PROCESS, me).saturating_add(more);
+        let nice = nice.clamp(*NICE.start(), *NICE.end());
+        match setpriority(PRIO_PROCESS, me, nice) {
             0 => nice,
-            _ => -1,
+            // Which this one calls by another name.
+            _ => returning(Err(EPERM), -1),
         }
     }
 }
