@@ -288,7 +288,7 @@ pub(super) fn peer_ids(fd: i32) -> Option<PeerIds> {
     let _host = crate::syscall::ScopedHostSyscallContext::new();
     /// Names the guest's descriptor without owning it, or asserting it is valid.
     struct Raw(i32);
-    impl std::os::fd::AsRawFd for Raw {
+    impl libc::os::fd::AsRawFd for Raw {
         fn as_raw_fd(&self) -> i32 {
             self.0
         }
@@ -1129,6 +1129,10 @@ fn family_and_type(fd: i32) -> Option<(i32, i32)> {
 
 // Not in the `libc` crate on any platform, so declared here. Both take an
 // address family, which is the only reason they are wrapped at all.
+#[cfg(windows)]
+use libc::{inet_ntop as host_inet_ntop, inet_pton as host_inet_pton};
+
+#[cfg(not(windows))]
 unsafe extern "C" {
     #[link_name = "inet_pton"]
     fn host_inet_pton(af: i32, src: *const libc::c_char, dst: *mut c_void) -> i32;
@@ -1207,9 +1211,9 @@ exports::exports! {
 mod tests {
     #[test]
     fn getpeereid_names_this_user_on_a_socket_pair() {
-        let (one, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (one, _other) = libc::os::net::UnixStream::pair().unwrap();
         let (mut uid, mut gid) = (u32::MAX, u32::MAX);
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         // SAFETY: two writable ids.
         let rc = unsafe { super::getpeereid(one.as_raw_fd(), &mut uid, &mut gid) };
         assert_eq!(rc, 0);
@@ -1252,10 +1256,10 @@ mod tests {
     /// not to wait at all, and `MSG_EOR` asks about truncated control data.
     #[test]
     fn the_message_flags_are_translated_rather_than_passed_through() {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_eq!(msg::WAITALL, libc::MSG_DONTWAIT);
         assert_eq!(flags_to_host(msg::WAITALL), libc::MSG_WAITALL);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_eq!(msg::EOR, libc::MSG_CTRUNC);
         assert_eq!(flags_to_host(msg::EOR), libc::MSG_EOR);
     }
@@ -1273,7 +1277,7 @@ mod tests {
     /// below checks end to end.
     #[test]
     fn msg_eof_is_not_handed_to_this_host_as_a_flag() {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_eq!(msg::EOF, libc::MSG_WAITALL, "the collision being avoided");
         assert_eq!(flags_to_host(msg::EOF), 0);
     }
@@ -1289,10 +1293,10 @@ mod tests {
     }
 
     fn memory_file(bytes: &[u8]) -> i32 {
+        use libc::os::fd::IntoRawFd;
         use std::io::Write;
-        use std::os::fd::IntoRawFd;
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
+        let path = libc::os::fs::temp_dir().join(format!(
             "darwin-sendfile-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1601,7 +1605,9 @@ mod tests {
     /// Darwin's shape and the guest's spelling, with Darwin's length.
     #[test]
     fn getsockname_reports_a_unix_socket_by_the_path_it_was_bound_to() {
-        let path = std::env::temp_dir().join(format!("gsn-{}.sock", std::process::id()));
+        let host = libc::os::fs::temp_dir().join(format!("gsn-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&host);
+        let path = prefix::ns::to_guest(&host).unwrap();
         let path = path.as_os_str().as_encoded_bytes();
         let mut guest = [0u8; 106];
         guest[0] = guest.len() as u8;
@@ -1631,7 +1637,7 @@ mod tests {
 
         // SAFETY: a descriptor this test owns and no longer uses.
         unsafe { libc::close(fd) };
-        let _ = std::fs::remove_file(std::str::from_utf8(path).unwrap());
+        let _ = std::fs::remove_file(&host);
     }
 
     #[test]
@@ -1758,7 +1764,7 @@ mod tests {
     /// The layout claim this module rests on: a guest's `struct msghdr` is
     /// forty-eight bytes and the host's is not, so it is a value to convert.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn the_guests_msghdr_is_not_the_hosts() {
         assert_eq!(core::mem::size_of::<MsgHdr>(), 48);
         assert!(
@@ -1770,10 +1776,11 @@ mod tests {
     /// peer reads the end of the stream.
     #[test]
     fn disconnectx_ends_a_tcp_connection() {
+        use libc::os::fd::AsRawFd;
         use std::io::Read;
-        use std::os::fd::AsRawFd;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let ours = libc::os::fd::OwnedFd::from(ours);
         let (mut theirs, _) = listener.accept().unwrap();
         // SAFETY: a live socket.
         assert_eq!(
@@ -1787,17 +1794,25 @@ mod tests {
     /// A UDP disconnect dissolves the association, and a second has nothing
     /// left to dissolve.
     #[test]
+    #[cfg_attr(windows, ignore = "Wine cannot end a datagram socket's association")]
     fn disconnectx_dissolves_a_udp_association() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.connect("127.0.0.1:9").unwrap();
+        let socket = libc::os::fd::OwnedFd::from(socket);
         let fd = socket.as_raw_fd();
         // SAFETY: a live socket.
         assert_eq!(
             unsafe { disconnectx(fd, SAE_ASSOCID_ALL, SAE_CONNID_ONLY) },
             0
         );
-        assert!(socket.peer_addr().is_err());
+        // SAFETY: a socket and room for its address.
+        let peer = unsafe {
+            let mut address: libc::sockaddr_storage = core::mem::zeroed();
+            let mut len = core::mem::size_of_val(&address) as libc::socklen_t;
+            libc::getpeername(fd, (&raw mut address).cast(), &mut len)
+        };
+        assert_eq!(peer, -1);
         // SAFETY: as above.
         assert_eq!(unsafe { disconnectx(fd, SAE_ASSOCID_ANY, 0) }, -1);
         assert_eq!(crate::errno::get(), libc::ENOTCONN);
@@ -1805,8 +1820,9 @@ mod tests {
 
     #[test]
     fn disconnectx_refuses_an_association_a_socket_cannot_have() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = libc::os::fd::OwnedFd::from(socket);
         // SAFETY: a live socket.
         assert_eq!(unsafe { disconnectx(socket.as_raw_fd(), 7, 0) }, -1);
         assert_eq!(crate::errno::get(), libc::EINVAL);
@@ -1905,10 +1921,10 @@ mod tests {
 
     #[test]
     fn short_eof_sends_leave_the_remainder_writable() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         let mut buffer = vec![0u8; 1024 * 1024];
         for api in ["send", "sendto", "sendmsg"] {
-            let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (socket, peer) = libc::os::net::UnixStream::pair().unwrap();
             socket.set_nonblocking(true).unwrap();
             peer.set_nonblocking(true).unwrap();
             let fd = socket.as_raw_fd();
@@ -1966,7 +1982,7 @@ mod tests {
 
     #[test]
     fn deferred_connectx_does_not_connect_before_io() {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use libc::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let mut address = [0u8; 16];
@@ -2019,8 +2035,8 @@ mod tests {
 
     #[test]
     fn zero_length_eof_still_closes_the_write_half() {
-        use std::os::fd::AsRawFd;
-        let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        use libc::os::fd::AsRawFd;
+        let (socket, peer) = libc::os::net::UnixStream::pair().unwrap();
         peer.set_nonblocking(true).unwrap();
         let mut byte = 0u8;
         unsafe {

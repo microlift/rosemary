@@ -1,5 +1,6 @@
+use libc::os::error::ErrorExt;
+use libc::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ffi::c_void;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use super::handoff;
 use super::kern::*;
@@ -448,7 +449,7 @@ impl Reference {
                         .and_then(|index| message.take_fd(index))
                         // SAFETY: a descriptor that arrived over `SCM_RIGHTS`,
                         // now owned by this process.
-                        .map(|fd| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+                        .map(|fd| unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) });
                     space::insert_send_with(self.address, claim)
                 }
             },
@@ -485,7 +486,7 @@ impl Reference {
                 // SAFETY: a descriptor that arrived over `SCM_RIGHTS`, now
                 // owned by this process.
                 Some(fd) => super::entry::adopt(
-                    unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+                    unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) },
                     self.address,
                     self.size,
                     self.protection,
@@ -774,9 +775,9 @@ fn attach(
     reference: &mut Reference,
     held: Option<&Pending>,
     fds: &mut Vec<std::ffi::c_int>,
-    claims: &mut Vec<std::os::fd::OwnedFd>,
+    claims: &mut Vec<libc::os::fd::OwnedFd>,
 ) {
-    use std::os::fd::AsRawFd;
+    use libc::os::fd::AsRawFd;
     match reference.kind {
         refkind::RECEIVE => {
             if let Some(Pending::Receive { moved, .. }) = held {
@@ -1041,7 +1042,7 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
         }
         Err(error) => failure(
             pending,
-            send_failure(error.raw_os_error().unwrap_or(libc::ECONNREFUSED)),
+            send_failure(error.errno().unwrap_or(libc::ECONNREFUSED)),
         ),
     }
 }
@@ -2161,6 +2162,7 @@ mod tests {
 
     #[test]
     fn a_sender_that_deallocates_out_of_line_memory_gives_its_pages_up() {
+        const SENT: [u8; 8] = *b"out-line";
         let port = allocate_receive();
         let mut address = 0u64;
         let page = starnix::system::page_size();
@@ -2168,18 +2170,23 @@ mod tests {
         let rc = unsafe { super::super::vm::vm_allocate(space::TASK_SELF, &mut address, page, 1) };
         assert_eq!(rc, KERN_SUCCESS);
         // SAFETY: the page just allocated.
-        unsafe { (address as *mut u8).write(0x5a) };
-        let descriptor = out_of_line(descriptor::OOL, address, 1, [1, VIRTUAL_COPY, 0]);
-        assert_eq!(send_complex(port, &[descriptor], &[]), MACH_MSG_SUCCESS);
-        assert!(
-            !starnix::memory::mapped(address as usize),
-            "the sender's page is gone"
+        unsafe { (address as *mut [u8; 8]).write(SENT) };
+        let descriptor = out_of_line(
+            descriptor::OOL,
+            address,
+            SENT.len() as u32,
+            [1, VIRTUAL_COPY, 0],
         );
+        assert_eq!(send_complex(port, &[descriptor], &[]), MACH_MSG_SUCCESS);
+        // A concurrent test may have been given the address since.
+        let mut left = [0; SENT.len()];
+        let readable = starnix::memory::read(address as usize, &mut left).is_ok();
+        assert!(!readable || left != SENT, "the sender's page is gone");
         let arrived = take(port, 1000).expect("the message");
-        // SAFETY: the byte the receive placed there.
+        // SAFETY: the bytes the receive placed there.
         assert_eq!(
-            unsafe { *(quad(&arrived, HEADER + BODY) as *const u8) },
-            0x5a
+            unsafe { *(quad(&arrived, HEADER + BODY) as *const [u8; 8]) },
+            SENT
         );
         space::destroy(port);
     }
@@ -2587,6 +2594,7 @@ mod tests {
     /// The case this exists for: the holder of the right is another process, and
     /// it exiting is the only thing that releases it.
     #[test]
+    #[cfg_attr(windows, ignore = "no fork")]
     fn a_holder_process_that_exits_is_reported_as_no_senders() {
         let port = allocate_receive();
         let notify = allocate_receive();

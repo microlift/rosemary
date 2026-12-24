@@ -1,3 +1,4 @@
+use libc::os::error::ErrorExt;
 use std::ffi::c_int;
 use std::sync::Mutex;
 
@@ -99,7 +100,7 @@ fn named(address: Address, suffix: &str) -> std::io::Result<(libc::sockaddr_un, 
     Ok((addr, len as libc::socklen_t))
 }
 
-/// BSD hosts bind a filesystem socket in Rosemary's private runtime directory.
+/// Other hosts bind a filesystem socket in Rosemary's private runtime directory.
 #[cfg(not(target_os = "linux"))]
 fn socket_path(address: Address) -> std::io::Result<std::path::PathBuf> {
     Ok(directory()?.join(format!("{address:016x}")))
@@ -135,18 +136,22 @@ fn senders_sockaddr(address: Address) -> std::io::Result<(libc::sockaddr_un, lib
 
 #[cfg(not(target_os = "linux"))]
 fn at_path(path: std::path::PathBuf) -> std::io::Result<(libc::sockaddr_un, libc::socklen_t)> {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     let mut addr: libc::sockaddr_un = unsafe { core::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     let bytes = path.as_os_str().as_bytes();
     if bytes.len() >= addr.sun_path.len() {
-        return Err(std::io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+        return Err(libc::os::error::from_errno(libc::ENAMETOOLONG));
     }
     for (slot, byte) in addr.sun_path.iter_mut().zip(bytes) {
         *slot = *byte as _;
     }
     let len = core::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
-    addr.sun_len = len as u8;
+    // Windows' is laid out as Linux's, which has no length.
+    #[cfg(not(windows))]
+    {
+        addr.sun_len = len as u8;
+    }
     Ok((addr, len as libc::socklen_t))
 }
 
@@ -268,19 +273,19 @@ impl Receiver {
                 return Ok(port);
             }
         }
-        Err(std::io::Error::from_raw_os_error(libc::EADDRINUSE))
+        Err(libc::os::error::from_errno(libc::EADDRINUSE))
     }
 
     /// `None` when `address` is taken.
     fn bind_address(address: Address) -> std::io::Result<Option<Self>> {
+        // Something may have cleaned it away since it was last seen.
+        #[cfg(not(target_os = "linux"))]
+        server::location::prepare(directory()?)?;
         let (addr, len) = sockaddr(address)?;
         let fd = socket()?;
         #[cfg(target_os = "linux")]
         if let Err(error) = pass_credentials(fd) {
             // SAFETY: the descriptor opened above, which nothing else holds.
-        // Something may have cleaned it away since it was last seen.
-        #[cfg(not(target_os = "linux"))]
-        server::location::prepare(directory()?)?;
             unsafe { libc::close(fd) };
             return Err(error);
         }
@@ -302,7 +307,7 @@ impl Receiver {
         let taken = std::io::Error::last_os_error();
         // SAFETY: the descriptor opened above, which nothing else holds.
         unsafe { libc::close(fd) };
-        match taken.raw_os_error() == Some(libc::EADDRINUSE) {
+        match taken.errno() == Some(libc::EADDRINUSE) {
             true => Ok(None),
             false => Err(taken),
         }
@@ -489,8 +494,8 @@ fn listen_for_senders(address: Address) -> c_int {
 ///
 /// `None` when the port is gone or does not track senders, which is also when
 /// there is nothing for the claim to keep alive.
-pub fn claim(address: Address) -> Option<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
+pub fn claim(address: Address) -> Option<libc::os::fd::OwnedFd> {
+    use libc::os::fd::FromRawFd;
     let (addr, len) = senders_sockaddr(address).ok()?;
     let fd = stream_socket().ok()?;
     // SAFETY: a socket opened above. Non-blocking, so that a full backlog is a
@@ -502,7 +507,7 @@ pub fn claim(address: Address) -> Option<std::os::fd::OwnedFd> {
         return None;
     }
     // SAFETY: an open descriptor this call owns.
-    Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    Some(unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
 /// A non-blocking, close-on-exec stream socket.
@@ -560,7 +565,7 @@ fn poll_one(fd: c_int, timeout_ms: i32) -> bool {
     loop {
         // SAFETY: one live `struct pollfd`, and the count matches.
         let rc = unsafe { libc::poll(&mut entry, 1, timeout_ms) };
-        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+        if rc < 0 && std::io::Error::last_os_error().errno() == Some(libc::EINTR) {
             // A signal is not a timeout. Restarting with the original timeout
             // can wait longer than asked; waking a `mach_msg` early would be
             // read as `MACH_RCV_TIMED_OUT`, which is the worse answer.
@@ -597,7 +602,7 @@ pub fn poll_any(fds: &[c_int], timeout_ms: i32) -> Option<usize> {
             )
         };
         if rc < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            if std::io::Error::last_os_error().errno() == Some(libc::EINTR) {
                 continue;
             }
             return None;
@@ -673,7 +678,7 @@ pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Resul
         return Err(std::io::Error::other("no Mach sending socket"));
     };
     if fds.len() > MAX_FDS {
-        return Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE));
+        return Err(libc::os::error::from_errno(libc::EMSGSIZE));
     }
 
     let (addr, addr_len) = sockaddr(destination)?;
@@ -724,7 +729,7 @@ pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Resul
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
-        match error.raw_os_error() {
+        match error.errno() {
             Some(libc::EINTR) => continue,
             // Not this datagram's: XNU connects the shared socket to each
             // destination for the length of a send, and one closing meanwhile
@@ -764,7 +769,7 @@ fn receive_from(fd: c_int) -> std::io::Result<Option<Datagram>> {
             break rc as usize;
         }
         let error = std::io::Error::last_os_error();
-        match error.raw_os_error() {
+        match error.errno() {
             Some(libc::EINTR) => continue,
             Some(libc::EAGAIN) => return Ok(None),
             _ => return Err(error),
@@ -896,7 +901,7 @@ mod tests {
     fn a_send_to_an_address_nobody_holds_fails() {
         let error = send(fresh_address(), b"x", &[]).expect_err("no such port");
         assert!(matches!(
-            error.raw_os_error(),
+            error.errno(),
             Some(libc::ECONNREFUSED | libc::ENOENT)
         ));
     }
@@ -925,7 +930,7 @@ mod tests {
         let mut failures = Vec::new();
         for _ in 0..SENDS {
             if let Err(error) = send(live.address(), b"x", &[]) {
-                failures.push(error.raw_os_error());
+                failures.push(error.errno());
             }
             // Keep the live port's queue from filling.
             while live.receive(0).expect("receive").is_some() {}

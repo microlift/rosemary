@@ -1,5 +1,5 @@
+use libc::os::fd::OwnedFd;
 use std::collections::HashMap;
-use std::os::fd::OwnedFd;
 use std::sync::{Arc, RwLock};
 
 use super::kern::*;

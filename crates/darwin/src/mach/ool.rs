@@ -5,7 +5,7 @@
 //! gathered into one anonymous memory object that travels beside the message as
 //! a descriptor, and the receiver copies each region into fresh pages of its own.
 
-use std::os::fd::{AsRawFd, OwnedFd};
+use libc::os::fd::{AsRawFd, OwnedFd};
 
 use super::kern::*;
 use super::local;

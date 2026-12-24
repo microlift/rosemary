@@ -17,8 +17,9 @@
 //! FIXME (ACCURACY): a sender that exits before the message is received takes
 //! its copies with it, which reopens the window.
 
+use libc::os::error::ErrorExt;
+use libc::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ffi::c_int;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Mutex;
 
 use super::wire::Moved;
@@ -175,7 +176,7 @@ fn run(wake_read: c_int, owner: u32) {
         }
         // SAFETY: `polled` is exactly the live `pollfd`s the count names.
         let rc = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, -1) };
-        if rc < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+        if rc < 0 && std::io::Error::last_os_error().errno() != Some(libc::EINTR) {
             return;
         }
         if polled[0].revents != 0 {

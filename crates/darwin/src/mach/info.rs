@@ -843,6 +843,7 @@ mod tests {
         target_os = "freebsd",
         ignore = "FreeBSD keeps no machine-wide count of file-backed pages"
     )]
+    #[cfg_attr(windows, ignore = "Wine does not say how much is file-backed")]
     fn the_wide_vm_statistics_answer_what_available_memory_is_computed_from() {
         let mut info = [0u8; size_of::<VmStatistics64>()];
         let mut count = (info.len() / 4) as u32;

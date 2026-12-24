@@ -1,3 +1,4 @@
+use libc::os::error::ErrorExt;
 use std::ffi::c_int;
 use std::sync::Mutex;
 
@@ -249,7 +250,7 @@ fn run(wake_read: c_int, owner: u32) {
                 WAKE_CHECK_INTERVAL_MS,
             )
         };
-        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+        if rc < 0 && std::io::Error::last_os_error().errno() == Some(libc::EINTR) {
             continue;
         }
 
@@ -439,7 +440,7 @@ fn closed(fd: c_int) -> bool {
         if rc == 0 {
             return true;
         }
-        let error = std::io::Error::last_os_error().raw_os_error();
+        let error = std::io::Error::last_os_error().errno();
         return !matches!(error, Some(libc::EAGAIN) | Some(libc::EINTR));
     }
 }
@@ -448,7 +449,7 @@ fn closed(fd: c_int) -> bool {
 mod restart_tests {
     use super::*;
     use crate::mach::wire;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use libc::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::time::{Duration, Instant};
 
     const CLOSED_ENDS: &str = "ROSEMARY_MACH_SENDERS_TEST_CLOSED_ENDS";
