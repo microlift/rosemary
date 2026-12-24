@@ -268,7 +268,13 @@ fn reserve_fixed(table: &mut BTreeMap<usize, Reservation>, range: &Range<usize>)
             made.push(run.start);
         }
     }
-    let covered: usize = parts(table, range).iter().map(|(_, part)| part.len()).sum();
+    // The pages of a view that stays are its file's; there is no making some of them
+    // something else.
+    let covered: usize = parts(table, range)
+        .iter()
+        .filter(|(base, _)| !matches!(table[base].backing, Backing::SharedView { .. }))
+        .map(|(_, part)| part.len())
+        .sum();
     if covered == range.len() {
         return Ok(());
     }
@@ -442,7 +448,21 @@ fn map(
         );
         at..at + len
     };
-    for (base, part) in parts(&table, &range) {
+    place(&mut table, &range, prot, contents).inspect_err(|_| {
+        // Nobody is told where it is, so nobody else could.
+        let _ = unmap(&mut table, &range);
+    })?;
+    Ok(range.start)
+}
+
+/// Makes the reserved pages of `range` what a caller of `mmap` asked for.
+fn place(
+    table: &mut BTreeMap<usize, Reservation>,
+    range: &Range<usize>,
+    prot: c_int,
+    contents: Option<Contents>,
+) -> Res<()> {
+    for (base, part) in parts(table, range) {
         let reservation = table.get_mut(&base).expect("just listed");
         match reservation.backing {
             Backing::Pages => {
@@ -474,12 +494,12 @@ fn map(
                 }
                 protect(&part, copy_protection(prot))?;
             }
-            // Its pages are the file's; there is no making some of them something else.
+            // Which `reserve_fixed` refuses.
             Backing::SharedView { .. } => return Err(ENOMEM),
         }
         reservation.insert(part);
     }
-    Ok(range.start)
+    Ok(())
 }
 
 /// Maps a file's own pages. A view begins on a granule of the file and of memory, so
@@ -522,12 +542,10 @@ fn map_view(
     let most = PROT_READ | if writable { PROT_WRITE } else { 0 };
     let base = view(outer, len + lead, at, most | PROT_EXEC, true)
         .or_else(|_| view(outer, len + lead, at, most | prot, true))?;
-    let mut reservation = Reservation::new(
-        (len + lead).next_multiple_of(PAGE),
-        Backing::SharedView { writable },
-    );
+    let backing = Backing::SharedView { writable };
+    let mut reservation = Reservation::new((len + lead).next_multiple_of(PAGE), backing);
     let range = base + lead..base + lead + len;
-    protect(&range, protection(prot))?;
+    protect(&range, protection(prot)).inspect_err(|_| release(base, backing))?;
     reservation.insert(range.clone());
     table.insert(base, reservation);
     Ok(range.start)
@@ -774,4 +792,31 @@ pub fn address_limits() -> Range<usize> {
     // SAFETY: a writable structure.
     unsafe { GetSystemInfo(&mut info) };
     info.lpMinimumApplicationAddress as usize..info.lpMaximumApplicationAddress as usize + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEN: usize = 1 << 20;
+
+    #[test]
+    fn a_mapping_that_fails_leaves_nothing_reserved() {
+        let contents = Contents {
+            handle: std::ptr::null_mut(),
+            // Which no view can begin at, so that the pages are read.
+            offset: PAGE as u64,
+            writable: false,
+        };
+        /// Away from where the other tests' allocations go.
+        const AWAY: usize = 1 << 40;
+        let at = reserve(AWAY, LEN).unwrap();
+        release(at, Backing::Pages);
+        let flags = MAP_PRIVATE | MAP_FIXED;
+        // Not `ENOMEM`: there was room, and it failed only then.
+        let refused = map(at, LEN, PROT_READ, flags, Some(contents));
+        assert_eq!(refused, Err(EBADF));
+        assert!(!reservations().contains_key(&at));
+        assert_eq!(query(at).unwrap().State, MEM_FREE);
+    }
 }
