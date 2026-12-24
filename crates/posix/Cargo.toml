@@ -11,6 +11,7 @@ libc = "0.2.190"
 [target.'cfg(windows)'.dependencies]
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
 windows-sys = { version = "0.61", features = [
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

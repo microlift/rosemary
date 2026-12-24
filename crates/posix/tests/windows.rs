@@ -372,6 +372,46 @@ fn a_named_socket_knows_its_client() {
 }
 
 #[test]
+fn polling_a_pipe_for_room_sends_its_reader_nothing() {
+    use std::io::Read;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreatePipe(
+            read: *mut *mut c_void,
+            write: *mut *mut c_void,
+            security: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+    let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let (mut reader, writer) = unsafe {
+        assert_ne!(CreatePipe(&mut read, &mut write, std::ptr::null(), 0), 0);
+        (
+            std::fs::File::from(OwnedHandle::from_raw_handle(read)),
+            std::process::ChildStdin::from(OwnedHandle::from_raw_handle(write)),
+        )
+    };
+    let fd = writer.as_raw_fd();
+    let thread = std::thread::spawn(move || {
+        let mut out = [0; 4];
+        // As a program that is not of this layer reads, once.
+        let read = reader.read(&mut out).unwrap();
+        (reader, out[..read].to_vec())
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    for _ in 0..3 {
+        assert_eq!(ready(fd, POLLOUT, 0), POLLOUT);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(put(fd, b"data"), 4);
+    let (reader, got) = thread.join().unwrap();
+    assert_eq!(got, b"data");
+    drop(reader);
+    assert_eq!(ready(fd, POLLOUT, 0) & POLLERR, POLLERR);
+}
+
+#[test]
 fn a_tcp_connection_is_made_without_blocking() {
     unsafe {
         let listener = socket(AF_INET, SOCK_STREAM, 0);

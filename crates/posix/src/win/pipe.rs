@@ -3,11 +3,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_PIPE_CONNECTED_STATE, FILE_PIPE_LOCAL_INFORMATION, FilePipeLocalInformation,
+    NtQueryInformationFile,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Pipes::{
     CreatePipe, GetNamedPipeHandleStateW, PIPE_NOWAIT, PIPE_WAIT, PeekNamedPipe,
     SetNamedPipeHandleState,
@@ -236,20 +241,22 @@ impl Writer {
     }
 
     fn broken(&self) -> bool {
-        // Writing nothing asks whether anyone could read it.
-        let mut written = 0;
-        // SAFETY: an empty buffer.
-        let ok = unsafe {
-            WriteFile(
+        // Win32 only says when something is written, and writing nothing looks like the
+        // end of the pipe to a reader that is not of this layer.
+        let mut info = FILE_PIPE_LOCAL_INFORMATION::default();
+        let mut result = IO_STATUS_BLOCK::default();
+        // SAFETY: a writable structure with its size.
+        let status = unsafe {
+            NtQueryInformationFile(
                 self.handle.0,
-                [].as_ptr(),
-                0,
-                &mut written,
-                std::ptr::null_mut(),
+                &mut result,
+                (&raw mut info).cast(),
+                size_of_val(&info) as u32,
+                FilePipeLocalInformation,
             )
         };
-        // SAFETY: reads this thread's last-error value.
-        ok == 0 && closed(unsafe { GetLastError() })
+        // A handle that may not ask finds out as it writes.
+        status >= 0 && info.NamedPipeState != FILE_PIPE_CONNECTED_STATE
     }
 
     fn put_as_set(&self, data: &[u8]) -> Res<usize> {
