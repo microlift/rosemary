@@ -230,7 +230,9 @@ pub(crate) fn sleep_on<'a, T>(
                 // One that stays set, a finished process say, has told all it will.
                 // SAFETY: as above, and no wait.
                 if unsafe { WaitForSingleObject(signals.handles[at], 0) } == WAIT_OBJECT_0 {
-                    signals.handles.swap_remove(at);
+                    let handle = signals.handles.swap_remove(at);
+                    // A console's stays set for a key let go of, too, until that is read.
+                    signals.ask_again |= super::file::is_console(handle);
                 }
             }
             _ => {}
