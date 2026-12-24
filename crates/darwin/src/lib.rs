@@ -63,7 +63,7 @@ pub mod fmtcheck;
 pub mod fortify;
 pub mod fs;
 pub mod fts;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod getopt;
 pub mod glob;
 pub mod heap;
@@ -475,7 +475,7 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
     utmpx::MODULE,
     vis::MODULE,
     wait::MODULE,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     getopt::MODULE,
 ];
 
