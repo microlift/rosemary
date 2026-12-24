@@ -15,6 +15,7 @@ pub(crate) mod testing;
 
 pub use attr::{Attributes, HostAttr};
 pub use consts::*;
+use libc::os::error::ErrorExt;
 pub use once::once_with_status;
 pub use sync::{MutexAttr, once};
 
@@ -50,7 +51,16 @@ pub fn id() -> u32 {
         // `KERN_PROC_INC_THREAD` lists it under.
         unsafe { libc::pthread_getthreadid_np() as u32 }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
+    #[cfg(windows)]
+    {
+        (unsafe { libc::gettid() }) as u32
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        windows
+    )))]
     {
         unsafe { libc::pthread_self() as u32 }
     }
@@ -526,7 +536,7 @@ pub unsafe extern "C" fn __pthread_kill(thread: crate::mach::space::Name, signal
     match starnix::signal::send_to_thread_of(pid, tid, host) {
         Ok(()) => 0,
         Err(e) => {
-            crate::errno::set(e.raw_os_error().unwrap_or(libc::ESRCH));
+            crate::errno::set(e.errno().unwrap_or(libc::ESRCH));
             -1
         }
     }
@@ -625,7 +635,7 @@ pub fn forget_stack() {
 /// than the limit. HotSpot guards the bottom pages of the thread it starts on,
 /// placed by the limit, and `mprotect` on the unmapped range fails.
 pub fn commit_main_stack() {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         // SAFETY: a zeroed attribute object is what `pthread_getattr_np` fills
         // in, and it is only read on success.
@@ -818,9 +828,9 @@ pub unsafe extern "C" fn cpu_number_np(out: u64) -> i32 {
     if out == 0 {
         return err::EINVAL;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let cpu = unsafe { libc::sched_getcpu() }.max(0) as u64;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let cpu = 0u64;
     unsafe { *(out as usize as *mut u64) = cpu };
     0
@@ -929,7 +939,7 @@ pub unsafe extern "C" fn set_qos_class_self_np(class: u32, relative: i32) -> i32
     if !(QOS_MIN_RELATIVE_PRIORITY..=0).contains(&relative) {
         return qos_einval();
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if let Some(nice) = nice {
         // A relative priority runs 0 down to -15 within a class, so it lowers this
         // thread a little further inside the band the class already chose.
@@ -939,7 +949,7 @@ pub unsafe extern "C" fn set_qos_class_self_np(class: u32, relative: i32) -> i32
         // scheduling hint not taken, which is not the guest's error to see.
         unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice - relative / 4) };
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = nice;
     // A Darwin host takes the class itself, which decides between performance and
     // efficiency cores as it would for the program running natively.
@@ -1391,6 +1401,13 @@ unsafe extern "C" fn testcancel() {
     };
 }
 
+#[cfg(windows)]
+use libc::{
+    pthread_getconcurrency, pthread_setconcurrency, pthread_testcancel,
+    with_cleanup as rosemary_with_cleanup,
+};
+
+#[cfg(not(windows))]
 unsafe extern "C" {
     fn rosemary_with_cleanup(
         body: unsafe extern "C" fn(),
