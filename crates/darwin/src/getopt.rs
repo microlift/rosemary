@@ -136,7 +136,7 @@ exports::exports! {
     functions in crate::library::SYSTEM_C {
         "getopt" => getopt,
     }
-    data {
+    constants in crate::library::SYSTEM_C {
         "optreset" => &raw const OPTRESET as usize as u64,
     }
 }
