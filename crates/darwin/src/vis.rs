@@ -24,6 +24,10 @@ const UNVIS_SYNBAD: c_int = -1;
 /// Darwin's `MB_LEN_MAX`, the most `mbtowc` is asked to read.
 const MB_LEN_MAX: usize = 6;
 
+#[cfg(windows)]
+use libc::{iswalnum, iswcntrl, iswgraph, iswspace, mbtowc, wctomb};
+
+#[cfg(not(windows))]
 unsafe extern "C" {
     fn mbtowc(pwc: *mut c_int, s: *const c_char, n: usize) -> c_int;
     fn wctomb(s: *mut c_char, wc: libc::wchar_t) -> c_int;

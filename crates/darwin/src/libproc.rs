@@ -1,3 +1,4 @@
+use libc::os::error::ErrorExt;
 use std::ffi::{c_int, c_void};
 
 const PROC_PIDLISTFDS: c_int = 1;
@@ -102,7 +103,7 @@ pub unsafe extern "C" fn proc_pidinfo(
             let fds = match open_descriptors() {
                 Ok(fds) => fds,
                 Err(error) => {
-                    crate::errno::set(error.raw_os_error().unwrap_or(libc::EIO));
+                    crate::errno::set(error.errno().unwrap_or(libc::EIO));
                     return 0;
                 }
             };

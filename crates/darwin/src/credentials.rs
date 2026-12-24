@@ -32,9 +32,9 @@ fn replace(credentials: Credentials) {
 /// What `exec`ing the host file `image` asks for, by the prefix's view of
 /// who owns it.
 pub fn setid_of(image: &Path) -> SetId {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = std::fs::metadata(image) else {
+    use libc::os::ffi::OsStrExt;
+    use libc::os::fs::MetadataExt;
+    let Ok(meta) = libc::os::fs::metadata(image) else {
         return SetId::default();
     };
     let Ok(path) = std::ffi::CString::new(image.as_os_str().as_bytes()) else {

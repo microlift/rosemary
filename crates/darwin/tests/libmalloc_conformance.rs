@@ -18,9 +18,9 @@
 #![cfg(not(target_os = "macos"))]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+use libc::os::process::ExitStatusExt;
 use std::ffi::{CStr, c_char, c_uint, c_void};
 use std::io::{Read, Write};
-use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

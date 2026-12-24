@@ -279,7 +279,7 @@ pub fn flags_to_host(flags: i32) -> Result<libc::c_int, i32> {
 
 /// `F_GETPATH` reports the guest spelling of a descriptor's host path.
 unsafe fn getpath(fd: libc::c_int, out: *mut libc::c_char) -> libc::c_int {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     if out.is_null() {
         crate::errno::set(libc::EFAULT);
         return -1;
@@ -440,8 +440,9 @@ pub mod entry {
             // FIXME (ACCURACY): nothing is reserved, so a later write can still
             // fail with `ENOSPC`. FreeBSD can reserve only by growing the file,
             // and some filesystems not at all.
+            use libc::os::error::ErrorExt;
             if error.kind() != std::io::ErrorKind::Unsupported {
-                return fail(error.raw_os_error().unwrap_or(libc::EIO));
+                return fail(error.errno().unwrap_or(libc::EIO));
             }
         }
         // SAFETY: as above.
@@ -587,7 +588,7 @@ mod tests {
     /// The lock family is translated rather than forwarded, and the structure is
     /// the reason: the two platforms hold the same fields in a different order.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn a_darwin_lock_is_not_this_host_s_lock() {
         assert_eq!(std::mem::offset_of!(Flock, start), 0);
         assert_eq!(std::mem::offset_of!(Flock, kind), 20);
@@ -622,9 +623,9 @@ mod tests {
     #[test]
     #[cfg(not(target_os = "macos"))]
     fn a_whole_file_write_lock_is_taken_and_then_contended() {
-        use std::os::fd::IntoRawFd;
+        use libc::os::fd::IntoRawFd;
 
-        let path = std::env::temp_dir().join(format!("rosemary-flock-{}", std::process::id()));
+        let path = libc::os::fs::temp_dir().join(format!("rosemary-flock-{}", std::process::id()));
         let one = std::fs::File::create(&path).expect("a temporary file");
         let two = std::fs::File::open(&path).expect("a second descriptor");
         let (one, two) = (one.into_raw_fd(), two.into_raw_fd());
@@ -676,11 +677,11 @@ mod tests {
     /// `F_PREALLOCATE` on a new file of `size` bytes: what it returned, the bytes
     /// it reports allocated, and the file's size afterwards.
     fn preallocated(size: u64, posmode: i32, offset: i64, length: i64) -> (i32, i64, u64) {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         use std::sync::atomic::{AtomicU32, Ordering};
         static NEXT: AtomicU32 = AtomicU32::new(0);
 
-        let path = std::env::temp_dir().join(format!(
+        let path = libc::os::fs::temp_dir().join(format!(
             "rosemary-preallocate-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

@@ -325,8 +325,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "std opens no directory")]
     fn a_changed_directory_is_read_again() {
-        let directory = std::env::temp_dir().join(format!("dslocal-{}", std::process::id()));
+        let directory = libc::os::fs::temp_dir().join(format!("dslocal-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         assert!(cached(Kind::Groups, &directory).is_empty());
         // Coarse directory timestamps would hide a change made within the

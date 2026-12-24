@@ -432,12 +432,12 @@ exports::exports! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::PermissionsExt;
+    use libc::os::fd::AsRawFd;
+    use libc::os::fs::PermissionsExt;
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let at =
-            std::env::temp_dir().join(format!("rosemary-filesec-{name}-{}", std::process::id()));
+        let at = libc::os::fs::temp_dir()
+            .join(format!("rosemary-filesec-{name}-{}", std::process::id()));
         std::fs::write(&at, b"x").unwrap();
         at
     }
@@ -547,6 +547,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "files keep one permission bit")]
     fn fchmodx_applies_the_mode_and_refuses_uuids_without_changing_it() {
         let at = scratch("fchmodx");
         let file = std::fs::OpenOptions::new().write(true).open(&at).unwrap();
@@ -556,7 +557,7 @@ mod tests {
             filesec_set_property(fsec, property::MODE, (&raw const mode).cast());
             assert_eq!(fchmodx_np(file.as_raw_fd(), fsec), 0);
             assert_eq!(
-                std::fs::metadata(&at).unwrap().permissions().mode() & 0o7777,
+                libc::os::fs::metadata(&at).unwrap().permissions().mode() & 0o7777,
                 0o600
             );
 
@@ -567,7 +568,7 @@ mod tests {
             assert_eq!(fchmodx_np(file.as_raw_fd(), fsec), -1);
             assert_eq!(crate::errno::get(), libc::ENOTSUP);
             assert_eq!(
-                std::fs::metadata(&at).unwrap().permissions().mode() & 0o7777,
+                libc::os::fs::metadata(&at).unwrap().permissions().mode() & 0o7777,
                 0o600
             );
             filesec_free(fsec);

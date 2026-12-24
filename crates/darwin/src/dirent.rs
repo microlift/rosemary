@@ -691,7 +691,7 @@ mod tests {
 
     /// A path this process can enumerate, as a C string.
     fn c_path(path: &std::path::Path) -> std::ffi::CString {
-        use std::os::unix::ffi::OsStrExt;
+        use libc::os::ffi::OsStrExt;
         std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path with no NUL")
     }
 
@@ -713,16 +713,16 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn getdirentries64_resumes_where_a_full_block_stopped() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         let dir =
-            std::env::temp_dir().join(format!("rosemary-getdirentries-{}", std::process::id()));
+            libc::os::fs::temp_dir().join(format!("rosemary-getdirentries-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let made: Vec<String> = (0..20).map(|i| format!("entry-{i:02}")).collect();
         for name in &made {
             std::fs::write(dir.join(name), b"").unwrap();
         }
-        let handle = std::fs::File::open(&dir).unwrap();
+        let handle = libc::os::fs::open_directory(&dir).unwrap();
         // Room for a few records at a time, so every call stops early.
         let mut buffer = [0u8; 128];
         let mut base = -1i64;
@@ -807,7 +807,7 @@ mod tests {
     /// parallel.
     fn fixture(test: &str) -> std::path::PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("rosemary-dirent-{test}-{}", std::process::id()));
+            libc::os::fs::temp_dir().join(format!("rosemary-dirent-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a temporary directory");
         for name in ["beta", "alpha", "gamma"] {

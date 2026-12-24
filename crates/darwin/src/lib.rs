@@ -151,7 +151,7 @@ pub fn guest_environment() -> Vec<CString> {
     if libc_backend::using_builtin() {
         return env::entries();
     }
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     // Bytes, not text: a value is an arbitrary byte string.
     std::env::vars_os()
         .filter_map(|(k, v)| CString::new([k.as_bytes(), b"=", v.as_bytes()].concat()).ok())
@@ -245,7 +245,11 @@ fn load_host_libraries() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             {
+                #[cfg(not(windows))]
                 let soname = c"libm.so.6";
+                // There the C library is linked in, and curl is the user's to supply.
+                #[cfg(windows)]
+                let soname = c"libcurl.dll";
                 // SAFETY: a soname the dynamic loader resolves, opened globally
                 // so its exports join the default search, and never closed.
                 unsafe {
@@ -393,12 +397,12 @@ static DEFAULT_MODULES: &[exports::Module] = &[
     spawn::MODULE,
     icu::MODULE,
     progname::MODULE,
+    #[cfg(windows)]
+    zlib::MODULE,
 ];
 
 /// Builtin libc modules shared by macOS and non-macOS hosts.
 static SHARED_MODULES: &[exports::Module] = &[
-    #[cfg(windows)]
-    zlib::MODULE,
     pthread::MODULE,
     stdio::MODULE,
     clock::MODULE,

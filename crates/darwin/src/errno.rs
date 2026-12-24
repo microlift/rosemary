@@ -148,12 +148,12 @@ pub fn from_host(host: i32) -> i32 {
 /// Darwin numbers this host can stand for one way only: [`to_host`] gives the
 /// nearest host number, and [`from_host`] keeps answering that number's own
 /// Darwin name.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const TO_HOST_ONLY: &[(i32, i32)] = &[
     // `ENOATTR`: Linux reports a missing attribute as `ENODATA`.
     (93, libc::ENODATA),
 ];
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 const TO_HOST_ONLY: &[(i32, i32)] = &[];
 
 /// A guest's `errno` as this host's.
@@ -366,7 +366,7 @@ mod tests {
     /// platform, so an untranslated one is a different error rather than an
     /// unrecognised one.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn the_numbers_that_collide_are_translated() {
         assert_eq!(from_host(libc::EAGAIN), 35);
         assert_eq!(libc::EAGAIN, 11, "which is Darwin's EDEADLK");
@@ -420,7 +420,7 @@ mod tests {
     /// A host error with no Darwin name must not keep its number: Darwin's table
     /// is dense, so the number already names something else there.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn a_host_error_with_no_darwin_name_is_not_passed_through() {
         // `EL2NSYNC`, which is Darwin's `ENOTSUP` if passed along.
         assert_eq!(from_host(45), DARWIN_EINVAL);

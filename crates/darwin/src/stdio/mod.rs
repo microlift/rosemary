@@ -449,6 +449,10 @@ pub unsafe fn write(stream: *mut c_void, bytes: &[u8]) -> usize {
     unsafe {
         match crate::libc_backend::using_builtin() {
             true => fwrite(bytes.as_ptr().cast(), 1, bytes.len(), stream.cast()),
+            // Windows has the builtin libc only.
+            #[cfg(windows)]
+            false => 0,
+            #[cfg(not(windows))]
             false => libc::fwrite(bytes.as_ptr().cast(), 1, bytes.len(), stream.cast()),
         }
     }

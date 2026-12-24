@@ -13,7 +13,7 @@
 //!
 //! FIXME (ACCURACY): make an actual `distnoted` rather than implement it here weirdly
 
-use std::os::unix::net::UnixDatagram;
+use libc::os::net::UnixDatagram;
 use std::path::PathBuf;
 use std::sync::Mutex;
 

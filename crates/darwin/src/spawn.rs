@@ -5,6 +5,10 @@ use std::sync::{Mutex, MutexGuard};
 use crate::signal::signal_to_host;
 
 // All supported hosts export these; `libc` omits declarations on some of them.
+#[cfg(windows)]
+use libc::{posix_spawn_file_actions_addchdir_np, posix_spawn_file_actions_addfchdir_np};
+
+#[cfg(not(windows))]
 unsafe extern "C" {
     fn posix_spawn_file_actions_addchdir_np(
         actions: *mut libc::posix_spawn_file_actions_t,
@@ -186,7 +190,7 @@ unsafe fn runtime_environ(envp: *const *const c_char) -> Vec<CString> {
 /// This process's environment, without the hand-off it may itself have been
 /// given, which is its parent guest's and not the child's.
 fn host_environ() -> Vec<CString> {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     std::env::vars_os()
         .filter(|(name, _)| !crate::env::is_hand_off(name.as_bytes()))
         .filter_map(|(name, value)| {
@@ -205,7 +209,7 @@ fn host_environ() -> Vec<CString> {
 /// knows nothing of who its parent was, so a `sudo`'d command would run as the
 /// user again. What the guest set itself, it keeps.
 fn keep_runtime_settings(out: &mut Vec<CString>) {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     for (name, value) in std::env::vars_os() {
         let name = name.as_bytes();
         // A hand-off this process was given is its parent's, not the child's.
@@ -733,7 +737,7 @@ fn guest_path_variable() -> String {
 /// of it reports: `ENOENT` for nothing there, `EACCES` for something there
 /// that may not be executed. A name with a slash in it is its own answer.
 fn search_path(name: &CStr) -> Result<CString, c_int> {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     let bytes = name.to_bytes();
     if bytes.is_empty() {
         return Err(libc::ENOENT);
@@ -1085,7 +1089,7 @@ pub unsafe extern "C" fn posix_spawnp(
 ///
 /// `command` is null or a NUL-terminated string.
 pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
 
     let shell = exec_path(BSHELL);
     // SAFETY: the translated path is a NUL-terminated string.
@@ -1568,7 +1572,7 @@ mod tests {
     /// and the host's own binaries are not.
     #[test]
     fn a_mach_o_is_told_from_an_elf() {
-        let dir = std::env::temp_dir().join(format!("rosemary-spawn-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-spawn-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch directory");
 
         let mach_o = dir.join("thin");
@@ -1590,7 +1594,7 @@ mod tests {
     /// guest's `argv[0]` - which this runtime derives from the image instead.
     #[test]
     fn a_mach_o_spawn_is_repointed_at_this_runtime() {
-        let dir = std::env::temp_dir().join(format!("rosemary-rewrite-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-rewrite-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         let helper = dir.join("ExampleAppCrashHandler");
         std::fs::write(&helper, 0xfeed_facfu32.to_le_bytes()).expect("write");
@@ -1658,7 +1662,7 @@ mod tests {
     }
 
     fn scratch(test: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("rosemary-{test}-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-{test}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         dir
     }
@@ -1731,6 +1735,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "no shell")]
     fn path_search_answers_with_the_guest_spelling_or_an_error() {
         let found = search_path(c"sh").expect("a shell on PATH");
         assert!(found.to_bytes().ends_with(b"/sh"));
@@ -1774,7 +1779,7 @@ mod tests {
 
     /// The flags that collide are the reason this translation exists: Darwin's
     /// `SETEXEC` is Linux's `USEVFORK`, so the word must never be passed through.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn only_the_agreeing_flags_are_forwarded() {
         let attributes = Attributes {

@@ -862,7 +862,7 @@ mod tests {
             assert_eq!(offset(&raw const (*base).shell as *const c_char), 56);
         }
         assert_eq!(core::mem::size_of::<Passwd>(), 72);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert!(
             core::mem::size_of::<libc::passwd>() <= 48,
             "this host's whole structure ends at or before Darwin's pw_dir offset, \
