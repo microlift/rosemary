@@ -331,6 +331,18 @@ fn tally(played: usize, silenced: usize) {
     eprintln!("audio: fed {played} bytes, silenced {silenced}, {voices} voices mixing");
 }
 
+/// The file at `path`, made once per process, or a report of why not.
+fn create_dump(path: &std::path::Path) -> Option<std::fs::File> {
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    std::fs::File::create(path)
+        .inspect_err(|error| {
+            REPORTED.call_once(|| {
+                eprintln!("rosemary: cannot dump audio to {}: {error}", path.display());
+            });
+        })
+        .ok()
+}
+
 /// `ROSEMARY_DUMP_AUDIO_SOURCE=FILE`: append every buffer a guest callback
 /// filled, before anything in this crate touched it.
 ///
@@ -352,7 +364,7 @@ fn dump_source(bytes: &[u8]) {
 
     let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
     if file.is_none() {
-        *file = std::fs::File::create(path).ok();
+        *file = create_dump(path);
     }
     if let Some(file) = file.as_mut() {
         let _ = file.write_all(bytes);
@@ -375,7 +387,7 @@ fn dump(bytes: &[u8]) {
     };
     let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
     if file.is_none() {
-        *file = std::fs::File::create(path).ok();
+        *file = create_dump(path);
     }
     if let Some(file) = file.as_mut() {
         let _ = file.write_all(bytes);
