@@ -31,6 +31,7 @@ mod socket;
 pub mod stream;
 pub mod string;
 pub mod sysconfig;
+mod systemversion;
 pub mod timezone;
 pub mod tzif;
 pub mod url;
@@ -272,6 +273,7 @@ exports::exports! {
         preferences,
         propertylist,
         diskarbitration,
+        systemversion,
         fsevents,
         urlresource,
         sysconfig,
@@ -501,6 +503,7 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     ));
     out.extend(preferences::data_symbols());
     out.extend(diskarbitration::data_symbols());
+    out.extend(systemversion::data_symbols());
     out.extend(urlresource::data_symbols());
     out.extend(sysconfig::data_symbols());
     out
