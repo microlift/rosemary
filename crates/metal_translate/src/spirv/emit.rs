@@ -59,6 +59,9 @@ pub(super) struct Emitter {
     /// receives one component of the returned value.
     /// The variable of each stage output, and the returned field it holds.
     pub(super) stage_outputs: Vec<(u32, u32)>,
+    /// The variables of `[[sample_mask]]`, one word in Metal and an array of
+    /// words in Vulkan.
+    pub(super) sample_masks: Vec<u32>,
     /// Whether the entry point has the derivatives an implicit level of
     /// detail comes from: only a fragment function does.
     pub(super) derivatives: bool,
@@ -106,6 +109,7 @@ impl Emitter {
             grid_inputs: HashMap::new(),
             signed_inputs: HashMap::new(),
             stage_outputs: Vec::new(),
+            sample_masks: Vec::new(),
             derivatives: false,
             return_type: None,
             writes_depth: false,
@@ -558,6 +562,14 @@ impl Emitter {
                                 .map_err(build_error)?
                         }
                         _ => value,
+                    };
+                    let component = if self.sample_masks.contains(&variable) {
+                        let words = self.unlaid_type_id(&declare::sample_mask_words())?;
+                        self.builder
+                            .composite_construct(words, None, [component])
+                            .map_err(build_error)?
+                    } else {
+                        component
                     };
                     self.builder
                         .store(variable, component, None, [])

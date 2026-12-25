@@ -236,7 +236,9 @@ impl Emitter {
                 continue;
             }
             self.storage_type(&parameter.ty, StorageClass::Input)?;
+            let sample_mask = input.binding == StageBinding::Builtin(Builtin::SampleMask);
             let ty = match parameter.ty.signed_integer().filter(|_| input.signed) {
+                _ if sample_mask => self.unlaid_type_id(&sample_mask_words())?,
                 Some(signed) => {
                     let signed = self.type_id(&signed)?;
                     self.signed_inputs.insert(parameter.value, signed);
@@ -250,6 +252,9 @@ impl Emitter {
                 .variable(pointer, None, StorageClass::Input, None);
             self.decorate_binding(variable, entry.stage, input.binding)?;
             self.interface.push(variable);
+            if sample_mask {
+                self.sample_masks.push(variable);
+            }
             self.stage_inputs.insert(parameter.value, variable);
             // A kernel reaching the thread position through both a parameter
             // and the built-in instruction must share one Vulkan variable.
@@ -263,7 +268,12 @@ impl Emitter {
         for (position, output) in entry.outputs.iter().enumerate() {
             let ty = output_type(function, output, position)?;
             self.storage_type(&ty, StorageClass::Output)?;
-            let ty_id = self.type_id(&ty)?;
+            let sample_mask = output.binding == StageBinding::Builtin(Builtin::SampleMask);
+            let ty_id = if sample_mask {
+                self.unlaid_type_id(&sample_mask_words())?
+            } else {
+                self.type_id(&ty)?
+            };
             let pointer = self.builder.type_pointer(None, StorageClass::Output, ty_id);
             let variable = self
                 .builder
@@ -274,6 +284,9 @@ impl Emitter {
             }
             self.interface.push(variable);
             let field = output.field.unwrap_or_default();
+            if sample_mask {
+                self.sample_masks.push(variable);
+            }
             self.stage_outputs.push((variable, field));
         }
         Ok(())
@@ -567,6 +580,17 @@ impl Emitter {
             };
             let ty = self.type_id(&parameter.ty)?;
             let result = values[&parameter.value];
+            if self.sample_masks.contains(&variable) {
+                let words = self.unlaid_type_id(&sample_mask_words())?;
+                let loaded = self
+                    .builder
+                    .load(words, None, variable, None, [])
+                    .map_err(build_error)?;
+                self.builder
+                    .composite_extract(ty, Some(result), loaded, [0])
+                    .map_err(build_error)?;
+                continue;
+            }
             match self.signed_inputs.get(&parameter.value).copied() {
                 // The body reads the signless parameter it was written against.
                 Some(signed) => {
@@ -750,4 +774,12 @@ fn referenced_globals(function: &Function) -> BTreeSet<u32> {
         }
     }
     used
+}
+
+/// Vulkan's `SampleMask`: enough words for every sample, one for Metal's.
+pub(super) fn sample_mask_words() -> Type {
+    Type::Array {
+        element: Box::new(Type::u32()),
+        count: 1,
+    }
 }
