@@ -278,6 +278,8 @@ pub fn bootstrap() {
             "newCommandQueueWithDescriptor:" => new_command_queue_with_descriptor,
                 c"@24@0:8@16";
             "newBufferWithLength:options:" => new_buffer, c"@32@0:8Q16Q24";
+            "newBufferWithBytesNoCopy:length:options:deallocator:" => new_buffer_no_copy,
+                c"@48@0:8^v16Q24Q32@?40";
             "newBufferWithBytes:length:options:" => new_buffer_with_bytes, c"@40@0:8^v16Q24Q32";
             "newTextureWithDescriptor:" => new_texture, c"@24@0:8@16";
             "newSamplerStateWithDescriptor:" => new_sampler_state, c"@24@0:8@16";

@@ -26,6 +26,22 @@ pub(super) unsafe extern "C" fn new_command_queue_with_descriptor(
     // SAFETY: as above.
     unsafe { new_command_queue(receiver, sel) }
 }
+
+pub(super) unsafe extern "C" fn new_buffer_no_copy(
+    receiver: Id,
+    _sel: Sel,
+    bytes: *mut u8,
+    length: usize,
+    options: u64,
+    deallocator: Id,
+) -> Id {
+    let Some(gpu) = gpu_of(receiver) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the guest keeps the bytes until its deallocator is called.
+    unsafe { resource::new_borrowed_buffer(gpu, bytes, length, options, deallocator) }
+}
+
 pub(super) unsafe extern "C" fn new_buffer(
     receiver: Id,
     _sel: Sel,

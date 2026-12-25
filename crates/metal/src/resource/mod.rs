@@ -22,7 +22,7 @@ use vertex::*;
 
 pub(crate) use buffer::leaking;
 
-pub(crate) use buffer::{new_buffer, take_modified};
+pub(crate) use buffer::{new_borrowed_buffer, new_buffer, take_modified};
 pub(crate) use depth_stencil::{DepthStencilState, StencilState, new_depth_stencil_state};
 pub(crate) use heap::new_heap;
 #[cfg(test)]
