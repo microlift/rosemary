@@ -524,6 +524,17 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "NSUserActivityTypeBrowsingWeb",
     ),
     ("_NSUserNotificationDefaultSoundName", "DefaultSoundName"),
+    // Archiving, errors and proxies.
+    ("_NSDebugDescriptionErrorKey", "NSDebugDescription"),
+    ("_NSKeyedArchiveRootObjectKey", "root"),
+    (
+        "_kCFProxyTypeAutoConfigurationJavaScript",
+        "kCFProxyTypeAutoConfigurationJavaScript",
+    ),
+    (
+        "_kCFProxyTypeAutoConfigurationURL",
+        "kCFProxyTypeAutoConfigurationURL",
+    ),
 ];
 
 pub const NOTIFICATION_NAMES: &[&str] = &[
