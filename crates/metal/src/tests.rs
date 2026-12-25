@@ -24,6 +24,7 @@ macro_rules! isolate_metal_fixture {
 mod arguments;
 mod control_flow;
 mod depth_stencil;
+mod fills;
 mod geometry;
 mod half_fallback;
 mod nonshared_events;

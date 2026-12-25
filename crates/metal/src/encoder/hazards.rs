@@ -608,6 +608,20 @@ impl Encoder {
         }
     }
 
+    /// Order a fill of a buffer as [`Self::track_copy`] orders a copy to one.
+    pub(super) fn track_fill(&mut self, to: Operand) {
+        // Earlier work may have read memory no tracked image names.
+        if self.command().flush_hazards() {
+            self.copy_accesses.clear();
+        }
+        if self.copy_accesses.conflicts(to, true) {
+            self.command().order_copies();
+            self.copy_accesses.clear();
+        }
+        self.copy_accesses.note(to, true);
+        self.writes_elsewhere = true;
+    }
+
     /// Leave what a blit encoder which wrote only tracked images touched to
     /// be ordered against later work by a later conflict.
     pub(super) fn leave_copies_pending(&mut self) {
