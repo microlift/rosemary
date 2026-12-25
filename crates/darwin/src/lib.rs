@@ -75,6 +75,7 @@ pub mod ioctl;
 pub mod kqueue;
 #[cfg(not(target_os = "macos"))]
 pub mod langinfo;
+pub mod launch;
 pub mod libc_backend;
 pub mod libgen;
 pub mod libmacho;
@@ -448,6 +449,7 @@ static SHARED_MODULES: &[exports::Module] = &[
     sprintf::MODULE,
     strfmt::MODULE,
     xpc::MODULE,
+    launch::MODULE,
     bsd::codesign::MODULE,
     #[cfg(target_os = "macos")]
     zones::MODULE,
