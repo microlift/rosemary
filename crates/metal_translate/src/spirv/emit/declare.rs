@@ -209,14 +209,30 @@ impl Emitter {
                 .parameters
                 .get(input.argument as usize)
                 .ok_or_else(|| emission("stage input names a missing argument"))?;
-            // AIR can expose only x of the grid position; Vulkan always
-            // declares GlobalInvocationId as a three-component vector.
-            if input.binding == StageBinding::Builtin(Builtin::ThreadPositionInGrid)
-                && parameter.ty == Type::u32()
+            // Metal takes any prefix of a grid position, in 16 or 32 bits;
+            // Vulkan always declares three 32-bit components.
+            if let StageBinding::Builtin(
+                builtin @ (Builtin::ThreadPositionInGrid
+                | Builtin::ThreadPositionInThreadgroup
+                | Builtin::ThreadgroupPositionInGrid
+                | Builtin::ThreadgroupsPerGrid),
+            ) = input.binding
+                && parameter.ty != grid_position()
             {
-                self.declare_global_invocation_id()?;
-                self.stage_inputs
-                    .insert(parameter.value, self.global_invocation_id.unwrap());
+                let variable = if builtin == Builtin::ThreadPositionInGrid {
+                    self.declare_global_invocation_id()?;
+                    self.global_invocation_id.unwrap()
+                } else {
+                    let vector = self.type_id(&grid_position())?;
+                    let pointer = self.builder.type_pointer(None, StorageClass::Input, vector);
+                    let variable = self
+                        .builder
+                        .variable(pointer, None, StorageClass::Input, None);
+                    self.decorate_binding(variable, entry.stage, input.binding)?;
+                    self.interface.push(variable);
+                    variable
+                };
+                self.grid_inputs.insert(parameter.value, variable);
                 continue;
             }
             self.storage_type(&parameter.ty, StorageClass::Input)?;
@@ -535,25 +551,15 @@ impl Emitter {
         values: &HashMap<ValueId, u32>,
     ) -> Result<(), TranslateError> {
         for parameter in &function.parameters {
+            if let Some(variable) = self.grid_inputs.get(&parameter.value).copied() {
+                self.materialize_grid_input(&parameter.ty, variable, values[&parameter.value])?;
+                continue;
+            }
             let Some(variable) = self.stage_inputs.get(&parameter.value).copied() else {
                 continue;
             };
             let ty = self.type_id(&parameter.ty)?;
             let result = values[&parameter.value];
-            if Some(variable) == self.global_invocation_id && parameter.ty == Type::u32() {
-                let vector = self.type_id(&Type::Vector {
-                    element: Box::new(Type::u32()),
-                    lanes: 3,
-                })?;
-                let position = self
-                    .builder
-                    .load(vector, None, variable, None, [])
-                    .map_err(build_error)?;
-                self.builder
-                    .composite_extract(ty, Some(result), position, [0])
-                    .map_err(build_error)?;
-                continue;
-            }
             match self.signed_inputs.get(&parameter.value).copied() {
                 // The body reads the signless parameter it was written against.
                 Some(signed) => {
@@ -571,6 +577,54 @@ impl Emitter {
                         .map_err(build_error)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Load the leading components of a grid position as `ty`.
+    fn materialize_grid_input(
+        &mut self,
+        ty: &Type,
+        variable: u32,
+        result: u32,
+    ) -> Result<(), TranslateError> {
+        let vector = self.type_id(&grid_position())?;
+        let position = self
+            .builder
+            .load(vector, None, variable, None, [])
+            .map_err(build_error)?;
+        let (element, words) = match ty {
+            Type::Vector { element, lanes } => (
+                element.as_ref(),
+                Type::Vector {
+                    element: Box::new(Type::u32()),
+                    lanes: *lanes,
+                },
+            ),
+            scalar => (scalar, Type::u32()),
+        };
+        let narrow = match element {
+            Type::Int { bits: 32, .. } => false,
+            Type::Int { bits: 16, .. } => true,
+            _ => return Err(emission("a grid position is not of 16 or 32-bit integers")),
+        };
+        let words_id = self.type_id(&words)?;
+        let id = (!narrow).then_some(result);
+        let taken = match words {
+            Type::Vector { lanes, .. } => self
+                .builder
+                .vector_shuffle(words_id, id, position, position, 0..u32::from(lanes))
+                .map_err(build_error)?,
+            _ => self
+                .builder
+                .composite_extract(words_id, id, position, [0])
+                .map_err(build_error)?,
+        };
+        if narrow {
+            let ty = self.type_id(ty)?;
+            self.builder
+                .u_convert(ty, Some(result), taken)
+                .map_err(build_error)?;
         }
         Ok(())
     }
@@ -649,6 +703,14 @@ impl Emitter {
             self.globals.insert(index as u32, (variable, storage));
         }
         Ok(())
+    }
+}
+
+/// The type Vulkan delivers a compute shader's positions and extents as.
+fn grid_position() -> Type {
+    Type::Vector {
+        element: Box::new(Type::u32()),
+        lanes: 3,
     }
 }
 
