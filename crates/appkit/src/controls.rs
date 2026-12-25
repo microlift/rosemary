@@ -2081,6 +2081,7 @@ unsafe extern "C" fn button_set_type(receiver: Id, _sel: Sel, value: usize) {
 /// `NSCellImagePosition`.
 mod image_position {
     pub const LEFT: usize = 2;
+    pub const LEADING: usize = 7;
 }
 
 unsafe extern "C" fn button_set_highlights_by(receiver: Id, _sel: Sel, value: usize) {
@@ -2414,6 +2415,26 @@ unsafe extern "C" fn button_with_title(
     action: Sel,
 ) -> Id {
     titled_button(class, title, target, action, button_type::MOMENTARY_PUSH_IN)
+}
+
+/// `+buttonWithTitle:image:target:action:`: that button, its image leading.
+unsafe extern "C" fn button_with_title_and_image(
+    class: Id,
+    _sel: Sel,
+    title: Id,
+    image: Id,
+    target: Id,
+    action: Sel,
+) -> Id {
+    let button = titled_button(class, title, target, action, button_type::MOMENTARY_PUSH_IN);
+    if button.is_null() {
+        return button;
+    }
+    send_object(button, "setImage:", image);
+    send_word(button, "setImagePosition:", image_position::LEADING);
+    // SAFETY: `-sizeToFit` is `void (id, SEL)`.
+    unsafe { objc::msg_send!(button, objc::sel::get("sizeToFit"); ()) };
+    button
 }
 
 unsafe extern "C" fn checkbox_with_title(
@@ -2951,6 +2972,8 @@ pub(crate) fn install() {
     let class = objc::class::lookup(c"NSButton").expect("declared before its methods");
     class_methods!(class, {
         "buttonWithImage:target:action:" => button_with_image, c"@40@0:8@16@24:32";
+        "buttonWithTitle:image:target:action:" => button_with_title_and_image,
+            c"@48@0:8@16@24@32:40";
         "buttonWithTitle:target:action:" => button_with_title, c"@40@0:8@16@24:32";
         "checkboxWithTitle:target:action:" => checkbox_with_title, c"@40@0:8@16@24:32";
     });
@@ -2966,6 +2989,9 @@ pub(crate) fn install() {
         "setShowsStateBy:" => button_set_shows_state_by, c"v24@0:8Q16";
         "showsStateBy" => button_shows_state_by, c"Q16@0:8";
         "setImagePosition:" => button_set_image_position, c"v24@0:8Q16";
+        // An image is drawn beside its title here whichever this says.
+        "imageHugsTitle" => crate::props::get_bool, c"c16@0:8";
+        "setImageHugsTitle:" => crate::props::set_bool, c"v20@0:8c16";
         "imagePosition" => button_image_position, c"Q16@0:8";
         "setImageScaling:" => button_set_image_scaling, c"v24@0:8Q16";
         "imageScaling" => button_image_scaling, c"Q16@0:8";
