@@ -8,6 +8,11 @@ use crate::signal::signal_to_host;
 #[cfg(windows)]
 use libc::{posix_spawn_file_actions_addchdir_np, posix_spawn_file_actions_addfchdir_np};
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn posix_spawnattr_set_csm_np(attr: *const libc::posix_spawnattr_t, flags: u32) -> c_int;
+}
+
 #[cfg(not(windows))]
 unsafe extern "C" {
     fn posix_spawn_file_actions_addchdir_np(
@@ -87,6 +92,9 @@ struct Attributes {
     /// guest's word and widened only when a host object is built.
     sigdefault: u32,
     sigmask: u32,
+    /// The mitigations against a hostile sibling thread the child asked for.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    csm: Option<u32>,
 }
 
 /// Read the pointer a guest's `posix_spawn*_t` holds.
@@ -932,6 +940,14 @@ impl Attributes {
                     return Err(rc);
                 }
             }
+            // FIXME (ACCURACY): other hosts start the child without them.
+            #[cfg(target_os = "macos")]
+            if let Some(flags) = self.csm {
+                let rc = posix_spawnattr_set_csm_np(&host.0, flags);
+                if rc != 0 {
+                    return Err(rc);
+                }
+            }
         }
         Ok(host)
     }
@@ -1383,6 +1399,42 @@ pub unsafe extern "C" fn attr_getsigdefault(at: *mut c_void, out: *mut u32) -> c
     }
 }
 
+/// `int posix_spawnattr_set_csm_np(const posix_spawnattr_t *, uint32_t)`
+///
+/// # Safety
+///
+/// `at` holds this module's attribute object.
+pub unsafe extern "C" fn attr_set_csm_np(at: *mut c_void, flags: u32) -> c_int {
+    match unsafe { object::<Attributes>(at) } {
+        Some(attributes) => {
+            attributes.csm = Some(flags);
+            0
+        }
+        None => libc::EINVAL,
+    }
+}
+
+/// `int responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *, int)`
+///
+/// Whether the child answers for itself when it asks for a privacy permission.
+/// Nothing in a prefix grants those, so there is nobody to tell.
+///
+/// # Safety
+///
+/// `at` holds this module's attribute object.
+pub unsafe extern "C" fn attr_setdisclaim(at: *mut c_void, _disclaim: c_int) -> c_int {
+    match unsafe { object::<Attributes>(at) } {
+        Some(_) => 0,
+        None => libc::EINVAL,
+    }
+}
+
+/// `pid_t responsibility_get_pid_responsible_for_pid(pid_t)`: every process
+/// answers for itself, as one with no app above it does on a Mac.
+pub extern "C" fn responsible_pid(pid: libc::pid_t) -> libc::pid_t {
+    pid
+}
+
 /// `int posix_spawnattr_setbinpref_np(posix_spawnattr_t *, size_t, cpu_type_t *,
 /// size_t *)`.
 ///
@@ -1547,8 +1599,8 @@ exports::exports! {
         "posix_spawn_file_actions_adddup2" => file_actions_adddup2,
         "posix_spawn_file_actions_addclose" => file_actions_addclose,
         "posix_spawn_file_actions_addinherit_np" => file_actions_addinherit_np,
-        "posix_spawn_file_actions_addchdir_np" => file_actions_addchdir_np,
-        "posix_spawn_file_actions_addfchdir_np" => file_actions_addfchdir_np,
+        "posix_spawn_file_actions_addchdir" | "posix_spawn_file_actions_addchdir_np" => file_actions_addchdir_np,
+        "posix_spawn_file_actions_addfchdir" | "posix_spawn_file_actions_addfchdir_np" => file_actions_addfchdir_np,
         "posix_spawnattr_init" => attr_init,
         "posix_spawnattr_destroy" => attr_destroy,
         "posix_spawnattr_setflags" => attr_setflags,
@@ -1559,6 +1611,9 @@ exports::exports! {
         "posix_spawnattr_setpgroup" => attr_setpgroup,
         "posix_spawnattr_setsigmask" => attr_setsigmask,
         "posix_spawnattr_setsigdefault" => attr_setsigdefault,
+        "posix_spawnattr_set_csm_np" => attr_set_csm_np,
+        "responsibility_spawnattrs_setdisclaim" => attr_setdisclaim,
+        "responsibility_get_pid_responsible_for_pid" => responsible_pid,
         "posix_spawnattr_setbinpref_np" => attr_setbinpref_np,
         "posix_spawnattr_setarchpref_np" => attr_setarchpref_np,
     }
