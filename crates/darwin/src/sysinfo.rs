@@ -104,6 +104,7 @@ const CS_DARWIN_USER_CACHE_DIR: i32 = 65538;
 /// `_dirhelper` names them.
 const USER_DIR_CHILD: &str = "0";
 const USER_CACHE_DIR_CHILD: &str = "C";
+const USER_TRANSLOCATION_DIR_CHILD: &str = "X";
 
 /// A per-user directory in a prefix, `/var/folders/<user>/<child>/`, made on
 /// first ask as `_dirhelper` makes the real one.
@@ -179,6 +180,49 @@ unsafe extern "C" fn confstr(name: i32, out: *mut libc::c_char, len: usize) -> u
         }
     }
     value.len()
+}
+
+/// `dirhelper_which_t`: the per-user directories `_dirhelper` makes, the last of
+/// which `confstr` has no name for.
+mod dirhelper_which {
+    pub const USER_LOCAL: i32 = 0;
+    pub const USER_LOCAL_TEMP: i32 = 1;
+    pub const USER_LOCAL_CACHE: i32 = 2;
+    pub const USER_LOCAL_TRANSLOCATION: i32 = 3;
+}
+
+/// `char *_dirhelper(dirhelper_which_t, char *path, size_t pathlen)`: `path`,
+/// filled, or null.
+///
+/// # Safety
+///
+/// `out` is writable for `len` bytes.
+unsafe extern "C" fn dirhelper(
+    which: i32,
+    out: *mut libc::c_char,
+    len: usize,
+) -> *mut libc::c_char {
+    let value = match which {
+        dirhelper_which::USER_LOCAL => user_dir(CS_DARWIN_USER_DIR),
+        dirhelper_which::USER_LOCAL_TEMP => user_dir(CS_DARWIN_USER_TEMP_DIR),
+        dirhelper_which::USER_LOCAL_CACHE => user_dir(CS_DARWIN_USER_CACHE_DIR),
+        // FIXME (ACCURACY): without a prefix the host has the directory, but no
+        // public call that names it.
+        dirhelper_which::USER_LOCAL_TRANSLOCATION if prefix::ns::current().is_some() => {
+            prefix_user_dir(USER_TRANSLOCATION_DIR_CHILD)
+        }
+        _ => None,
+    };
+    let Some(value) = value.filter(|value| value.len() < len && !out.is_null()) else {
+        crate::errno::set(libc::EINVAL);
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the caller's buffer, which the value and its NUL fit in.
+    unsafe {
+        std::ptr::copy_nonoverlapping(value.as_ptr().cast(), out, value.len());
+        *out.add(value.len()) = 0;
+    }
+    out
 }
 
 /// `_SYS_NAMELEN`, the width of every field in Darwin's `struct utsname`.
@@ -838,6 +882,7 @@ exports::exports! {
         "compat_mode" => compat_mode,
         "sysconf" => sysconf,
         "confstr" => confstr,
+        "_dirhelper" => dirhelper,
     }
     functions in crate::library::MACHO {
         "NXGetLocalArchInfo" => nx_get_local_arch_info,
