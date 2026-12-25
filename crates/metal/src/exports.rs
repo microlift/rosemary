@@ -125,6 +125,7 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         "MTLStageInputOutputDescriptor",
         "MTLSharedEventListener",
         "MTLCommandBufferDescriptor",
+        "MTLCommandQueueDescriptor",
     ]
     .into_iter()
     .filter_map(|name| {

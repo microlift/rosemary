@@ -17,6 +17,15 @@ pub(super) unsafe extern "C" fn new_command_queue_with_count(
     unsafe { new_command_queue(receiver, sel) }
 }
 
+/// `-newCommandQueueWithDescriptor:`; see [`new_command_queue_with_count`].
+pub(super) unsafe extern "C" fn new_command_queue_with_descriptor(
+    receiver: Id,
+    sel: Sel,
+    _descriptor: Id,
+) -> Id {
+    // SAFETY: as above.
+    unsafe { new_command_queue(receiver, sel) }
+}
 pub(super) unsafe extern "C" fn new_buffer(
     receiver: Id,
     _sel: Sel,

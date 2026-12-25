@@ -275,6 +275,8 @@ pub fn bootstrap() {
             "newCommandQueue" => new_command_queue, c"@16@0:8";
             "newCommandQueueWithMaxCommandBufferCount:" => new_command_queue_with_count,
                 c"@24@0:8Q16";
+            "newCommandQueueWithDescriptor:" => new_command_queue_with_descriptor,
+                c"@24@0:8@16";
             "newBufferWithLength:options:" => new_buffer, c"@32@0:8Q16Q24";
             "newBufferWithBytes:length:options:" => new_buffer_with_bytes, c"@40@0:8^v16Q24Q32";
             "newTextureWithDescriptor:" => new_texture, c"@24@0:8@16";

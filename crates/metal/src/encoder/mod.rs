@@ -869,6 +869,14 @@ pub(crate) fn install() {
         "setErrorOptions:" => queue::set_error_options, c"v24@0:8Q16";
     });
 
+    let descriptor =
+        object::register::<queue::CommandQueueDescriptor>(c"MTLCommandQueueDescriptor");
+    methods!(descriptor, {
+        "init" => queue::queue_descriptor_init, c"@16@0:8";
+        "maxCommandBufferCount" => queue::max_command_buffers, c"Q16@0:8";
+        "setMaxCommandBufferCount:" => queue::set_max_command_buffers, c"v24@0:8Q16";
+    });
+
     let queue = objc::class::lookup(c"RosemaryMTLCommandQueue").expect("just registered");
     methods!(queue, {
         "device" => queue_device, c"@16@0:8";
