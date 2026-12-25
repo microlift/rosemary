@@ -69,6 +69,7 @@ mod icc;
 pub mod icon;
 pub mod image;
 mod input_context;
+mod keyloop;
 pub mod keymap;
 mod label;
 pub mod layer;
@@ -121,6 +122,7 @@ pub fn bootstrap() {
         decor::install();
         classes::install();
         accessibility::install();
+        keyloop::install();
         tooltip::install();
         ctline::install();
         view_controller::install();

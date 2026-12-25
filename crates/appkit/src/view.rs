@@ -3194,6 +3194,25 @@ unsafe extern "C" fn next_key_view(receiver: Id, _sel: Sel) -> Id {
 /// The first view after `receiver` in the key view loop that can become key,
 /// or nil when the loop returns to `receiver` or ends first.
 unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
+    valid_key_view(receiver, "nextKeyView")
+}
+
+/// The same the other way.
+unsafe extern "C" fn previous_valid_key_view(receiver: Id, _sel: Sel) -> Id {
+    valid_key_view(receiver, "previousKeyView")
+}
+
+/// The view whose `-nextKeyView` is `receiver`.
+unsafe extern "C" fn previous_key_view(receiver: Id, _sel: Sel) -> Id {
+    let views = key_views().lock().unwrap_or_else(|e| e.into_inner());
+    views
+        .iter()
+        .find(|(_, next)| *next == receiver as usize)
+        .map_or(std::ptr::null_mut(), |(view, _)| *view as Id)
+}
+
+
+fn valid_key_view(receiver: Id, step: &str) -> Id {
     // SAFETY: `-nextKeyView` is `id (id, SEL)`, `-canBecomeKeyView` is `BOOL (id, SEL)`.
     let (next, can_become_key): (
         unsafe extern "C" fn(Id, Sel) -> Id,
@@ -3204,10 +3223,7 @@ unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
             std::mem::transmute(objc::msg::entry()),
         )
     };
-    let (next_sel, can_become_key_sel) = (
-        objc::sel::get("nextKeyView"),
-        objc::sel::get("canBecomeKeyView"),
-    );
+    let (next_sel, can_become_key_sel) = (objc::sel::get(step), objc::sel::get("canBecomeKeyView"));
     // A loop that never comes back to `receiver` still ends: stop at a view
     // already visited.
     let mut visited = Vec::new();
@@ -3966,6 +3982,8 @@ pub(crate) fn install() {
         "tag" => tag, c"q16@0:8";
         "setNextKeyView:" => set_next_key_view, c"v24@0:8@16";
         "nextKeyView" => next_key_view, c"@16@0:8";
+        "previousKeyView" => previous_key_view, c"@16@0:8";
+        "previousValidKeyView" => previous_valid_key_view, c"@16@0:8";
         "nextValidKeyView" => next_valid_key_view, c"@16@0:8";
         "viewWithTag:" => view_with_tag, c"@24@0:8q16";
         "window" => window, c"@16@0:8";

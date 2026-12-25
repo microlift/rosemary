@@ -201,7 +201,7 @@ fn read(receiver: Id) -> Contents {
         .unwrap_or_default()
 }
 
-fn owner_of_editor(editor: Id) -> Option<Id> {
+pub(crate) fn owner_of_editor(editor: Id) -> Option<Id> {
     fields()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
