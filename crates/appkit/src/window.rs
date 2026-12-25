@@ -2799,8 +2799,41 @@ fn default_first_responder(receiver: Id) -> Id {
     }
 }
 
+thread_local! {
+    /// The window whose ordering in progress also makes it key: the message
+    /// which orders it has no argument to say so.
+    static KEY_WHEN_ORDERED: std::cell::Cell<Id> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// Send `-orderWindow:relativeTo:`, which is how AppKit's other ordering
+/// methods order a window and so the one a subclass overrides to learn of it.
+fn send_order(receiver: Id, mode: isize, other: isize, make_key: bool) {
+    let _held = objc::arc::Held::new(receiver);
+    let key = if make_key {
+        receiver
+    } else {
+        std::ptr::null_mut()
+    };
+    let outer = KEY_WHEN_ORDERED.replace(key);
+    // SAFETY: `-orderWindow:relativeTo:` is `void (id, SEL, NSInteger, NSInteger)`.
+    unsafe {
+        objc::msg_send!(
+            receiver,
+            objc::sel::get("orderWindow:relativeTo:"),
+            mode => isize,
+            other => isize; ()
+        );
+    }
+    KEY_WHEN_ORDERED.set(outer);
+}
+
 unsafe extern "C" fn make_key_and_order_front(receiver: Id, _sel: Sel, _sender: Id) {
-    order_front(receiver, true);
+    send_order(receiver, ordering::ABOVE, 0, true);
+}
+
+/// `-orderBack:`.
+unsafe extern "C" fn order_back(receiver: Id, _sel: Sel, _sender: Id) {
+    send_order(receiver, ordering::BELOW, 0, false);
 }
 
 /// `-orderFront:`: AppKit does not change the key window for this.
@@ -2810,7 +2843,7 @@ unsafe extern "C" fn order_front_selector(receiver: Id, _sel: Sel, _sender: Id) 
     // compositor focuses a toplevel it has just mapped.
     let first_toplevel_ordering =
         window.shown == 0 && presentation(window) == Presentation::Toplevel;
-    order_front(receiver, first_toplevel_ordering);
+    send_order(receiver, ordering::ABOVE, 0, first_toplevel_ordering);
 }
 
 /// `-makeKeyWindow`: `-orderFront:` no longer does this for a window already on
@@ -2953,18 +2986,17 @@ mod ordering {
     pub const ABOVE: isize = 1;
 }
 
-/// `-orderWindow:relativeTo:`. Like `-orderFront:`, it never makes the window
-/// key.
+/// `-orderWindow:relativeTo:`, which makes the window key only on behalf of
+/// `-makeKeyAndOrderFront:`.
 ///
 /// FIXME (ACCURACY): the host offers no stacking against a particular window,
 /// so above any window is the top, and below one leaves a window that is
 /// already on the screen where it is.
 unsafe extern "C" fn order_window_relative_to(receiver: Id, _sel: Sel, mode: isize, _other: isize) {
+    let make_key = KEY_WHEN_ORDERED.replace(std::ptr::null_mut()) == receiver;
     match mode {
-        ordering::OUT => unsafe {
-            order_out(receiver, objc::sel::get("orderOut:"), std::ptr::null_mut())
-        },
-        ordering::ABOVE => order_front(receiver, false),
+        ordering::OUT => take_off_screen(receiver),
+        ordering::ABOVE => order_front(receiver, make_key),
         ordering::BELOW if window_of(receiver).shown == 0 => order_front(receiver, false),
         _ => {}
     }
@@ -3011,7 +3043,7 @@ fn dialog_owner(receiver: Id) -> sdl3::Window {
 /// `-setIsVisible:`, which is `-orderFront:` or `-orderOut:` by its argument.
 unsafe extern "C" fn set_is_visible(receiver: Id, _sel: Sel, visible: u8) {
     match visible {
-        0 => unsafe { order_out(receiver, objc::sel::get("orderOut:"), std::ptr::null_mut()) },
+        0 => send_order_out(receiver),
         _ => unsafe {
             order_front_selector(
                 receiver,
@@ -3022,7 +3054,22 @@ unsafe extern "C" fn set_is_visible(receiver: Id, _sel: Sel, visible: u8) {
     }
 }
 
+fn send_order_out(receiver: Id) {
+    // SAFETY: `-orderOut:` is `void (id, SEL, id)`.
+    unsafe {
+        objc::msg_send!(
+            receiver,
+            objc::sel::get("orderOut:"),
+            std::ptr::null_mut() => Id; ()
+        );
+    }
+}
+
 unsafe extern "C" fn order_out(receiver: Id, _sel: Sel, _sender: Id) {
+    send_order(receiver, ordering::OUT, 0, false);
+}
+
+fn take_off_screen(receiver: Id) {
     trace!("{receiver:p} ordered out");
     let _held = objc::arc::Held::new(receiver);
     let sdl = window_of(receiver).sdl;
@@ -3049,7 +3096,7 @@ unsafe extern "C" fn order_out(receiver: Id, _sel: Sel, _sender: Id) {
 /// keyed by it, such as a Metal swapchain with its threads and device files.
 /// A window that a live window still hangs from is only hidden, because that
 /// child could not be shown again without it.
-pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
+pub(crate) unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     crate::event::forget_announced(receiver);
     crate::sheet::forget(receiver);
     crate::drag::forget(receiver);
@@ -3096,8 +3143,9 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
         &mut window.accessories,
         std::ptr::null_mut(),
     ));
-    // SAFETY: `-orderOut:` is `void (id, SEL, id)`; it also gives up key status.
-    unsafe { order_out(receiver, sel, std::ptr::null_mut()) };
+    // Not sent: a subclass must not hear of a window being freed. It also gives
+    // up key status.
+    take_off_screen(receiver);
     let sdl = window.sdl;
     if !sdl.is_null() && !parents_live_window(sdl) {
         crate::opengl::protect_remade_family(sdl);
@@ -3115,11 +3163,10 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
 
 /// `-close`: the delegate hears `-windowWillClose:` while the window is still
 /// on screen, and the application then decides whether that was its last one.
-unsafe extern "C" fn close(receiver: Id, sel: Sel) {
+unsafe extern "C" fn close(receiver: Id, _sel: Sel) {
     let _held = objc::arc::Held::new(receiver);
     crate::event::post_for(receiver, WILL_CLOSE);
-    // SAFETY: `-orderOut:` is `void (id, SEL, id)`.
-    unsafe { order_out(receiver, sel, std::ptr::null_mut()) };
+    send_order_out(receiver);
     crate::application::window_closed();
 }
 
@@ -4383,7 +4430,7 @@ fn children() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
 ///
 /// FIXME (ACCURACY): a child ordered below its parent is shown above it, as
 /// the host offers no stacking against a particular window.
-unsafe extern "C" fn add_child_window(receiver: Id, _sel: Sel, child: Id, _ordered: isize) {
+unsafe extern "C" fn add_child_window(receiver: Id, _sel: Sel, child: Id, ordered: isize) {
     if child.is_null() {
         return;
     }
@@ -4393,7 +4440,9 @@ unsafe extern "C" fn add_child_window(receiver: Id, _sel: Sel, child: Id, _order
         table.push((receiver as usize, child as usize));
     }
     if window_of(receiver).shown != 0 && window_of(child).shown == 0 {
-        order_front(child, false);
+        // SAFETY: `-windowNumber` is `NSInteger (id, SEL)`.
+        let parent = unsafe { objc::msg_send!(receiver, objc::sel::get("windowNumber"); isize) };
+        send_order(child, ordered, parent, false);
     }
 }
 
@@ -4895,7 +4944,7 @@ pub(crate) fn install() {
         "hidesOnDeactivate" => hides_on_deactivate, c"c16@0:8";
         "setExcludedFromWindowsMenu:" => set_excluded_from_windows_menu, c"v20@0:8c16";
         "isExcludedFromWindowsMenu" => is_excluded_from_windows_menu, c"c16@0:8";
-        "orderBack:" => ignored_object, c"v24@0:8@16";
+        "orderBack:" => order_back, c"v24@0:8@16";
         "occlusionState" => visible_occlusion, c"Q16@0:8";
         "setToolbar:" => ignored_object, c"v24@0:8@16";
         "contentBorderThicknessForEdge:" => zero_border, c"d24@0:8Q16";
