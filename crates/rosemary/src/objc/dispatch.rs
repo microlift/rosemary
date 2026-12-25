@@ -216,7 +216,6 @@ pub(super) static RUNTIME: &[Runtime] = &[
     rt!("objc_autoreleasePoolPop", V, P),
     rt!("objc_autoreleasePoolPush", P),
     rtc!([0], "objc_autoreleaseReturnValue", P, P),
-    rtc!([0], "objc_constructInstance", P, P, P),
     //
     // These four are the whole of ARC's weak-reference support that SDL3's Cocoa
     // backend imports, and passthrough is right for a reason worth stating: a
@@ -231,6 +230,7 @@ pub(super) static RUNTIME: &[Runtime] = &[
     // a guest may legally weakly reference a class, and a class is the one
     // pointer that means something different on each side.
     rtc!([0], "objc_claimAutoreleasedReturnValue", P, P),
+    rtc!([0], "objc_constructInstance", P, P, P),
     rt!("objc_copyClassNamesForImage", P, P, P),
     // `void objc_copyCppObjectAtomic(void *dest, const void *src,
     // void (*copyHelper)(void *dest, const void *src))`.
