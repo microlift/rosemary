@@ -67,7 +67,7 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 webpki-roots = "1"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "cookies"] }
 static_init = "1.0.4"
-owned_ttf_parser = "0.25"
+owned_ttf_parser = { version = "0.25", features = ["gvar-alloc"] }
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
 ab_glyph_rasterizer = "0.1.9"
 memmap2 = "0.9"
