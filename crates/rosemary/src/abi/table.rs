@@ -830,6 +830,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("posix_spawnattr_set_csm_np", I32, P, U32),
     sig!("responsibility_spawnattrs_setdisclaim", I32, P, I32),
     sig!("responsibility_get_pid_responsible_for_pid", I32, I32),
+    sig!("getmntinfo_r_np", I32, P, I32),
     sig!("CFNotificationCenterPostNotification", V, P, P, P, P, BOOL),
     sig!("CFNotificationCenterRemoveEveryObserver", V, P, P),
     sig!("CFNotificationCenterRemoveObserver", V, P, P, P, P),

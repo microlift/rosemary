@@ -492,6 +492,30 @@ pub unsafe extern "C" fn lchflags(path: *const c_char, _flags: u32) -> c_int {
     })
 }
 
+/// `int chflags(const char *, uint32_t)`
+///
+/// FIXME (ACCURACY): refused off macOS, which has no file flags to set.
+///
+/// # Safety
+///
+/// `path` is a NUL-terminated string.
+pub unsafe extern "C" fn chflags(path: *const c_char, flags: u32) -> c_int {
+    #[cfg(target_os = "macos")]
+    return with_fallback(path, |path| {
+        if !may_write(path) {
+            return (-1, false);
+        }
+        // SAFETY: a NUL-terminated host path.
+        let rc = unsafe { libc::chflags(path, flags) };
+        (rc, rc == 0)
+    });
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: the caller's obligation, unchanged.
+    unsafe {
+        lchflags(path, flags)
+    }
+}
+
 /// `int fchflags(int, uint32_t)`, refused as [`lchflags`] is once the
 /// descriptor is known to be open.
 pub extern "C" fn fchflags(fd: c_int, _flags: u32) -> c_int {
@@ -1443,6 +1467,7 @@ exports::exports! {
     functions in crate::library::SYSTEM_C {
         "getcwd" => getcwd,
         "remove" => remove,
+        "chflags" => chflags,
         "lchflags" => lchflags,
         "mkstemp" => mkstemp,
         "mkstemps" => mkstemps,
