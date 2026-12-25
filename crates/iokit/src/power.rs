@@ -105,6 +105,19 @@ unsafe fn grant(assertion: *mut u32) -> i32 {
     0
 }
 
+/// `kIOReturnNotFound`
+const NOT_FOUND: i32 = 0xe000_02f0_u32 as i32;
+
+/// `IOReturn IOPMCopyCPUPowerStatus(CFDictionaryRef *)`: the answer of a Mac
+/// that has not slowed its processors since it started.
+pub unsafe extern "C" fn IOPMCopyCPUPowerStatus(status: *mut CFTypeRef) -> i32 {
+    if !status.is_null() {
+        // SAFETY: the caller's out-parameter.
+        unsafe { status.write(std::ptr::null()) };
+    }
+    NOT_FOUND
+}
+
 /// `IOReturn IOPMAssertionRelease(IOPMAssertionID)`.
 pub unsafe extern "C" fn IOPMAssertionRelease(_assertion: u32) -> i32 {
     0
@@ -114,6 +127,7 @@ exports::exports! {
     functions {
         "IOPMAssertionCreateWithDescription" => IOPMAssertionCreateWithDescription,
         "IOPMAssertionCreateWithName" => IOPMAssertionCreateWithName,
+        "IOPMCopyCPUPowerStatus" => IOPMCopyCPUPowerStatus,
         "IOPMAssertionRelease" => IOPMAssertionRelease,
         "IOPSCopyPowerSourcesInfo" => IOPSCopyPowerSourcesInfo,
         "IOPSCopyPowerSourcesList" => IOPSCopyPowerSourcesList,

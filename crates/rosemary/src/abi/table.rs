@@ -913,6 +913,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("IOHIDElementGetReportID", U32, P),
     sig!("IOHIDElementGetReportSize", U32, P),
     sig!("IOHIDValueGetBytePtr", P, P),
+    sig!("IOPMCopyCPUPowerStatus", I32, P),
     sig!("CFMachPortInvalidate", V, P),
     sig!("CFStringIsHyphenationAvailableForLocale", BOOL, P),
     sig!("CFErrorGetDomain", P, P),
