@@ -1118,6 +1118,256 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSObservedObjectKey", "NSObservedObject"),
     ("_NSObservedKeyPathKey", "NSObservedKeyPath"),
     ("_NSOptionsKey", "NSOptions"),
+    // The names Chromium's views and accessibility tree use.
+    (
+        "_NSAccessibilityApplicationActivatedNotification",
+        "AXApplicationActivated",
+    ),
+    (
+        "_NSAccessibilityApplicationDeactivatedNotification",
+        "AXApplicationDeactivated",
+    ),
+    (
+        "_NSAccessibilityApplicationHiddenNotification",
+        "AXApplicationHidden",
+    ),
+    (
+        "_NSAccessibilityApplicationShownNotification",
+        "AXApplicationShown",
+    ),
+    (
+        "_NSAccessibilityAscendingSortDirectionValue",
+        "AXAscendingSortDirection",
+    ),
+    ("_NSAccessibilityCancelAction", "AXCancel"),
+    (
+        "_NSAccessibilityCellForColumnAndRowParameterizedAttribute",
+        "AXCellForColumnAndRow",
+    ),
+    (
+        "_NSAccessibilityChildrenInNavigationOrderAttribute",
+        "AXChildrenInNavigationOrder",
+    ),
+    ("_NSAccessibilityColumnCountAttribute", "AXColumnCount"),
+    (
+        "_NSAccessibilityColumnHeaderUIElementsAttribute",
+        "AXColumnHeaderUIElements",
+    ),
+    (
+        "_NSAccessibilityColumnIndexRangeAttribute",
+        "AXColumnIndexRange",
+    ),
+    ("_NSAccessibilityColumnsAttribute", "AXColumns"),
+    ("_NSAccessibilityConfirmAction", "AXConfirm"),
+    ("_NSAccessibilityContentsAttribute", "AXContents"),
+    ("_NSAccessibilityDefinitionListSubrole", "AXDefinitionList"),
+    (
+        "_NSAccessibilityDescendingSortDirectionValue",
+        "AXDescendingSortDirection",
+    ),
+    (
+        "_NSAccessibilityDisclosedByRowAttribute",
+        "AXDisclosedByRow",
+    ),
+    ("_NSAccessibilityDisclosedRowsAttribute", "AXDisclosedRows"),
+    ("_NSAccessibilityDisclosingAttribute", "AXDisclosing"),
+    (
+        "_NSAccessibilityDisclosureLevelAttribute",
+        "AXDisclosureLevel",
+    ),
+    (
+        "_NSAccessibilityDrawerCreatedNotification",
+        "AXDrawerCreated",
+    ),
+    ("_NSAccessibilityEnabledAttribute", "AXEnabled"),
+    ("_NSAccessibilityExpandedAttribute", "AXExpanded"),
+    (
+        "_NSAccessibilityFocusedWindowChangedNotification",
+        "AXFocusedWindowChanged",
+    ),
+    ("_NSAccessibilityGridRole", "AXGrid"),
+    ("_NSAccessibilityHeaderAttribute", "AXHeader"),
+    (
+        "_NSAccessibilityHelpTagCreatedNotification",
+        "AXHelpTagCreated",
+    ),
+    ("_NSAccessibilityHelpTagRole", "AXHelpTag"),
+    (
+        "_NSAccessibilityHorizontalScrollBarAttribute",
+        "AXHorizontalScrollBar",
+    ),
+    ("_NSAccessibilityIdentifierAttribute", "AXIdentifier"),
+    ("_NSAccessibilityIndexAttribute", "AXIndex"),
+    (
+        "_NSAccessibilityInsertionPointLineNumberAttribute",
+        "AXInsertionPointLineNumber",
+    ),
+    (
+        "_NSAccessibilityLinkedUIElementsAttribute",
+        "AXLinkedUIElements",
+    ),
+    (
+        "_NSAccessibilityMainWindowChangedNotification",
+        "AXMainWindowChanged",
+    ),
+    ("_NSAccessibilityMaxValueAttribute", "AXMaxValue"),
+    ("_NSAccessibilityMinValueAttribute", "AXMinValue"),
+    ("_NSAccessibilityMovedNotification", "AXMoved"),
+    ("_NSAccessibilityOrientationAttribute", "AXOrientation"),
+    (
+        "_NSAccessibilityPlaceholderValueAttribute",
+        "AXPlaceholderValue",
+    ),
+    ("_NSAccessibilityRequiredAttribute", "AXRequired"),
+    ("_NSAccessibilityResizedNotification", "AXResized"),
+    ("_NSAccessibilityRowCountAttribute", "AXRowCount"),
+    (
+        "_NSAccessibilityRowHeaderUIElementsAttribute",
+        "AXRowHeaderUIElements",
+    ),
+    ("_NSAccessibilityRowIndexRangeAttribute", "AXRowIndexRange"),
+    ("_NSAccessibilityRowsAttribute", "AXRows"),
+    ("_NSAccessibilitySearchCurrentElementKey", "AXStartElement"),
+    ("_NSAccessibilitySearchDirectionKey", "AXDirection"),
+    ("_NSAccessibilitySearchDirectionNext", "AXDirectionNext"),
+    (
+        "_NSAccessibilitySearchDirectionPrevious",
+        "AXDirectionPrevious",
+    ),
+    ("_NSAccessibilitySearchIdentifiersKey", "AXSearchKey"),
+    ("_NSAccessibilitySearchResultsLimitKey", "AXResultsLimit"),
+    ("_NSAccessibilitySearchTextKey", "AXSearchText"),
+    ("_NSAccessibilitySelectedAttribute", "AXSelected"),
+    (
+        "_NSAccessibilitySelectedCellsChangedNotification",
+        "AXSelectedCellsChanged",
+    ),
+    (
+        "_NSAccessibilitySelectedChildrenAttribute",
+        "AXSelectedChildren",
+    ),
+    (
+        "_NSAccessibilitySelectedChildrenMovedNotification",
+        "AXSelectedChildrenMoved",
+    ),
+    (
+        "_NSAccessibilitySelectedColumnsChangedNotification",
+        "AXSelectedColumnsChanged",
+    ),
+    ("_NSAccessibilitySelectedRowsAttribute", "AXSelectedRows"),
+    ("_NSAccessibilitySheetCreatedNotification", "AXSheetCreated"),
+    ("_NSAccessibilitySortDirectionAttribute", "AXSortDirection"),
+    ("_NSAccessibilitySplittersAttribute", "AXSplitters"),
+    ("_NSAccessibilityTabsAttribute", "AXTabs"),
+    (
+        "_NSAccessibilityTitleUIElementAttribute",
+        "AXTitleUIElement",
+    ),
+    ("_NSAccessibilityToolbarButtonAttribute", "AXToolbarButton"),
+    ("_NSAccessibilityUnitsChangedNotification", "AXUnitsChanged"),
+    (
+        "_NSAccessibilityUnknownSortDirectionValue",
+        "AXUnknownSortDirection",
+    ),
+    (
+        "_NSAccessibilityValueDescriptionAttribute",
+        "AXValueDescription",
+    ),
+    (
+        "_NSAccessibilityVerticalScrollBarAttribute",
+        "AXVerticalScrollBar",
+    ),
+    ("_NSAccessibilityVisibleCellsAttribute", "AXVisibleCells"),
+    (
+        "_NSAccessibilityVisibleChildrenAttribute",
+        "AXVisibleChildren",
+    ),
+    (
+        "_NSAccessibilityVisibleColumnsAttribute",
+        "AXVisibleColumns",
+    ),
+    ("_NSAccessibilityVisibleRowsAttribute", "AXVisibleRows"),
+    (
+        "_NSAccessibilityWindowDeminiaturizedNotification",
+        "AXWindowDeminiaturized",
+    ),
+    (
+        "_NSAccessibilityWindowMiniaturizedNotification",
+        "AXWindowMiniaturized",
+    ),
+    ("_NSAccessibilityWindowMovedNotification", "AXWindowMoved"),
+    (
+        "_NSAccessibilityWindowResizedNotification",
+        "AXWindowResized",
+    ),
+    ("_NSAccessibilityZoomButtonAttribute", "AXZoomButton"),
+    ("_NSFontNameAttribute", "NSFontNameAttribute"),
+    ("_NSFontSymbolicTrait", "NSCTFontSymbolicTrait"),
+    ("_NSFontTraitsAttribute", "NSCTFontTraitsAttribute"),
+    ("_NSImageCompressionFactor", "NSImageCompressionFactor"),
+    ("_NSImageHintCTM", "NSImageHintCTM"),
+    ("_NSImageNameFolder", "NSFolder"),
+    (
+        "_NSScreenColorSpaceDidChangeNotification",
+        "NSScreenColorSpaceDidChangeNotification",
+    ),
+    (
+        "_NSSharingServiceNameAddToSafariReadingList",
+        "com.apple.share.System.add-to-safari-reading-list",
+    ),
+    (
+        "_NSSharingServiceNameComposeEmail",
+        "com.apple.share.Mail.compose",
+    ),
+    (
+        "_NSTouchBarItemIdentifierCandidateList",
+        "NSTouchBarItemIdentifierCandidateList",
+    ),
+    (
+        "_NSTouchBarItemIdentifierCharacterPicker",
+        "NSTouchBarItemIdentifierCharacterPicker",
+    ),
+    (
+        "_NSTouchBarItemIdentifierFlexibleSpace",
+        "NSTouchBarItemIdentifierFlexibleSpace",
+    ),
+    (
+        "_NSWorkspaceActiveSpaceDidChangeNotification",
+        "NSWorkspaceActiveSpaceDidChangeNotification",
+    ),
+    (
+        "_NSWorkspaceWillPowerOffNotification",
+        "NSWorkspaceWillPowerOffNotification",
+    ),
+    ("_NSWritingDirectionAttributeName", "NSWritingDirection"),
+    ("_kCGColorSpaceDisplayP3", "kCGColorSpaceDisplayP3"),
+    (
+        "_kCGColorSpaceExtendedLinearITUR_2020",
+        "kCGColorSpaceExtendedLinearITUR_2020",
+    ),
+    ("_kCGColorSpaceExtendedSRGB", "kCGColorSpaceExtendedSRGB"),
+    ("_kCGColorSpaceITUR_2100_HLG", "kCGColorSpaceITUR_2100_HLG"),
+    ("_kCGDisplayStreamColorSpace", "kCGDisplayStreamColorSpace"),
+    (
+        "_kCGDisplayStreamDestinationRect",
+        "kCGDisplayStreamDestinationRect",
+    ),
+    (
+        "_kCGDisplayStreamMinimumFrameTime",
+        "kCGDisplayStreamMinimumFrameTime",
+    ),
+    (
+        "_kCGDisplayStreamPreserveAspectRatio",
+        "kCGDisplayStreamPreserveAspectRatio",
+    ),
+    ("_kCGDisplayStreamShowCursor", "kCGDisplayStreamShowCursor"),
+    ("_kCGWindowBounds", "kCGWindowBounds"),
+    ("_kCGWindowIsOnscreen", "kCGWindowIsOnscreen"),
+    ("_kCGWindowLayer", "kCGWindowLayer"),
+    ("_kCGWindowName", "kCGWindowName"),
+    ("_kCGWindowNumber", "kCGWindowNumber"),
+    ("_kCGWindowOwnerName", "kCGWindowOwnerName"),
+    ("_kCGWindowOwnerPID", "kCGWindowOwnerPID"),
 ];
 
 /// `NSFontWeight` globals, which are **`CGFloat` variables** and not pointers.
