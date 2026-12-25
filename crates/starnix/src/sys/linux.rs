@@ -526,6 +526,22 @@ pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
 }
 
+pub fn reflink(source: &std::path::Path, dest: &std::path::Path) -> io::Result<()> {
+    use libc::os::fd::AsRawFd;
+    // `_IOW(0x94, 9, int)`, from <linux/fs.h>.
+    const FICLONE: u32 = 0x4004_9409;
+    let from = std::fs::File::open(source)?;
+    let to = std::fs::File::create_new(dest)?;
+    // SAFETY: two descriptors this function owns; FICLONE takes the source
+    // descriptor by value.
+    if unsafe { libc::ioctl(to.as_raw_fd(), FICLONE as _, from.as_raw_fd()) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    libc::os::fs::remove_file(dest)?;
+    Err(error)
+}
+
 pub fn reserve(fd: RawFd, offset: libc::off_t, length: libc::off_t) -> io::Result<()> {
     // SAFETY: takes no pointer.
     match unsafe { libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, offset, length) } {

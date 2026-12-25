@@ -729,6 +729,10 @@ pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+pub fn reflink(_: &std::path::Path, _: &std::path::Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub fn errno_location() -> *mut c_int {
     // SAFETY: takes no argument and returns this thread's own slot.
     unsafe { libc::__errno_location() }

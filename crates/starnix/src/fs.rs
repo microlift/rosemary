@@ -3,7 +3,7 @@
 use libc::os::fd::RawFd;
 use std::ffi::CStr;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::sys;
 
@@ -12,6 +12,13 @@ use crate::sys;
 /// [`Unsupported`](io::ErrorKind::Unsupported).
 pub fn reserve(fd: RawFd, offset: libc::off_t, length: libc::off_t) -> io::Result<()> {
     sys::reserve(fd, offset, length)
+}
+
+/// Make `dest`, which must not exist, a copy of the regular file `source` that
+/// shares its blocks until either is written. Nothing is left at `dest` where
+/// the host or filesystem cannot; the mode of a copy is the host's choice.
+pub fn reflink(source: &Path, dest: &Path) -> io::Result<()> {
+    sys::reflink(source, dest)
 }
 
 /// Where an absolute path can start.

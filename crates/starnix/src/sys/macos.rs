@@ -701,6 +701,16 @@ pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+pub fn reflink(source: &std::path::Path, dest: &std::path::Path) -> io::Result<()> {
+    let source = std::ffi::CString::new(source.as_os_str().as_encoded_bytes())?;
+    let dest = std::ffi::CString::new(dest.as_os_str().as_encoded_bytes())?;
+    // SAFETY: two NUL-terminated paths.
+    match unsafe { libc::clonefile(source.as_ptr(), dest.as_ptr(), 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 pub fn errno_location() -> *mut libc::c_int {
     // SAFETY: takes no argument and returns this thread's own slot.
     unsafe { libc::__error() }

@@ -221,38 +221,16 @@ pub fn retire(root: &Path, old: &Manifest, new: &Manifest) -> io::Result<Vec<Str
 /// Make `dest` a copy of the cached file `source` with `mode`, as cheaply as
 /// this filesystem allows.
 fn materialise(source: &Path, dest: &Path, mode: u32, hardlinks: bool) -> io::Result<Method> {
-    if reflink(source, dest).is_ok() {
+    if starnix::fs::reflink(source, dest).is_ok() {
         libc::os::fs::set_mode(dest, mode)?;
         return Ok(Method::Reflink);
     }
-    let _ = libc::os::fs::remove_file(dest);
     if hardlinks && std::fs::hard_link(source, dest).is_ok() {
         return Ok(Method::Hardlink);
     }
     std::fs::copy(source, dest).map_err(|e| annotate(e, source))?;
     libc::os::fs::set_mode(dest, mode)?;
     Ok(Method::Copy)
-}
-
-#[cfg(target_os = "linux")]
-fn reflink(source: &Path, dest: &Path) -> io::Result<()> {
-    use libc::os::fd::AsRawFd;
-    // `_IOW(0x94, 9, int)`, from <linux/fs.h>.
-    const FICLONE: u32 = 0x4004_9409;
-    let from = File::open(source)?;
-    let to = File::create_new(dest)?;
-    // SAFETY: two descriptors this function owns; FICLONE takes the source
-    // descriptor by value.
-    let rc = unsafe { libc::ioctl(to.as_raw_fd(), FICLONE as _, from.as_raw_fd()) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn reflink(_source: &Path, _dest: &Path) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Move whatever is at `at` into `displaced_root`, keeping its path, and say
