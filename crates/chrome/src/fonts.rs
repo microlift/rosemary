@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use owned_ttf_parser::{AsFaceRef, FaceMut, OwnedFace};
+use owned_ttf_parser::{AsFaceRef, Face, FaceMut, OwnedFace};
 use rust_fontconfig::{FcFontCache, FcPattern, GenericFamily, OwnedFontSource, PatternMatch};
 
 /// One face a family offers.
@@ -14,9 +14,14 @@ pub struct FaceInfo {
     pub index: u32,
     /// OpenType `usWeightClass`: 400 regular, 700 bold.
     pub weight: u16,
+    /// OpenType `usWidthClass`: 3 condensed, [`NORMAL_WIDTH`], 7 expanded.
+    pub width: u16,
     pub italic: bool,
     pub monospace: bool,
 }
+
+/// The `usWidthClass` of a face that is neither condensed nor expanded.
+pub const NORMAL_WIDTH: u16 = 5;
 
 static REGISTERED: Mutex<Vec<FaceInfo>> = Mutex::new(Vec::new());
 
@@ -107,14 +112,19 @@ fn system_faces() -> &'static [FaceInfo] {
             let Some(OwnedFontSource::Disk(path)) = cache.get_font_by_id(&id) else {
                 continue;
             };
-            let Some(face) = face_from_pattern(&pattern, &path.path, path.font_index) else {
+            let Some(mut face) = face_from_pattern(&pattern, &path.path, path.font_index) else {
                 continue;
             };
             // The cache maps the file, so this touches only the tables read.
-            let instances = cache
-                .get_font_bytes(&id)
-                .map(|bytes| named_instances(bytes.as_slice(), &face))
-                .unwrap_or_default();
+            let bytes = cache.get_font_bytes(&id);
+            let bytes = bytes.as_ref().map_or(&[][..], |bytes| bytes.as_slice());
+            // rust-fontconfig takes a face's first name, whatever its language.
+            if let Ok(parsed) = Face::parse(bytes, face.index)
+                && let Some(family) = english_name(&parsed, &FAMILY_NAMES)
+            {
+                face.family = family;
+            }
+            let instances = named_instances(bytes, &face);
             faces.push(face);
             faces.extend(instances);
         }
@@ -136,20 +146,56 @@ fn face_from_pattern(pattern: &FcPattern, path: &str, index: usize) -> Option<Fa
         .preferred_family
         .clone()
         .or_else(|| pattern.family.clone())?;
+    let style = metadata
+        .preferred_subfamily
+        .clone()
+        .or_else(|| metadata.font_subfamily.clone())
+        .unwrap_or_else(|| "Regular".to_string());
     Some(FaceInfo {
         family,
-        style: metadata
-            .preferred_subfamily
-            .clone()
-            .or_else(|| metadata.font_subfamily.clone())
-            .unwrap_or_else(|| "Regular".to_string()),
         postscript: metadata.postscript_name.clone().unwrap_or_default(),
         path: path.to_string(),
         index: u32::try_from(index).ok()?,
         weight: pattern.weight as u16,
+        width: pattern.stretch as u16,
         // fontconfig's slant counts oblique faces as italic too.
-        italic: pattern.italic == PatternMatch::True || pattern.oblique == PatternMatch::True,
+        italic: pattern.italic == PatternMatch::True
+            || pattern.oblique == PatternMatch::True
+            || is_italic_style(&style),
         monospace: pattern.monospace == PatternMatch::True,
+        style,
+    })
+}
+
+const FAMILY_NAMES: [u16; 2] = [
+    owned_ttf_parser::name_id::TYPOGRAPHIC_FAMILY,
+    owned_ttf_parser::name_id::FAMILY,
+];
+
+/// Some faces, Avenir Next's among them, are only marked italic by name.
+fn is_italic_style(style: &str) -> bool {
+    style.contains("Italic") || style.contains("Oblique")
+}
+
+/// The English name `face` records under the first of `ids` it has.
+fn english_name(face: &Face<'_>, ids: &[u16]) -> Option<String> {
+    const MAC_ROMAN: u16 = 0;
+    const MAC_ENGLISH: u16 = 0;
+    ids.iter().find_map(|id| {
+        let named = || face.names().into_iter().filter(|name| name.name_id == *id);
+        let windows = named()
+            .filter(|name| name.language() == owned_ttf_parser::Language::English_UnitedStates)
+            .find_map(|name| name.to_string());
+        windows.or_else(|| {
+            named()
+                .filter(|name| {
+                    name.platform_id == owned_ttf_parser::PlatformId::Macintosh
+                        && name.encoding_id == MAC_ROMAN
+                        && name.language_id == MAC_ENGLISH
+                        && name.name.is_ascii()
+                })
+                .find_map(|name| String::from_utf8(name.name.to_vec()).ok())
+        })
     })
 }
 
@@ -185,25 +231,29 @@ pub fn register_file(path: &str) -> Vec<FaceInfo> {
 fn describe(bytes: &[u8], index: u32, path: &str) -> Option<FaceInfo> {
     let face = owned_ttf_parser::Face::parse(bytes, index).ok()?;
     let name = |ids: &[u16]| {
-        ids.iter().find_map(|id| {
-            face.names()
-                .into_iter()
-                .filter(|name| name.name_id == *id && name.is_unicode())
-                .find_map(|name| name.to_string())
+        english_name(&face, ids).or_else(|| {
+            ids.iter().find_map(|id| {
+                face.names()
+                    .into_iter()
+                    .filter(|name| name.name_id == *id && name.is_unicode())
+                    .find_map(|name| name.to_string())
+            })
         })
     };
     use owned_ttf_parser::name_id;
-    let family = name(&[name_id::TYPOGRAPHIC_FAMILY, name_id::FAMILY])?;
+    let family = name(&FAMILY_NAMES)?;
+    let style = name(&[name_id::TYPOGRAPHIC_SUBFAMILY, name_id::SUBFAMILY])
+        .unwrap_or_else(|| "Regular".to_string());
     Some(FaceInfo {
         family,
-        style: name(&[name_id::TYPOGRAPHIC_SUBFAMILY, name_id::SUBFAMILY])
-            .unwrap_or_else(|| "Regular".to_string()),
         postscript: name(&[name_id::POST_SCRIPT_NAME]).unwrap_or_default(),
         path: path.to_string(),
         index,
         weight: face.weight().to_number(),
-        italic: face.is_italic(),
+        width: face.width().to_number(),
+        italic: face.is_italic() || is_italic_style(&style),
         monospace: face.is_monospaced(),
+        style,
     })
 }
 
@@ -256,9 +306,9 @@ fn named_instances(bytes: &[u8], base: &FaceInfo) -> Vec<FaceInfo> {
                     weight: coordinate(b"wght").map_or(base.weight, |weight| {
                         weight.round().clamp(1.0, 1000.0) as u16
                     }),
+                    width: base.width,
                     italic: base.italic
-                        || style.contains("Italic")
-                        || style.contains("Oblique")
+                        || is_italic_style(&style)
                         || coordinate(b"ital").is_some_and(|value| value >= 0.5)
                         || coordinate(b"slnt").is_some_and(|value| value != 0.0),
                     monospace: base.monospace,
@@ -349,7 +399,13 @@ pub fn resolve(family: &str, weight: u16, italic: bool) -> Option<FaceInfo> {
                     || face.postscript.eq_ignore_ascii_case(family)
             })
             .min_by_key(|face| {
-                (u32::from(face.italic != italic) * 1000) + u32::from(face.weight.abs_diff(weight))
+                (
+                    face.italic != italic,
+                    face.width.abs_diff(NORMAL_WIDTH),
+                    face.weight.abs_diff(weight),
+                    // A family's ornaments can share its regular's traits.
+                    face.style != "Regular",
+                )
             })
             .cloned()
     };
@@ -707,5 +763,22 @@ mod tests {
             rasterize(&square, |x, y| (x + 3.0, y + 5.0)).expect("coverage");
         assert_eq!((left, top, width), (3, 6, 2));
         assert!(coverage.iter().all(|value| (value - 1.0).abs() < 1e-3));
+    }
+
+    /// Expected members are the ones Core Text gives for each family.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_family_resolves_to_its_upright_member_of_normal_width() {
+        for (family, member) in [
+            ("Futura", "Futura-Medium"),
+            ("Hoefler Text", "HoeflerText-Regular"),
+            ("American Typewriter", "AmericanTypewriter"),
+            ("Avenir Next", "AvenirNext-Regular"),
+            ("Papyrus", "Papyrus"),
+            ("Geeza Pro", "GeezaPro"),
+        ] {
+            let face = resolve(family, 400, false).expect("macOS has fonts");
+            assert_eq!(face.postscript, member, "{family}");
+        }
     }
 }

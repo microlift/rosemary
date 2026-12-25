@@ -126,6 +126,8 @@ const VARIATION_AXIS_HIDDEN: &str = "NSCTVariationAxisHidden";
 const ITALIC_TRAIT: u32 = 1 << 0;
 const BOLD_TRAIT: u32 = 1 << 1;
 const MONOSPACE_TRAIT: u32 = 1 << 10;
+const EXPANDED_TRAIT: u32 = 1 << 5;
+const CONDENSED_TRAIT: u32 = 1 << 6;
 
 fn key(text: &'static str) -> CFTypeRef {
     foundation::notification::name_object(text) as CFTypeRef
@@ -219,6 +221,11 @@ fn symbolic_traits(info: &FaceInfo) -> u32 {
     if info.monospace {
         traits |= MONOSPACE_TRAIT;
     }
+    match info.width.cmp(&fonts::NORMAL_WIDTH) {
+        std::cmp::Ordering::Less => traits |= CONDENSED_TRAIT,
+        std::cmp::Ordering::Equal => {}
+        std::cmp::Ordering::Greater => traits |= EXPANDED_TRAIT,
+    }
     traits
 }
 
@@ -260,12 +267,17 @@ pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
         true => 0.07,
         false => 0.0,
     })));
+    // A width class is a tenth of the trait's -1 to 1 range.
+    let width = own(collections::new_number(Number::Float(
+        (f64::from(info.width) - f64::from(fonts::NORMAL_WIDTH)) / 10.0,
+    )));
     let symbolic = own(collections::new_number(Number::Integer(i64::from(
         symbolic_traits(info),
     ))));
     let traits = own(new_dictionary(&[
         (key("CTFontWeightTrait"), weight),
         (key("CTFontSlantTrait"), slant),
+        (key("NSCTFontProportionTrait"), width),
         (key("CTFontSymbolicTrait"), symbolic),
     ]));
     let postscript = match info.postscript.is_empty() {
@@ -332,6 +344,7 @@ fn resolve(descriptor: CFTypeRef) -> Option<FaceInfo> {
             path,
             index,
             weight: 400,
+            width: fonts::NORMAL_WIDTH,
             italic: false,
             monospace: false,
         });
