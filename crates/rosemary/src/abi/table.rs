@@ -996,6 +996,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGEventCreateFromData", P, P, P),
     sig!("CGEventCreateNextEvent", P, U32),
     sig!("CGEventSourceSecondsSinceLastEventType", F64, U32, U32),
+    sig!("CGFontGetGlyphWithGlyphName", U16, P, P),
+    sig!("CGFontRenderingGetFontSmoothingDisabled", BOOL),
     sig!("CGImageGetBitmapInfo", U32, P),
     sig!("CGImageGetBitsPerPixel", U64, P),
     sig!("CGImageGetBytesPerRow", U64, P),

@@ -480,6 +480,26 @@ pub unsafe extern "C" fn CGFontGetGlyphAdvances(
     true
 }
 
+/// `CGGlyph CGFontGetGlyphWithGlyphName(CGFontRef, CFStringRef)`: 0, the
+/// missing glyph, for a name the face does not list.
+pub unsafe extern "C" fn CGFontGetGlyphWithGlyphName(font: CFTypeRef, name: CFTypeRef) -> u16 {
+    if name.is_null() {
+        return 0;
+    }
+    // SAFETY: a string, as the parameter is declared.
+    let name = unsafe { foundation::string::bytes(name as _) };
+    let name = String::from_utf8_lossy(&name);
+    coretext::loaded(font)
+        .and_then(|face| face.face().glyph_index_by_name(&name))
+        .map_or(0, |glyph| glyph.0)
+}
+
+/// `bool CGFontRenderingGetFontSmoothingDisabled(void)`: text is drawn in
+/// shades of gray here.
+pub extern "C" fn CGFontRenderingGetFontSmoothingDisabled() -> bool {
+    true
+}
+
 /// `CFDataRef CGFontCopyTableForTag(CGFontRef, uint32_t)`
 pub unsafe extern "C" fn CGFontCopyTableForTag(font: CFTypeRef, tag: u32) -> CFTypeRef {
     // SAFETY: a font this runtime made, or null.
@@ -664,6 +684,8 @@ exports::exports! {
         "CGFontCreateWithDataProvider" => CGFontCreateWithDataProvider,
         "CGFontRetain" => CGFontRetain,
         "CGFontRelease" => CGFontRelease,
+        "CGFontGetGlyphWithGlyphName" => CGFontGetGlyphWithGlyphName,
+        "CGFontRenderingGetFontSmoothingDisabled" => CGFontRenderingGetFontSmoothingDisabled,
         "CGFontGetUnitsPerEm" => CGFontGetUnitsPerEm,
         "CGFontGetXHeight" => CGFontGetXHeight,
         "CGFontGetGlyphAdvances" => CGFontGetGlyphAdvances,
