@@ -157,6 +157,13 @@ unsafe extern "C" fn refresh_interval(receiver: Id, _sel: Sel) -> f64 {
     1.0 / refresh_rate(receiver)
 }
 
+/// The main screen's `-backingScaleFactor`, or one without a display.
+pub(crate) fn main_scale() -> f64 {
+    sdl3::video::displays().first().map_or(1.0, |display| {
+        f64::from(sdl3::video::display_content_scale(*display))
+    })
+}
+
 unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
     sdl3::video::display_content_scale(display_of(receiver)) as f64
 }

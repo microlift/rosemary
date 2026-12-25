@@ -723,16 +723,59 @@ unsafe extern "C" fn add_representation(receiver: Id, _sel: Sel, rep: Id) {
     };
 }
 
+/// `-representations`: those it was given, or one of the pixels it was made
+/// with.
 unsafe extern "C" fn representations(receiver: Id, _sel: Sel) -> Id {
+    if image_of(receiver).reps.is_null()
+        && has_content(image_of(receiver))
+        && let Some(cg_image) = cg_image_of(receiver)
+    {
+        let rep = bitmap::of_cg_image(cg_image, settled_size(receiver));
+        // SAFETY: an image and a representation, both live.
+        unsafe { add_representation(receiver, objc::sel::get("addRepresentation:"), rep) };
+    }
     let image = image_of(receiver);
     if !image.reps.is_null() {
         return image.reps;
     }
-    corefoundation::collections::new_array(
+    let none = corefoundation::collections::new_array(
         &[],
         corefoundation::callbacks::Policy::from_type_callbacks(),
         false,
-    ) as Id
+    );
+    objc::arc::autorelease(none as Id)
+}
+
+/// `-bestRepresentationForRect:context:hints:`: the smallest representation
+/// with a pixel for each of the rect's on the main screen, or the largest.
+///
+/// FIXME (ACCURACY): the context and hints do not change the scale matched.
+unsafe extern "C" fn best_representation(
+    receiver: Id,
+    _sel: Sel,
+    rect: NSRect,
+    _context: Id,
+    _hints: Id,
+) -> Id {
+    // SAFETY: the same receiver.
+    let reps = crate::collection::elements(unsafe {
+        representations(receiver, objc::sel::get("representations"))
+    });
+    let size = match rect.size.width > 0.0 && rect.size.height > 0.0 {
+        true => rect.size,
+        false => settled_size(receiver),
+    };
+    let wanted = size.width * crate::screen::main_scale();
+    let wide = |rep: &Id| {
+        // SAFETY: `-pixelsWide` is every image representation's.
+        unsafe { objc::msg_send!(*rep, objc::sel::get("pixelsWide"); isize) as f64 }
+    };
+    let order = |a: &Id, b: &Id| wide(a).total_cmp(&wide(b));
+    let enough = reps.iter().copied().filter(|rep| wide(rep) >= wanted);
+    enough
+        .min_by(order)
+        .or_else(|| reps.iter().copied().max_by(order))
+        .unwrap_or(ptr::null_mut())
 }
 
 /// `-initWithSize:`: an image with a size and no pixels yet.
@@ -1296,22 +1339,9 @@ pub(crate) fn install() {
         "CGImageForProposedRect:context:hints:" => cg_image_for_proposed_rect,
             c"^v40@0:8^{CGRect={CGPoint=dd}{CGSize=dd}}16@24@32";
     });
-    // The pixel family, each reached by the same implementation so that the one
-    // that is wanted first names itself. The encodings are still each method's
-    // own: the runtime marshals a guest's send by decoding exactly this string,
-    // and the shared implementation does not make the arguments go away.
-    {
-        let (selector, types) = (
-            "bestRepresentationForRect:context:hints:",
-            c"@64@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48@56",
-        );
-        class.replace_method(
-            objc::sel::get(selector),
-            needs_pixels as *const c_void,
-            types,
-        );
-    }
     methods!(class, {
+        "bestRepresentationForRect:context:hints:" => best_representation,
+            c"@64@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48@56";
         "lockFocus" => lock_focus, c"v16@0:8";
         "lockFocusFlipped:" => lock_focus_flipped, c"v20@0:8c16";
         "layerContentsForContentsScale:" => layer_contents_for_contents_scale, c"@24@0:8d16";
@@ -1624,6 +1654,19 @@ pub mod bitmap {
         }
     }
 
+    /// `+imageRepWithData:`, autoreleased, or nil for data that is no bitmap.
+    unsafe extern "C" fn image_rep_with_data(receiver: Id, _sel: Sel, data: Id) -> Id {
+        // SAFETY: the class this was sent to, and its own allocator.
+        unsafe {
+            let rep = objc::msg_send!(receiver, objc::sel::get("alloc"); Id);
+            let made = init_with_data(rep, objc::sel::get("initWithData:"), data);
+            if made.is_null() {
+                objc::arc::release(rep);
+            }
+            objc::arc::autorelease(made)
+        }
+    }
+
     /// `-initWithCGImage:`, the other direction of the conversion `NSImage`'s
     /// `-initWithCGImage:size:` does.
     ///
@@ -1798,6 +1841,78 @@ pub mod bitmap {
         })
     }
 
+    /// `-drawInRect:fromRect:operation:fraction:respectFlipped:hints:`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "C" fn draw_in_rect(
+        receiver: Id,
+        _sel: Sel,
+        destination: NSRect,
+        from: NSRect,
+        operation: usize,
+        fraction: f64,
+        respect_flipped: u8,
+        _hints: Id,
+    ) -> u8 {
+        // SAFETY: `-size` is this class's own.
+        let size = unsafe { rep_size(receiver, objc::sel::get("size")) };
+        let Some(bitmap) = pixels_of(receiver) else {
+            return 0;
+        };
+        let cg_image = crate::graphics::image_from_bitmap(bitmap);
+        let pixels = crate::graphics::image_bgra(cg_image);
+        // SAFETY: the image made above.
+        unsafe { corefoundation::api::CFRelease(cg_image) };
+        let Some((width, height, pixels)) = pixels else {
+            return 0;
+        };
+        crate::backing::draw_image(
+            &pixels,
+            width,
+            height,
+            size,
+            destination,
+            from,
+            operation,
+            fraction,
+            respect_flipped != 0,
+        );
+        1
+    }
+
+    /// `-drawInRect:`.
+    unsafe extern "C" fn draw_whole(receiver: Id, sel: Sel, destination: NSRect) -> u8 {
+        /// `NSCompositingOperationSourceOver`.
+        const SOURCE_OVER: usize = 2;
+        let whole = NSRect::default();
+        // SAFETY: the same receiver, with no hints.
+        unsafe {
+            draw_in_rect(
+                receiver,
+                sel,
+                destination,
+                whole,
+                SOURCE_OVER,
+                1.0,
+                1,
+                ptr::null_mut(),
+            )
+        }
+    }
+
+    /// An autoreleased representation of `cg_image` that measures `size`.
+    pub(super) fn of_cg_image(cg_image: *const c_void, size: NSSize) -> Id {
+        let class = objc::class::lookup(c"NSBitmapImageRep").expect("declared before its methods");
+        let rep = objc::object::create_instance(class, 0);
+        // SAFETY: a fresh instance and a live image.
+        unsafe {
+            let rep = init_with_cg_image(rep, objc::sel::get("initWithCGImage:"), cg_image);
+            if !rep.is_null() {
+                set_rep_size(rep, objc::sel::get("setSize:"), size);
+            }
+            objc::arc::autorelease(rep)
+        }
+    }
+
     fn is_rep(object: Id) -> bool {
         // SAFETY: null or an object this runtime allocated.
         !object.is_null()
@@ -1939,11 +2054,15 @@ pub mod bitmap {
     pub(crate) fn install() {
         let class = objc::class::lookup(c"NSBitmapImageRep").expect("declared before its methods");
         class_methods!(class, {
-            "imageRepWithData:" => init_with_data, c"@24@0:8@16";
+            "imageRepWithData:" => image_rep_with_data, c"@24@0:8@16";
         });
         methods!(class, {
             "initWithData:" => init_with_data, c"@24@0:8@16";
             "initWithCGImage:" => init_with_cg_image, c"@24@0:8^{CGImage=}16";
+            "colorSpace" => crate::backing::shared_color_space, c"@16@0:8";
+            "drawInRect:" => draw_whole, c"c48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+            "drawInRect:fromRect:operation:fraction:respectFlipped:hints:" => draw_in_rect,
+                c"c108@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16{CGRect={CGPoint=dd}{CGSize=dd}}48Q80d88c96@100";
             "initWithFocusedViewRect:" => init_with_focused_view_rect,
                 c"@48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
             "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:"
@@ -2095,6 +2214,66 @@ pub mod bitmap {
         /// A rep measures its pixels until it is told otherwise, and then
         /// measures what it was told - which is how a 2x rep says it is half as
         /// many points as pixels.
+        #[test]
+        fn an_image_answers_the_representation_that_covers_a_rect() {
+            crate::bootstrap();
+            unsafe {
+                let image = objc::object::create_instance(
+                    objc::class::lookup(c"NSImage").expect("NSImage"),
+                    0,
+                );
+                init_with_size(
+                    image,
+                    objc::sel::get("initWithSize:"),
+                    NSSize {
+                        width: 1000.0,
+                        height: 1000.0,
+                    },
+                );
+                let sel = objc::sel::get("bestRepresentationForRect:context:hints:");
+                let everything = NSRect::default();
+                let none = ptr::null_mut();
+                assert!(best_representation(image, sel, everything, none, none).is_null());
+                let class = objc::class::lookup(c"NSBitmapImageRep").expect("NSBitmapImageRep");
+                let [small, large] = [8, 4000].map(|side| {
+                    let rep = objc::object::create_instance(class, 0);
+                    rep_of(rep).width = side;
+                    add_representation(image, objc::sel::get("addRepresentation:"), rep);
+                    rep
+                });
+                assert_eq!(
+                    best_representation(image, sel, everything, none, none),
+                    large
+                );
+                let icon = NSRect {
+                    size: NSSize {
+                        width: 2.0,
+                        height: 2.0,
+                    },
+                    ..NSRect::default()
+                };
+                assert_eq!(best_representation(image, sel, icon, none, none), small);
+            }
+        }
+
+        #[test]
+        fn a_rep_made_by_the_class_is_an_instance_of_it() {
+            crate::bootstrap();
+            let class = objc::class::lookup(c"NSBitmapImageRep").expect("NSBitmapImageRep");
+            let data = |bytes: Vec<u8>| corefoundation::collections::new_data(bytes) as Id;
+            let tiff = crate::raster::encode_tiff(&crate::raster::Bitmap {
+                width: 1,
+                height: 1,
+                pixels: vec![0xff; 4],
+            });
+            let make = |data| unsafe {
+                let sel = objc::sel::get("imageRepWithData:");
+                image_rep_with_data(objc::class::ptr(class) as Id, sel, data)
+            };
+            assert!(is_rep(make(data(tiff))));
+            assert!(make(data(b"no image".to_vec())).is_null());
+        }
+
         #[test]
         fn a_rep_reports_the_size_it_was_given() {
             crate::bootstrap();
