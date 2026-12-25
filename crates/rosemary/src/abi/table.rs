@@ -2269,6 +2269,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("rosemary_tlv_allocate", P, P),
     // The builtin objc runtime's default `objc_setHook_*` hooks, which a guest
     // calls as the hook it replaced. See `objc::default_hooks`.
+    sig!("rosemary_objc_default_exception_preprocessor", P, P),
     sig!("rosemary_objc_default_getClass_hook", U8, P, P),
     sig!("rosemary_objc_default_getImageName_hook", U8, P, P),
     sig!("rosemary_objc_default_lazyClassNamer_hook", P, P),

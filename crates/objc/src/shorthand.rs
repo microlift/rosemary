@@ -225,6 +225,38 @@ pub unsafe extern "C" fn objc_copyCppObjectAtomic(
     crate::arc::sync_exit(lock);
 }
 
+/// `id (*objc_exception_preprocessor)(id exception)`.
+type ExceptionPreprocessor = unsafe extern "C" fn(Id) -> Id;
+
+unsafe extern "C" fn keep_exception(exception: Id) -> Id {
+    exception
+}
+
+/// One pointer, for the reason [`crate::api::DEFAULT_GET_CLASS_HOOK`] is.
+pub(crate) static DEFAULT_EXCEPTION_PREPROCESSOR: ExceptionPreprocessor = keep_exception;
+
+static PREPROCESSOR: std::sync::Mutex<ExceptionPreprocessor> =
+    std::sync::Mutex::new(DEFAULT_EXCEPTION_PREPROCESSOR);
+
+/// Install what sees every exception as it is thrown, answering with what did.
+pub unsafe extern "C" fn objc_setExceptionPreprocessor(
+    preprocessor: ExceptionPreprocessor,
+) -> ExceptionPreprocessor {
+    let mut installed = PREPROCESSOR.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *installed, preprocessor)
+}
+
+/// The exception to throw for `exception`, once the preprocessor has seen it.
+///
+/// # Safety
+///
+/// `exception` is a live object about to be thrown.
+pub unsafe fn preprocess_exception(exception: Id) -> Id {
+    let preprocessor = *PREPROCESSOR.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a preprocessor, given what one takes.
+    unsafe { preprocessor(exception) }
+}
+
 /// # Safety
 ///
 /// `offset` must be an ivar offset of `receiver`'s own class.
