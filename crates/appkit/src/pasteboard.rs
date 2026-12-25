@@ -9,6 +9,7 @@ use objc::object::Id;
 use objc::sel::Sel;
 
 use crate::define::{class_methods, methods};
+use crate::pasteboard_manager::CLIPBOARD_NAME;
 
 /// `NSGeneralPboard`'s value, so `+generalPasteboard` and
 /// `+pasteboardWithName:NSGeneralPboard` are one board, as on a Mac.
@@ -423,6 +424,16 @@ fn named(name: &[u8]) -> Id {
     object
 }
 
+/// A board's name as registered: Qt passes `PasteboardCopyName`'s answer to
+/// `+pasteboardWithName:`, so the Carbon clipboard's name is the general board.
+fn canonical_name(name: &[u8]) -> &[u8] {
+    if name == CLIPBOARD_NAME.as_bytes() {
+        GENERAL.as_bytes()
+    } else {
+        name
+    }
+}
+
 fn type_bytes(object: Id) -> Vec<u8> {
     // SAFETY: a string or nil supplied by the guest.
     unsafe { foundation::string::bytes(object) }
@@ -459,7 +470,7 @@ unsafe extern "C" fn general_pasteboard(_class: Id, _sel: Sel) -> Id {
 }
 
 unsafe extern "C" fn pasteboard_with_name(_class: Id, _sel: Sel, name: Id) -> Id {
-    named(&type_bytes(name))
+    named(canonical_name(&type_bytes(name)))
 }
 
 unsafe extern "C" fn pasteboard_with_unique_name(_class: Id, _sel: Sel) -> Id {
@@ -473,7 +484,7 @@ unsafe extern "C" fn pasteboard_with_unique_name(_class: Id, _sel: Sel) -> Id {
 
 /// `-initWithName:` joins the same named-board registry as the factory.
 unsafe extern "C" fn init_with_name(receiver: Id, _sel: Sel, name: Id) -> Id {
-    let board = named(&type_bytes(name));
+    let board = named(canonical_name(&type_bytes(name)));
     // The object `alloc` made is only a shell; the registered board is the
     // object's identity.  Give the initializer's caller its owning reference.
     objc::arc::release(receiver);
@@ -482,6 +493,7 @@ unsafe extern "C" fn init_with_name(receiver: Id, _sel: Sel, name: Id) -> Id {
 
 unsafe extern "C" fn remove_pasteboard_with_name(_class: Id, _sel: Sel, name: Id) {
     let name = type_bytes(name);
+    let name = canonical_name(&name);
     if name == GENERAL.as_bytes() {
         return;
     }
@@ -1492,6 +1504,24 @@ mod tests {
             set_data(board, objc::sel::get("setData:forType:"), data, ty);
         }
         assert_eq!(sdl3::clipboard::text().as_deref(), Some(&b"from utf16"[..]));
+    }
+
+    #[test]
+    fn carbon_clipboard_name_resolves_to_the_general_pasteboard() {
+        crate::bootstrap();
+        let carbon_name = corefoundation::string::from_bytes(CLIPBOARD_NAME.as_bytes(), false);
+        // SAFETY: the class methods' signatures, and a string made above.
+        let (general, named_general) = unsafe {
+            (
+                general_pasteboard(std::ptr::null_mut(), objc::sel::get("generalPasteboard")),
+                pasteboard_with_name(
+                    std::ptr::null_mut(),
+                    objc::sel::get("pasteboardWithName:"),
+                    carbon_name as Id,
+                ),
+            )
+        };
+        assert_eq!(general, named_general);
     }
 
     #[test]

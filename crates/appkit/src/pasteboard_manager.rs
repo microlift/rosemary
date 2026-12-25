@@ -38,7 +38,7 @@ mod sync_flags {
 const ITEM: usize = 1;
 
 /// `kPasteboardClipboard`, the name a caller passes for the system clipboard.
-const CLIPBOARD_NAME: &str = "com.apple.pasteboard.clipboard";
+pub(crate) const CLIPBOARD_NAME: &str = "com.apple.pasteboard.clipboard";
 
 /// One `PasteboardRef` the guest holds.
 struct Pasteboard {
