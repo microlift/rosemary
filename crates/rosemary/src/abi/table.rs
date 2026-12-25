@@ -889,6 +889,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("SecPolicyCreateSSL", P, U8, P),
     sig!("SecTrustCopyCertificateChain", P, P),
     sig!("SecTrustEvaluateWithError", U8, P, P),
+    sig!("SecCodeCopyGuestWithAttributes", I32, P, P, U32, P),
+    sig!("SecCodeCopySigningInformation", I32, P, U32, P),
     sig!("SecCodeSignerCreate", I32, P, U32, P),
     sig!("SecCodeSignerAddSignatureWithErrors", I32, P, P, U32, P),
     sig!("SecDigestTransformCreate", P, P, I64, P),
