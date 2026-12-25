@@ -667,6 +667,88 @@ pub unsafe extern "C" fn IOAllowPowerChange(
     SUCCESS
 }
 
+/// `kern_return_t IOServiceOpen(io_service_t, task_port_t, uint32_t type,
+/// io_connect_t *)`: refused, as no service here has a user client.
+pub unsafe extern "C" fn IOServiceOpen(
+    _service: IoObject,
+    _task: u32,
+    _kind: u32,
+    connection: *mut IoObject,
+) -> KernReturn {
+    if !connection.is_null() {
+        // SAFETY: the caller's out-parameter.
+        unsafe { connection.write(0) };
+    }
+    UNSUPPORTED
+}
+
+/// `kIOReturnNotOpen`
+const NOT_OPEN: IOReturn = 0xe000_02cdu32 as i32;
+
+/// `kern_return_t IOServiceClose(io_connect_t)`: only [`ROOT_POWER_DOMAIN`] was
+/// ever opened.
+pub extern "C" fn IOServiceClose(connection: IoObject) -> KernReturn {
+    match connection {
+        ROOT_POWER_DOMAIN => SUCCESS,
+        _ => NOT_OPEN,
+    }
+}
+
+/// `kern_return_t IOConnectCallMethod(io_connect_t, uint32_t selector, ...)`
+/// and its narrower spellings, on a connection [`IOServiceOpen`] never made.
+pub extern "C" fn connect_call(_connection: IoObject, _selector: u32) -> KernReturn {
+    NOT_OPEN
+}
+
+/// `kern_return_t IOServiceAddInterestNotification(port, io_service_t, const
+/// io_name_t type, callback, void *refcon, io_object_t *notification)`
+///
+/// Registered and never called, as [`IORegisterForSystemPower`] is: services
+/// here have nothing to announce but their removal, which HID reports itself.
+pub unsafe extern "C" fn IOServiceAddInterestNotification(
+    _port: *mut c_void,
+    _service: IoObject,
+    _kind: *const c_char,
+    _callback: *const c_void,
+    _refcon: *mut c_void,
+    notification: *mut IoObject,
+) -> KernReturn {
+    if !notification.is_null() {
+        // SAFETY: the caller's out-parameter.
+        unsafe { notification.write(0) };
+    }
+    SUCCESS
+}
+
+/// `void IONotificationPortSetDispatchQueue(IONotificationPortRef,
+/// dispatch_queue_t)`: no message arrives to be sent to it.
+pub extern "C" fn IONotificationPortSetDispatchQueue(_port: *mut c_void, _queue: u64) {}
+
+/// The size of an `io_name_t`.
+const NAME_SIZE: usize = 128;
+
+/// `kern_return_t IORegistryEntryGetName(io_registry_entry_t, io_name_t)`
+pub unsafe extern "C" fn IORegistryEntryGetName(
+    entry: IoObject,
+    name: *mut [c_char; NAME_SIZE],
+) -> KernReturn {
+    if name.is_null() || crate::api::device_for_service(entry).is_none() {
+        return NO_DEVICE;
+    }
+    let class = c"IOHIDDevice".to_bytes_with_nul();
+    // SAFETY: the caller's `io_name_t`, which the literal fits.
+    unsafe { std::ptr::copy_nonoverlapping(class.as_ptr(), name.cast(), class.len()) };
+    SUCCESS
+}
+
+/// `IOHIDAccessType IOHIDCheckAccess(IOHIDRequestType)`: granted, as the
+/// devices here are opened through SDL without asking anyone.
+pub extern "C" fn IOHIDCheckAccess(_request: u32) -> u32 {
+    /// `kIOHIDAccessTypeGranted`
+    const GRANTED: u32 = 0;
+    GRANTED
+}
+
 /// `mach_port_t IONotificationPortGetMachPort(IONotificationPortRef)`.
 ///
 /// `MACH_PORT_NULL`. A port from `darwin::mach` would be one nothing ever sends
@@ -754,6 +836,13 @@ exports::exports! {
         "IORegistryEntryCreateCFProperty" => IORegistryEntryCreateCFProperty,
         "IORegistryEntryCreateCFProperties" => IORegistryEntryCreateCFProperties,
         "IORegistryEntrySearchCFProperty" => IORegistryEntrySearchCFProperty,
+        "IOServiceOpen" => IOServiceOpen,
+        "IOServiceClose" => IOServiceClose,
+        "IOConnectCallMethod" | "IOConnectCallStructMethod" => connect_call,
+        "IOServiceAddInterestNotification" => IOServiceAddInterestNotification,
+        "IONotificationPortSetDispatchQueue" => IONotificationPortSetDispatchQueue,
+        "IORegistryEntryGetName" => IORegistryEntryGetName,
+        "IOHIDCheckAccess" => IOHIDCheckAccess,
         "IONotificationPortCreate" => IONotificationPortCreate,
         "IONotificationPortDestroy" => IONotificationPortDestroy,
         "IONotificationPortGetMachPort" => IONotificationPortGetMachPort,
