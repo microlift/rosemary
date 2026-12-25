@@ -550,6 +550,7 @@ pub(crate) fn install() {
         "setAlphaToOneEnabled:",
         "setRasterizationEnabled:",
         "setInputPrimitiveTopology:",
+        "setSupportIndirectCommandBuffers:",
     ] {
         descriptor.replace_method(
             objc::sel::get(selector),

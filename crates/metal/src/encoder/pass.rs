@@ -1685,6 +1685,12 @@ pub(super) unsafe extern "C" fn set_attachment_number(receiver: Id, sel: Sel, va
             attachment.resolve_filter = value
         }
         b"setDepthPlane:" => (),
+        b"setResolveDepthPlane:" if value != 0 => {
+            gpu::trace(format!("setResolveDepthPlane: {value} is not supported"))
+        }
+        // Its only option keeps custom sample positions, which the device
+        // says it does not support.
+        b"setStoreActionOptions:" => (),
         _ => (),
     }
 }

@@ -889,6 +889,8 @@ fn install_attachment_methods(attachment: &'static objc::class::Class) {
         "setClearStencil:",
         "setResolveLevel:",
         "setResolveSlice:",
+        "setResolveDepthPlane:",
+        "setStoreActionOptions:",
         "setDepthResolveFilter:",
         "setStencilResolveFilter:",
     ] {
