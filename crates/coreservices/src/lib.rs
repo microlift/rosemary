@@ -8,6 +8,7 @@ pub mod collator;
 pub mod events;
 pub mod files;
 pub mod icons;
+pub mod launch;
 pub mod multiprocessing;
 pub mod process;
 pub mod resources;
@@ -20,6 +21,7 @@ exports::group! {
     events,
     files,
     icons,
+    launch,
     multiprocessing,
     process,
     resources,

@@ -848,6 +848,15 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     ),
     sig!("SCNetworkInterfaceCopyAll", P),
     sig!("SCNetworkInterfaceGetHardwareAddressString", P, P),
+    sig!("_CSCheckFixDisable", V),
+    sig!(
+        "_LSSetApplicationLaunchServicesServerConnectionStatus",
+        I32,
+        U64,
+        P
+    ),
+    sig!("MDItemCreate", P, P, P),
+    sig!("MDItemSetAttribute", BOOL, P, P, P),
     sig!("sandbox_check", I32, I32, P, I32),
     sig!("sandbox_extension_issue_file", P, P, P, U32),
     sig!("sandbox_extension_consume", I64, P),
