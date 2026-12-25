@@ -572,6 +572,7 @@ pub mod library {
     pub const DYLD: &str = "/usr/lib/system/libdyld.dylib";
     pub const KEYMGR: &str = "/usr/lib/system/libkeymgr.dylib";
     pub const MACHO: &str = "/usr/lib/system/libmacho.dylib";
+    pub const QUARANTINE: &str = "/usr/lib/system/libquarantine.dylib";
     pub const SYSTEM_ASL: &str = "/usr/lib/system/libsystem_asl.dylib";
     pub const SYSTEM_BLOCKS: &str = "/usr/lib/system/libsystem_blocks.dylib";
     pub const SYSTEM_C: &str = "/usr/lib/system/libsystem_c.dylib";

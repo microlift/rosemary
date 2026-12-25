@@ -1612,10 +1612,12 @@ exports::exports! {
         "posix_spawnattr_setsigmask" => attr_setsigmask,
         "posix_spawnattr_setsigdefault" => attr_setsigdefault,
         "posix_spawnattr_set_csm_np" => attr_set_csm_np,
-        "responsibility_spawnattrs_setdisclaim" => attr_setdisclaim,
-        "responsibility_get_pid_responsible_for_pid" => responsible_pid,
         "posix_spawnattr_setbinpref_np" => attr_setbinpref_np,
         "posix_spawnattr_setarchpref_np" => attr_setarchpref_np,
+    }
+    functions in crate::library::QUARANTINE {
+        "responsibility_spawnattrs_setdisclaim" => attr_setdisclaim,
+        "responsibility_get_pid_responsible_for_pid" => responsible_pid,
     }
 }
 

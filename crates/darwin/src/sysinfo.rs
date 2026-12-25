@@ -882,6 +882,8 @@ exports::exports! {
         "compat_mode" => compat_mode,
         "sysconf" => sysconf,
         "confstr" => confstr,
+    }
+    functions in crate::library::SYSTEM_CORESERVICES {
         "_dirhelper" => dirhelper,
     }
     functions in crate::library::MACHO {
