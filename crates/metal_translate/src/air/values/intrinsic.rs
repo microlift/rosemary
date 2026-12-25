@@ -100,7 +100,7 @@ fn air_operation(name: &str) -> Option<&str> {
 }
 
 /// `value` in every lane of a floating scalar or vector type.
-fn float_splat(ty: &Type, value: f64) -> Result<Operand, TranslateError> {
+pub(super) fn float_splat(ty: &Type, value: f64) -> Result<Operand, TranslateError> {
     match ty {
         Type::Float { bits: 16 } => Ok(Operand::Float {
             ty: ty.clone(),

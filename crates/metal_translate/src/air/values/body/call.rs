@@ -189,6 +189,10 @@ impl BodyLowering<'_> {
                     &mut self.function,
                     &mut self.instructions,
                 )?
+            } else if let result_type = ir_type(*result, self.types)?
+                && let Some(kind) = self.packing(&name, &actual, &result_type)?
+            {
+                kind
             } else {
                 let result_type = ir_type(*result, self.types)?;
                 known_helper(&name, &actual)

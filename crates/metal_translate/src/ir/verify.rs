@@ -428,16 +428,22 @@ fn verify_convert(op: ConvertOp, source: Option<Type>, result: Option<&Type>) ->
     let (Some(source), Some(result)) = (source, result) else {
         return false;
     };
-    let float2 = Type::Vector {
+    let floats = |lanes| Type::Vector {
         element: Box::new(Type::Float { bits: 32 }),
-        lanes: 2,
+        lanes,
     };
     match op {
         ConvertOp::UnpackHalf2x16 => {
-            return matches!(source, Type::Int { bits: 32, .. }) && *result == float2;
+            return matches!(source, Type::Int { bits: 32, .. }) && *result == floats(2);
+        }
+        ConvertOp::UnpackNormalized { lanes, .. } => {
+            return matches!(source, Type::Int { bits: 32, .. }) && *result == floats(lanes);
+        }
+        ConvertOp::PackNormalized { lanes, .. } => {
+            return source == floats(lanes) && matches!(result, Type::Int { bits: 32, .. });
         }
         ConvertOp::PackHalf2x16 => {
-            return source == float2 && matches!(result, Type::Int { bits: 32, .. });
+            return source == floats(2) && matches!(result, Type::Int { bits: 32, .. });
         }
         _ => {}
     }

@@ -11,7 +11,7 @@ mod types;
 use super::*;
 
 use convert::{PointerAlias, cast_operation, narrow, reinterpretation, widen};
-use intrinsic::{air_intrinsic, known_helper, typed_air_intrinsic};
+use intrinsic::{air_intrinsic, float_splat, known_helper, typed_air_intrinsic};
 use switch::{PendingSwitch, PhiFixup, block_id, expand_switch, is_terminator};
 use types::{
     address_space_of, aggregate_types, boolean_type, emit, float_predicate, integer_predicate,

@@ -122,6 +122,27 @@ impl Emitter {
                         GlslStd450Op::UnpackHalf2x16 as u32,
                         [SpirvOperand::IdRef(value)],
                     ),
+                    ConvertOp::UnpackNormalized { signed, lanes }
+                    | ConvertOp::PackNormalized { signed, lanes } => {
+                        let unpack = matches!(op, ConvertOp::UnpackNormalized { .. });
+                        let operation = match (unpack, signed, lanes) {
+                            (true, true, 4) => GlslStd450Op::UnpackSnorm4x8,
+                            (true, true, _) => GlslStd450Op::UnpackSnorm2x16,
+                            (true, false, 4) => GlslStd450Op::UnpackUnorm4x8,
+                            (true, false, _) => GlslStd450Op::UnpackUnorm2x16,
+                            (false, true, 4) => GlslStd450Op::PackSnorm4x8,
+                            (false, true, _) => GlslStd450Op::PackSnorm2x16,
+                            (false, false, 4) => GlslStd450Op::PackUnorm4x8,
+                            (false, false, _) => GlslStd450Op::PackUnorm2x16,
+                        };
+                        b.ext_inst(
+                            ty,
+                            result_id,
+                            glsl,
+                            operation as u32,
+                            [SpirvOperand::IdRef(value)],
+                        )
+                    }
                     ConvertOp::PackHalf2x16 => b.ext_inst(
                         ty,
                         result_id,

@@ -686,6 +686,16 @@ pub enum ConvertOp {
     UnpackHalf2x16,
     /// A `float2` narrowed to two `half`s, read as a `uint`.
     PackHalf2x16,
+    /// A `uint` read as normalized integers, 4 of 8 bits or 2 of 16.
+    UnpackNormalized {
+        signed: bool,
+        lanes: u8,
+    },
+    /// A float vector rounded to normalized integers, read as a `uint`.
+    PackNormalized {
+        signed: bool,
+        lanes: u8,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
