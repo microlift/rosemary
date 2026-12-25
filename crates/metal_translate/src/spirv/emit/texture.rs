@@ -234,7 +234,12 @@ impl Emitter {
                     return Err(emission("texture query has no texture operand"));
                 };
                 self.capability(Capability::ImageQuery)?;
-                let lanes = coordinate_lanes(&image_type) + u8::from(image_type.array);
+                // A cube's size is one face's.
+                let extents = match image_type.dimension {
+                    TextureDimension::Cube => 2,
+                    _ => coordinate_lanes(&image_type),
+                };
+                let lanes = extents + u8::from(image_type.array);
                 let size_type = self.type_id(&if lanes == 1 {
                     Type::u32()
                 } else {
@@ -249,6 +254,15 @@ impl Emitter {
                 // named, and
                 // Metal's `get_width()` on a texture it only reads names none.
                 let level = match lod {
+                    // A storage image is a view of one level.
+                    Some(lod) if !image_type.sampled_image() => {
+                        if !matches!(lod, Operand::Integer { value: 0, .. }) {
+                            return Err(emission(
+                                "the size of a storage image's other levels has no Vulkan form",
+                            ));
+                        }
+                        None
+                    }
                     Some(lod) => Some(self.operand(lod, values)?),
                     None if image_type.sampled_image()
                         && !image_type.multisampled
