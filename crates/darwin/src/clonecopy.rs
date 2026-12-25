@@ -1,5 +1,5 @@
-//! The copy `clonefile` makes when the host cannot clone: data, mode and
-//! times, a directory with everything under it.
+//! The copy `clonefile` makes: data - shared with the source where the host can
+//! - mode and times, a directory with everything under it.
 
 use libc::os::fs::MetadataExt;
 use std::ffi::CString;
@@ -54,6 +54,8 @@ fn copy_one(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             other => other?,
         }
+    } else if flags & DATA != 0 && existing.is_none() && starnix::fs::reflink(from, to).is_ok() {
+        // The copy shares the source's blocks.
     } else if flags & DATA != 0 {
         let mut source = std::fs::File::open(from)?;
         let mut destination = std::fs::OpenOptions::new()
