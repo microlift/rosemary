@@ -671,6 +671,7 @@ name = "chrome"
 version = "0.6.1"
 dependencies = [
  "ab_glyph_rasterizer",
+ "memmap2",
  "owned_ttf_parser",
  "rust-fontconfig",
  "windows-sys 0.61.2",

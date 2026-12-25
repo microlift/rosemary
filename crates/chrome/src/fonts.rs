@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use owned_ttf_parser::{AsFaceRef, Face, FaceMut, OwnedFace};
+use owned_ttf_parser::Face;
 use rust_fontconfig::{FcFontCache, FcPattern, GenericFamily, OwnedFontSource, PatternMatch};
 
 /// One face a family offers.
@@ -448,34 +448,47 @@ pub fn default_family(monospace: bool) -> Option<String> {
 }
 
 pub struct LoadedFace {
-    face: OwnedFace,
+    /// Borrows from `_map`, so it is only lent out for as long as `self` lives.
+    face: Face<'static>,
+    _map: memmap2::Mmap,
 }
 
 impl LoadedFace {
-    pub fn face(&self) -> &owned_ttf_parser::Face<'_> {
-        self.face.as_face_ref()
+    fn map(path: &str, index: u32) -> Option<LoadedFace> {
+        let file = std::fs::File::open(path).ok()?;
+        // SAFETY: installed fonts are replaced rather than rewritten in place.
+        let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+        // SAFETY: the mapping does not move, and outlives the face beside it.
+        let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
+        let face = Face::parse(bytes, index).ok()?;
+        Some(LoadedFace {
+            face,
+            _map: map,
+        })
+    }
+
+    pub fn face(&self) -> &Face<'_> {
+        &self.face
     }
 }
 
 // Enumeration asks for every installed face, including every named instance
-// of large collections. Keep only a working set, not a file copy per face for
-// the lifetime of each guest process. Callers' Arcs survive cache eviction.
-const FACE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+// of large collections. Keep only a working set of mappings, not all of them
+// for the lifetime of each guest process. Callers' Arcs survive eviction.
 const FACE_CACHE_ENTRIES: usize = 128;
 
 type FaceKey = (String, u32);
+
 struct FaceCache<T> {
-    entries: VecDeque<(FaceKey, Arc<T>, usize)>,
-    bytes: usize,
-    budget: usize,
+    entries: VecDeque<(FaceKey, Arc<T>)>,
+    limit: usize,
 }
 
 impl<T> FaceCache<T> {
-    fn new(budget: usize) -> Self {
+    fn new(limit: usize) -> Self {
         Self {
             entries: VecDeque::new(),
-            bytes: 0,
-            budget,
+            limit,
         }
     }
 
@@ -484,24 +497,18 @@ impl<T> FaceCache<T> {
         let position = self
             .entries
             .iter()
-            .rposition(|(key, _, _)| key.1 == index && key.0 == path)?;
+            .rposition(|(key, _)| key.1 == index && key.0 == path)?;
         let entry = self.entries.remove(position)?;
         let face = Arc::clone(&entry.1);
         self.entries.push_back(entry);
         Some(face)
     }
 
-    fn insert(&mut self, key: FaceKey, face: Arc<T>, bytes: usize) {
-        if bytes > self.budget {
-            return;
+    fn insert(&mut self, key: FaceKey, face: Arc<T>) {
+        while self.entries.len() >= self.limit {
+            self.entries.pop_front();
         }
-        while self.bytes > self.budget - bytes || self.entries.len() >= FACE_CACHE_ENTRIES {
-            if let Some((_, _, size)) = self.entries.pop_front() {
-                self.bytes -= size;
-            }
-        }
-        self.bytes += bytes;
-        self.entries.push_back((key, face, bytes));
+        self.entries.push_back((key, face));
     }
 }
 
@@ -509,25 +516,23 @@ impl<T> FaceCache<T> {
 pub fn load(path: &str, index: u32) -> Option<Arc<LoadedFace>> {
     static CACHE: Mutex<Option<FaceCache<LoadedFace>>> = Mutex::new(None);
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = guard.get_or_insert_with(|| FaceCache::new(FACE_CACHE_BYTES));
+    let cache = guard.get_or_insert_with(|| FaceCache::new(FACE_CACHE_ENTRIES));
     if let Some(face) = cache.get(path, index) {
         return Some(face);
     }
-    let bytes = std::fs::read(path).ok()?;
-    let size = bytes.len();
     // The high half picks a variable font's named instance, which
     // ttf-parser only knows as a set of axis coordinates.
-    let mut face = OwnedFace::from_vec(bytes, index & 0xffff).ok()?;
+    let mut loaded = LoadedFace::map(path, index & 0xffff)?;
     if let Some(instance) = (index >> 16).checked_sub(1) {
-        let instance = fvar_instances(face.as_face_ref())
+        let instance = fvar_instances(&loaded.face)
             .into_iter()
             .nth(usize::try_from(instance).ok()?)?;
         for (axis, value) in instance.coordinates {
-            face.set_variation(axis, value);
+            loaded.face.set_variation(axis, value);
         }
     }
-    let face = Arc::new(LoadedFace { face });
-    cache.insert((path.to_string(), index), Arc::clone(&face), size);
+    let face = Arc::new(loaded);
+    cache.insert((path.to_string(), index), Arc::clone(&face));
     Some(face)
 }
 
@@ -656,16 +661,20 @@ pub fn rasterize(
 mod tests {
     use super::*;
 
+    fn key(path: &str, index: u32) -> FaceKey {
+        (path.to_string(), index)
+    }
+
     #[test]
     fn enumeration_releases_old_faces_but_keeps_borrowed_faces_alive() {
-        let mut cache = FaceCache::new(8);
+        let mut cache = FaceCache::new(2);
         let first = Arc::new(vec![1u8; 4]);
         let weak = Arc::downgrade(&first);
-        cache.insert(("collection".into(), 0), first.clone(), 4);
+        cache.insert(key("collection", 0), first.clone());
         for index in 1..100 {
             let face = Arc::new(vec![index as u8; 4]);
-            cache.insert(("collection".into(), index), face, 4);
-            assert!(cache.bytes <= 8);
+            cache.insert(key("collection", index), face);
+            assert!(cache.entries.len() <= 2);
         }
         assert!(cache.get("collection", 0).is_none());
         assert_eq!(&*first, &[1; 4]);
@@ -674,20 +683,15 @@ mod tests {
     }
 
     #[test]
-    fn recently_used_faces_survive_eviction_and_oversized_faces_are_not_retained() {
-        let mut cache = FaceCache::new(8);
+    fn recently_used_faces_survive_eviction() {
+        let mut cache = FaceCache::new(2);
         for index in 0..2 {
-            cache.insert(("font".into(), index), Arc::new(index), 4);
+            cache.insert(key("font", index), Arc::new(index));
         }
         let first = cache.get("font", 0).unwrap();
-        cache.insert(("font".into(), 2), Arc::new(2), 4);
+        cache.insert(key("font", 2), Arc::new(2));
         assert!(Arc::ptr_eq(&first, &cache.get("font", 0).unwrap()));
         assert!(cache.get("font", 1).is_none());
-        let large = Arc::new(3);
-        let weak = Arc::downgrade(&large);
-        cache.insert(("large".into(), 0), large, 9);
-        assert!(weak.upgrade().is_none());
-        assert_eq!(cache.bytes, 8);
     }
 
     #[test]
