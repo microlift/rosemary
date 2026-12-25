@@ -486,30 +486,44 @@ pub(super) struct Callees<'a> {
     types: &'a [DecodedType],
     names: &'a HashMap<usize, String>,
     prefix: usize,
-    lowered: std::cell::RefCell<HashMap<usize, std::rc::Rc<Function>>>,
+    /// By function, and by the Metal types of the textures and samplers it is
+    /// passed, which LLVM leaves opaque.
+    lowered: std::cell::RefCell<HashMap<(usize, Handles), std::rc::Rc<Function>>>,
     /// The callees being lowered, outermost first.
     active: std::cell::RefCell<Vec<usize>>,
 }
 
+/// The textures and samplers among a call's arguments, by position.
+type Handles = Vec<(u32, Type)>;
+
 impl Callees<'_> {
-    /// The lowered body of the function module value `value` names, or `None`
-    /// when it is only a declaration, such as an AIR intrinsic.
+    fn position(&self, value: usize) -> Option<usize> {
+        let ordinal = function_record_ordinal(self.module_block, value)?;
+        self.function_records
+            .iter()
+            .position(|(record, _)| *record == ordinal)
+    }
+
+    /// Whether the function module value `value` names has a body, unlike an
+    /// AIR intrinsic.
+    pub(super) fn defines(&self, value: usize) -> bool {
+        self.position(value).is_some()
+    }
+
+    /// The lowered body of the function module value `value` names, called
+    /// with `handles`.
     pub(super) fn lower(
         &self,
         value: usize,
-    ) -> Result<Option<std::rc::Rc<Function>>, TranslateError> {
-        if let Some(function) = self.lowered.borrow().get(&value) {
-            return Ok(Some(function.clone()));
+        handles: Handles,
+    ) -> Result<std::rc::Rc<Function>, TranslateError> {
+        let key = (value, handles);
+        if let Some(function) = self.lowered.borrow().get(&key) {
+            return Ok(function.clone());
         }
-        let Some(position) =
-            function_record_ordinal(self.module_block, value).and_then(|ordinal| {
-                self.function_records
-                    .iter()
-                    .position(|(record, _)| *record == ordinal)
-            })
-        else {
-            return Ok(None);
-        };
+        let position = self
+            .position(value)
+            .ok_or_else(|| semantic("AIR callee has no body"))?;
         let name = self
             .names
             .get(&value)
@@ -534,15 +548,15 @@ impl Callees<'_> {
                 name,
                 parameter_types: parameters,
                 result_type: result,
-                opaque_types: &HashMap::new(),
+                opaque_types: &key.1.iter().cloned().collect(),
                 callees: Some(self),
                 inline_samplers: &[],
             },
         );
         self.active.borrow_mut().pop();
         let function = std::rc::Rc::new(lowered?);
-        self.lowered.borrow_mut().insert(value, function.clone());
-        Ok(Some(function))
+        self.lowered.borrow_mut().insert(key, function.clone());
+        Ok(function)
     }
 }
 
