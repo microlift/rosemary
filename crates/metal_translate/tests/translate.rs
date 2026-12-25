@@ -38,7 +38,7 @@ fn source_msl_overloads_preserve_reference_updates_and_single_argument_evaluatio
 }
 
 #[test]
-fn source_msl_value_overloads_use_exact_types_and_reject_unranked_conversions() {
+fn source_msl_value_overloads_rank_conversions_and_reject_ties() {
     let functions = "int choose(int value) { return value + 1; }
         float choose(float value) { return value + 2.0; }";
     let source = format!(
@@ -57,14 +57,25 @@ fn source_msl_value_overloads_use_exact_types_and_reject_unranked_conversions() 
     );
     let unsupported = format!(
         "{functions}
-        fragment float4 probe() {{ return float4(choose(true)); }}"
+        fragment float4 probe() {{ return float4(choose(3u)); }}"
     );
     assert!(
         parse_msl(&unsupported)
             .unwrap_err()
             .to_string()
-            .contains("conversion ranking")
+            .contains("ambiguous")
     );
+    // A promotion, `bool` to `int`, beats a conversion.
+    let promoted = |argument: &str| {
+        let source = format!(
+            "{functions}
+            fragment float4 probe() {{ return float4(choose({argument})); }}"
+        );
+        translate_msl(&source, &target).unwrap().entries[0]
+            .words
+            .clone()
+    };
+    assert_eq!(promoted("true"), promoted("1"));
 }
 
 #[test]

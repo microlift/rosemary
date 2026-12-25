@@ -71,7 +71,11 @@ impl Context<'_> {
         let any = |exprs: &[Expr]| exprs.iter().any(|expr| self.reads_global(expr));
         match &expr.kind {
             ExprKind::Ident(name) => self.globals.contains_key(name),
-            ExprKind::Int { .. } | ExprKind::Float { .. } | ExprKind::Bool(_) => false,
+            ExprKind::Int { .. }
+            | ExprKind::Float { .. }
+            | ExprKind::Bool(_)
+            | ExprKind::Limit(..)
+            | ExprKind::Trait(..) => false,
             ExprKind::Unary(_, inner)
             | ExprKind::Postfix(_, inner)
             | ExprKind::Cast(_, inner)

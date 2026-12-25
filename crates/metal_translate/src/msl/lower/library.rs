@@ -115,13 +115,17 @@ impl Lowerer<'_, '_> {
     pub fn call(
         &mut self,
         name: &str,
-        template: Option<&Ty>,
+        template: &[TemplateArg],
         args: &[Expr],
         line: usize,
     ) -> Result<Value> {
-        if let Some(value) = self.call_helper(name, args, line)? {
-            return Ok(value);
+        if let Some(result) = self.call_helper(name, template, args, line)? {
+            return self.bound_value(result, line);
         }
+        let template = match template {
+            [TemplateArg::Type(ty)] => Some(ty),
+            _ => None,
+        };
         if name == "is_function_constant_defined" {
             return self.function_constant_defined(args, line);
         }
@@ -754,7 +758,7 @@ impl Lowerer<'_, '_> {
                 }
             })
             .collect::<Vec<_>>();
-        let result = self.call(name, None, &args, line);
+        let result = self.call(name, &[], &args, line);
         self.scopes.pop();
         result
     }

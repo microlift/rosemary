@@ -82,6 +82,11 @@ impl Lowerer<'_, '_> {
         Ok(Some(match &expr.kind {
             ExprKind::Ident(name) => match self.lookup(name) {
                 Some(Binding::LValue(lvalue)) => lvalue,
+                // A texture or sampler parameter is an object of its own.
+                Some(Binding::Value(value)) if matches!(value.ty, Ty::Texture(_) | Ty::Sampler) => {
+                    let ty = value.ty.clone();
+                    LValue::Handle(Box::new(Binding::Value(value)), ty)
+                }
                 Some(_) => return Ok(None),
                 None => return Err(self.unknown_name(name, line)),
             },
@@ -102,6 +107,25 @@ impl Lowerer<'_, '_> {
                 self.index_place(object, index, line)?
             }
             ExprKind::Unary("*", operand) => self.deref(operand, line)?,
+            ExprKind::Construct(ty @ Ty::Class(..), args) => {
+                let Ty::Class(name, class_args) = self.resolve(ty, line)? else {
+                    return Ok(None);
+                };
+                let (place, temporary) = self.construct_object(&name, &class_args, args, line)?;
+                self.temporaries.push(temporary);
+                place
+            }
+            ExprKind::Call {
+                name,
+                template,
+                args,
+            } if self.all_return(name, |ty| matches!(ty, Ty::Class(..))) => {
+                let template = self.resolve_args(template, line)?;
+                match self.call_helper(name, &template, args, line)? {
+                    Some(Binding::LValue(place)) => place,
+                    _ => return Err(syntax_error(line, format!("{name} made no object"))),
+                }
+            }
             _ => return Ok(None),
         }))
     }
@@ -172,14 +196,7 @@ impl Lowerer<'_, '_> {
             });
         }
         let ty = object.ty();
-        let element = match &ty {
-            Ty::Array(element, _) => Some((**element).clone()),
-            Ty::Matrix { .. } => ty.column(),
-            _ => None,
-        };
-        if element.is_some()
-            && let LValue::Bytes(bytes) = &object
-        {
+        if matches!(ty, Ty::Array(..) | Ty::Matrix { .. }) {
             let index = self.index_operand(index)?;
             return self.array_element(object, index, line);
         }
@@ -710,6 +727,31 @@ impl Lowerer<'_, '_> {
             ExprKind::Binary(op, lhs, rhs) => self.binary(op, lhs, rhs, line),
             ExprKind::Assign(op, lhs, rhs) => self.assign(*op, lhs, rhs, line),
             ExprKind::Ternary(condition, yes, no) => self.ternary(condition, yes, no, line),
+            ExprKind::Construct(Ty::Class(..), _) => {
+                let place = self
+                    .lvalue(expr)?
+                    .ok_or_else(|| syntax_error(line, "a class with no value"))?;
+                self.load(&place, line)
+            }
+            ExprKind::Limit(limit, ty) => {
+                let ty = self.resolve(ty, line)?;
+                let limits = ty.scalar().zip(ty.lanes());
+                let value = ty.scalar().and_then(|scalar| numeric_limit(scalar, *limit));
+                let (Some((scalar, lanes)), Some(value)) = (limits, value) else {
+                    return Err(syntax_error(
+                        line,
+                        format!("numeric_limits of {}", describe(&ty)),
+                    ));
+                };
+                Ok(Value {
+                    op: self.constant_of(scalar, lanes, value),
+                    ty,
+                })
+            }
+            ExprKind::Trait(..) => Ok(Value {
+                op: Operand::Bool(self.trait_value(expr, line)?),
+                ty: Ty::Scalar(Scalar::Bool),
+            }),
             ExprKind::Construct(ty, args) => {
                 let ty = self.resolve(ty, line)?;
                 self.construct(&ty, args, line)
@@ -729,11 +771,8 @@ impl Lowerer<'_, '_> {
                 template,
                 args,
             } => {
-                let template = template
-                    .as_ref()
-                    .map(|ty| self.resolve(ty, line))
-                    .transpose()?;
-                self.call(name, template.as_ref(), args, line)
+                let template = self.resolve_args(template, line)?;
+                self.call(name, &template, args, line)
             }
             ExprKind::Method { .. } => self.texture_method(expr),
             ExprKind::AtomicCast(..) => Err(syntax_error(
@@ -972,6 +1011,12 @@ impl Lowerer<'_, '_> {
             return self.load(&lvalue, line);
         }
         let value = self.rvalue(operand)?;
+        if is_class_like(&value.ty)
+            && let Some(result) =
+                self.call_operator(op, vec![Binding::Value(value.clone())], line)?
+        {
+            return Ok(result);
+        }
         if matches!(value.ty, Ty::Matrix { .. }) {
             return match op {
                 "+" => Ok(value),
@@ -1057,6 +1102,19 @@ impl Lowerer<'_, '_> {
         let lvalue = self
             .lvalue(operand)?
             .ok_or_else(|| syntax_error(line, format!("{op} of something not assignable")))?;
+        if is_class_like(&lvalue.ty()) {
+            let mut operands = vec![Binding::LValue(lvalue.clone())];
+            // The unused `int` that marks the postfix form.
+            if !prefix {
+                operands.push(Binding::Value(Value {
+                    op: Operand::u32(0),
+                    ty: Ty::Scalar(Scalar::INT),
+                }));
+            }
+            if let Some(result) = self.call_operator(op, operands, line)? {
+                return Ok(result);
+            }
+        }
         let old = self.load(&lvalue, line)?;
         let one = Value {
             op: Operand::u32(1),
@@ -1078,6 +1136,12 @@ impl Lowerer<'_, '_> {
         }
         let a = self.rvalue(lhs)?;
         let b = self.rvalue(rhs)?;
+        if is_class_like(&a.ty) || is_class_like(&b.ty) {
+            let operands = vec![Binding::Value(a.clone()), Binding::Value(b.clone())];
+            if let Some(result) = self.call_operator(op, operands, line)? {
+                return Ok(result);
+            }
+        }
         self.arithmetic(op, a, b, line)
     }
 
@@ -1110,7 +1174,7 @@ impl Lowerer<'_, '_> {
             return Ok(Value { op, ty });
         }
         let a = self.convert(a, &bool_ty, line)?.op;
-        if !has_effect(rhs) {
+        if !self.context.has_effect(rhs) {
             let b = self.condition(rhs)?;
             let op = self.emit(
                 Type::Bool,
@@ -1148,7 +1212,7 @@ impl Lowerer<'_, '_> {
             false_block,
         });
         self.switch_to(evaluate);
-        let b = self.condition(rhs)?;
+        let b = self.conditional(line, |this| this.condition(rhs))?;
         self.store(&result, Value { op: b, ty: bool_ty }, line)?;
         self.terminate(Terminator::Branch(merge));
         self.switch_to(merge);
@@ -1343,8 +1407,16 @@ impl Lowerer<'_, '_> {
                 self.rvalue(rhs)?
             }
             Some(op) => {
-                let old = self.load(&lvalue, line)?;
                 let rhs = self.rvalue(rhs)?;
+                if is_class_like(&ty) {
+                    let operands =
+                        vec![Binding::LValue(lvalue.clone()), Binding::Value(rhs.clone())];
+                    let name = format!("{op}=");
+                    if let Some(result) = self.call_operator(&name, operands, line)? {
+                        return Ok(result);
+                    }
+                }
+                let old = self.load(&lvalue, line)?;
                 self.arithmetic(op, old, rhs, line)?
             }
         };
@@ -1355,7 +1427,7 @@ impl Lowerer<'_, '_> {
 
     fn ternary(&mut self, condition: &Expr, yes: &Expr, no: &Expr, line: usize) -> Result<Value> {
         let condition_value = self.rvalue(condition)?;
-        if !has_effect(yes) && !has_effect(no) {
+        if !self.context.has_effect(yes) && !self.context.has_effect(no) {
             let a = self.rvalue(yes)?;
             let b = self.rvalue(no)?;
             let ty = if a.ty == b.ty {
@@ -1399,18 +1471,34 @@ impl Lowerer<'_, '_> {
             false_block: no_block,
         });
         self.switch_to(yes_block);
-        let a = self.rvalue(yes)?;
-        let ty = a.ty.clone();
-        let result = self.local_lvalue(&ty);
-        self.store(&result, a, line)?;
-        self.terminate(Terminator::Branch(merge));
+        let a = self.conditional(line, |this| this.rvalue(yes))?;
+        let yes_end = BlockId(self.current as u32);
         self.switch_to(no_block);
-        let b = self.rvalue(no)?;
-        let b = self.convert(b, &ty, line)?;
-        self.store(&result, b, line)?;
-        self.terminate(Terminator::Branch(merge));
+        let b = self.conditional(line, |this| this.rvalue(no))?;
+        let no_end = BlockId(self.current as u32);
+        // Both operands' types decide the one the result has.
+        let ty = if a.ty == b.ty {
+            a.ty.clone()
+        } else {
+            self.common(&a.ty, &b.ty, line)?
+        };
+        let result = (ty != Ty::Void).then(|| self.local_lvalue(&ty));
+        for (end, value) in [(yes_end, a), (no_end, b)] {
+            self.switch_to(end);
+            if let Some(result) = &result {
+                let value = self.convert(value, &ty, line)?;
+                self.store(result, value, line)?;
+            }
+            self.terminate(Terminator::Branch(merge));
+        }
         self.switch_to(merge);
-        self.load(&result, line)
+        match result {
+            Some(result) => self.load(&result, line),
+            None => Ok(Value {
+                op: Operand::Undef(Type::Void),
+                ty,
+            }),
+        }
     }
 
     /// `T(args)`.
@@ -1529,6 +1617,15 @@ impl Lowerer<'_, '_> {
         items: &[(Option<String>, Expr)],
         line: usize,
     ) -> Result<Value> {
+        if items.is_empty() {
+            return Ok(Value {
+                op: self.context.zero(ty, line)?,
+                ty: ty.clone(),
+            });
+        }
+        if let Ty::Array(element, count) = ty {
+            return self.array_literal(ty, element, *count, items, line);
+        }
         let Ty::Struct(index) = ty else {
             if let [(None, item)] = items {
                 let value = self.rvalue(item)?;
@@ -1547,8 +1644,7 @@ impl Lowerer<'_, '_> {
             let field = fields
                 .get(position)
                 .ok_or_else(|| syntax_error(line, "too many initializers"))?;
-            let value = self.rvalue(item)?;
-            values[position] = Some(self.convert(value, &field.ty.unpacked(), line)?);
+            values[position] = Some(self.initializer(item, &field.ty.unpacked())?);
             next = position + 1;
         }
         let ir = self.context.ir(ty);
@@ -1569,24 +1665,52 @@ impl Lowerer<'_, '_> {
         }
         Ok(Value { op, ty: ty.clone() })
     }
-}
 
-/// The element type and count of an aggregate in `thread` or `threadgroup`
-/// memory, which is moved one element at a time: a variable there has no
-/// explicit layout, and so has a different Vulkan type from the laid-out
-/// aggregate value a load or store would name.
-fn local_elements(place: &Place) -> Option<(Ty, u32)> {
-    if !matches!(
-        place.space,
-        AddressSpace::Thread | AddressSpace::Threadgroup
-    ) {
-        return None;
+    /// The value of `ty` a member or element initializer gives.
+    fn initializer(&mut self, item: &Expr, ty: &Ty) -> Result<Value> {
+        if let ExprKind::InitList(items) = &item.kind {
+            let items: Vec<_> = items.iter().map(|item| (None, item.clone())).collect();
+            return self.compound_literal(ty, &items, item.line);
+        }
+        let value = self.rvalue(item)?;
+        self.convert(value, ty, item.line)
     }
-    match &place.ty {
-        Ty::Array(element, count) => Some(((**element).clone(), *count)),
-        Ty::Matrix { columns, .. } => Some((place.ty.column()?, u32::from(*columns))),
-        Ty::Packed(scalar, lanes) => Some((Ty::Scalar(*scalar), u32::from(*lanes))),
-        _ => None,
+
+    /// `array<T, N>{ a, b }`, with the elements left out zero.
+    fn array_literal(
+        &mut self,
+        ty: &Ty,
+        element: &Ty,
+        count: u32,
+        items: &[(Option<String>, Expr)],
+        line: usize,
+    ) -> Result<Value> {
+        if items.len() > count as usize {
+            return Err(syntax_error(line, "too many initializers"));
+        }
+        let ir = self.context.ir(ty);
+        let mut op = Operand::Undef(ir.clone());
+        for index in 0..count {
+            let object = match items.get(index as usize) {
+                Some((None, item)) => {
+                    let value = self.initializer(item, &element.unpacked())?;
+                    self.pack(value, element)
+                }
+                Some((Some(_), _)) => {
+                    return Err(syntax_error(line, "a designated initializer of an array"));
+                }
+                None => self.context.zero(element, line)?,
+            };
+            op = self.emit(
+                ir.clone(),
+                InstructionKind::CompositeInsert {
+                    composite: op,
+                    object,
+                    index,
+                },
+            );
+        }
+        Ok(Value { op, ty: ty.clone() })
     }
 }
 
@@ -1650,33 +1774,85 @@ fn constant_number(op: &Operand) -> Option<Number> {
     }
 }
 
-/// Whether evaluating an expression could change anything, so that it must
-/// not be evaluated when C++ would skip it.
-pub(super) fn has_effect(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Assign(..) | ExprKind::Postfix(..) => true,
-        ExprKind::Unary(op, inner) => matches!(*op, "++" | "--") || has_effect(inner),
-        ExprKind::Call { name, args, .. } => {
-            matches!(
-                name.as_str(),
-                "discard_fragment" | "threadgroup_barrier" | "simdgroup_barrier"
-            ) || name.starts_with("atomic_")
-                || args.iter().any(has_effect)
+/// Whether operators on the type may be the library's own.
+fn is_class_like(ty: &Ty) -> bool {
+    matches!(ty, Ty::Matrix { .. } | Ty::Struct(_))
+}
+
+/// A member of `numeric_limits` of a scalar type.
+fn numeric_limit(scalar: Scalar, limit: Limit) -> Option<Number> {
+    Some(match scalar {
+        Scalar::Int { signed, bits } => {
+            let max = u64::MAX >> (64 - u32::from(bits) + u32::from(signed));
+            Number::Int(match (limit, signed) {
+                (Limit::Max, _) => max as i64,
+                (_, true) => !(max as i64),
+                (_, false) => 0,
+            })
         }
-        ExprKind::Method { name, object, args } => {
-            name == "write" || has_effect(object) || args.iter().any(has_effect)
-        }
-        ExprKind::Binary(_, a, b) => has_effect(a) || has_effect(b),
-        ExprKind::Ternary(a, b, c) => has_effect(a) || has_effect(b) || has_effect(c),
-        ExprKind::Construct(_, args) | ExprKind::InitList(args) => args.iter().any(has_effect),
-        ExprKind::Cast(_, inner)
-        | ExprKind::AtomicCast(_, inner)
-        | ExprKind::PointerCast(_, _, inner)
-        | ExprKind::Member(inner, _) => has_effect(inner),
-        ExprKind::Index(a, b) => has_effect(a) || has_effect(b),
-        ExprKind::CompoundLiteral(_, items) => items.iter().any(|(_, item)| has_effect(item)),
-        ExprKind::Ident(_) | ExprKind::Int { .. } | ExprKind::Float { .. } | ExprKind::Bool(_) => {
-            false
+        Scalar::Float { bits: 16 } => Number::Float(match limit {
+            // The smallest normal value, as for `float`.
+            Limit::Min => half::f16::MIN_POSITIVE.to_f64(),
+            Limit::Max => half::f16::MAX.to_f64(),
+            Limit::Lowest => half::f16::MIN.to_f64(),
+        }),
+        Scalar::FLOAT => Number::Float(f64::from(match limit {
+            Limit::Min => f32::MIN_POSITIVE,
+            Limit::Max => f32::MAX,
+            Limit::Lowest => f32::MIN,
+        })),
+        _ => return None,
+    })
+}
+
+impl Context<'_> {
+    /// Whether evaluating an expression could change anything, so that it must
+    /// not be evaluated when C++ would skip it.
+    pub(super) fn has_effect(&self, expr: &Expr) -> bool {
+        let any = |items: &[Expr]| items.iter().any(|item| self.has_effect(item));
+        match &expr.kind {
+            ExprKind::Assign(..) | ExprKind::Postfix(..) => true,
+            // What takes an address may write through it.
+            ExprKind::Unary(op, inner) => {
+                matches!(*op, "++" | "--" | "&") || self.has_effect(inner)
+            }
+            // One of the library's own functions may do anything.
+            ExprKind::Call { name, args, .. } => {
+                matches!(
+                    name.as_str(),
+                    "discard_fragment" | "threadgroup_barrier" | "simdgroup_barrier" | "modf"
+                ) || name.starts_with("atomic_")
+                    || self
+                        .program
+                        .functions
+                        .iter()
+                        .any(|function| function.name == *name)
+                    || any(args)
+            }
+            ExprKind::Method { name, object, args } => {
+                name == "write" || self.has_effect(object) || any(args)
+            }
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                self.has_effect(a) || self.has_effect(b)
+            }
+            ExprKind::Ternary(a, b, c) => {
+                self.has_effect(a) || self.has_effect(b) || self.has_effect(c)
+            }
+            ExprKind::Construct(Ty::Class(..), _) => true,
+            ExprKind::Construct(_, args) | ExprKind::InitList(args) => any(args),
+            ExprKind::Cast(_, inner)
+            | ExprKind::AtomicCast(_, inner)
+            | ExprKind::PointerCast(_, _, inner)
+            | ExprKind::Member(inner, _) => self.has_effect(inner),
+            ExprKind::CompoundLiteral(_, items) => {
+                items.iter().any(|(_, item)| self.has_effect(item))
+            }
+            ExprKind::Ident(_)
+            | ExprKind::Int { .. }
+            | ExprKind::Float { .. }
+            | ExprKind::Bool(_)
+            | ExprKind::Limit(..)
+            | ExprKind::Trait(..) => false,
         }
     }
 }
@@ -1702,6 +1878,13 @@ pub(super) fn describe(ty: &Ty) -> String {
         Ty::Param(name) => name.clone(),
         Ty::Array(element, count) => format!("{}[{count}]", describe(element)),
         Ty::ArrayParam(element, count) => format!("{}[{count}]", describe(element)),
+        Ty::VectorOf(element, _) => format!("a vector of {}", describe(element)),
+        Ty::MatrixOf(element, ..) => format!("a matrix of {}", describe(element)),
+        Ty::TextureOf(_, element) => format!("a texture of {}", describe(element)),
+        Ty::Class(name, _) => name.clone(),
+        Ty::MakeUnsigned(inner) => format!("make_unsigned_t<{}>", describe(inner)),
+        Ty::Conditional(..) => "conditional_t".into(),
+        Ty::Auto => "auto".into(),
         Ty::Struct(_) => "a structure".into(),
         Ty::Texture(_) => "a texture".into(),
         Ty::Sampler => "a sampler".into(),

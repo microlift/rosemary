@@ -13,7 +13,9 @@ mod handle;
 mod inline;
 mod library;
 mod matrix;
+mod object;
 mod pointer;
+mod template;
 
 use std::collections::HashMap;
 
@@ -124,7 +126,15 @@ impl<'p> Context<'p> {
             },
             // Only a template's own body names one, and every use there is
             // resolved first; an unresolved one has no IR form.
-            Ty::Param(_) | Ty::ArrayParam(..) => Type::Void,
+            Ty::Param(_)
+            | Ty::ArrayParam(..)
+            | Ty::VectorOf(..)
+            | Ty::MatrixOf(..)
+            | Ty::TextureOf(..)
+            | Ty::MakeUnsigned(_)
+            | Ty::Conditional(..)
+            | Ty::Class(..)
+            | Ty::Auto => Type::Void,
             Ty::ByteBool => scalar_ir(Scalar::UCHAR),
             // Packed lanes are an array of them in memory.
             Ty::Packed(scalar, lanes) => Type::Array {
@@ -254,6 +264,16 @@ impl<'p> Context<'p> {
     fn constant(&self, expr: &Expr, ty: &Ty, line: usize) -> Result<Operand> {
         match (ty, &expr.kind) {
             (_, ExprKind::InitList(items)) if items.is_empty() => self.zero(ty, line),
+            // `T{ a, b }` for a `T` lists what `{ a, b }` does.
+            (_, ExprKind::CompoundLiteral(named, items))
+                if named == ty && items.iter().all(|(name, _)| name.is_none()) =>
+            {
+                let list = Expr {
+                    kind: ExprKind::InitList(items.iter().map(|(_, item)| item.clone()).collect()),
+                    line,
+                };
+                self.constant(&list, ty, line)
+            }
             (Ty::Array(element, count), ExprKind::InitList(items)) => {
                 if items.len() != *count as usize {
                     return Err(syntax_error(
@@ -576,7 +596,11 @@ pub(super) struct Lowerer<'c, 'p> {
     globals: Vec<GlobalVariable>,
     globals_base: u32,
     /// The functions being inlined, innermost last.
-    frames: Vec<inline::Frame>,
+    frames: Vec<inline::Frame<'p>>,
+    /// The objects the full expression being lowered has still to destroy.
+    temporaries: Vec<object::Temporary<'p>>,
+    /// How many conditional statements and operands enclose this point.
+    depth: usize,
 }
 
 /// How a `return` builds the entry point's result.
@@ -616,6 +640,8 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             globals: Vec::new(),
             globals_base: 0,
             frames: Vec::new(),
+            temporaries: Vec::new(),
+            depth: 0,
         }
     }
 
@@ -862,6 +888,17 @@ impl<'c, 'p> Lowerer<'c, 'p> {
 
     fn statement(&mut self, statement: &Stmt) -> Result<()> {
         match statement {
+            Stmt::Decl { .. }
+            | Stmt::Auto { .. }
+            | Stmt::Pointer { .. }
+            | Stmt::Reference { .. }
+            | Stmt::Expr(_) => self.full(|this| this.lower_statement(statement)),
+            _ => self.lower_statement(statement),
+        }
+    }
+
+    fn lower_statement(&mut self, statement: &Stmt) -> Result<()> {
+        match statement {
             Stmt::Threadgroup { ty, name, line } => {
                 let ty = &self.resolve(ty, *line)?;
                 if self.stage != Stage::Kernel {
@@ -982,7 +1019,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 }
                 if let Some(ty) = ty {
                     let ty = self.resolve(ty, *line)?;
-                    if ty.unpacked() != lvalue.ty() {
+                    if ty != Ty::Auto && ty.unpacked() != lvalue.ty() {
                         return Err(syntax_error(
                             *line,
                             format!(
@@ -1009,7 +1046,8 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 then,
                 otherwise,
             } => {
-                let condition = self.condition(condition)?;
+                let line = condition.line;
+                let condition = self.full(|this| this.condition(condition))?;
                 let then_block = self.new_block("then");
                 let merge = self.new_block("endif");
                 let else_block = match otherwise {
@@ -1022,11 +1060,11 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     false_block: else_block,
                 });
                 self.switch_to(then_block);
-                self.statements(then)?;
+                self.conditional(line, |this| this.statements(then))?;
                 self.terminate(Terminator::Branch(merge));
                 if let Some(otherwise) = otherwise {
                     self.switch_to(else_block);
-                    self.statements(otherwise)?;
+                    self.conditional(line, |this| this.statements(otherwise))?;
                     self.terminate(Terminator::Branch(merge));
                 }
                 self.switch_to(merge);
@@ -1038,7 +1076,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 let flag = self.loop_flag();
                 self.terminate(Terminator::Branch(header));
                 self.switch_to(header);
-                let condition = self.condition(condition)?;
+                let condition = self.full(|this| this.condition(condition))?;
                 self.terminate(Terminator::CondBranch {
                     condition,
                     true_block: body_block,
@@ -1057,7 +1095,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 self.switch_to(body_block);
                 self.loop_body(body, flag, latch, exit)?;
                 self.switch_to(latch);
-                let condition = self.condition(condition)?;
+                let condition = self.full(|this| this.condition(condition))?;
                 self.terminate(Terminator::CondBranch {
                     condition,
                     true_block: body_block,
@@ -1084,7 +1122,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 self.switch_to(header);
                 match condition {
                     Some(condition) => {
-                        let condition = self.condition(condition)?;
+                        let condition = self.full(|this| this.condition(condition))?;
                         self.terminate(Terminator::CondBranch {
                             condition,
                             true_block: body_block,
@@ -1097,7 +1135,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 self.loop_body(body, flag, latch, exit)?;
                 self.switch_to(latch);
                 if let Some(step) = step {
-                    self.effect(step)?;
+                    self.conditional(step.line, |this| this.full(|this| this.effect(step)))?;
                 }
                 self.terminate(Terminator::Branch(header));
                 self.switch_to(exit);
@@ -1135,7 +1173,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 if self.inline_return(value.as_ref(), *line)?.is_some() {
                     return Ok(());
                 }
-                let result = self.return_value(value.as_ref(), *line)?;
+                let result = self.full(|this| this.return_value(value.as_ref(), *line))?;
                 self.terminate(Terminator::Return(result));
                 self.after_jump();
             }
@@ -1168,7 +1206,8 @@ impl<'c, 'p> Lowerer<'c, 'p> {
     ) -> Result<()> {
         let check = self.new_block("loopcheck");
         self.loops.push(BreakTarget::Loop(check, flag.clone()));
-        self.statements(body)?;
+        // Every statement of a body is lowered once however often it runs.
+        self.conditional(0, |this| this.statements(body))?;
         self.loops.pop();
         self.terminate(Terminator::Branch(check));
         self.switch_to(check);
@@ -1184,7 +1223,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
     /// A `switch`: each label tested in turn, then the cases in order, each
     /// falling through to the next.
     fn switch(&mut self, selector: &Expr, cases: &[Case], line: usize) -> Result<()> {
-        let selector = self.rvalue(selector)?;
+        let selector = self.full(|this| this.rvalue(selector))?;
         if !matches!(selector.ty, Ty::Scalar(Scalar::Int { .. })) {
             return Err(syntax_error(line, "a switch on something not an integer"));
         }
@@ -1213,10 +1252,11 @@ impl<'c, 'p> Lowerer<'c, 'p> {
         let mut lowered = Ok(());
         for (index, case) in cases.iter().enumerate() {
             self.switch_to(bodies[index]);
-            lowered = case
-                .body
-                .iter()
-                .try_for_each(|statement| self.statement(statement));
+            lowered = self.conditional(line, |this| {
+                case.body
+                    .iter()
+                    .try_for_each(|statement| this.statement(statement))
+            });
             if lowered.is_err() {
                 break;
             }
