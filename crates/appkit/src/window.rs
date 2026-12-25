@@ -1117,12 +1117,20 @@ unsafe extern "C" fn titlebar_accessories(receiver: Id, _sel: Sel) -> Id {
     objc::arc::autorelease(array as Id)
 }
 
-/// Whether `object` is an `NSPanel`, which gets a titlebar and no menu bar.
+/// Whether `object` is an `NSPanel`.
 fn is_panel(object: Id) -> bool {
     // SAFETY: an object this runtime allocated, or a class.
     unsafe { objc::object::class_of(object) }.is_some_and(|c| {
         objc::class::lookup(c"NSPanel").is_some_and(|k| c.chain().any(|x| std::ptr::eq(x, k)))
     })
+}
+
+/// Whether a window goes without a menu bar: a panel, or a dialog that is all
+/// content, with none of the buttons a document window has.
+fn is_menuless(object: Id, style_mask: usize) -> bool {
+    const BUTTONS: usize = style::CLOSABLE | style::MINIATURIZABLE | style::RESIZABLE;
+    is_panel(object)
+        || style_mask & (style::FULL_SIZE_CONTENT | BUTTONS) == style::FULL_SIZE_CONTENT
 }
 
 /// The height of the chrome this runtime draws above a window's content, in
@@ -1147,7 +1155,7 @@ fn inset_of(object: Id, style_mask: usize, fullscreen: bool) -> CGFloat {
     crate::decor::inset_for(
         crate::decor::config(),
         style_mask & style::TITLED != 0,
-        is_panel(object),
+        is_menuless(object, style_mask),
         fullscreen,
         style_mask & style::FULL_SIZE_CONTENT != 0,
     )
@@ -1573,7 +1581,7 @@ pub(crate) fn facts(object: Id) -> Option<crate::decor::Facts> {
         closable: mask & style::CLOSABLE != 0,
         miniaturizable: mask & style::MINIATURIZABLE != 0,
         resizable: mask & style::RESIZABLE != 0,
-        panel: is_panel(object),
+        menuless: is_menuless(object, mask),
         fullscreen: is_fullscreen(sdl),
         revealed: false,
         shown: window.shown != 0 && window.miniaturized == 0,
@@ -5244,6 +5252,17 @@ mod tests {
             make_key_window(second, objc::sel::get("makeKeyWindow"));
             assert_eq!(key_window(), first);
         }
+    }
+
+    #[test]
+    fn a_dialog_that_is_all_content_has_no_menu_bar() {
+        crate::bootstrap();
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        let dialog = style::TITLED | style::FULL_SIZE_CONTENT;
+        assert!(is_menuless(window, dialog));
+        assert!(!is_menuless(window, dialog | style::CLOSABLE));
+        assert!(!is_menuless(window, style::TITLED));
+        objc::arc::release(window);
     }
 
     #[test]
