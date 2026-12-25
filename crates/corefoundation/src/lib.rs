@@ -97,6 +97,14 @@ exports::exports! {
         "CFStringFindWithOptions" => api::CFStringFindWithOptions,
         "CFStringFind" => api::CFStringFind,
         "CFStringFindWithOptionsAndLocale" => api::CFStringFindWithOptionsAndLocale,
+        "CFDictionaryRemoveValue" => api::CFDictionaryRemoveValue,
+        "CFMachPortCreateRunLoopSource" => api::CFMachPortCreateRunLoopSource,
+        "CFMachPortInvalidate" => api::CFMachPortInvalidate,
+        "CFStringGetRangeOfCharacterClusterAtIndex"
+            => api::CFStringGetRangeOfCharacterClusterAtIndex,
+        "CFStringIsHyphenationAvailableForLocale" => api::CFStringIsHyphenationAvailableForLocale,
+        "CFStringGetHyphenationLocationBeforeIndex"
+            => api::CFStringGetHyphenationLocationBeforeIndex,
         "CFStringGetRangeOfComposedCharactersAtIndex"
             => api::CFStringGetRangeOfComposedCharactersAtIndex,
         "CFStringCreateArrayBySeparatingStrings" => api::CFStringCreateArrayBySeparatingStrings,

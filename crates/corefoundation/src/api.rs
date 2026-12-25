@@ -2566,6 +2566,63 @@ pub unsafe extern "C" fn CFDictionaryReplaceValue(
     }
 }
 
+/// `void CFDictionaryRemoveValue(CFMutableDictionaryRef, const void *key)`
+pub unsafe extern "C" fn CFDictionaryRemoveValue(dictionary: CFTypeRef, key: CFTypeRef) {
+    // SAFETY: a dictionary or null.
+    if let Some(d) = unsafe { collections::dictionary(dictionary) }
+        && d.mutable
+    {
+        d.discard(key);
+    }
+}
+
+/// `CFRunLoopSourceRef CFMachPortCreateRunLoopSource(CFAllocatorRef,
+/// CFMachPortRef, CFIndex order)`: NULL, as no `CFMachPort` is made here - the
+/// port a program holds is the NULL an event tap was refused with.
+pub extern "C" fn CFMachPortCreateRunLoopSource(
+    _allocator: CFAllocatorRef,
+    _port: CFTypeRef,
+    _order: CFIndex,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `void CFMachPortInvalidate(CFMachPortRef)`
+pub extern "C" fn CFMachPortInvalidate(_port: CFTypeRef) {}
+
+/// `CFRange CFStringGetRangeOfCharacterClusterAtIndex(CFStringRef, CFIndex,
+/// CFStringCharacterClusterType)`
+///
+/// FIXME (ACCURACY): every type of cluster is the composed character, where
+/// Darwin's cursor and deletion clusters differ in some scripts.
+pub unsafe extern "C" fn CFStringGetRangeOfCharacterClusterAtIndex(
+    string: CFTypeRef,
+    index: CFIndex,
+    _kind: CFIndex,
+) -> CFRange {
+    // SAFETY: the caller's string.
+    unsafe { CFStringGetRangeOfComposedCharactersAtIndex(string, index) }
+}
+
+/// `Boolean CFStringIsHyphenationAvailableForLocale(CFLocaleRef)`: there are
+/// no hyphenation dictionaries.
+pub extern "C" fn CFStringIsHyphenationAvailableForLocale(_locale: CFTypeRef) -> Boolean {
+    0
+}
+
+/// `CFIndex CFStringGetHyphenationLocationBeforeIndex(CFStringRef, CFIndex,
+/// CFRange, CFOptionFlags, CFLocaleRef, UTF32Char *)`
+pub extern "C" fn CFStringGetHyphenationLocationBeforeIndex(
+    _string: CFTypeRef,
+    _location: CFIndex,
+    _limit: CFRange,
+    _options: u64,
+    _locale: CFTypeRef,
+    _character: *mut u32,
+) -> CFIndex {
+    NOT_FOUND
+}
+
 pub unsafe extern "C" fn CFDictionaryGetCount(dictionary: CFTypeRef) -> CFIndex {
     unsafe { collections::dictionary(dictionary) }.map_or(0, |d| d.len() as CFIndex)
 }

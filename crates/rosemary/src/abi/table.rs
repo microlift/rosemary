@@ -322,6 +322,14 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
         vec![S(BOOL), rect(), rect()],
     );
     add(&["CGRectContainsPoint"], vec![S(BOOL), rect(), point()]);
+    add(
+        &["CFStringGetRangeOfCharacterClusterAtIndex"],
+        vec![range(), S(P), S(I64), S(I64)],
+    );
+    add(
+        &["CFStringGetHyphenationLocationBeforeIndex"],
+        vec![S(I64), S(P), S(I64), range(), S(U64), S(P), S(P)],
+    );
     add(&["NSPointInRect"], vec![S(BOOL), point(), rect()]);
     add(&["NSMouseInRect"], vec![S(BOOL), point(), rect(), S(BOOL)]);
     add(
@@ -849,6 +857,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("responsibility_get_pid_responsible_for_pid", I32, I32),
     sig!("_dirhelper", P, I32, P, U64),
     sig!("getmntinfo_r_np", I32, P, I32),
+    sig!("CFMachPortInvalidate", V, P),
+    sig!("CFStringIsHyphenationAvailableForLocale", BOOL, P),
     sig!("CFNotificationCenterPostNotification", V, P, P, P, P, BOOL),
     sig!("CFNotificationCenterRemoveEveryObserver", V, P, P),
     sig!("CFNotificationCenterRemoveObserver", V, P, P, P, P),
