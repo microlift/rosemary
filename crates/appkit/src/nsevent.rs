@@ -144,6 +144,28 @@ unsafe extern "C" fn event_ref(_receiver: Id, _sel: Sel) -> *mut c_void {
     std::ptr::null_mut()
 }
 
+unsafe extern "C" fn no_tilt(_receiver: Id, _sel: Sel) -> NSPoint {
+    NSPoint::default()
+}
+
+unsafe extern "C" fn no_pressure(_receiver: Id, _sel: Sel) -> f32 {
+    0.0
+}
+
+unsafe extern "C" fn no_touch_set(_receiver: Id, _sel: Sel) -> Id {
+    let set = objc::class::lookup(c"NSSet").expect("CoreFoundation's");
+    // SAFETY: `+set` is `id (Class, SEL)`.
+    unsafe {
+        let class = set as *const objc::class::Class as Id;
+        objc::msg_send!(class, objc::sel::get("set"); Id)
+    }
+}
+
+unsafe extern "C" fn no_touches(receiver: Id, sel: Sel, _phase: usize, _view: Id) -> Id {
+    // SAFETY: as declared; neither argument is read.
+    unsafe { no_touch_set(receiver, sel) }
+}
+
 unsafe extern "C" fn zero_double(_receiver: Id, _sel: Sel) -> CGFloat {
     0.0
 }
@@ -771,6 +793,15 @@ pub(crate) fn install() {
         "_eventRef" => event_ref, c"^v16@0:8";
         "magnification" => magnification, c"d16@0:8";
         "deltaZ" => zero_double, c"d16@0:8";
+        "eventRef" => event_ref, c"^v16@0:8";
+        // A tablet's, a pressure trackpad's and a touch bar's: no such event is
+        // delivered here.
+        "tilt" => no_tilt, c"{CGPoint=dd}16@0:8";
+        "tangentialPressure" => no_pressure, c"f16@0:8";
+        "pointingDeviceType" => zero, c"Q16@0:8";
+        "stage" => zero, c"q16@0:8";
+        "touchesMatchingPhase:inView:" => no_touches, c"@32@0:8Q16@24";
+        "allTouches" => no_touch_set, c"@16@0:8";
         "timestamp" => timestamp, c"d16@0:8";
         "copyWithZone:" => copy_with_zone, c"@24@0:8^v16";
         "dealloc" => dealloc, c"v16@0:8";
