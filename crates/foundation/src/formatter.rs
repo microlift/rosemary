@@ -337,7 +337,7 @@ impl Drop for DateFormat {
 }
 
 /// The English month names, long then abbreviated.
-const MONTHS: [(&str, &str); 12] = [
+pub(crate) const MONTHS: [(&str, &str); 12] = [
     ("January", "Jan"),
     ("February", "Feb"),
     ("March", "Mar"),
@@ -356,7 +356,7 @@ const MONTHS: [(&str, &str); 12] = [
 ///
 /// Sunday first because that is the order a `CFDateFormatter` weekday array is
 /// in, and a caller indexes it with a weekday number where Sunday is 1.
-const WEEKDAYS: [(&str, &str); 7] = [
+pub(crate) const WEEKDAYS: [(&str, &str); 7] = [
     ("Sunday", "Sun"),
     ("Monday", "Mon"),
     ("Tuesday", "Tue"),

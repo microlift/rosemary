@@ -16,6 +16,7 @@ mod cf_attributed_string;
 pub mod characterset;
 mod constant;
 pub mod cookies;
+mod date_symbols;
 pub mod decimal;
 pub mod defaults;
 mod define;
@@ -102,6 +103,7 @@ pub fn bootstrap() {
         keyedarchiver::install();
         locale::install();
         formatter::install();
+        date_symbols::install();
         timer::install();
         timezone::install();
         thread::install();
