@@ -419,6 +419,7 @@ impl Emitter {
         function: &Function,
     ) -> Result<u32, TranslateError> {
         self.collect_constants(function)?;
+        self.derivatives = entry.stage == Stage::Fragment;
         let merges = control_flow_merges(function)?;
         if entry.stage == Stage::Kernel {
             self.declare_global_invocation_id()?;

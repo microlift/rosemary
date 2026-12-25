@@ -88,6 +88,18 @@ impl Emitter {
                     .map_err(build_error)?;
                 let coordinate =
                     self.texture_coordinate(function, coordinate, array_index.as_ref(), values)?;
+                // Without derivatives Metal samples the base level, which a
+                // bias still moves.
+                let base = Operand::Float {
+                    ty: Type::Float { bits: 32 },
+                    bits: 0,
+                };
+                let (bias, lod) = match (bias, lod) {
+                    (bias, None) if !self.derivatives && gradient.is_none() && gather.is_none() => {
+                        (&None, Some(bias.as_ref().unwrap_or(&base)))
+                    }
+                    (bias, lod) => (bias, lod.as_ref()),
+                };
                 // Image operands follow their mask bits in order: Bias first.
                 let mut mask = ImageOperands::NONE;
                 let mut extra = Vec::new();

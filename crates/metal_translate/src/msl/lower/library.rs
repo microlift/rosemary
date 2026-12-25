@@ -1097,12 +1097,6 @@ impl Lowerer<'_, '_> {
                 }
             }
         }
-        if lod.is_none() && gradient.is_none() && self.stage != Stage::Fragment && !gather {
-            return Err(syntax_error(
-                line,
-                "an implicit level of detail outside a fragment function",
-            ));
-        }
         let texel = Ty::of(
             match *texture_type.texel {
                 Type::Float { bits } => Scalar::Float { bits },

@@ -59,6 +59,9 @@ pub(super) struct Emitter {
     /// receives one component of the returned value.
     /// The variable of each stage output, and the returned field it holds.
     pub(super) stage_outputs: Vec<(u32, u32)>,
+    /// Whether the entry point has the derivatives an implicit level of
+    /// detail comes from: only a fragment function does.
+    pub(super) derivatives: bool,
     /// The Metal result type of the entry function, needed to decompose a
     /// returned structure into stage outputs.
     pub(super) return_type: Option<Type>,
@@ -103,6 +106,7 @@ impl Emitter {
             grid_inputs: HashMap::new(),
             signed_inputs: HashMap::new(),
             stage_outputs: Vec::new(),
+            derivatives: false,
             return_type: None,
             writes_depth: false,
             writes_stencil: false,
