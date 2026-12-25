@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use owned_ttf_parser::Face;
+use owned_ttf_parser::{Face, GlyphId, Tag};
 use rust_fontconfig::{FcFontCache, FcPattern, GenericFamily, OwnedFontSource, PatternMatch};
 
 /// One face a family offers.
@@ -450,6 +450,7 @@ pub fn default_family(monospace: bool) -> Option<String> {
 pub struct LoadedFace {
     /// Borrows from `_map`, so it is only lent out for as long as `self` lives.
     face: Face<'static>,
+    apple_emoji: bool,
     _map: memmap2::Mmap,
 }
 
@@ -461,8 +462,14 @@ impl LoadedFace {
         // SAFETY: the mapping does not move, and outlives the face beside it.
         let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
         let face = Face::parse(bytes, index).ok()?;
+        let apple_emoji = face.names().into_iter().any(|name| {
+            name.name_id == owned_ttf_parser::name_id::POST_SCRIPT_NAME
+                // Its only records are Mac Roman, which `to_string` refuses.
+                && name.name == APPLE_COLOR_EMOJI
+        });
         Some(LoadedFace {
             face,
+            apple_emoji,
             _map: map,
         })
     }
@@ -470,6 +477,143 @@ impl LoadedFace {
     pub fn face(&self) -> &Face<'_> {
         &self.face
     }
+
+    /// Whether this is the emoji font Core Text enlarges at text sizes.
+    pub fn is_apple_emoji(&self) -> bool {
+        self.apple_emoji
+    }
+
+    /// Whether some glyphs are pictures rather than outlines.
+    pub fn has_color_glyphs(&self) -> bool {
+        let tables = self.face.tables();
+        tables.sbix.is_some() || tables.cbdt.is_some() || tables.colr.is_some()
+    }
+}
+
+/// The PostScript name of macOS's emoji font.
+const APPLE_COLOR_EMOJI: &[u8] = b"AppleColorEmoji";
+
+/// A glyph that is an encoded picture, placed in font units, y up.
+pub struct GlyphImage<'a> {
+    pub data: &'a [u8],
+    /// Shown mirrored left to right.
+    pub mirrored: bool,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// The picture of `glyph` best suited to `pixels_per_em`, if it is one.
+pub fn glyph_image<'a>(
+    face: &'a Face<'_>,
+    glyph: u16,
+    pixels_per_em: u16,
+) -> Option<GlyphImage<'a>> {
+    if let Some(table) = face.raw_face().table(Tag::from_bytes(b"sbix")) {
+        return sbix_image(face, table, glyph, pixels_per_em);
+    }
+    let image = face.glyph_raster_image(GlyphId(glyph), pixels_per_em)?;
+    if image.format != owned_ttf_parser::RasterImageFormat::PNG {
+        return None;
+    }
+    let unit = f64::from(face.units_per_em()) / f64::from(image.pixels_per_em.max(1));
+    Some(GlyphImage {
+        data: image.data,
+        mirrored: false,
+        x: f64::from(image.x) * unit,
+        y: f64::from(image.y) * unit,
+        width: f64::from(image.width) * unit,
+        height: f64::from(image.height) * unit,
+    })
+}
+
+fn be16(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(*data.get(at..)?.first_chunk()?))
+}
+
+fn be32(data: &[u8], at: usize) -> Option<usize> {
+    usize::try_from(u32::from_be_bytes(*data.get(at..)?.first_chunk()?)).ok()
+}
+
+/// A glyph of an `sbix` table. ttf-parser reads these too, but not the `flip`
+/// type, which Apple's emoji use for a picture facing the other way.
+fn sbix_image<'a>(
+    face: &Face<'_>,
+    table: &'a [u8],
+    glyph: u16,
+    pixels_per_em: u16,
+) -> Option<GlyphImage<'a>> {
+    /// More references than this from one glyph to another are a cycle.
+    const MAX_REFERENCES: usize = 4;
+    const STRIKES: usize = 8;
+    const GLYPH_OFFSETS: usize = 4;
+    const GLYPH_HEADER: usize = 8;
+
+    let strikes: Vec<(u16, &'a [u8])> = (0..be32(table, 4)?)
+        .map_while(|index| {
+            let strike = table.get(be32(table, STRIKES + index * 4)?..)?;
+            Some((be16(strike, 0)?, strike))
+        })
+        .collect();
+    let (ppem, strike) = strikes
+        .iter()
+        .filter(|(ppem, _)| *ppem >= pixels_per_em)
+        .min_by_key(|(ppem, _)| *ppem)
+        .or_else(|| strikes.iter().max_by_key(|(ppem, _)| *ppem))?;
+    let mut source = glyph;
+    let mut mirrored = false;
+    for _ in 0..MAX_REFERENCES {
+        if source >= face.number_of_glyphs() {
+            return None;
+        }
+        let offset = GLYPH_OFFSETS + usize::from(source) * 4;
+        let entry = strike.get(be32(strike, offset)?..be32(strike, offset + 4)?)?;
+        let data = entry.get(GLYPH_HEADER..)?;
+        match entry.get(4..GLYPH_HEADER)? {
+            b"dupe" => source = be16(data, 0)?,
+            b"flip" => {
+                source = be16(data, 0)?;
+                mirrored = !mirrored;
+            }
+            b"png " => {
+                // The dimensions follow the signature and the `IHDR` header.
+                let (width, height) = (be32(data, 16)?, be32(data, 20)?);
+                let (left, bottom) = glyph_corner(face, glyph).unwrap_or((0, 0));
+                let unit = f64::from(face.units_per_em()) / f64::from((*ppem).max(1));
+                return Some(GlyphImage {
+                    data,
+                    mirrored,
+                    x: f64::from(left) + f64::from(be16(entry, 0)? as i16) * unit,
+                    y: f64::from(bottom) + f64::from(be16(entry, 2)? as i16) * unit,
+                    width: width as f64 * unit,
+                    height: height as f64 * unit,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The bottom left of the box a `glyf` entry declares, which an `sbix` picture
+/// is placed from even where the entry has no contours.
+fn glyph_corner(face: &Face<'_>, glyph: u16) -> Option<(i16, i16)> {
+    let raw = face.raw_face();
+    let loca = raw.table(Tag::from_bytes(b"loca"))?;
+    let glyf = raw.table(Tag::from_bytes(b"glyf"))?;
+    let at = usize::from(glyph);
+    let (start, end) = match face.tables().head.index_to_location_format {
+        owned_ttf_parser::head::IndexToLocationFormat::Short => (
+            usize::from(be16(loca, at * 2)?) * 2,
+            usize::from(be16(loca, at * 2 + 2)?) * 2,
+        ),
+        owned_ttf_parser::head::IndexToLocationFormat::Long => {
+            (be32(loca, at * 4)?, be32(loca, at * 4 + 4)?)
+        }
+    };
+    let entry = glyf.get(start..end)?;
+    Some((be16(entry, 2)? as i16, be16(entry, 4)? as i16))
 }
 
 // Enumeration asks for every installed face, including every named instance

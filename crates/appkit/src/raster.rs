@@ -30,6 +30,17 @@ impl Bitmap {
     pub fn bytes_per_row(&self) -> usize {
         self.width as usize * 4
     }
+
+    /// The pixels as premultiplied B, G, R, A.
+    pub(crate) fn premultiplied_bgra(&self) -> Vec<u8> {
+        let mut pixels = self.pixels.clone();
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            let [r, g, b, a] = *pixel;
+            let scale = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
+            *pixel = [scale(b), scale(g), scale(r), a];
+        }
+        pixels
+    }
 }
 
 /// The uniform type identifiers of the containers [`decode`] reads.

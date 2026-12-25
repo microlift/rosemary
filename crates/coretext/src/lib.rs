@@ -126,6 +126,7 @@ const VARIATION_AXIS_HIDDEN: &str = "NSCTVariationAxisHidden";
 const ITALIC_TRAIT: u32 = 1 << 0;
 const BOLD_TRAIT: u32 = 1 << 1;
 const MONOSPACE_TRAIT: u32 = 1 << 10;
+const COLOR_GLYPHS_TRAIT: u32 = 1 << 13;
 const EXPANDED_TRAIT: u32 = 1 << 5;
 const CONDENSED_TRAIT: u32 = 1 << 6;
 
@@ -484,7 +485,28 @@ fn cache_guard_class() -> &'static objc::class::Class {
 }
 
 fn compute_scale(size: f64, face: &LoadedFace) -> f64 {
+    let (size, _) = drawn(size, face);
     size / f64::from(face.face().units_per_em().max(1))
+}
+
+/// The size a face's glyphs are drawn at and how far their baseline moves, in
+/// points. Core Text sets Apple's emoji an eighth of an em low, and at text
+/// sizes enlarges them by a quarter, easing back to the size asked for.
+// FIXME (ACCURACY): the font's tracking at those sizes is not applied.
+pub fn drawn(size: f64, face: &LoadedFace) -> (f64, f64) {
+    const TEXT_SIZE: f64 = 16.0;
+    const DISPLAY_SIZE: f64 = 24.0;
+    const LOWERED: f64 = -1.0 / 8.0;
+    if !face.is_apple_emoji() {
+        (size, 0.0)
+    } else if size >= DISPLAY_SIZE {
+        (size, size * LOWERED)
+    } else if size > TEXT_SIZE {
+        let eased = (DISPLAY_SIZE - size) / 2.0;
+        (size + eased, (DISPLAY_SIZE + eased * 2.0) * LOWERED)
+    } else {
+        (size * 1.25, size * 2.0 * LOWERED)
+    }
 }
 
 /// Record `entry` for `font` and tie its eviction to the font's deallocation.
@@ -673,7 +695,11 @@ pub unsafe extern "C" fn CTFontCopyPostScriptName(font: CFTypeRef) -> CFTypeRef 
 
 pub unsafe extern "C" fn CTFontGetSymbolicTraits(font: CFTypeRef) -> u32 {
     let traits = get(font, "CTFontTraitsAttribute");
-    get_number(traits, "CTFontSymbolicTrait").unwrap_or(0.0) as u32
+    let traits = get_number(traits, "CTFontSymbolicTrait").unwrap_or(0.0) as u32;
+    match loaded(font).is_some_and(|face| face.has_color_glyphs()) {
+        true => traits | COLOR_GLYPHS_TRAIT,
+        false => traits,
+    }
 }
 
 pub unsafe extern "C" fn CTFontGetUnitsPerEm(font: CFTypeRef) -> u32 {
@@ -782,6 +808,21 @@ pub unsafe extern "C" fn CTFontGetBoundingBox(font: CFTypeRef) -> NSRect {
     bounding_box(cached(font).as_ref())
 }
 
+/// The box a glyph's picture fills, if it is one.
+fn image_box(face: &LoadedFace, glyph: u16, size: f64, s: f64) -> Option<NSRect> {
+    if !face.has_color_glyphs() {
+        return None;
+    }
+    let image = fonts::glyph_image(face.face(), glyph, u16::MAX)?;
+    let (_, lowered) = drawn(size, face);
+    Some(rect(
+        image.x * s,
+        image.y * s + lowered,
+        (image.x + image.width) * s,
+        (image.y + image.height) * s + lowered,
+    ))
+}
+
 pub unsafe extern "C" fn CTFontGetBoundingRectsForGlyphs(
     font: CFTypeRef,
     _orientation: u32,
@@ -807,16 +848,19 @@ pub unsafe extern "C" fn CTFontGetBoundingRectsForGlyphs(
             (Some((face, s)), false) => {
                 // SAFETY: the caller supplies `count` glyphs.
                 let glyph = unsafe { *glyphs.add(at) };
-                face.face()
-                    .glyph_bounding_box(owned_ttf_parser::GlyphId(glyph))
-                    .map_or(NSRect::default(), |b| {
-                        rect(
-                            f64::from(b.x_min) * s,
-                            f64::from(b.y_min) * s,
-                            f64::from(b.x_max) * s,
-                            f64::from(b.y_max) * s,
-                        )
-                    })
+                let size = entry.as_ref().map_or(0.0, |entry| entry.size);
+                image_box(face, glyph, size, s).unwrap_or_else(|| {
+                    face.face()
+                        .glyph_bounding_box(owned_ttf_parser::GlyphId(glyph))
+                        .map_or(NSRect::default(), |b| {
+                            rect(
+                                f64::from(b.x_min) * s,
+                                f64::from(b.y_min) * s,
+                                f64::from(b.x_max) * s,
+                                f64::from(b.y_max) * s,
+                            )
+                        })
+                })
             }
             _ => fallback,
         };
@@ -863,7 +907,11 @@ pub unsafe extern "C" fn CTFontGetAdvancesForGlyphs(
                     .face()
                     .glyph_hor_advance(owned_ttf_parser::GlyphId(glyph))
                     .unwrap_or(0);
-                f64::from(units) * s
+                match face.is_apple_emoji() {
+                    // Core Text sets these on whole points.
+                    true => (f64::from(units) * s).round(),
+                    false => f64::from(units) * s,
+                }
             }
             _ => fallback_width,
         };
