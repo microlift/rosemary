@@ -522,6 +522,26 @@ impl Layout {
             .find(|p| p.exists())
     }
 
+    /// `-pathForResource:ofType:inDirectory:forLocalization:`: outside every
+    /// localization or in the one named, never in another.
+    pub fn resource_localized(
+        &self,
+        name: &str,
+        extension: &str,
+        directory: &str,
+        localization: &str,
+    ) -> Option<PathBuf> {
+        let leaf = match extension.is_empty() {
+            true => name.to_string(),
+            false => format!("{name}.{extension}"),
+        };
+        let localized = self.resources.join(format!("{localization}.lproj"));
+        [&self.resources, &localized]
+            .map(|root| root.join(directory).join(&leaf))
+            .into_iter()
+            .find(|path| path.exists())
+    }
+
     /// The main nib, if the `Info.plist` names one and it is there.
     ///
     /// `.nib` and `.storyboardc` are both directories in a modern bundle and a
@@ -2203,6 +2223,33 @@ pub(crate) mod class {
         path(unsafe { layout_of(receiver) }.and_then(|b| b.resource_in(name, kind, directory)))
     }
 
+    unsafe extern "C" fn path_for_resource_localized(
+        receiver: Id,
+        sel: Sel,
+        name: Id,
+        kind: Id,
+        directory: Id,
+        localization: Id,
+    ) -> Id {
+        if localization.is_null() {
+            // SAFETY: the same arguments, but for the one that is nil.
+            return unsafe { path_for_resource_in_directory(receiver, sel, name, kind, directory) };
+        }
+        // SAFETY: each argument is an `NSString` or nil.
+        let texts =
+            [name, kind, directory, localization].map(|text| unsafe { crate::string::bytes(text) });
+        let [Ok(name), Ok(kind), Ok(directory), Ok(localization)] =
+            texts.each_ref().map(|text| std::str::from_utf8(text))
+        else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: the receiver is an `NSBundle`.
+        path(
+            unsafe { layout_of(receiver) }
+                .and_then(|b| b.resource_localized(name, kind, directory, localization)),
+        )
+    }
+
     /// `-infoDictionary`: the whole `Info.plist` as objects.
     ///
     /// This was refused until `crate::objectify` existed, and the reason is
@@ -2254,6 +2301,7 @@ pub(crate) mod class {
             "pathForResource:ofType:" => path_for_resource, c"@32@0:8@16@24";
             "URLForResource:withExtension:" => url_for_resource, c"@32@0:8@16@24";
             "pathForResource:ofType:inDirectory:" => path_for_resource_in_directory, c"@40@0:8@16@24@32";
+            "pathForResource:ofType:inDirectory:forLocalization:" => path_for_resource_localized, c"@48@0:8@16@24@32@40";
             "infoDictionary" => info_dictionary, c"@16@0:8";
             "localizedInfoDictionary" => localized_info_dictionary, c"@16@0:8";
             "executableName" => executable_name, c"*16@0:8";
