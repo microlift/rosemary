@@ -619,6 +619,11 @@ const CG_ERROR_FAILURE: i32 = 1001;
 /// would go on to assume it can change the mode. The caller is expected to carry on
 /// with a window, as it does when another process holds the display.
 #[allow(non_snake_case)]
+pub extern "C" fn CGDisplayUsesForceToGray() -> u8 {
+    0
+}
+
+#[allow(non_snake_case)]
 pub unsafe extern "C" fn CGDisplayCapture(_display: u32) -> i32 {
     CG_ERROR_FAILURE
 }

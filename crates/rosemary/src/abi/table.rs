@@ -328,6 +328,21 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
         vec![rect(), S(P), rect()],
     );
     add(
+        &[
+            "CGRectCreateDictionaryRepresentation",
+            "CGRegionCreateWithRect",
+        ],
+        vec![S(P), rect()],
+    );
+    add(
+        &["CGWindowListCreateImage"],
+        vec![S(P), rect(), S(U32), S(U32), S(U32)],
+    );
+    add(
+        &["CGWindowListCreateImageFromArray"],
+        vec![S(P), rect(), S(P), S(U32)],
+    );
+    add(
         &["CFStringGetRangeOfCharacterClusterAtIndex"],
         vec![range(), S(P), S(I64), S(I64)],
     );
@@ -998,6 +1013,12 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGDataConsumerCreateWithCFData", P, P),
     sig!("CGDataProviderCopyData", P, P),
     sig!("CGDisplayCopyColorSpace", P, U32),
+    sig!("CGDisplayCreateImage", P, U32),
+    sig!("CGDisplayStreamGetRunLoopSource", P, P),
+    sig!("CGDisplayStreamStart", I32, P),
+    sig!("CGDisplayStreamStop", I32, P),
+    sig!("CGDisplayStreamUpdateGetRects", P, P, I32, P),
+    sig!("CGDisplayUsesForceToGray", BOOL),
     sig!("CGEventCreateData", P, P, P),
     sig!("CGEventCreateFromData", P, P, P),
     sig!("CGEventCreateNextEvent", P, U32),
@@ -1014,6 +1035,18 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGPDFDocumentGetNumberOfPages", U64, P),
     sig!("CGPDFDocumentGetPage", P, P, U64),
     sig!("CGPDFPageGetRotationAngle", I32, P),
+    sig!("CGPreflightScreenCaptureAccess", BOOL),
+    sig!("CGRequestScreenCaptureAccess", BOOL),
+    sig!("CGRectMakeWithDictionaryRepresentation", BOOL, P, P),
+    sig!("CGSMainConnectionID", U32),
+    sig!("_CGSDefaultConnection", U32),
+    sig!("CGSGetEventPort", I32, U32, P),
+    sig!("CGSSetDenyWindowServerConnections", I32, BOOL),
+    sig!("CGSSetWindowAlpha", I32, U32, U32, F32),
+    sig!("CGSSetWindowWarp", I32, U32, U32, I32, I32, P),
+    sig!("CGSSetWindowCaptureExcludeShape", I32, U32, U32, P),
+    sig!("CGWindowListCopyWindowInfo", P, U32, U32),
+    sig!("CGWindowListCreateDescriptionFromArray", P, P),
     sig!(
         "IOConnectCallMethod",
         I32,

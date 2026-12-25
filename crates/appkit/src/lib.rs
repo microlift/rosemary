@@ -115,6 +115,7 @@ pub mod view;
 mod view_animation;
 pub mod window;
 mod window_controller;
+mod windowserver;
 pub mod workspace;
 
 pub fn bootstrap() {
@@ -362,6 +363,7 @@ exports::exports! {
         "CGRectIntegral" => geometry::CGRectIntegral,
         "CGRectIsEmpty" => geometry::CGRectIsEmpty,
         "CGRectIsNull" => geometry::CGRectIsNull,
+        "CGDisplayUsesForceToGray" => screen::CGDisplayUsesForceToGray,
         "CGRectIntersection" => geometry::CGRectIntersection,
         "CGRectContainsPoint" => geometry::CGRectContainsPoint,
         "CGRectContainsRect" => geometry::CGRectContainsRect,
@@ -432,6 +434,7 @@ exports::exports! {
         cgcontext,
         cgpath,
         cgpaint,
+        windowserver,
         killring,
     }
 }
