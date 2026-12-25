@@ -124,7 +124,7 @@ fn audit_token(sender: Option<i32>) -> [u32; 8] {
 /// carry as a [`Reference`], then the payload.
 mod envelope {
     pub const MAGIC: u32 = 0x3372_4d43;
-    pub const VERSION: u32 = 3;
+    pub const VERSION: u32 = 4;
     /// Offsets in the fixed part.
     pub const BITS_AT: usize = 8;
     pub const ID_AT: usize = 12;
@@ -135,9 +135,21 @@ mod envelope {
     /// and how many bytes of it the message uses.
     pub const MEMORY_FD_AT: usize = 28;
     pub const MEMORY_LEN_AT: usize = 32;
-    pub const REPLY_AT: usize = 40;
+    /// Where in the memory object the payload is, or [`INLINE`] for one that
+    /// follows the references in the datagram.
+    pub const SPILL_AT: usize = 40;
+    pub const INLINE: u64 = u64::MAX;
+    pub const REPLY_AT: usize = 48;
+    /// Beside the message's own bits: this is a notification, which a kernel
+    /// sends itself and not on behalf of the task it is about.
+    pub const FROM_KERNEL: u32 = 0x0080_0000;
     pub const FIXED: usize = REPLY_AT + super::REFERENCE;
 }
+
+/// The largest message a task may send, not counting out-of-line memory: XNU's
+/// `IPC_KMSG_MAX_SPACE`. What a datagram cannot hold travels in the message's
+/// memory object.
+const MAX_INLINE: usize = 64 * 1024 * 1024;
 
 /// A port reference as it crosses: 24 bytes, never a name.
 const REFERENCE: usize = 24;
@@ -737,8 +749,11 @@ struct Carried {
     records: Vec<Record>,
     references: Vec<Reference>,
     /// The memory object's index among the datagram's descriptors, and how many
-    /// of its bytes the records use.
+    /// of its bytes the message uses.
     memory: Option<(usize, u64)>,
+    /// Where in the memory object the payload is, and its length, when the
+    /// datagram had no room for it.
+    spilled: Option<(u64, usize)>,
 }
 
 impl Carried {
@@ -747,15 +762,18 @@ impl Carried {
         records: Vec::new(),
         references: Vec::new(),
         memory: None,
+        spilled: None,
     };
 }
 
-/// The datagram for a message: the envelope, then the payload.
+/// The datagram for a message: the envelope, then the payload unless it was
+/// spilled.
 fn encode(bits: u32, id: i32, carried: &Carried, payload: &[u8]) -> Vec<u8> {
     let (memory_fd, memory_len) = match carried.memory {
         Some((index, len)) => (index as i32, len),
         None => (-1, 0),
     };
+    let (spill, payload_len) = carried.spilled.unwrap_or((envelope::INLINE, payload.len()));
     let mut wire_bytes = Vec::with_capacity(
         envelope::FIXED
             + carried.records.len() * RECORD
@@ -768,9 +786,10 @@ fn encode(bits: u32, id: i32, carried: &Carried, payload: &[u8]) -> Vec<u8> {
     wire_bytes.extend_from_slice(&id.to_le_bytes());
     wire_bytes.extend_from_slice(&(carried.records.len() as u32).to_le_bytes());
     wire_bytes.extend_from_slice(&(carried.references.len() as u32).to_le_bytes());
-    wire_bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    wire_bytes.extend_from_slice(&(payload_len as u32).to_le_bytes());
     wire_bytes.extend_from_slice(&memory_fd.to_le_bytes());
     wire_bytes.extend_from_slice(&memory_len.to_le_bytes());
+    wire_bytes.extend_from_slice(&spill.to_le_bytes());
     carried.reply.encode(&mut wire_bytes);
     for record in &carried.records {
         record.encode(&mut wire_bytes);
@@ -877,7 +896,7 @@ fn word(bytes: &[u8], at: usize) -> u32 {
 /// `msg` addresses a `mach_msg_header_t` and `send_size` readable bytes.
 unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
     let size = send_size as usize;
-    if !(HEADER..=wire::MAX_MESSAGE).contains(&size) {
+    if !(HEADER..=MAX_INLINE).contains(&size) {
         return MACH_SEND_TOO_LARGE;
     }
     // SAFETY: the caller's message, of the size it stated.
@@ -1024,6 +1043,16 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
         payload_at = at;
     }
 
+    let mut payload = &bytes[payload_at..];
+    let envelope_len = envelope::FIXED + records.len() * RECORD + references.len() * REFERENCE;
+    let mut spilled = None;
+    if envelope_len + payload.len() > wire::MAX_MESSAGE {
+        spilled = Some((memory_len, payload.len()));
+        regions.push((payload.as_ptr() as u64, payload.len() as u64));
+        memory_len += payload.len() as u64;
+        payload = &[];
+    }
+
     // Held until the send is done, so the receiver gets its own descriptor for
     // the object before this one is closed.
     let memory = match ool::gather(&regions) {
@@ -1057,8 +1086,9 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
         records,
         references,
         memory: memory_at,
+        spilled,
     };
-    let wire_bytes = encode(bits, id, &carried, &bytes[payload_at..]);
+    let wire_bytes = encode(bits, id, &carried, payload);
     if wire_bytes.len() > wire::MAX_MESSAGE {
         return failure(pending, MACH_SEND_TOO_LARGE);
     }
@@ -1165,6 +1195,88 @@ fn receive_failure(error: &std::io::Error) -> i32 {
         std::io::ErrorKind::UnexpectedEof => MACH_RCV_PORT_DIED,
         _ => MACH_RCV_INVALID_NAME,
     }
+}
+
+/// What an envelope says of the message behind it.
+struct Layout {
+    id: i32,
+    complex: bool,
+    records: Vec<Record>,
+    reference_count: usize,
+    payload_len: usize,
+    memory_fd: i32,
+    memory_len: u64,
+    /// Where in the memory object the payload is, if it is not in the datagram.
+    spill: Option<u64>,
+    from_kernel: bool,
+}
+
+impl Layout {
+    /// `None` for a datagram that is no message, or whose parts run past it.
+    fn parse(bytes: &[u8]) -> Option<Layout> {
+        if bytes.len() < envelope::FIXED
+            || word(bytes, 0) != envelope::MAGIC
+            || word(bytes, 4) != envelope::VERSION
+        {
+            return None;
+        }
+        let count = word(bytes, envelope::RECORDS_AT) as usize;
+        let reference_count = word(bytes, envelope::REFERENCES_AT) as usize;
+        let payload_len = word(bytes, envelope::PAYLOAD_AT) as usize;
+        let long = |at: usize| Some(u64::from_le_bytes(bytes[at..at + 8].try_into().ok()?));
+        let memory_len = long(envelope::MEMORY_LEN_AT)?;
+        let spill = Some(long(envelope::SPILL_AT)?).filter(|at| *at != envelope::INLINE);
+        let payload_at = envelope::FIXED + count * RECORD + reference_count * REFERENCE;
+        let holds_payload = match spill {
+            Some(at) => at
+                .checked_add(payload_len as u64)
+                .is_some_and(|end| end <= memory_len),
+            None => bytes.len() >= payload_at + payload_len,
+        };
+        if reference_count > MAX_RIGHTS || bytes.len() < payload_at || !holds_payload {
+            return None;
+        }
+        let records: Vec<Record> = (0..count)
+            .filter_map(|i| Record::decode(&bytes[envelope::FIXED + i * RECORD..]))
+            .collect();
+        if !records
+            .iter()
+            .all(|record| record.fits(reference_count, memory_len))
+        {
+            return None;
+        }
+        Some(Layout {
+            id: word(bytes, envelope::ID_AT) as i32,
+            complex: count > 0 || word(bytes, envelope::BITS_AT) & BITS_COMPLEX != 0,
+            records,
+            reference_count,
+            payload_len,
+            memory_fd: word(bytes, envelope::MEMORY_FD_AT) as i32,
+            memory_len,
+            spill,
+            from_kernel: word(bytes, envelope::BITS_AT) & envelope::FROM_KERNEL != 0,
+        })
+    }
+
+    /// The bytes of the body and its descriptors as the receiver is given them.
+    fn body(&self) -> usize {
+        match self.complex {
+            true => BODY + self.records.iter().map(Record::received_len).sum::<usize>(),
+            false => 0,
+        }
+    }
+
+    /// `msgh_size` as the receiver is given it.
+    fn size(&self) -> usize {
+        HEADER + self.body() + self.payload_len
+    }
+}
+
+/// The `msgh_size` and `msgh_id` of the next message on `port`, which stays
+/// queued. `None` when none is waiting.
+pub(super) fn waiting(port: &Receiver) -> Option<(u32, i32)> {
+    let layout = Layout::parse(&port.peek().ok()??)?;
+    Some((layout.size() as u32, layout.id))
 }
 
 /// Receive one waiting message on `rcv_name` without blocking, as a kqueue's
@@ -1275,8 +1387,31 @@ unsafe fn receive(
                 port.hold(message);
             }
         }
+    };
+    let Some(layout) = Layout::parse(&message.bytes) else {
+        return MACH_RCV_BODY_ERROR;
+    };
+    let size = layout.size();
+    // The message is destroyed, which is what dropping `message` does -
+    // including any rights it carried.
+    if !fits(size) {
         return MACH_RCV_TOO_LARGE;
     }
+    let body = layout.body();
+    let complex = layout.complex;
+    let Layout {
+        id,
+        records,
+        reference_count,
+        payload_len,
+        memory_fd,
+        memory_len,
+        spill,
+        from_kernel,
+        ..
+    } = layout;
+    let references_at = envelope::FIXED + records.len() * RECORD;
+    let payload_at = references_at + reference_count * REFERENCE;
 
     // A memory object that does not hold what its sender said makes the whole
     // message unreadable, so it is refused before any right in it is adopted.
@@ -1370,7 +1505,10 @@ unsafe fn receive(
         };
         received.write(&mut descriptors);
     }
-    drop(memory);
+    let payload = match (spill, &memory) {
+        (Some(at), Some(memory)) => memory.bytes(at, payload_len as u64),
+        _ => &message.bytes[payload_at..payload_at + payload_len],
+    };
 
     let mut bits =
         (reply.disposition as u32 & BITS_PORTS_MASK) | (MOVE_RECEIVE << BITS_LOCAL_SHIFT);
@@ -1382,11 +1520,7 @@ unsafe fn receive(
     unsafe {
         write_header(msg, bits, size as u32, reply_name, arrived_on, id);
         core::ptr::copy_nonoverlapping(descriptors.as_ptr(), msg.add(HEADER), descriptors.len());
-        core::ptr::copy_nonoverlapping(
-            message.bytes.as_ptr().add(payload_at),
-            msg.add(HEADER + body),
-            payload_len,
-        );
+        core::ptr::copy_nonoverlapping(payload.as_ptr(), msg.add(HEADER + body), payload.len());
         // The trailer, which `msgh_size` does not count and `rcv_size` must.
         write_word(msg, size, TRAILER_FORMAT_0);
         write_word(msg, size + 4, trailer_size as u32);
@@ -1604,7 +1738,7 @@ pub unsafe extern "C" fn mach_msg_destroy(msg: *mut c_void) {
         )
     };
     // SAFETY: as above, and the size is the message's own.
-    let bytes = unsafe { read_message(msg, size.clamp(HEADER, wire::MAX_MESSAGE)) };
+    let bytes = unsafe { read_message(msg, size.clamp(HEADER, MAX_INLINE)) };
 
     destroy_port(word(&bytes, 8), bits & BITS_PORTS_MASK);
     if bits & BITS_COMPLEX == 0 || bytes.len() < HEADER + BODY {
@@ -2539,6 +2673,42 @@ mod tests {
             )
         };
         (rc == MACH_MSG_SUCCESS).then_some(buf)
+    }
+
+    /// Mojo sends what fits its own buffer inline, which is more than one of
+    /// the host's datagrams holds.
+    #[test]
+    fn a_message_larger_than_a_datagram_arrives_whole() {
+        for size in [wire::MAX_MESSAGE / 2, 3 * wire::MAX_MESSAGE] {
+            sends_and_receives(size);
+        }
+    }
+
+    fn sends_and_receives(size: usize) {
+        let port = allocate_receive();
+        let payload: Vec<u8> = (0..size).map(|i| (i / 7) as u8).collect();
+        let mut sent = message(0, port, MACH_PORT_NULL, 9, &payload);
+        // SAFETY: a whole message of the size in its header.
+        let rc = unsafe { mach_msg_send(sent.as_mut_ptr().cast()) };
+        assert_eq!(rc, MACH_MSG_SUCCESS);
+
+        let mut buffer = vec![0u8; HEADER + payload.len() + TRAILER];
+        // SAFETY: as many writable bytes as stated.
+        let rc = unsafe {
+            mach_msg(
+                buffer.as_mut_ptr().cast(),
+                RCV_MSG | RCV_TIMEOUT,
+                0,
+                buffer.len() as u32,
+                port,
+                1000,
+                MACH_PORT_NULL,
+            )
+        };
+        assert_eq!(rc, MACH_MSG_SUCCESS);
+        assert_eq!(word(&buffer, 4) as usize, HEADER + payload.len());
+        assert!(buffer[HEADER..HEADER + payload.len()] == payload[..]);
+        space::destroy(port);
     }
 
     fn request_no_senders(port: Name, notify: Name) {
