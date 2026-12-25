@@ -368,6 +368,7 @@ exports::exports! {
         "NSAccessibilityRoleDescription" => accessibility::NSAccessibilityRoleDescription,
         "NSAccessibilityRoleDescriptionForUIElement" => accessibility::NSAccessibilityRoleDescriptionForUIElement,
         "NSAccessibilityUnignoredAncestor" => accessibility::NSAccessibilityUnignoredAncestor,
+        "NSAccessibilityUnignoredChildren" => accessibility::NSAccessibilityUnignoredChildren,
         "NSAccessibilityFrameInView" => accessibility::NSAccessibilityFrameInView,
         // FIXME (PORTABILITY): this needs to be ported to macOS
         #[cfg(not(target_os = "macos"))]

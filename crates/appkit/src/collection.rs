@@ -102,7 +102,7 @@ fn class_named(name: &std::ffi::CStr) -> Id {
     objc::class::ptr(objc::class::lookup(name).expect("registered before collections")) as Id
 }
 
-fn array(objects: &[Id]) -> Id {
+pub(crate) fn array(objects: &[Id]) -> Id {
     let values: Vec<_> = objects
         .iter()
         .map(|o| *o as corefoundation::base::CFTypeRef)
@@ -114,7 +114,7 @@ fn array(objects: &[Id]) -> Id {
     ) as Id)
 }
 
-fn elements(collection: Id) -> Vec<Id> {
+pub(crate) fn elements(collection: Id) -> Vec<Id> {
     // SAFETY: an array, or nil.
     unsafe { foundation::elements_of(collection) }
         .unwrap_or_default()

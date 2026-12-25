@@ -617,6 +617,12 @@ fn queued_event(mask: u64, dequeue: bool) -> Id {
     objc::arc::autorelease(event)
 }
 
+
+/// `-accessibilityFocusedWindow`: the key window, which is where the focus is.
+unsafe extern "C" fn accessibility_focused_window(_receiver: Id, _sel: Sel) -> Id {
+    crate::window::key_window()
+}
+
 /// `-nextEventMatchingMask:untilDate:inMode:dequeue:`.
 ///
 /// A program that drives its own loop - UE3 does - calls this instead of
@@ -1487,6 +1493,7 @@ pub(crate) fn install() {
         "presentationOptions" => presentation_options, c"Q16@0:8";
         "setPresentationOptions:" => set_presentation_options, c"v24@0:8Q16";
         "nextEventMatchingMask:untilDate:inMode:dequeue:" => next_event, c"@48@0:8Q16@24@32B40";
+        "accessibilityFocusedWindow" => accessibility_focused_window, c"@16@0:8";
         "windows" => windows, c"@16@0:8";
         "orderedWindows" => ordered_windows, c"@16@0:8";
         "enumerateWindowsWithOptions:usingBlock:" => enumerate_windows, c"v32@0:8Q16@?24";
