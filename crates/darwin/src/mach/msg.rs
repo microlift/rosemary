@@ -1100,10 +1100,17 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
     });
     // Last, and named by nothing in the envelope, so the receiver closes it
     // with whatever else it did not take.
+    let sockets: Vec<_> = pending
+        .iter()
+        .filter_map(|held| match held {
+            Pending::File { file, .. } => handoff::Kept::socket(file),
+            _ => None,
+        })
+        .collect();
     let moves_receive = pending
         .iter()
         .any(|held| matches!(held, Pending::Receive { .. }));
-    let token = match handoff::NEEDED && moves_receive {
+    let token = match handoff::NEEDED && (moves_receive || !sockets.is_empty()) {
         true => match handoff::Token::new() {
             Ok(token) => Some(token),
             Err(_) => return failure(pending, MACH_SEND_NO_BUFFER),
@@ -1130,15 +1137,17 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
 
     match wire::send(destination, &wire_bytes, &fds) {
         Ok(()) => {
-            let mut moved = Vec::new();
+            let mut kept = sockets;
             for held in pending {
                 match (held, &token) {
-                    (Pending::Receive { moved: right, .. }, Some(_)) => moved.push(right),
+                    (Pending::Receive { moved: right, .. }, Some(_)) => {
+                        kept.push(handoff::Kept::Right(right));
+                    }
                     (held, _) => held.commit(),
                 }
             }
             if let Some(token) = token {
-                handoff::hold(token, moved);
+                handoff::hold(token, kept);
             }
             // A send-once right is spent by the message that used it, and the
             // destination's own right is released when it was moved.
