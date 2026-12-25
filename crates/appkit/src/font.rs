@@ -2,12 +2,15 @@ use objc::object::Id;
 use objc::sel::Sel;
 
 use crate::define::{class_methods, methods};
+use crate::fonts::NORMAL_WIDTH;
 
 /// `NSFontTraitMask`.
 mod mask {
     pub const ITALIC: usize = 1;
     pub const BOLD: usize = 2;
     pub const UNBOLD: usize = 4;
+    pub const EXPANDED: usize = 0x20;
+    pub const CONDENSED: usize = 0x40;
     pub const FIXED_PITCH: usize = 0x400;
     pub const UNITALIC: usize = 0x0100_0000;
 }
@@ -16,6 +19,10 @@ mod mask {
 const REGULAR: u16 = 400;
 const SEMIBOLD: u16 = 600;
 const BOLD: u16 = 700;
+
+/// OpenType width classes, either side of [`NORMAL_WIDTH`].
+const CONDENSED_WIDTH: u16 = 3;
+const EXPANDED_WIDTH: u16 = 7;
 
 static SHARED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
@@ -58,12 +65,19 @@ unsafe extern "C" fn localized_name(_receiver: Id, _sel: Sel, family: Id, face: 
     if family.is_null() { face } else { family }
 }
 
-/// The face of `family` closest to `weight` that is italic or not, as asked.
-fn face_of(family: &str, italic: bool, weight: u16) -> Option<crate::fonts::FaceInfo> {
+/// The face of `family` closest to `width` and then `weight` that is italic or
+/// not, as asked.
+fn face_of(family: &str, italic: bool, width: u16, weight: u16) -> Option<crate::fonts::FaceInfo> {
     crate::fonts::all_faces()
         .into_iter()
         .filter(|face| face.italic == italic && face.family.eq_ignore_ascii_case(family))
-        .min_by_key(|face| face.weight.abs_diff(weight))
+        .min_by_key(|face| {
+            (
+                face.width.abs_diff(width),
+                face.weight.abs_diff(weight),
+                face.style != "Regular",
+            )
+        })
 }
 
 /// The installed face `font` is drawn with.
@@ -90,6 +104,11 @@ fn traits_of(face: &crate::fonts::FaceInfo) -> usize {
     }
     if face.monospace {
         traits |= mask::FIXED_PITCH;
+    }
+    match face.width.cmp(&NORMAL_WIDTH) {
+        std::cmp::Ordering::Less => traits |= mask::CONDENSED,
+        std::cmp::Ordering::Equal => {}
+        std::cmp::Ordering::Greater => traits |= mask::EXPANDED,
     }
     traits
 }
@@ -123,7 +142,7 @@ unsafe extern "C" fn convert_to_have(_receiver: Id, _sel: Sel, font: Id, traits:
         _ => face.weight,
     };
     let wants_bold = weight >= SEMIBOLD;
-    match face_of(&face.family, italic, weight) {
+    match face_of(&face.family, italic, face.width, weight) {
         Some(found)
             if (found.weight >= SEMIBOLD) == wants_bold && found.postscript != face.postscript =>
         {
@@ -198,7 +217,12 @@ unsafe extern "C" fn font_with_family(
         true => BOLD,
         false => opentype_weight(weight),
     };
-    if let Some(face) = face_of(&wanted, traits & mask::ITALIC != 0, weight) {
+    let width = match traits {
+        t if t & mask::CONDENSED != 0 => CONDENSED_WIDTH,
+        t if t & mask::EXPANDED != 0 => EXPANDED_WIDTH,
+        _ => NORMAL_WIDTH,
+    };
+    if let Some(face) = face_of(&wanted, traits & mask::ITALIC != 0, width, weight) {
         return font_of_face(&face, size);
     }
     // SAFETY: `family` is an NSString as required by the selector.
@@ -367,7 +391,15 @@ unsafe extern "C" fn available_members_of_font_family(_receiver: Id, _sel: Sel, 
     if faces.is_empty() {
         return std::ptr::null_mut();
     }
-    faces.sort_by_key(|face| (face.italic, face.weight.abs_diff(400)));
+    // Clients take the first of equally good members, so AppKit's order counts.
+    faces.sort_by_key(|face| {
+        (
+            face.width.abs_diff(NORMAL_WIDTH),
+            face.style != "Regular",
+            face.weight,
+            face.italic,
+        )
+    });
     faces.dedup_by(|a, b| a.postscript == b.postscript);
     let members: Vec<Id> = faces
         .iter()
@@ -624,6 +656,45 @@ unsafe extern "C" fn set_selected_font(receiver: Id, _sel: Sel, font: Id, multip
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Expected rows are AppKit's own for this family.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn condensed_members_are_marked_and_follow_the_regular_ones() {
+        crate::bootstrap();
+        let family = foundation::string::from_str("Papyrus");
+        // SAFETY: a string, and an array of the rows the selector documents.
+        let rows: Vec<(String, i64)> = unsafe {
+            let members = available_members_of_font_family(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                family,
+            );
+            let at = |array: Id, index| {
+                corefoundation::api::CFArrayGetValueAtIndex(array.cast(), index) as Id
+            };
+            (0..corefoundation::api::CFArrayGetCount(members.cast()))
+                .map(|index| {
+                    let row = at(members, index);
+                    let name = foundation::string::bytes(at(row, 0));
+                    let mut traits = 0i64;
+                    corefoundation::api::CFNumberGetValue(
+                        at(row, 3).cast(),
+                        corefoundation::collections::number_type::SINT64,
+                        (&raw mut traits).cast(),
+                    );
+                    (String::from_utf8_lossy(&name).into_owned(), traits)
+                })
+                .collect()
+        };
+        assert_eq!(
+            rows,
+            [
+                ("Papyrus".to_string(), 0),
+                ("Papyrus-Condensed".to_string(), mask::CONDENSED as i64),
+            ]
+        );
+    }
 
     #[test]
     fn shared_font_manager_is_stable() {
