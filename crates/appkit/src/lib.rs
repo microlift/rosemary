@@ -71,6 +71,7 @@ pub mod image;
 mod input_context;
 mod keyloop;
 pub mod keymap;
+mod killring;
 mod label;
 pub mod layer;
 mod layout;
@@ -428,6 +429,7 @@ exports::exports! {
         cgcontext,
         cgpath,
         cgpaint,
+        killring,
     }
 }
 
