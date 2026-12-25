@@ -427,23 +427,33 @@ pub unsafe extern "C" fn SCDynamicStoreCopyComputerName(
 ) -> CFTypeRef {
     /// `kCFStringEncodingUTF8`.
     const UTF8: u32 = 0x0800_0100;
-    let mut buffer = [0u8; 256];
-    // SAFETY: a buffer described by its own length, one byte kept for the NUL.
-    if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len() - 1) } != 0 {
+    let Some(name) = host_label() else {
         return std::ptr::null();
-    }
-    let end = buffer
-        .iter()
-        .position(|b| *b == 0 || *b == b'.')
-        .unwrap_or(0);
-    if end == 0 {
-        return std::ptr::null();
-    }
+    };
     if !encoding.is_null() {
         // SAFETY: writable, per the caller.
         unsafe { encoding.write(UTF8) };
     }
-    crate::string::from_bytes(&buffer[..end], false)
+    crate::string::from_bytes(&name, false)
+}
+
+/// The first label of the host's name.
+fn host_label() -> Option<Vec<u8>> {
+    let mut buffer = [0u8; 256];
+    // SAFETY: a buffer described by its own length, one byte kept for the NUL.
+    if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len() - 1) } != 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|b| *b == 0 || *b == b'.')?;
+    (end != 0).then(|| buffer[..end].to_vec())
+}
+
+/// `CFStringRef SCDynamicStoreCopyLocalHostName(SCDynamicStoreRef)`: the
+/// Bonjour name, which is the host's without its domain.
+pub unsafe extern "C" fn SCDynamicStoreCopyLocalHostName(_store: CFTypeRef) -> CFTypeRef {
+    host_label().map_or(std::ptr::null(), |name| {
+        crate::string::from_bytes(&name, false)
+    })
 }
 
 /// `CFStringRef SCDynamicStoreCopyConsoleUser(SCDynamicStoreRef, uid_t *, gid_t *)`
@@ -487,6 +497,34 @@ std::thread_local! {
 /// other entry point here that fails leaves the previous status in place.
 pub extern "C" fn SCError() -> i32 {
     LAST_STATUS.with(|last| last.get())
+}
+
+/// `const char *SCErrorString(int)`: SystemConfiguration's words for its own
+/// codes, and `strerror`'s for the rest.
+pub extern "C" fn SCErrorString(status: i32) -> *const std::ffi::c_char {
+    let text = match status {
+        status::OK => c"Success!",
+        1001 => c"Failed!",
+        status::INVALID_ARGUMENT => c"Invalid argument",
+        1003 => c"Permission denied",
+        1004 => c"No such key",
+        1005 => c"Key already defined",
+        1006 => c"Lock already held",
+        1007 => c"Lock required for this operation",
+        2001 => c"Configuration daemon session not active",
+        2002 => c"Configuration daemon not (no longer) available",
+        2003 => c"Notifier is currently active",
+        3001 => c"Preference session not active",
+        3002 => c"Preferences update currently in progress",
+        3003 => c"Configuration file not found",
+        3004 => c"No such link",
+        3005 => c"Write attempted on stale version of object",
+        3006 => c"Maximum link count exceeded",
+        4001 => c"Network reachability cannot be determined",
+        // SAFETY: answers a string for any number.
+        errno => return unsafe { libc::strerror(errno) },
+    };
+    text.as_ptr()
 }
 
 /// NULL, recording that an argument was not one the call takes.
@@ -861,6 +899,11 @@ const KEY_STRINGS: &[(&str, &str)] = &[
     ("_kSCPropNetProxiesSOCKSEnable", "SOCKSEnable"),
     ("_kSCPropNetProxiesSOCKSPort", "SOCKSPort"),
     ("_kSCPropNetProxiesSOCKSProxy", "SOCKSProxy"),
+    // Proxy discovery.
+    (
+        "_kSCPropNetProxiesProxyAutoDiscoveryEnable",
+        "ProxyAutoDiscoveryEnable",
+    ),
 ];
 
 /// The `kSC*` globals, as `(Mach-O name, address)`.
@@ -909,6 +952,8 @@ exports::exports! {
         "SCNetworkInterfaceCopyAll" => SCNetworkInterfaceCopyAll,
         "SCNetworkInterfaceGetBSDName" => SCNetworkInterfaceGetBSDName,
         "SCNetworkInterfaceGetHardwareAddressString" => SCNetworkInterfaceGetHardwareAddressString,
+        "SCDynamicStoreCopyLocalHostName" => SCDynamicStoreCopyLocalHostName,
+        "SCErrorString" => SCErrorString,
         "SCNetworkInterfaceGetInterfaceType" => SCNetworkInterfaceGetInterfaceType,
     }
 }
