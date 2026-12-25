@@ -516,6 +516,15 @@ pub unsafe extern "C" fn queue_create(label: *const c_char, attr: u64) -> u64 {
     new(&label, attr == concurrent_attr(), false)
 }
 
+/// `dispatch_queue_attr_t dispatch_queue_attr_make_with_qos_class(
+/// dispatch_queue_attr_t, dispatch_qos_class_t, int relative_priority)`.
+///
+/// FIXME (ACCURACY): queues here have no quality of service of their own, so
+/// the attribute comes back without it.
+pub unsafe extern "C" fn attr_make_with_qos_class(attr: u64, _qos: u32, _relative: i32) -> u64 {
+    attr
+}
+
 /// `void dispatch_suspend(dispatch_object_t)`.
 pub unsafe extern "C" fn suspend(handle: u64) {
     if super::source::suspend(handle) {

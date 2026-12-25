@@ -104,6 +104,7 @@ exports::exports! {
         // Its own underscore, in addition to Mach-O's.
         "_dispatch_is_fork_of_multithreaded_parent" => is_fork_of_multithreaded_parent,
         "dispatch_queue_create" => queue::queue_create,
+        "dispatch_queue_attr_make_with_qos_class" => queue::attr_make_with_qos_class,
         "dispatch_queue_create_with_target" => queue::queue_create_with_target,
         "dispatch_queue_get_label" => queue::queue_get_label,
         "dispatch_get_global_queue" => queue::get_global_queue,

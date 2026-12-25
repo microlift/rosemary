@@ -2447,6 +2447,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("difftime", F64, I64, I64),
     sig!("dirname", P, P),
     sig!("dirname_r", P, P, P),
+    sig!("dispatch_queue_attr_make_with_qos_class", P, P, U32, I32),
     sig!("dispatch_get_context", P, P),
     sig!("dispatch_get_global_queue", P, I64, U64),
     sig!("_dispatch_is_fork_of_multithreaded_parent", BOOL),
