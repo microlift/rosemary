@@ -1,4 +1,5 @@
 pub mod codesign;
+pub mod file_keychain;
 pub mod keychain;
 mod requirement;
 pub mod status;
@@ -8,6 +9,7 @@ pub mod trust;
 
 exports::group! {
     codesign,
+    file_keychain,
     keychain,
     status,
     task,

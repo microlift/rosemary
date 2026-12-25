@@ -3257,6 +3257,7 @@ dependencies = [
  "getrandom 0.3.4",
  "machish",
  "objc",
+ "posix",
  "prefix",
  "rustls",
  "rustls-pki-types",

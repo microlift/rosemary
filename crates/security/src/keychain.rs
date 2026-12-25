@@ -7,14 +7,14 @@ use std::sync::Mutex;
 use corefoundation::base::CFTypeRef;
 
 /// `OSStatus`, in the two values these calls answer with.
-type OSStatus = i32;
-const SUCCESS: OSStatus = 0;
+pub(crate) type OSStatus = i32;
+pub(crate) const SUCCESS: OSStatus = 0;
 /// `errSecItemNotFound`.
-const ITEM_NOT_FOUND: OSStatus = -25300;
+pub(crate) const ITEM_NOT_FOUND: OSStatus = -25300;
 /// `errSecDuplicateItem`.
-const DUPLICATE_ITEM: OSStatus = -25299;
+pub(crate) const DUPLICATE_ITEM: OSStatus = -25299;
 /// `errSecParam`.
-const PARAM: OSStatus = -50;
+pub(crate) const PARAM: OSStatus = -50;
 
 /// The attribute names a query is built from, as their documented string
 /// values.
@@ -149,10 +149,20 @@ pub const KEYS: &[(&str, &str)] = &[
 /// exactly these, and an item that matched on more would be one a caller could
 /// never find again after storing it with a label it did not repeat.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct Identity {
+pub(crate) struct Identity {
     class: String,
-    service: String,
-    account: String,
+    pub(crate) service: String,
+    pub(crate) account: String,
+}
+
+impl Identity {
+    pub(crate) fn generic(service: String, account: String) -> Self {
+        Self {
+            class: "genp".to_string(),
+            service,
+            account,
+        }
+    }
 }
 
 static ITEMS: Mutex<BTreeMap<Identity, Vec<u8>>> = Mutex::new(BTreeMap::new());
@@ -163,6 +173,42 @@ fn items() -> std::sync::MutexGuard<'static, BTreeMap<Identity, Vec<u8>>> {
         *ITEMS.lock().unwrap_or_else(|e| e.into_inner()) = load();
     });
     ITEMS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The first generic password matching the names given; `None` matches any.
+pub(crate) fn find_generic(
+    service: Option<&str>,
+    account: Option<&str>,
+) -> Option<(Identity, Vec<u8>)> {
+    items()
+        .iter()
+        .find(|(identity, _)| {
+            identity.class == "genp"
+                && service.is_none_or(|service| identity.service == service)
+                && account.is_none_or(|account| identity.account == account)
+        })
+        .map(|(identity, value)| (identity.clone(), value.clone()))
+}
+
+/// Store `value`, or `false` if there is an item of that identity.
+pub(crate) fn add(identity: Identity, value: Vec<u8>) -> bool {
+    let mut items = items();
+    if items.contains_key(&identity) {
+        return false;
+    }
+    items.insert(identity, value);
+    save(&items);
+    true
+}
+
+/// Delete the item, or `false` if there is none.
+pub(crate) fn remove(identity: &Identity) -> bool {
+    let mut items = items();
+    let removed = items.remove(identity).is_some();
+    if removed {
+        save(&items);
+    }
+    removed
 }
 
 fn store_path() -> PathBuf {
@@ -306,13 +352,10 @@ pub unsafe extern "C" fn SecItemAdd(attributes: CFTypeRef, result: *mut CFTypeRe
     let Some(data) = (unsafe { value_data(attributes) }) else {
         return PARAM;
     };
-    let mut items = items();
-    if items.contains_key(&identity) {
-        return DUPLICATE_ITEM;
+    match add(identity, data) {
+        true => SUCCESS,
+        false => DUPLICATE_ITEM,
     }
-    items.insert(identity, data);
-    save(&items);
-    SUCCESS
 }
 
 /// `OSStatus SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result)`.
@@ -358,12 +401,10 @@ pub unsafe extern "C" fn SecItemDelete(query: CFTypeRef) -> OSStatus {
         return PARAM;
     }
     let identity = unsafe { identity_of(query) };
-    let mut items = items();
-    if items.remove(&identity).is_none() {
-        return ITEM_NOT_FOUND;
+    match remove(&identity) {
+        true => SUCCESS,
+        false => ITEM_NOT_FOUND,
     }
-    save(&items);
-    SUCCESS
 }
 
 /// `OSStatus SecItemUpdate(CFDictionaryRef query, CFDictionaryRef changes)`.
