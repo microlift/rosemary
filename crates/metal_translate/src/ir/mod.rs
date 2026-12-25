@@ -610,6 +610,12 @@ pub enum FloatUnaryOp {
     Asin,
     Acos,
     Atan,
+    Sinh,
+    Cosh,
+    Tanh,
+    Asinh,
+    Acosh,
+    Atanh,
     Floor,
     Ceil,
     /// Metal's `round`: to nearest, halfway cases away from zero.
