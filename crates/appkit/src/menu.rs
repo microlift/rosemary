@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::ptr;
 
 use foundation::geometry::NSPoint;
 use objc::object::Id;
@@ -193,12 +194,48 @@ unsafe extern "C" fn remove_all_items(receiver: Id, _sel: Sel) {
     }
 }
 
-unsafe extern "C" fn index_of_item(receiver: Id, _sel: Sel, item: Id) -> isize {
-    let list = items_of(receiver);
-    list.values
+/// The index of this menu's first item that `wanted` accepts, or -1.
+fn index_where(receiver: Id, wanted: impl Fn(&MenuItem) -> bool) -> isize {
+    items_of(receiver)
+        .values
         .iter()
-        .position(|v| *v == item as *const c_void)
+        .position(|item| wanted(item_of(*item as Id)))
         .map_or(-1, |at| at as isize)
+}
+
+unsafe extern "C" fn index_of_item(receiver: Id, _sel: Sel, item: Id) -> isize {
+    index_where(receiver, |i| ptr::eq(i, item as *const MenuItem))
+}
+
+unsafe extern "C" fn index_of_item_with_tag(receiver: Id, _sel: Sel, tag: isize) -> isize {
+    index_where(receiver, |i| i.tag == tag)
+}
+
+unsafe extern "C" fn index_of_item_with_submenu(receiver: Id, _sel: Sel, submenu: Id) -> isize {
+    index_where(receiver, |i| i.submenu == submenu)
+}
+
+/// `-indexOfItemWithTarget:andAction:`, where a null action is any action.
+unsafe extern "C" fn index_of_item_with_target(
+    receiver: Id,
+    _sel: Sel,
+    target: Id,
+    action: Sel,
+) -> isize {
+    index_where(receiver, |i| {
+        i.target == target && (action.is_null() || i.action == action)
+    })
+}
+
+unsafe extern "C" fn index_of_item_with_represented(receiver: Id, _sel: Sel, object: Id) -> isize {
+    let is_equal = objc::sel::get("isEqual:");
+    index_where(receiver, |i| {
+        i.represented == object
+            || !object.is_null()
+                && !i.represented.is_null()
+                // SAFETY: `BOOL (id, SEL, id)` on two live objects.
+                && unsafe { objc::msg_send!(i.represented, is_equal, object => Id; u8) } != 0
+    })
 }
 
 /// `-itemWithTag:`, searching this menu and then its submenus.
@@ -247,9 +284,7 @@ unsafe extern "C" fn index_of_item_with_title(receiver: Id, sel: Sel, title: Id)
     // SAFETY: `-itemWithTitle:` is `id (id, SEL, id)`.
     let found = unsafe { item_with_title(receiver, sel, title) };
     match found.is_null() {
-        // `NSNotFound` is `NSIntegerMax` and not -1, which is the value a
-        // caller compares against.
-        true => isize::MAX,
+        true => -1,
         // SAFETY: `-indexOfItem:` is `NSInteger (id, SEL, id)`, and `found` is
         // an item of this menu.
         false => unsafe { index_of_item(receiver, sel, found) },
@@ -597,19 +632,6 @@ unsafe extern "C" fn set_item_view(receiver: Id, _sel: Sel, view: Id) {
     item.view = objc::arc::retain(view);
 }
 
-/// `-indexOfItemWithSubmenu:`, `-indexOfItem:` asked the other way round.
-///
-/// How a caller finds where a submenu was attached so it can replace or remove it
-/// - `-1` for a submenu this menu does not hold, which is the convention every
-/// `indexOf` on `NSMenu` uses.
-unsafe extern "C" fn index_of_item_with_submenu(receiver: Id, _sel: Sel, submenu: Id) -> isize {
-    items_of(receiver)
-        .values
-        .iter()
-        .position(|value| item_of(*value as Id).submenu == submenu)
-        .map_or(-1, |at| at as isize)
-}
-
 unsafe extern "C" fn autoenables_items(receiver: Id, _sel: Sel) -> u8 {
     (menu_of(receiver).no_autoenable == 0) as u8
 }
@@ -887,6 +909,10 @@ pub(crate) fn install() {
         "removeItemAtIndex:" => remove_item_at_index, c"v24@0:8q16";
         "removeAllItems" => remove_all_items, c"v16@0:8";
         "indexOfItem:" => index_of_item, c"q24@0:8@16";
+        "indexOfItemWithTag:" => index_of_item_with_tag, c"q24@0:8q16";
+        "indexOfItemWithSubmenu:" => index_of_item_with_submenu, c"q24@0:8@16";
+        "indexOfItemWithTarget:andAction:" => index_of_item_with_target, c"q32@0:8@16:24";
+        "indexOfItemWithRepresentedObject:" => index_of_item_with_represented, c"q24@0:8@16";
         "itemWithTag:" => item_with_tag, c"@24@0:8q16";
         "itemWithTitle:" => item_with_title, c"@24@0:8@16";
         "indexOfItemWithTitle:" => index_of_item_with_title, c"q24@0:8@16";
@@ -909,7 +935,6 @@ pub(crate) fn install() {
         "performKeyEquivalent:" => perform_key_equivalent, c"c24@0:8@16";
         "performActionForItemAtIndex:" => perform_action_for_item_at_index, c"v24@0:8q16";
         "setSubmenu:forItem:" => ignored_object, c"v32@0:8@16@24";
-        "indexOfItemWithSubmenu:" => index_of_item_with_submenu, c"q24@0:8@16";
         "font" => menu_font, c"@16@0:8";
         "setFont:" => crate::props::set_retained, c"v24@0:8@16";
     });
@@ -1478,6 +1503,26 @@ mod tests {
         // SAFETY: `-setTag:` is `void (id, SEL, NSInteger)`.
         unsafe { set_item_tag(object, objc::sel::get("setTag:"), tag) };
         object
+    }
+
+    #[test]
+    fn an_item_a_menu_has_not_got_is_at_minus_one() {
+        crate::bootstrap();
+        let new = |class: &std::ffi::CStr| {
+            objc::object::create_instance(objc::class::lookup(class).expect("declared"), 0)
+        };
+        let (menu, first, second) = (new(c"NSMenu"), new(c"NSMenuItem"), new(c"NSMenuItem"));
+        item_of(second).tag = 7;
+        let sel = objc::sel::get("indexOfItemWithTag:");
+        // SAFETY: a menu and items made here.
+        unsafe {
+            add_item(menu, objc::sel::get("addItem:"), first);
+            add_item(menu, objc::sel::get("addItem:"), second);
+            assert_eq!(index_of_item_with_tag(menu, sel, 7), 1);
+            assert_eq!(index_of_item_with_tag(menu, sel, 8), -1);
+            let title = foundation::string::from_str("absent");
+            assert_eq!(index_of_item_with_title(menu, sel, title), -1);
+        }
     }
 
     #[test]
