@@ -351,6 +351,7 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
         vec![rect(), rect(), S(F64), S(F64)],
     );
     add(&["CGRectIntegral", "NSIntegralRect"], vec![rect(), rect()]);
+    add(&["NSIntegralRectWithOptions"], vec![rect(), rect(), S(I64)]);
     add(&["NSIntersectionRange"], vec![range(), range(), range()]);
     add(
         &["CFStringFind"],

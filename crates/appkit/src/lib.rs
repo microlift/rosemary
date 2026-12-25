@@ -351,6 +351,7 @@ exports::exports! {
         "NSContainsRect" => geometry::NSContainsRect,
         "NSIntersectsRect" => geometry::NSIntersectsRect,
         "NSIntegralRect" => geometry::NSIntegralRect,
+        "NSIntegralRectWithOptions" => geometry::NSIntegralRectWithOptions,
         "NSEqualPoints" => geometry::NSEqualPoints,
         "NSEqualSizes" => geometry::NSEqualSizes,
         "NSIntersectionRange" => geometry::NSIntersectionRange,

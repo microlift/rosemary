@@ -480,6 +480,72 @@ pub unsafe extern "C" fn NSIntegralRect(rect: NSRect) -> NSRect {
     unsafe { CGRectIntegral(rect) }
 }
 
+/// `NSAlignmentOptions`: a bit for each of [`Edge`]'s, at each of these.
+mod alignment {
+    pub const INWARD: u32 = 0;
+    pub const OUTWARD: u32 = 8;
+    pub const NEAREST: u32 = 16;
+    /// `NSAlignRectFlipped`: which way a half rounds vertically.
+    pub const FLIPPED: u64 = 1 << 63;
+}
+
+/// The order `NSAlignmentOptions` lists what it aligns in.
+#[derive(Clone, Copy)]
+enum Edge {
+    MinX,
+    MinY,
+    MaxX,
+    MaxY,
+    Width,
+    Height,
+}
+
+/// `value` rounded as `options` says for `edge`, or `None` when they do not
+/// name it.
+fn aligned(value: f64, edge: Edge, options: u64) -> Option<f64> {
+    let asks = |how: u32| options & 1 << (how + edge as u32) != 0;
+    let minimum = matches!(edge, Edge::MinX | Edge::MinY);
+    if asks(alignment::INWARD) {
+        return Some(if minimum { value.ceil() } else { value.floor() });
+    }
+    if asks(alignment::OUTWARD) {
+        return Some(if minimum { value.floor() } else { value.ceil() });
+    }
+    let down = options & alignment::FLIPPED != 0 && matches!(edge, Edge::MinY | Edge::MaxY);
+    asks(alignment::NEAREST).then(|| match down {
+        true => (value - 0.5).ceil(),
+        false => (value + 0.5).floor(),
+    })
+}
+
+/// One axis of [`NSIntegralRectWithOptions`]: two of its minimum, maximum and
+/// length are named, and settle the third.
+fn aligned_span(at: f64, length: f64, [low, high, size]: [Edge; 3], options: u64) -> (f64, f64) {
+    let low = aligned(at, low, options);
+    let high = aligned(at + length, high, options);
+    let size = aligned(length, size, options);
+    match (low, high, size) {
+        (Some(low), Some(high), _) => (low, (high - low).max(0.0)),
+        (Some(low), None, Some(size)) => (low, size),
+        (None, Some(high), Some(size)) => (high - size, size),
+        _ => (at, length),
+    }
+}
+
+/// `NSRect NSIntegralRectWithOptions(NSRect, NSAlignmentOptions)`.
+#[allow(non_snake_case)]
+pub extern "C" fn NSIntegralRectWithOptions(rect: NSRect, options: u64) -> NSRect {
+    let (origin, size) = (rect.origin, rect.size);
+    let across = [Edge::MinX, Edge::MaxX, Edge::Width];
+    let up = [Edge::MinY, Edge::MaxY, Edge::Height];
+    let (x, width) = aligned_span(origin.x, size.width, across, options);
+    let (y, height) = aligned_span(origin.y, size.height, up, options);
+    NSRect {
+        origin: NSPoint { x, y },
+        size: NSSize { width, height },
+    }
+}
+
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn NSEqualPoints(a: NSPoint, b: NSPoint) -> u8 {
     (a.x == b.x && a.y == b.y) as u8
