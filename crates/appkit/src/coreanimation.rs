@@ -249,7 +249,18 @@ struct Node {
     masked_corners: u64,
     /// The contents' alpha is ignored and the layer is drawn opaque.
     contents_opaque: bool,
+    /// The part of the contents shown, in units of their size.
+    contents_rect: NSRect,
 }
+
+/// All of a layer's contents, as `-contentsRect` names it.
+const WHOLE_CONTENTS: NSRect = NSRect {
+    origin: NSPoint { x: 0.0, y: 0.0 },
+    size: NSSize {
+        width: 1.0,
+        height: 1.0,
+    },
+};
 
 impl Default for Node {
     fn default() -> Node {
@@ -286,6 +297,7 @@ impl Default for Node {
             geometry_flipped: false,
             masked_corners: ALL_CORNERS,
             contents_opaque: false,
+            contents_rect: WHOLE_CONTENTS,
         }
     }
 }
@@ -1177,6 +1189,24 @@ unsafe extern "C" fn masked_corners(receiver: Id, _sel: Sel) -> u64 {
 unsafe extern "C" fn set_masked_corners(receiver: Id, _sel: Sel, value: u64) {
     with_node(receiver, |node| node.masked_corners = value & ALL_CORNERS);
     changed_metadata(receiver);
+}
+
+unsafe extern "C" fn contents_unit_rect(receiver: Id, _sel: Sel) -> NSRect {
+    read_node(receiver, |node| {
+        node.map_or(WHOLE_CONTENTS, |node| node.contents_rect)
+    })
+}
+
+unsafe extern "C" fn set_contents_unit_rect(receiver: Id, _sel: Sel, rect: NSRect) {
+    if rect != WHOLE_CONTENTS {
+        eprintln!("rosemary: appkit: layer contentsRect {rect:?} is not drawn");
+    }
+    if with_node(receiver, |node| {
+        std::mem::replace(&mut node.contents_rect, rect)
+    }) != rect
+    {
+        changed(receiver);
+    }
 }
 
 unsafe extern "C" fn contents_opaque(receiver: Id, _sel: Sel) -> u8 {
@@ -4379,6 +4409,9 @@ pub(crate) fn install() {
         "setGeometryFlipped:" => set_geometry_flipped, c"v20@0:8c16";
         "maskedCorners" => masked_corners, c"Q16@0:8";
         "setMaskedCorners:" => set_masked_corners, c"v24@0:8Q16";
+        "contentsRect" => contents_unit_rect, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
+        "setContentsRect:" => set_contents_unit_rect,
+            c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "contentsOpaque" => contents_opaque, c"c16@0:8";
         "setContentsOpaque:" => set_contents_opaque, c"v20@0:8c16";
         "insertSublayer:atIndex:" => insert_sublayer_at_index, c"v28@0:8@16I24";
