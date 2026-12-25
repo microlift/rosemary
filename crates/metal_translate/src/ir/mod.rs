@@ -350,6 +350,7 @@ pub enum Builtin {
     SampleId,
     SampleMask,
     Depth,
+    Stencil,
     RenderTargetArrayIndex,
     ViewportArrayIndex,
     ThreadPositionInGrid,

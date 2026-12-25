@@ -563,6 +563,7 @@ fn query_target(
                 demote.shader_demote_to_helper_invocation == vk::TRUE;
         }
     }
+    target.shader_stencil_export = has_extension(extensions, ash::ext::shader_stencil_export::NAME);
     target
 }
 
@@ -600,6 +601,7 @@ fn target_profile(version: (u8, u8)) -> metal_translate::TargetProfile {
         multi_viewport: false,
         shader_output_viewport_index: false,
         demote_to_helper_invocation: false,
+        shader_stencil_export: false,
         group_non_uniform: false,
         image_1d: true,
         image_query: true,

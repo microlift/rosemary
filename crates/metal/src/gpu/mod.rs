@@ -715,6 +715,9 @@ impl Gpu {
         if target.vulkan_version < (1, 2) && target.shader_output_viewport_index {
             enabled.push(ash::ext::shader_viewport_index_layer::NAME.as_ptr());
         }
+        if target.shader_stencil_export {
+            enabled.push(ash::ext::shader_stencil_export::NAME.as_ptr());
+        }
         if target.vulkan_version < (1, 3) && target.demote_to_helper_invocation {
             enabled.push(ash::ext::shader_demote_to_helper_invocation::NAME.as_ptr());
         }

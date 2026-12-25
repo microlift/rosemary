@@ -1892,6 +1892,7 @@ fn builtin_named(name: &str, stage: Stage) -> Option<Builtin> {
         ("base_instance", Stage::Vertex) => Builtin::BaseInstance,
         ("render_target_array_index", _) => Builtin::RenderTargetArrayIndex,
         ("viewport_array_index", _) => Builtin::ViewportArrayIndex,
+        ("stencil", Stage::Fragment) => Builtin::Stencil,
         ("front_facing", Stage::Fragment) => Builtin::FrontFacing,
         ("point_coord", Stage::Fragment) => Builtin::PointCoord,
         ("sample_id", Stage::Fragment) => Builtin::SampleId,

@@ -60,6 +60,8 @@ pub struct TargetProfile {
     pub multi_viewport: bool,
     pub shader_output_viewport_index: bool,
     pub demote_to_helper_invocation: bool,
+    /// `VK_EXT_shader_stencil_export`.
+    pub shader_stencil_export: bool,
     /// Vulkan 1.1 subgroup operations support `GroupNonUniform` when the
     /// physical device reports the basic operation for the shader stage.
     pub group_non_uniform: bool,
@@ -107,6 +109,7 @@ impl TargetProfile {
             multi_viewport: false,
             shader_output_viewport_index: false,
             demote_to_helper_invocation: false,
+            shader_stencil_export: false,
             group_non_uniform: false,
             image_1d: true,
             image_query: true,
@@ -145,6 +148,7 @@ impl TargetProfile {
                 self.shader_output_viewport_index && self.vulkan_version < (1, 2)
             }
             "DemoteToHelperInvocation" => self.demote_to_helper_invocation,
+            "StencilExportEXT" => self.shader_stencil_export,
             "GroupNonUniform" => self.group_non_uniform,
             "Image1D" => self.image_1d,
             // Every Vulkan implementation supports texel buffers.
@@ -164,6 +168,7 @@ impl TargetProfile {
                 self.variable_pointers_storage_buffer || self.variable_pointers
             }
             "SPV_EXT_demote_to_helper_invocation" => self.demote_to_helper_invocation,
+            "SPV_EXT_shader_stencil_export" => self.shader_stencil_export,
             "SPV_EXT_shader_viewport_index_layer" => {
                 self.shader_output_viewport_index && self.vulkan_version < (1, 2)
             }
@@ -478,6 +483,11 @@ fn emit_entry(
         emitter
             .builder
             .execution_mode(function_id, ExecutionMode::DepthReplacing, []);
+    }
+    if emitter.writes_stencil {
+        emitter
+            .builder
+            .execution_mode(function_id, ExecutionMode::StencilRefReplacingEXT, []);
     }
     // Reflection is read from the completed module, so every declaration made
     // by any emitter path is reported without a second feature list to update.

@@ -382,6 +382,12 @@ impl Emitter {
                 self.writes_depth = true;
                 BuiltIn::FragDepth
             }
+            (Builtin::Stencil, _) => {
+                self.capability(Capability::StencilExportEXT)?;
+                self.extension("SPV_EXT_shader_stencil_export");
+                self.writes_stencil = true;
+                BuiltIn::FragStencilRefEXT
+            }
             (Builtin::RenderTargetArrayIndex, _) => {
                 self.capability(Capability::Geometry)?;
                 BuiltIn::Layer

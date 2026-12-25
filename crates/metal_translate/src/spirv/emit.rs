@@ -64,6 +64,7 @@ pub(super) struct Emitter {
     pub(super) return_type: Option<Type>,
     /// Vulkan requires a fragment shader which writes depth to say so.
     pub(super) writes_depth: bool,
+    pub(super) writes_stencil: bool,
 }
 
 impl Emitter {
@@ -104,6 +105,7 @@ impl Emitter {
             stage_outputs: Vec::new(),
             return_type: None,
             writes_depth: false,
+            writes_stencil: false,
         }
     }
 
