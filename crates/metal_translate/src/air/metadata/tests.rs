@@ -89,7 +89,10 @@ fn decodes_a_fragment_stage_interface_from_metadata() {
         interface.outputs,
         vec![StageOutput {
             field: Some(0),
-            binding: StageBinding::RenderTarget { index: 0 },
+            binding: StageBinding::RenderTarget {
+                index: 0,
+                source: 0
+            },
             name: None,
             invariant: false,
         }]

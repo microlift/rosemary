@@ -343,9 +343,11 @@ pub enum StageBinding {
         location: u32,
         interpolation: Option<Interpolation>,
     },
-    /// A fragment colour attachment.
+    /// A fragment colour attachment, and which of its blend equation's
+    /// sources this is: `[[index(n)]]`.
     RenderTarget {
         index: u32,
+        source: u32,
     },
     Builtin(Builtin),
 }

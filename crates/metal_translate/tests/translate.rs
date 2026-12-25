@@ -889,7 +889,10 @@ fn source_msl_preprocessor_macros_replace_defaults() {
     let fragment = &module.entries[1];
     assert_eq!(
         fragment.outputs[0].binding,
-        metal_translate::ir::StageBinding::RenderTarget { index: 3 }
+        metal_translate::ir::StageBinding::RenderTarget {
+            index: 3,
+            source: 0
+        }
     );
 }
 

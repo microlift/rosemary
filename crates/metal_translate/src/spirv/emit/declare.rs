@@ -298,12 +298,19 @@ impl Emitter {
                     }
                 }
             }
-            StageBinding::RenderTarget { index } => {
+            StageBinding::RenderTarget { index, source } => {
                 self.builder.decorate(
                     variable,
                     Decoration::Location,
                     [SpirvOperand::LiteralBit32(index)],
                 );
+                if source != 0 {
+                    self.builder.decorate(
+                        variable,
+                        Decoration::Index,
+                        [SpirvOperand::LiteralBit32(source)],
+                    );
+                }
             }
             StageBinding::Builtin(builtin) => {
                 let builtin = self.spirv_builtin(builtin, stage)?;

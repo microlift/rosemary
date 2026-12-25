@@ -273,6 +273,12 @@ pub(super) fn output_binding(
             Some(Item::Number(index)) => Ok(StageBinding::RenderTarget {
                 index: u32::try_from(*index)
                     .map_err(|_| semantic("AIR render target index does not fit in 32 bits"))?,
+                source: match items.get(2) {
+                    Some(Item::Number(source)) => u32::try_from(*source).map_err(|_| {
+                        semantic("AIR render target source does not fit in 32 bits")
+                    })?,
+                    _ => 0,
+                },
             }),
             _ => Err(semantic("AIR render target has no index")),
         },

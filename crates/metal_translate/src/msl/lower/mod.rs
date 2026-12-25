@@ -1702,7 +1702,10 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             (ty @ (Ty::Scalar(_) | Ty::Vector(..)), Stage::Vertex | Stage::Fragment) => {
                 let binding = match self.stage {
                     Stage::Vertex => StageBinding::Builtin(Builtin::Position),
-                    _ => StageBinding::RenderTarget { index: 0 },
+                    _ => StageBinding::RenderTarget {
+                        index: 0,
+                        source: 0,
+                    },
                 };
                 entry.outputs.push(StageOutput {
                     field: None,
@@ -1722,6 +1725,23 @@ impl<'c, 'p> Lowerer<'c, 'p> {
         Ok(())
     }
 
+    /// `[[index(n)]]`: which source of its attachment's blending an output is.
+    fn blend_source(&self, field: &Field) -> Result<u32> {
+        let Some(attribute) = field.attributes.iter().find(|a| a.name == "index") else {
+            return Ok(0);
+        };
+        match attribute.args.as_slice() {
+            [index] => match self.context.const_index(index)? {
+                source @ (0 | 1) => Ok(source),
+                _ => Err(syntax_error(
+                    attribute.line,
+                    "a blend source other than 0 and 1",
+                )),
+            },
+            _ => Err(syntax_error(attribute.line, "index() needs an index")),
+        }
+    }
+
     fn stage_output(
         &self,
         field: &Field,
@@ -1738,9 +1758,12 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                         index: self.context.const_index(attribute.args.first().ok_or_else(
                             || syntax_error(attribute.line, "color() needs an index"),
                         )?)?,
+                        source: self.blend_source(field)?,
                     },
                     field.name.clone(),
                 ),
+                // Read with the `color` it qualifies.
+                ("index", Stage::Fragment) => continue,
                 // Fragment interpolation qualifiers matter on the input side.
                 (
                     "flat"

@@ -1535,7 +1535,10 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
                 inputs: Vec::new(),
                 outputs: vec![ir::StageOutput {
                     field: None,
-                    binding: ir::StageBinding::RenderTarget { index: 0 },
+                    binding: ir::StageBinding::RenderTarget {
+                        index: 0,
+                        source: 0,
+                    },
                     name: None,
                     invariant: false,
                 }],
