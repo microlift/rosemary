@@ -86,6 +86,7 @@ pub mod malloc;
 pub mod math;
 pub mod modes;
 pub mod net;
+pub mod notify;
 pub mod oslog;
 pub mod pam;
 pub mod passthrough;
@@ -450,6 +451,7 @@ static SHARED_MODULES: &[exports::Module] = &[
     sprintf::MODULE,
     strfmt::MODULE,
     xpc::MODULE,
+    notify::MODULE,
     launch::MODULE,
     bsd::codesign::MODULE,
     #[cfg(target_os = "macos")]
