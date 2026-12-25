@@ -333,6 +333,41 @@ impl Lowerer<'_, '_> {
         };
         Ok(self.with_columns(&ty, result))
     }
+
+    /// `determinant(m)`.
+    pub(super) fn determinant(&mut self, value: &Value, line: usize) -> Result<Value> {
+        let Ty::Matrix { columns, rows, .. } = value.ty else {
+            return Err(syntax_error(line, "determinant of something not a matrix"));
+        };
+        if columns != rows {
+            return Err(syntax_error(line, "determinant of a matrix not square"));
+        }
+        let columns = self.columns(value);
+        let rows: Vec<u32> = (0..u32::from(rows)).collect();
+        self.minor(&columns, &rows, line)
+    }
+
+    /// The determinant of `rows` of `columns`, expanded along the first one.
+    fn minor(&mut self, columns: &[Value], rows: &[u32], line: usize) -> Result<Value> {
+        let (first, rest) = columns.split_first().expect("as many columns as rows");
+        let mut sum: Option<Value> = None;
+        for (position, row) in rows.iter().enumerate() {
+            let mut term = self.swizzle(first.clone(), &[*row], line)?;
+            if !rest.is_empty() {
+                let others: Vec<u32> = rows.iter().copied().filter(|other| other != row).collect();
+                let minor = self.minor(rest, &others, line)?;
+                term = self.arithmetic("*", term, minor, line)?;
+            }
+            sum = Some(match sum {
+                None => term,
+                Some(sum) => {
+                    let sign = if position % 2 == 0 { "+" } else { "-" };
+                    self.arithmetic(sign, sum, term, line)?
+                }
+            });
+        }
+        Ok(sum.expect("a matrix has rows"))
+    }
 }
 
 fn matrix_scalar(ty: &Ty) -> Option<Scalar> {
