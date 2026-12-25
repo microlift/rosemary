@@ -348,6 +348,8 @@ pub fn bootstrap() {
             "patchControlPointCount" => zero, c"q16@0:8";
             "functionConstantsDictionary" => function_constants_dictionary, c"@16@0:8";
             "device" => function_device, c"@16@0:8";
+            "newArgumentEncoderWithBufferIndex:" => argument::new_function_encoder,
+                c"@24@0:8Q16";
             "setLabel:" => no_op, c"v24@0:8@16";
         });
         methods!(constant_values_class, {
