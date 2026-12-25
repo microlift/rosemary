@@ -955,6 +955,7 @@ pub(crate) fn install() {
     methods!(command, {
         "commandQueue" => command_buffer_queue, c"@16@0:8";
         "status" => command_buffer_status, c"Q16@0:8";
+        "error" => command_buffer_error, c"@16@0:8";
         "GPUStartTime" => command_buffer_gpu_start_time, c"d16@0:8";
         "GPUEndTime" => command_buffer_gpu_end_time, c"d16@0:8";
         "addScheduledHandler:" => add_handler, c"v24@0:8@?16";

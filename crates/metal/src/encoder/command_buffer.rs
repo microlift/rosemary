@@ -177,6 +177,22 @@ pub(super) unsafe extern "C" fn command_buffer_status(receiver: Id, _sel: Sel) -
         .get()
 }
 
+/// `-error`: why a command buffer failed, or nil when it has not.
+pub(super) unsafe extern "C" fn command_buffer_error(receiver: Id, sel: Sel) -> Id {
+    /// `MTLCommandBufferStatusError`.
+    const ERROR: u64 = 5;
+    /// `MTLCommandBufferErrorInternal`.
+    const INTERNAL: i64 = 1;
+    // SAFETY: a command buffer of this crate's.
+    if unsafe { command_buffer_status(receiver, sel) } != ERROR {
+        return std::ptr::null_mut();
+    }
+    foundation::error::make(
+        "MTLCommandBufferErrorDomain",
+        INTERNAL,
+        "The command buffer could not be executed.",
+    )
+}
 pub(super) unsafe extern "C" fn command_buffer_gpu_start_time(receiver: Id, _sel: Sel) -> f64 {
     unsafe { object::body::<CommandBuffer>(receiver) }
         .completion
