@@ -589,6 +589,49 @@ pub fn cpu_ticks() -> CpuTicks {
     }
 }
 
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    const STATES: usize = 4;
+    let mut processors = 0;
+    let mut info: *mut c_int = std::ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: three live out-parameters.
+    let rc = unsafe {
+        libc::host_processor_info(
+            host(),
+            libc::PROCESSOR_CPU_LOAD_INFO,
+            &mut processors,
+            &mut info,
+            &mut count,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: the kernel placed `count` words here, now this task's to free.
+    let each = unsafe {
+        let words = std::slice::from_raw_parts(info.cast::<u32>(), count as usize);
+        // `CPU_STATE_USER`, `SYSTEM`, `IDLE`, `NICE`.
+        let each = words
+            .as_chunks::<STATES>()
+            .0
+            .iter()
+            .map(|state| CpuTicks {
+                user: state[0].into(),
+                system: state[1].into(),
+                idle: state[2].into(),
+                nice: state[3].into(),
+            })
+            .collect();
+        libc::vm_deallocate(
+            mach_task_self_,
+            info as libc::vm_address_t,
+            count as usize * size_of::<c_int>(),
+        );
+        each
+    };
+    Some(each)
+}
+
 pub fn physical_cores() -> Option<u32> {
     sysctl::by_name::<c_int>(c"hw.physicalcpu")
         .filter(|&cores| cores > 0)

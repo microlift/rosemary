@@ -390,6 +390,11 @@ pub fn cpu_ticks() -> CpuTicks {
     }
 }
 
+/// FIXME (ACCURACY): `kern.cp_times` has them, but is not read.
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    None
+}
+
 pub fn physical_cores() -> Option<u32> {
     sysctl::by_name::<libc::c_int>(c"kern.smp.cores")
         .filter(|&cores| cores > 0)

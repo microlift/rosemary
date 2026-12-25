@@ -402,11 +402,26 @@ pub fn memory() -> Memory {
 
 pub fn cpu_ticks() -> CpuTicks {
     let text = std::fs::read_to_string("/proc/stat").unwrap_or_default();
-    let Some(totals) = text.lines().find_map(|line| line.strip_prefix("cpu ")) else {
-        return CpuTicks::default();
-    };
-    // `user nice system idle ...`, in that order.
-    let mut fields = totals
+    text.lines()
+        .find_map(|line| line.strip_prefix("cpu "))
+        .map(ticks)
+        .unwrap_or_default()
+}
+
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let each = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("cpu")?.split_once(' '))
+        .filter(|(number, _)| !number.is_empty())
+        .map(|(_, fields)| ticks(fields))
+        .collect();
+    Some(each)
+}
+
+/// A `/proc/stat` line's `user nice system idle ...`, in that order.
+fn ticks(fields: &str) -> CpuTicks {
+    let mut fields = fields
         .split_whitespace()
         .map(|field| field.parse::<u64>().unwrap_or(0));
     let mut next = || fields.next().unwrap_or(0);

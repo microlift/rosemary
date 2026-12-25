@@ -553,6 +553,11 @@ pub fn cpu_ticks() -> CpuTicks {
     }
 }
 
+/// Windows documents no way to ask.
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    None
+}
+
 /// How many of `what` the machine has.
 fn count(what: LOGICAL_PROCESSOR_RELATIONSHIP) -> Option<u32> {
     let mut size = 0;

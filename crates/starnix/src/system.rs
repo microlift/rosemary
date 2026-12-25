@@ -74,6 +74,11 @@ pub fn cpu_ticks() -> CpuTicks {
     sys::cpu_ticks()
 }
 
+/// The same for each processor, where the host keeps them apart.
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    sys::cpu_ticks_each()
+}
+
 /// Physical cores, where the host can tell them from SMT threads.
 pub fn physical_cores() -> Option<u32> {
     sys::physical_cores()
