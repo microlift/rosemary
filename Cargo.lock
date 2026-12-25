@@ -184,7 +184,10 @@ dependencies = [
 name = "applicationservices"
 version = "0.6.1"
 dependencies = [
+ "corefoundation",
  "exports",
+ "objc",
+ "posix",
 ]
 
 [[package]]

@@ -1,7 +1,4 @@
-#[repr(i32)]
-enum CGWindowLevelKey {
-    _BaseWindow = 0,
-}
+mod ax;
 
 type CGWindowLevel = i32;
 
