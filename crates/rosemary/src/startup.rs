@@ -6,12 +6,10 @@ pub fn run_initializers(exec: &dyn Execution) -> Result<usize, VmError> {
     crate::dyld::load_host_frameworks(exec.report());
     let (argc, argv, envp, apple) = exec.main_args();
     let mut ran = 0;
-    // Reverse load order: see the module note.
     let initializers: Vec<u64> = exec
         .report()
-        .images
-        .iter()
-        .rev()
+        .initialization_order()
+        .into_iter()
         .flat_map(|image| image.initializers.iter().copied())
         .collect();
     exec.expect_calls(&initializers);

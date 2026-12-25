@@ -1531,16 +1531,17 @@ fn unload(image: &'static Image) {
     }
 }
 
-/// Every `__mod_term_func` of the image, as dyld runs them: the image itself
-/// before the libraries linked with it, each one's in reverse.
+/// Every `__mod_term_func` of the image, as dyld runs them: in the reverse of
+/// the order its initializers ran.
 fn run_terminators(image: &'static Image) {
     let Some(exec) = crate::exec::active() else {
         return;
     };
     let terminators = image
         .report
-        .images
-        .iter()
+        .initialization_order()
+        .into_iter()
+        .rev()
         .flat_map(|i| i.terminators.iter().rev().copied());
     for term in terminators {
         if let Err(e) = exec.call(term, &[]) {
@@ -1624,9 +1625,8 @@ fn run_initializers(image: &'static Image) -> std::result::Result<(), String> {
     let (argc, argv, envp, apple) = exec.main_args();
     let initializers: Vec<u64> = image
         .report
-        .images
-        .iter()
-        .rev()
+        .initialization_order()
+        .into_iter()
         .flat_map(|i| i.initializers.iter().copied())
         .collect();
     exec.expect_calls(&initializers);
