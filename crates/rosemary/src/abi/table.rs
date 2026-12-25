@@ -4657,6 +4657,12 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         U32
     ),
     sig!("mach_port_destroy", I32, U32, U32),
+    sig!("task_self_trap", U32),
+    sig!("task_policy_set", I32, U32, U32, P, U32),
+    sig!("task_create_identity_token", I32, U32, P),
+    sig!("thread_switch", I32, U32, I32, U32),
+    sig!("vm_purgable_control", I32, U32, U64, I32, P),
+    sig!("mach_vm_purgable_control", I32, U32, U64, I32, P),
     sig!("mach_port_get_refs", I32, U32, U32, U32, P),
     sig!("mach_port_move_member", I32, U32, U32, U32),
     sig!("mach_port_set_attributes", I32, U32, U32, I32, P, U32),
