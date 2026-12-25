@@ -43,8 +43,24 @@ const _: () = {
     assert!(std::mem::offset_of!(TimeStamp, flags) == 56);
 };
 
-/// `kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid`.
-const TIME_VALID: u32 = 1 | 2;
+/// `kAudioTimeStampSampleTimeValid`, `kAudioTimeStampHostTimeValid` and
+/// `kAudioTimeStampRateScalarValid`.
+const TIME_VALID: u32 = 1 | 2 | 4;
+
+impl TimeStamp {
+    /// Now, `sample_time` frames into a stream playing at its nominal rate.
+    // FIXME (ACCURACY): the frames play once those already queued have, which
+    // is up to a device buffer later than this says.
+    pub fn now(sample_time: f64) -> TimeStamp {
+        TimeStamp {
+            sample_time,
+            host_time: crate::host_time(),
+            rate_scalar: 1.0,
+            flags: TIME_VALID,
+            ..TimeStamp::default()
+        }
+    }
+}
 
 /// `AudioBuffer`.
 #[repr(C)]
@@ -222,13 +238,7 @@ fn pull(
         }
     }
 
-    let now = TimeStamp {
-        sample_time: *rendered as f64,
-        host_time: 0,
-        rate_scalar: 1.0,
-        flags: TIME_VALID,
-        ..TimeStamp::default()
-    };
+    let now = TimeStamp::now(*rendered as f64);
     let mut action_flags = 0u32;
     // SAFETY: `callback.proc` is a host-callable pointer this runtime was handed
     // for the guest's function, and every structure it is given outlives the

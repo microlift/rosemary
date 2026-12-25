@@ -1193,14 +1193,7 @@ fn list_over(channels: u32, bytes: &mut [u8]) -> AudioBufferList {
 
 /// The time an `IOProc` is told it is, `frames` into its stream.
 fn timestamp(frames: u64) -> TimeStamp {
-    TimeStamp {
-        sample_time: frames as f64,
-        host_time: crate::host_time(),
-        rate_scalar: 1.0,
-        // `kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid`.
-        flags: 1 | 2,
-        ..TimeStamp::default()
-    }
+    TimeStamp::now(frames as f64)
 }
 
 /// SDL wants more bytes: call the guest's `IOProc` for them.

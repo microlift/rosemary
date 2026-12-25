@@ -552,13 +552,7 @@ pub unsafe extern "C" fn AudioUnitRender(
         return UNINITIALIZED;
     };
     let now = match timestamp.is_null() {
-        true => render::TimeStamp {
-            sample_time: unit.rendered as f64,
-            host_time: host_time(),
-            rate_scalar: 1.0,
-            flags: 1 | 2,
-            ..render::TimeStamp::default()
-        },
+        true => render::TimeStamp::now(unit.rendered as f64),
         false => unsafe { *timestamp },
     };
     let mut action = 0u32;
