@@ -337,14 +337,16 @@ impl ValueTable {
     /// defines after the record which names it, so this runs once the whole
     /// value table exists.
     ///
-    /// A global in the `air.fc_initializer` section is a function constant,
-    /// and its name, `<name>.MTL_FC_INIT_<index>_<type>`, is the only place
-    /// AIR records which one.
+    /// A function constant is a global in the `air.fc_initializer` section or,
+    /// from newer compilers, one the module's metadata lists. Its own name,
+    /// `<name>.MTL_FC_INIT_<index>_<type>`, may be mangled, where the
+    /// metadata has the name Metal looks it up by.
     pub(super) fn global_variables(
         &self,
         types: &[DecodedType],
         names: &HashMap<usize, String>,
         sections: &[String],
+        constant_names: &HashMap<usize, &str>,
     ) -> Result<Vec<crate::ir::GlobalVariable>, TranslateError> {
         let mut operands = HashMap::new();
         self.globals
@@ -356,13 +358,19 @@ impl ValueTable {
                     .transpose()?;
                 let ty = ir_type(global.pointee, types)?;
                 let name = names.get(&global.value_id).cloned().unwrap_or_default();
-                let function_constant = match super::section_name(global.section, sections) {
-                    Some("air.fc_initializer") => {
-                        let slot = crate::specialize::parse_slot_name(&name).ok_or_else(|| {
-                            semantic(format!(
-                                "AIR function constant global `{name}` has no MTL_FC_INIT name"
-                            ))
-                        })?;
+                let source_name = constant_names.get(&global.value_id);
+                let section = super::section_name(global.section, sections);
+                let function_constant = match section {
+                    _ if source_name.is_some() || section == Some("air.fc_initializer") => {
+                        let mut slot =
+                            crate::specialize::parse_slot_name(&name).ok_or_else(|| {
+                                semantic(format!(
+                                    "AIR function constant global `{name}` has no MTL_FC_INIT name"
+                                ))
+                            })?;
+                        if let Some(source_name) = source_name {
+                            slot.name = (*source_name).to_owned();
+                        }
                         if global.space != AddressSpace::Constant
                             || !crate::specialize::encoding_matches(&ty, &slot.encoding)
                         {

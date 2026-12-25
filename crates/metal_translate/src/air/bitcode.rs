@@ -297,7 +297,12 @@ fn parse_packed_air(
         .filter_map(|resource| Some((resource.argument, resource.ty.clone()?)))
         .collect();
     let sections = section_names(module_block);
-    let globals = value_table.global_variables(&types, names, &sections)?;
+    let globals = value_table.global_variables(
+        &types,
+        names,
+        &sections,
+        &metadata.function_constant_names(),
+    )?;
     let static_initializers = static_initializers(
         module_block,
         function_records,

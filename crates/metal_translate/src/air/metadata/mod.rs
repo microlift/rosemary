@@ -193,6 +193,29 @@ impl Metadata {
             .collect()
     }
 
+    /// The source name of each function constant `!air.function_constants`
+    /// lists, by the module value of its global.
+    pub(super) fn function_constant_names(&self) -> HashMap<usize, &str> {
+        self.named("air.function_constants")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&node| {
+                let [global, _type, Some(MetadataOperand::Metadata(name)), ..] = self.node(node)?
+                else {
+                    return None;
+                };
+                let global = match global.as_ref()? {
+                    MetadataOperand::Value(id) => *id,
+                    MetadataOperand::Metadata(value) => match self.values.get(*value)? {
+                        MetadataValue::Value(id) => *id,
+                        _ => return None,
+                    },
+                };
+                Some((global, self.string(*name)?))
+            })
+            .collect()
+    }
+
     pub(super) fn string(&self, index: usize) -> Option<&str> {
         match self.values.get(index)? {
             MetadataValue::String(text) => Some(text),
