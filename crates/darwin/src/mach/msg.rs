@@ -89,6 +89,9 @@ mod trailer {
     pub const AUDIT_AT: usize = 20;
 }
 
+/// `KERNEL_AUDIT_TOKEN_VALUE`.
+const KERNEL_AUDIT_TOKEN: [u32; 8] = [0; 8];
+
 /// What a trailer says about a message's sender: its `audit_token_t`.
 ///
 /// The host pid is the kernel's word, through the socket; who that process is
@@ -801,23 +804,27 @@ fn encode(bits: u32, id: i32, carried: &Carried, payload: &[u8]) -> Vec<u8> {
     wire_bytes
 }
 
-/// Queue a `MACH_NOTIFY_NO_SENDERS` message on the port at `destination`.
+/// Queue a `<mach/notify.h>` message on the port at `destination`.
 ///
-/// What a kernel would write on a port's behalf: a `mach_no_senders_notification_t`
-/// - header, `NDR_record_t`, and the make-send count - arriving as a message with
-/// no reply port, which is how a MIG notify server tells it from a request.
-pub fn deliver_no_senders(destination: wire::Address, count: u32) {
+/// What a kernel would write on a port's behalf: a header, an `NDR_record_t` and
+/// one word - the make-send count, or the name the message is about - arriving
+/// with no reply port, which is how a MIG notify server tells it from a request.
+pub fn deliver_notification(destination: wire::Address, id: i32, word: u32) {
     /// `NDR_record`: little-endian integers, ASCII characters, IEEE floats.
     const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
     let mut payload = Vec::with_capacity(NDR.len() + 4);
     payload.extend_from_slice(&NDR);
-    payload.extend_from_slice(&count.to_le_bytes());
-    let bytes = encode(
-        MOVE_SEND_ONCE,
-        space::NOTIFY_NO_SENDERS,
-        &Carried::NOTHING,
-        &payload,
-    );
+    payload.extend_from_slice(&word.to_le_bytes());
+    let bits = MOVE_SEND_ONCE | envelope::FROM_KERNEL;
+    let bytes = encode(bits, id, &Carried::NOTHING, &payload);
+    // A destination that is gone has nothing left to tell.
+    let _ = wire::send(destination, &bytes, &[]);
+}
+
+/// Queue a message of nothing but its header, with `id`, on the port at
+/// `destination`, as `notifyd` does.
+pub fn deliver_empty(destination: wire::Address, id: i32) {
+    let bytes = encode(MOVE_SEND, id, &Carried::NOTHING, &[]);
     // A destination that is gone has nothing left to tell.
     let _ = wire::send(destination, &bytes, &[]);
 }
@@ -902,7 +909,7 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
     // SAFETY: the caller's message, of the size it stated.
     let bytes = unsafe { read_message(msg, size) };
 
-    let bits = word(&bytes, 0);
+    let bits = word(&bytes, 0) & !envelope::FROM_KERNEL;
     let remote_name = word(&bytes, 8);
     let local_name = word(&bytes, 12);
     let id = word(&bytes, 20) as i32;
@@ -1532,7 +1539,10 @@ unsafe fn receive(
             write_word(msg, size + trailer::SEQNO_AT, 0);
         }
         if elements as u32 >= trailer::SENDER {
-            let audit = audit_token(message.sender);
+            let audit = match from_kernel {
+                true => KERNEL_AUDIT_TOKEN,
+                false => audit_token(message.sender),
+            };
             // `security_token_t` is the sender's euid and egid.
             write_word(msg, size + trailer::SENDER_AT, audit[1]);
             write_word(msg, size + trailer::SENDER_AT + 4, audit[2]);
@@ -2709,6 +2719,74 @@ mod tests {
         assert_eq!(word(&buffer, 4) as usize, HEADER + payload.len());
         assert!(buffer[HEADER..HEADER + payload.len()] == payload[..]);
         space::destroy(port);
+    }
+
+    #[test]
+    fn a_port_that_goes_away_is_reported_to_whoever_asked_about_its_send_right() {
+        let port = allocate_receive();
+        let notify = allocate_receive();
+        // A name of its own, as a right that came from another task has.
+        let address = space::address_of(port).unwrap();
+        let right = space::insert_send(address);
+        let request = |notify| {
+            let mut previous = MACH_PORT_NULL;
+            // SAFETY: a live local for the name of the last request's port.
+            let rc = unsafe {
+                space::mach_port_request_notification(
+                    space::TASK_SELF,
+                    right,
+                    space::NOTIFY_DEAD_NAME,
+                    0,
+                    notify,
+                    MAKE_SEND_ONCE,
+                    &mut previous,
+                )
+            };
+            assert_eq!(rc, KERN_SUCCESS);
+            previous
+        };
+        assert_eq!(request(notify), MACH_PORT_NULL);
+        assert!(take(notify, 200).is_none(), "the port is still there");
+
+        space::destroy(port);
+        let told = take(notify, 2000).expect("a dead-name notification");
+        assert_eq!(word(&told, 20) as i32, 0o110, "MACH_NOTIFY_DEAD_NAME");
+        assert_eq!(word(&told, HEADER + 8), right, "the name that died");
+        assert!(
+            space::with_right(right, |r| matches!(r, space::Right::Dead { refs: 2 })).unwrap(),
+            "a dead name, with a reference for the notification"
+        );
+        space::destroy(right);
+        space::destroy(notify);
+    }
+
+    #[test]
+    fn a_dead_name_request_can_be_withdrawn() {
+        let port = allocate_receive();
+        let notify = allocate_receive();
+        let right = space::insert_send(space::address_of(port).unwrap());
+        for (notify, had_one) in [(notify, false), (MACH_PORT_NULL, true)] {
+            let mut previous = MACH_PORT_NULL;
+            // SAFETY: a live local for the name of the last request's port.
+            let rc = unsafe {
+                space::mach_port_request_notification(
+                    space::TASK_SELF,
+                    right,
+                    space::NOTIFY_DEAD_NAME,
+                    0,
+                    notify,
+                    MAKE_SEND_ONCE,
+                    &mut previous,
+                )
+            };
+            assert_eq!(rc, KERN_SUCCESS);
+            assert_eq!(previous != MACH_PORT_NULL, had_one, "the request replaced");
+            space::destroy(previous);
+        }
+        space::destroy(port);
+        assert!(take(notify, 300).is_none(), "nobody asks any more");
+        space::destroy(right);
+        space::destroy(notify);
     }
 
     fn request_no_senders(port: Name, notify: Name) {

@@ -68,6 +68,8 @@ pub enum Right {
         address: Address,
         refs: u32,
         claim: Option<OwnedFd>,
+        /// Who is to be told when the port is gone.
+        death: Option<super::senders::DeathRequest>,
     },
     /// A send-once right, which is destroyed by the message that uses it.
     SendOnce { address: Address },
@@ -230,6 +232,7 @@ pub fn move_receive(name: Name) -> Result<Receiver, i32> {
                     address: port.address(),
                     refs: send_refs,
                     claim: super::wire::claim(port.address()),
+                    death: None,
                 };
                 space.names.insert(name, left);
             }
@@ -274,6 +277,7 @@ pub fn insert_send_with(address: Address, carried: Option<OwnedFd>) -> Name {
                 address: existing,
                 refs,
                 claim,
+                ..
             } = right
                 && *existing == address
             {
@@ -293,6 +297,7 @@ pub fn insert_send_with(address: Address, carried: Option<OwnedFd>) -> Name {
                 address,
                 refs: 1,
                 claim,
+                death: None,
             },
         );
         name
@@ -387,6 +392,23 @@ pub fn task_died(name: Name) {
     with(|space| {
         if let Some(Right::Task { refs, .. }) = space.names.get(&name) {
             let refs = *refs;
+            space.names.insert(name, Right::Dead { refs });
+        }
+    })
+}
+
+/// The port at `address` is gone, which makes the send right `name` a dead name
+/// with one more reference: the notification that says so carries it.
+pub fn port_died(name: Name, address: Address) {
+    with(|space| {
+        if let Some(Right::Send {
+            address: held,
+            refs,
+            ..
+        }) = space.names.get(&name)
+            && *held == address
+        {
+            let refs = refs.saturating_add(1);
             space.names.insert(name, Right::Dead { refs });
         }
     })
@@ -763,6 +785,7 @@ pub extern "C" fn mach_port_insert_right(
                 address,
                 refs: 1,
                 claim: super::wire::claim(address),
+                death: None,
             },
             super::msg::MAKE_SEND_ONCE | super::msg::MOVE_SEND_ONCE => Right::SendOnce { address },
             _ => return KERN_INVALID_VALUE,
@@ -954,19 +977,20 @@ pub extern "C" fn mach_port_set_attributes(
 
 /// `MACH_NOTIFY_NO_SENDERS`, from `<mach/notify.h>`: `MACH_NOTIFY_FIRST + 6`.
 pub const NOTIFY_NO_SENDERS: i32 = 0o106;
+/// `MACH_NOTIFY_PORT_DELETED`: a name with a dead-name request was given up.
+pub const NOTIFY_PORT_DELETED: i32 = 0o101;
+/// `MACH_NOTIFY_DEAD_NAME`: the port behind a name was destroyed.
+pub const NOTIFY_DEAD_NAME: i32 = 0o110;
 
 /// `kern_return_t mach_port_request_notification(ipc_space_t, mach_port_name_t,
 /// mach_msg_id_t, mach_port_mscount_t, mach_port_name_t notify,
 /// mach_msg_type_name_t, mach_port_name_t *previous)`
 ///
-/// `MACH_NOTIFY_NO_SENDERS` is delivered - see [`super::senders`] - because a
-/// process that is the only thing keeping a helper alive is what the helper
-/// watches for: a crash handler that is never told its client has exited stays
-/// behind forever. Every other notification is recorded and never delivered.
-/// Inventing one would be worse than withholding it: a dead-name notification
-/// tells a client its server has died, so a spurious one makes a working server
-/// look dead, where the withheld direction says "still alive", which is the
-/// failure a caller can survive.
+/// `MACH_NOTIFY_NO_SENDERS` on a receive right and `MACH_NOTIFY_DEAD_NAME` on a
+/// send right are delivered - see [`super::senders`] - because they are how a
+/// process learns that the one at the other end has exited.
+///
+/// FIXME (ACCURACY): any other request is accepted and never delivered.
 ///
 /// # Safety
 ///
@@ -1009,6 +1033,11 @@ pub unsafe extern "C" fn mach_port_request_notification(
         // SAFETY: the caller's `mach_port_name_t`.
         unsafe { previous.write(MACH_PORT_NULL) };
     }
+    if id == NOTIFY_DEAD_NAME
+        && let Some(result) = request_dead_name(name, destination, sync, previous)
+    {
+        return result;
+    }
     if id == NOTIFY_NO_SENDERS
         && let Some(port) = port
         && super::senders::request(port.address(), destination, sync)
@@ -1017,6 +1046,55 @@ pub unsafe extern "C" fn mach_port_request_notification(
     }
     announce_undelivered_notifications(id);
     KERN_SUCCESS
+}
+
+/// The dead-name half of [`mach_port_request_notification`]; `None` for a right
+/// whose port cannot be watched.
+fn request_dead_name(
+    name: Name,
+    notify: Option<Address>,
+    sync: u32,
+    previous: *mut Name,
+) -> Option<i32> {
+    use libc::os::fd::AsRawFd;
+    let mut replaced = None;
+    let answer = with(|space| match space.names.get_mut(&name)? {
+        // Already dead: `sync` asks for the news at once.
+        Right::Dead { refs } => match notify {
+            Some(notify) if sync != 0 => {
+                *refs = refs.saturating_add(1);
+                Some((KERN_SUCCESS, Some(notify)))
+            }
+            Some(_) => Some((KERN_INVALID_ARGUMENT, None)),
+            None => Some((KERN_SUCCESS, None)),
+        },
+        Right::Send {
+            address,
+            claim: Some(claim),
+            death,
+            ..
+        } => {
+            replaced = death.take().map(|death| death.withdraw());
+            if let Some(notify) = notify {
+                let watched =
+                    super::senders::watch_death(name, *address, claim.as_raw_fd(), notify);
+                *death = Some(watched?);
+            }
+            Some((KERN_SUCCESS, None))
+        }
+        _ => None,
+    });
+    let (result, tell) = answer?;
+    if let Some(notify) = tell {
+        super::msg::deliver_notification(notify, NOTIFY_DEAD_NAME, name);
+    }
+    if let Some(address) = replaced
+        && !previous.is_null()
+    {
+        // SAFETY: the caller's `mach_port_name_t`.
+        unsafe { previous.write(insert_send_once(address)) };
+    }
+    Some(result)
 }
 
 fn announce_undelivered_notifications(id: i32) {
