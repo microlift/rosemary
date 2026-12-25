@@ -683,6 +683,30 @@ fn queued_event(mask: u64, dequeue: bool) -> Id {
     objc::arc::autorelease(event)
 }
 
+/// `-discardEventsMatchingMask:beforeEvent:`: drop the queued events `mask`
+/// takes, up to `before` when it is still queued.
+unsafe extern "C" fn discard_events(_receiver: Id, _sel: Sel, mask: u64, before: Id) {
+    let mut queue = posted_events();
+    let end = queue
+        .iter()
+        .position(|event| *event == before as usize)
+        .unwrap_or(queue.len());
+    let mut index = 0;
+    let mut dropped = Vec::new();
+    queue.retain(|event| {
+        let drop = index < end && event_matches_mask(*event as Id, mask);
+        index += 1;
+        if drop {
+            dropped.push(*event);
+        }
+        !drop
+    });
+    // Released outside the lock: a release can run a guest's `-dealloc`.
+    std::mem::drop(queue);
+    for event in dropped {
+        objc::arc::release(event as Id);
+    }
+}
 
 /// `-accessibilityFocusedWindow`: the key window, which is where the focus is.
 unsafe extern "C" fn accessibility_focused_window(_receiver: Id, _sel: Sel) -> Id {
@@ -1538,7 +1562,13 @@ pub(crate) fn install() {
         "presentationOptions" => presentation_options, c"Q16@0:8";
         "setPresentationOptions:" => set_presentation_options, c"v24@0:8Q16";
         "nextEventMatchingMask:untilDate:inMode:dequeue:" => next_event, c"@48@0:8Q16@24@32B40";
+        "discardEventsMatchingMask:beforeEvent:" => discard_events, c"v32@0:8Q16@24";
         "accessibilityFocusedWindow" => accessibility_focused_window, c"@16@0:8";
+        // Another program is brought forward by the host's own rules.
+        "yieldActivationToApplicationWithBundleIdentifier:" => ignored_sender, c"v24@0:8@16";
+        // Nothing here relaunches a program at login.
+        "disableRelaunchOnLogin" => ignored_nullary, c"v16@0:8";
+        "enableRelaunchOnLogin" => ignored_nullary, c"v16@0:8";
         "windows" => windows, c"@16@0:8";
         "orderedWindows" => ordered_windows, c"@16@0:8";
         "enumerateWindowsWithOptions:usingBlock:" => enumerate_windows, c"v32@0:8Q16@?24";
