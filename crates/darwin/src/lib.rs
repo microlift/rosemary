@@ -142,6 +142,8 @@ pub mod xlocale;
 pub mod xpc;
 #[cfg(windows)]
 pub mod zlib;
+#[cfg(target_os = "macos")]
+mod zones;
 
 /// The environment a guest's `main` receives as `envp`, as `NAME=VALUE`.
 ///
@@ -447,6 +449,8 @@ static SHARED_MODULES: &[exports::Module] = &[
     strfmt::MODULE,
     xpc::MODULE,
     bsd::codesign::MODULE,
+    #[cfg(target_os = "macos")]
+    zones::MODULE,
 ];
 
 /// Builtin modules whose guest exports are not yet ported to macOS.
