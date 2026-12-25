@@ -16,6 +16,8 @@ exports::exports! {
         "NSFullUserName" => NSFullUserName,
         "NSSetUncaughtExceptionHandler" => NSSetUncaughtExceptionHandler,
         "NSGetUncaughtExceptionHandler" => NSGetUncaughtExceptionHandler,
+        "CFCharacterSetAddCharactersInString" => crate::characterset::CFCharacterSetAddCharactersInString,
+        "CFCharacterSetUnion" => crate::characterset::CFCharacterSetUnion,
         "CFCharacterSetGetPredefined" => crate::characterset::CFCharacterSetGetPredefined,
         "CFCharacterSetIsCharacterMember" => crate::characterset::CFCharacterSetIsCharacterMember,
         "CFCharacterSetCreateBitmapRepresentation" => crate::characterset::CFCharacterSetCreateBitmapRepresentation,

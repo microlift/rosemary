@@ -862,6 +862,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFErrorGetDomain", P, P),
     sig!("CFErrorCopyUserInfo", P, P),
     sig!("CFErrorGetTypeID", U64),
+    sig!("CFCharacterSetAddCharactersInString", V, P, P),
+    sig!("CFCharacterSetUnion", V, P, P),
     sig!("CFNotificationCenterPostNotification", V, P, P, P, P, BOOL),
     sig!("CFNotificationCenterRemoveEveryObserver", V, P, P),
     sig!("CFNotificationCenterRemoveObserver", V, P, P, P, P),
