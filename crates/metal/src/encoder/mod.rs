@@ -989,6 +989,8 @@ pub(crate) fn install() {
         "setScissorRects:count:" => set_scissors, c"v32@0:8r^{MTLScissorRect=QQQQ}16Q24";
         "setDepthBias:slopeScale:clamp:" => set_depth_bias, c"v28@0:8f16f20f24";
         "setBlendColorRed:green:blue:alpha:" => set_blend_color, c"v32@0:8f16f20f24f28";
+        // A shader states the size of the threadgroup memory it is given.
+        "setThreadgroupMemoryLength:atIndex:" => set_threadgroup_memory, c"v32@0:8Q16Q24";
         "dispatchThreadgroups:threadsPerThreadgroup:" => dispatch_threadgroups,
             c"v64@0:8{MTLSize=QQQ}16{MTLSize=QQQ}40";
         "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"

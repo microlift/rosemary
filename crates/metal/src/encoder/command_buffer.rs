@@ -193,6 +193,15 @@ pub(super) unsafe extern "C" fn command_buffer_error(receiver: Id, sel: Sel) -> 
         "The command buffer could not be executed.",
     )
 }
+
+pub(super) unsafe extern "C" fn set_threadgroup_memory(
+    _receiver: Id,
+    _sel: Sel,
+    _length: u64,
+    _index: u64,
+) {
+}
+
 pub(super) unsafe extern "C" fn command_buffer_gpu_start_time(receiver: Id, _sel: Sel) -> f64 {
     unsafe { object::body::<CommandBuffer>(receiver) }
         .completion
