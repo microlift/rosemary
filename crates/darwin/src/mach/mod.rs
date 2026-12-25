@@ -171,6 +171,9 @@ exports::exports! {
             | "thread_swap_exception_ports" => task::task_swap_exception_ports,
 
         "mach_port_allocate" => space::mach_port_allocate,
+        "mach_port_construct" => space::mach_port_construct,
+        "mach_port_destruct" => space::mach_port_destruct,
+        "mach_port_peek" => space::mach_port_peek,
         "mach_port_deallocate" => space::mach_port_deallocate,
         "mach_port_destroy" => space::mach_port_destroy,
         "mach_port_mod_refs" => space::mach_port_mod_refs,

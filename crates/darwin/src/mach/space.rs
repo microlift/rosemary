@@ -607,6 +607,140 @@ pub unsafe extern "C" fn mach_port_allocate(task: Name, right: u32, out: *mut Na
     KERN_SUCCESS
 }
 
+/// `MPO_*`, the options of `mach_port_construct` that change what is made.
+const MPO_INSERT_SEND_RIGHT: u32 = 0x10;
+/// `MPO_UNUSED_BITS`: the bits that are neither an option nor a port type.
+const MPO_UNUSED_BITS: u32 = !(0x23ff | 0x1_dc00);
+
+/// `mach_port_options_t`.
+#[repr(C)]
+pub struct PortOptions {
+    flags: u32,
+    /// `mach_port_limits_t`: the queue limit `MPO_QLIMIT` sets.
+    queue_limit: u32,
+    reserved: [u64; 2],
+}
+
+/// `kern_return_t mach_port_construct(ipc_space_t, mach_port_options_ptr_t,
+/// mach_port_context_t, mach_port_name_t *)`
+///
+/// FIXME (ACCURACY): the queue limit, the guard in `_context` and the kinds of
+/// port the options name are not kept, so nothing enforces them.
+///
+/// # Safety
+///
+/// `options` is a readable `mach_port_options_t`, and `out` a writable
+/// `mach_port_name_t`.
+pub unsafe extern "C" fn mach_port_construct(
+    task: Name,
+    options: *const PortOptions,
+    _context: u64,
+    out: *mut Name,
+) -> i32 {
+    if task != TASK_SELF {
+        return KERN_INVALID_TASK;
+    }
+    if options.is_null() || out.is_null() {
+        return KERN_INVALID_ADDRESS;
+    }
+    // SAFETY: the caller's options.
+    let flags = unsafe { (&raw const (*options).flags).read() };
+    if flags & MPO_UNUSED_BITS != 0 {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let Ok(port) = Receiver::bind() else {
+        return KERN_RESOURCE_SHORTAGE;
+    };
+    let name = insert(Right::Receive {
+        port: Arc::new(port),
+        send_refs: u32::from(flags & MPO_INSERT_SEND_RIGHT != 0),
+    });
+    // SAFETY: the caller's `mach_port_name_t`.
+    unsafe { out.write(name) };
+    KERN_SUCCESS
+}
+
+/// `kern_return_t mach_port_destruct(ipc_space_t, mach_port_name_t,
+/// mach_port_delta_t srdelta, mach_port_context_t guard)`: give up the receive
+/// right, and `srdelta` references to the send right beside it.
+///
+/// FIXME (ACCURACY): the guard is not checked, as none is kept.
+pub extern "C" fn mach_port_destruct(task: Name, name: Name, delta: i32, _guard: u64) -> i32 {
+    if task != TASK_SELF {
+        return KERN_INVALID_TASK;
+    }
+    with(|space| {
+        let send_refs = match space.names.get(&name) {
+            Some(Right::Receive { send_refs, .. }) => *send_refs,
+            Some(_) => return KERN_INVALID_RIGHT,
+            None => return KERN_INVALID_NAME,
+        };
+        let left = i64::from(send_refs) + i64::from(delta);
+        if delta > 0 || left < 0 {
+            return KERN_INVALID_VALUE;
+        }
+        match left {
+            0 => space.names.remove(&name),
+            _ => space.names.insert(name, Right::Dead { refs: left as u32 }),
+        };
+        KERN_SUCCESS
+    })
+}
+
+/// `kern_return_t mach_port_peek(ipc_space_t, mach_port_name_t,
+/// mach_msg_trailer_type_t, mach_port_seqno_t *, mach_msg_size_t *,
+/// mach_msg_id_t *, mach_msg_trailer_info_t, mach_msg_type_number_t *)`
+///
+/// `KERN_FAILURE` when no message is waiting. Ports keep no sequence numbers,
+/// so only the next message can be asked about.
+///
+/// FIXME (ACCURACY): the trailer is reported empty, without its sender.
+///
+/// # Safety
+///
+/// The out-parameters are writable, and the trailer for `*trailer_count` bytes.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mach_port_peek(
+    task: Name,
+    name: Name,
+    _trailer_type: u32,
+    seqno: *mut u32,
+    size: *mut u32,
+    id: *mut i32,
+    _trailer: *mut std::ffi::c_char,
+    trailer_count: *mut u32,
+) -> i32 {
+    if task != TASK_SELF {
+        return KERN_INVALID_TASK;
+    }
+    let Some(port) = receiver(name) else {
+        return match with_right(name, |_| ()) {
+            Some(()) => KERN_INVALID_RIGHT,
+            None => KERN_INVALID_NAME,
+        };
+    };
+    // SAFETY: the caller's sequence number, when it gives one.
+    if !seqno.is_null() && unsafe { *seqno } != 0 {
+        return KERN_FAILURE;
+    }
+    let Some((waiting, message_id)) = super::msg::waiting(&port) else {
+        return KERN_FAILURE;
+    };
+    // SAFETY: the caller's out-parameters, written when not null.
+    unsafe {
+        if !size.is_null() {
+            size.write(waiting);
+        }
+        if !id.is_null() {
+            id.write(message_id);
+        }
+        if !trailer_count.is_null() {
+            trailer_count.write(0);
+        }
+    }
+    KERN_SUCCESS
+}
+
 /// `kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t)`
 pub extern "C" fn mach_port_deallocate(task: Name, name: Name) -> i32 {
     match other_task(task) {
@@ -1133,6 +1267,24 @@ mod tests {
             KERN_SUCCESS
         );
         refs
+    }
+
+    /// How Chromium makes the port behind each of its events.
+    #[test]
+    fn a_constructed_port_has_the_send_right_it_was_asked_for() {
+        let options = PortOptions {
+            flags: MPO_INSERT_SEND_RIGHT,
+            queue_limit: 0,
+            reserved: [0; 2],
+        };
+        let mut name = MACH_PORT_NULL;
+        // SAFETY: live locals.
+        let made = unsafe { mach_port_construct(TASK_SELF, &options, 0, &mut name) };
+        assert_eq!(made, KERN_SUCCESS);
+        assert!(receiver(name).is_some());
+        assert_eq!(refs(name, RIGHT_SEND), 1);
+        assert_eq!(mach_port_destruct(TASK_SELF, name, -1, 0), KERN_SUCCESS);
+        assert_eq!(mach_port_destruct(TASK_SELF, name, 0, 0), KERN_INVALID_NAME);
     }
 
     #[test]
