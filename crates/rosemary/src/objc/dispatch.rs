@@ -232,6 +232,9 @@ pub(super) static RUNTIME: &[Runtime] = &[
     // pointer that means something different on each side.
     rtc!([0], "objc_claimAutoreleasedReturnValue", P, P),
     rt!("objc_copyClassNamesForImage", P, P, P),
+    // `void objc_copyCppObjectAtomic(void *dest, const void *src,
+    // void (*copyHelper)(void *dest, const void *src))`.
+    rtb!([2], "objc_copyCppObjectAtomic", V, P, P, P),
     rt!("objc_copyProtocolList", P, P),
     // `void objc_copyStruct(void *dest, const void *src, ptrdiff_t size,
     // BOOL atomic, BOOL hasStrong)` - a synthesized accessor of a struct-typed

@@ -205,6 +205,26 @@ pub unsafe extern "C" fn objc_copyStruct(
     unsafe { std::ptr::copy(src as *const u8, dest as *mut u8, size as usize) };
 }
 
+/// `void (*)(void *dest, const void *src)`: a C++ copy assignment.
+type CopyHelper = unsafe extern "C" fn(*mut c_void, *const c_void);
+
+/// The getter and setter of an atomic property whose type is a C++ class: the
+/// compiler's copy, with no other atomic copy running.
+pub unsafe extern "C" fn objc_copyCppObjectAtomic(
+    dest: *mut c_void,
+    src: *const c_void,
+    copy: CopyHelper,
+) {
+    // One lock where Apple's stripes them by address, since nothing says which
+    // side is the property. Reentrant: a copy may read another such property.
+    static COPYING: u64 = 0;
+    let lock = (&raw const COPYING).cast_mut().cast();
+    crate::arc::sync_enter(lock);
+    // SAFETY: the compiler's helper for the type of both.
+    unsafe { copy(dest, src) };
+    crate::arc::sync_exit(lock);
+}
+
 /// # Safety
 ///
 /// `offset` must be an ivar offset of `receiver`'s own class.
