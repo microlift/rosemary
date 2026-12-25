@@ -110,9 +110,11 @@ unsafe extern "C" fn set_menu_title(receiver: Id, _sel: Sel, title: Id) {
     menu.title = objc::arc::retain(title);
 }
 
+/// `-itemArray`: the items now, which a caller may go through while it takes
+/// them out of the menu.
 unsafe extern "C" fn menu_items(receiver: Id, _sel: Sel) -> Id {
-    items_of(receiver);
-    menu_of(receiver).items
+    let items: Vec<Id> = items_of(receiver).values.iter().map(|i| *i as Id).collect();
+    crate::collection::array(&items)
 }
 
 /// `-setItemArray:`, and the `NSMenuItems` key a nib carries.
@@ -883,6 +885,70 @@ unsafe extern "C" fn pop_up_positioning_item(
     u8::from(track_at(receiver, window, point))
 }
 
+/// `-[NSMenu copyWithZone:]`: a menu of copies of the items, which no item
+/// has for its submenu yet.
+unsafe extern "C" fn copy_menu(receiver: Id, _sel: Sel, zone: *mut c_void) -> Id {
+    // SAFETY: a live menu.
+    let Some(class) = (unsafe { objc::object::class_of(receiver) }) else {
+        return ptr::null_mut();
+    };
+    let copy = objc::object::create_instance(class, 0);
+    let (from, to) = (menu_of(receiver), menu_of(copy));
+    to.title = objc::arc::retain(from.title);
+    to.delegate = from.delegate;
+    to.no_autoenable = from.no_autoenable;
+    let direction = "userInterfaceLayoutDirection";
+    let value = crate::props::integer(receiver, direction);
+    crate::props::set_integer_of(copy, direction, value);
+    for item in items_of(receiver).values.clone() {
+        // SAFETY: an item, whose subclass may copy itself another way.
+        unsafe {
+            let item = objc::msg_send!(
+                item as Id, objc::sel::get("copyWithZone:"), zone => *mut c_void; Id
+            );
+            add_item(copy, objc::sel::get("addItem:"), item);
+            objc::arc::release(item);
+        }
+    }
+    copy
+}
+
+/// `-[NSMenuItem copyWithZone:]`: the item in no menu, with its submenu copied.
+unsafe extern "C" fn copy_item(receiver: Id, _sel: Sel, zone: *mut c_void) -> Id {
+    // SAFETY: a live item.
+    let Some(class) = (unsafe { objc::object::class_of(receiver) }) else {
+        return ptr::null_mut();
+    };
+    let copy = objc::object::create_instance(class, 0);
+    let from = item_of(receiver);
+    *item_of(copy) = MenuItem {
+        title: objc::arc::retain(from.title),
+        submenu: ptr::null_mut(),
+        key_equivalent: objc::arc::retain(from.key_equivalent),
+        menu: ptr::null_mut(),
+        tool_tip: objc::arc::retain(from.tool_tip),
+        image: objc::arc::retain(from.image),
+        view: objc::arc::retain(from.view),
+        represented: objc::arc::retain(from.represented),
+        ..*from
+    };
+    let attributed = crate::props::object(receiver, "attributedTitle");
+    // SAFETY: the copy and its original, both live.
+    unsafe {
+        if !attributed.is_null() {
+            crate::props::set_copied(copy, objc::sel::get("setAttributedTitle:"), attributed);
+        }
+        if !from.submenu.is_null() {
+            let submenu = objc::msg_send!(
+                from.submenu, objc::sel::get("copyWithZone:"), zone => *mut c_void; Id
+            );
+            set_item_submenu(copy, objc::sel::get("setSubmenu:"), submenu);
+            objc::arc::release(submenu);
+        }
+    }
+    copy
+}
+
 pub(crate) fn install() {
     let menu = objc::class::lookup(c"NSMenu").expect("declared before its methods");
     class_methods!(menu, {
@@ -894,6 +960,7 @@ pub(crate) fn install() {
         "initWithTitle:" => init_with_title, c"@24@0:8@16";
         "popUpMenuPositioningItem:atLocation:inView:" => pop_up_positioning_item,
             c"c48@0:8@16{CGPoint=dd}24@40";
+        "copyWithZone:" => copy_menu, c"@24@0:8^v16";
         "title" => menu_title, c"@16@0:8";
         "setTitle:" => set_menu_title, c"v24@0:8@16";
         "itemArray" => menu_items, c"@16@0:8";
@@ -994,6 +1061,7 @@ pub(crate) fn install() {
         "keyEquivalentModifierMask" => key_equivalent_modifier_mask, c"Q16@0:8";
         "userKeyEquivalent" => user_key_equivalent, c"@16@0:8";
         "userKeyEquivalentModifierMask" => user_key_equivalent_modifier_mask, c"Q16@0:8";
+        "copyWithZone:" => copy_item, c"@24@0:8^v16";
         "isSeparatorItem" => is_separator_item, c"c16@0:8";
         "hasSubmenu" => has_submenu, c"c16@0:8";
         "toolTip" => item_tool_tip, c"@16@0:8";
@@ -1522,6 +1590,50 @@ mod tests {
             assert_eq!(index_of_item_with_tag(menu, sel, 8), -1);
             let title = foundation::string::from_str("absent");
             assert_eq!(index_of_item_with_title(menu, sel, title), -1);
+        }
+    }
+
+    #[test]
+    fn the_item_array_outlives_the_items_leaving_the_menu() {
+        crate::bootstrap();
+        let new = |class: &std::ffi::CStr| {
+            objc::object::create_instance(objc::class::lookup(class).expect("declared"), 0)
+        };
+        let menu = new(c"NSMenu");
+        // SAFETY: a menu and items made here, sent methods they have.
+        unsafe {
+            for _ in 0..3 {
+                add_item(menu, objc::sel::get("addItem:"), new(c"NSMenuItem"));
+            }
+            let items = menu_items(menu, objc::sel::get("itemArray"));
+            remove_all_items(menu, objc::sel::get("removeAllItems"));
+            assert_eq!(number_of_items(menu, objc::sel::get("numberOfItems")), 0);
+            assert_eq!(crate::collection::elements(items).len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_copied_menu_has_items_and_submenus_of_its_own() {
+        crate::bootstrap();
+        // SAFETY: menus and items made here, sent methods they have.
+        unsafe {
+            let new = |class: &std::ffi::CStr| {
+                objc::object::create_instance(objc::class::lookup(class).expect("declared"), 0)
+            };
+            let (menu, item, submenu) = (new(c"NSMenu"), new(c"NSMenuItem"), new(c"NSMenu"));
+            item_of(item).tag = 7;
+            set_item_submenu(item, objc::sel::get("setSubmenu:"), submenu);
+            add_item(menu, objc::sel::get("addItem:"), item);
+
+            let copy = copy_menu(menu, objc::sel::get("copyWithZone:"), ptr::null_mut());
+            let copied = item_at_index(copy, objc::sel::get("itemAtIndex:"), 0);
+            assert_ne!(copied, item);
+            assert_eq!(item_of(copied).tag, 7);
+            assert_eq!(item_of(copied).menu, copy);
+            assert_ne!(item_of(copied).submenu, submenu);
+            assert_eq!(menu_of(item_of(copied).submenu).supermenu, copied);
+            assert_eq!(menu_of(submenu).supermenu, item);
+            assert_eq!(item_of(item).menu, menu);
         }
     }
 
