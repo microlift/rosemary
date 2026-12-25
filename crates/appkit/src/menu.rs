@@ -64,6 +64,7 @@ pub struct MenuItem {
     /// here are matched by character, with no keyboard-layout remapping to
     /// turn off.
     no_key_equivalent_localization: usize,
+    no_key_equivalent_mirroring: usize,
 }
 
 pub const MENU_INSTANCE_SIZE: usize = size_of::<Menu>();
@@ -573,6 +574,18 @@ unsafe extern "C" fn set_allows_automatic_key_equivalent_localization(
     item_of(receiver).no_key_equivalent_localization = (allows == 0) as usize;
 }
 
+unsafe extern "C" fn allows_automatic_key_equivalent_mirroring(receiver: Id, _sel: Sel) -> u8 {
+    (item_of(receiver).no_key_equivalent_mirroring == 0) as u8
+}
+
+unsafe extern "C" fn set_allows_automatic_key_equivalent_mirroring(
+    receiver: Id,
+    _sel: Sel,
+    allows: u8,
+) {
+    item_of(receiver).no_key_equivalent_mirroring = (allows == 0) as usize;
+}
+
 /// The requests that describe how a menu *looks*, which nothing here draws.
 /// `+[NSMenuItem separatorItem]`, the divider in a menu.
 ///
@@ -584,6 +597,27 @@ unsafe extern "C" fn separator_item(_class: Id, _sel: Sel) -> Id {
     let object = objc::object::create_instance(class, 0);
     item_of(object).separator = 1;
     objc::arc::autorelease(object)
+}
+
+/// `+[NSMenuItem sectionHeaderWithTitle:]`: a title over the items below it,
+/// which cannot be chosen.
+unsafe extern "C" fn section_header(class: Id, _sel: Sel, title: Id) -> Id {
+    // SAFETY: a class object, and the prototypes of the methods sent.
+    unsafe {
+        let item = objc::msg_send!(class, objc::sel::get("alloc"); Id);
+        let item = objc::msg_send!(item, objc::sel::get("init"); Id);
+        objc::msg_send!(item, objc::sel::get("setTitle:"), title => Id; ());
+        objc::msg_send!(item, objc::sel::get("setEnabled:"), 0u8 => u8; ());
+        crate::props::set_integer_of(item, SECTION_HEADER, 1);
+        objc::arc::autorelease(item)
+    }
+}
+
+/// The property that marks an item [`section_header`] made.
+const SECTION_HEADER: &str = "sectionHeader";
+
+unsafe extern "C" fn is_section_header(receiver: Id, _sel: Sel) -> u8 {
+    (crate::props::integer(receiver, SECTION_HEADER) != 0) as u8
 }
 
 unsafe extern "C" fn is_separator_item(receiver: Id, _sel: Sel) -> u8 {
@@ -1009,6 +1043,7 @@ pub(crate) fn install() {
     let item = objc::class::lookup(c"NSMenuItem").expect("declared before its methods");
     class_methods!(item, {
         "separatorItem" => separator_item, c"@16@0:8";
+        "sectionHeaderWithTitle:" => section_header, c"@24@0:8@16";
         "usesUserKeyEquivalents" => uses_user_key_equivalents, c"c16@0:8";
         "setUsesUserKeyEquivalents:" => set_uses_user_key_equivalents, c"v20@0:8c16";
     });
@@ -1057,12 +1092,17 @@ pub(crate) fn install() {
             c"c16@0:8";
         "setAllowsAutomaticKeyEquivalentLocalization:"
             => set_allows_automatic_key_equivalent_localization, c"v20@0:8c16";
+        "allowsAutomaticKeyEquivalentMirroring" => allows_automatic_key_equivalent_mirroring,
+            c"c16@0:8";
+        "setAllowsAutomaticKeyEquivalentMirroring:"
+            => set_allows_automatic_key_equivalent_mirroring, c"v20@0:8c16";
         "setKeyEquivalentModifierMask:" => set_key_equivalent_modifier_mask, c"v24@0:8Q16";
         "keyEquivalentModifierMask" => key_equivalent_modifier_mask, c"Q16@0:8";
         "userKeyEquivalent" => user_key_equivalent, c"@16@0:8";
         "userKeyEquivalentModifierMask" => user_key_equivalent_modifier_mask, c"Q16@0:8";
         "copyWithZone:" => copy_item, c"@24@0:8^v16";
         "isSeparatorItem" => is_separator_item, c"c16@0:8";
+        "isSectionHeader" => is_section_header, c"c16@0:8";
         "hasSubmenu" => has_submenu, c"c16@0:8";
         "toolTip" => item_tool_tip, c"@16@0:8";
         "setToolTip:" => set_item_tool_tip, c"v24@0:8@16";
@@ -1071,6 +1111,7 @@ pub(crate) fn install() {
         "view" => item_view, c"@16@0:8";
         "setView:" => set_item_view, c"v24@0:8@16";
         "setOnStateImage:" => ignored_object, c"v24@0:8@16";
+        "setOffStateImage:" => ignored_object, c"v24@0:8@16";
         "setMixedStateImage:" => ignored_object, c"v24@0:8@16";
         "setRepresentedObject:" => set_represented_object, c"v24@0:8@16";
         "representedObject" => represented_object, c"@16@0:8";
