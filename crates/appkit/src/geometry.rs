@@ -260,7 +260,7 @@ pub unsafe extern "C" fn CGRectIsEmpty(rect: NSRect) -> u8 {
 }
 
 /// `CGRectNull`: an infinite origin and a zero size.
-const CG_RECT_NULL: NSRect = NSRect {
+pub static CG_RECT_NULL: NSRect = NSRect {
     origin: NSPoint {
         x: f64::INFINITY,
         y: f64::INFINITY,
@@ -405,6 +405,12 @@ const NULL_RECT: NSRect = NSRect {
         height: 0.0,
     },
 };
+
+/// `bool CGRectIsNull(CGRect)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGRectIsNull(rect: NSRect) -> u8 {
+    (rect.origin.x == f64::INFINITY || rect.origin.y == f64::INFINITY).into()
+}
 
 /// `CGRect CGRectIntersection(CGRect, CGRect)`: standardized, and the null
 /// rectangle rather than the zero one when they do not meet.

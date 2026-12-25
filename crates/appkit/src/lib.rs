@@ -344,6 +344,7 @@ exports::exports! {
         "CGRectOffset" => geometry::CGRectOffset,
         "CGRectIntegral" => geometry::CGRectIntegral,
         "CGRectIsEmpty" => geometry::CGRectIsEmpty,
+        "CGRectIsNull" => geometry::CGRectIsNull,
         "CGRectIntersection" => geometry::CGRectIntersection,
         "CGRectContainsPoint" => geometry::CGRectContainsPoint,
         "CGRectContainsRect" => geometry::CGRectContainsRect,
@@ -437,6 +438,10 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     out.push((
         "_CATransform3DIdentity".to_string(),
         &transform3d::IDENTITY_DATA as *const transform3d::CATransform3D as usize as u64,
+    ));
+    out.push((
+        "_CGRectNull".to_string(),
+        &raw const geometry::CG_RECT_NULL as u64,
     ));
     out.push((
         "_CGRectInfinite".to_string(),
