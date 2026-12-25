@@ -874,8 +874,12 @@ fn install_frame_view(receiver: Id) {
 }
 
 /// `+[NSWindow frameViewClassForStyleMask:]`.
-unsafe extern "C" fn frame_view_class(_receiver: Id, _sel: Sel, _style_mask: usize) -> Id {
-    objc::class::lookup(c"NSThemeFrame").map_or(std::ptr::null_mut(), |class| {
+unsafe extern "C" fn frame_view_class(_receiver: Id, _sel: Sel, style_mask: usize) -> Id {
+    let name = match style_mask & style::TITLED != 0 {
+        true => c"NSThemeFrame",
+        false => c"NSNextStepFrame",
+    };
+    objc::class::lookup(name).map_or(std::ptr::null_mut(), |class| {
         class as *const objc::class::Class as Id
     })
 }
