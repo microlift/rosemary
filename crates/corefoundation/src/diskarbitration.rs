@@ -81,13 +81,24 @@ exports::exports! {
 }
 
 pub fn data_symbols() -> Vec<(String, u64)> {
-    vec![(
+    let mut out = vec![(
         "_kDADiskDescriptionDeviceModelKey".to_string(),
         crate::base::global_cell(
             "_kDADiskDescriptionDeviceModelKey",
             device_model_key() as usize as u64,
         ),
-    )]
+    )];
+    out.extend(crate::base::string_globals(&[
+        ("_kDADiskDescriptionDeviceRevisionKey", "DADeviceRevision"),
+        ("_kDADiskDescriptionDeviceVendorKey", "DADeviceVendor"),
+        ("_kDADiskDescriptionMediaBSDNameKey", "DAMediaBSDName"),
+        ("_kDADiskDescriptionMediaRemovableKey", "DAMediaRemovable"),
+        ("_kDADiskDescriptionMediaSizeKey", "DAMediaSize"),
+        ("_kDADiskDescriptionVolumeNameKey", "DAVolumeName"),
+        ("_kDADiskDescriptionVolumePathKey", "DAVolumePath"),
+        ("_kDADiskDescriptionVolumeUUIDKey", "DAVolumeUUID"),
+    ]));
+    out
 }
 
 #[cfg(test)]

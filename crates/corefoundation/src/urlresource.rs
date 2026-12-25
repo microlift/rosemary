@@ -135,6 +135,13 @@ pub const KEYS: &[(&str, &str)] = &[
     ("_NSURLFileResourceTypeSocket", TYPE_SOCKET),
     ("_kCFURLFileResourceTypeUnknown", TYPE_UNKNOWN),
     ("_NSURLFileResourceTypeUnknown", TYPE_UNKNOWN),
+    // Resource and bundle keys.
+    ("_NSURLContentTypeKey", "NSURLContentTypeKey"),
+    (
+        "_NSURLIsExcludedFromBackupKey",
+        "NSURLIsExcludedFromBackupKey",
+    ),
+    ("__kCFBundleNumericVersionKey", "CFBundleNumericVersion"),
 ];
 
 const NAME: &str = "NSURLNameKey";
