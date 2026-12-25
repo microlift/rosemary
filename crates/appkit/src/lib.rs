@@ -586,6 +586,8 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
 /// space and an attribute key are compared against by string, so publishing the
 /// documented value is exact.
 pub const STRING_GLOBALS: &[(&str, &str)] = &[
+    ("_CADynamicRangeHigh", "high"),
+    ("_CADynamicRangeStandard", "standard"),
     ("_kCAMediaTimingFunctionLinear", coreanimation::LINEAR),
     ("_kCAMediaTimingFunctionEaseIn", coreanimation::EASE_IN),
     ("_kCAMediaTimingFunctionEaseOut", coreanimation::EASE_OUT),

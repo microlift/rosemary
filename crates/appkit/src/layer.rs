@@ -808,6 +808,12 @@ pub(crate) fn install() {
         // FIXME (ACCURACY): presentation is SDR only. SDL sets this on every
         // swapchain, and to YES only for an HDR composition it asked for.
         "setWantsExtendedDynamicRangeContent:" => ignore_flag, c"v20@0:8c16";
+        // Every display here is shown standard range, so neither changes a
+        // pixel; both read back.
+        "preferredDynamicRange" => crate::props::get_object, c"@16@0:8";
+        "setPreferredDynamicRange:" => crate::props::set_copied, c"v24@0:8@16";
+        "contentsHeadroom" => crate::props::get_double, c"d16@0:8";
+        "setContentsHeadroom:" => crate::props::set_double, c"v24@0:8d16";
     });
 }
 
