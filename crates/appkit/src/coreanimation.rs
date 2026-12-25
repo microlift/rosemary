@@ -251,6 +251,8 @@ struct Node {
     contents_opaque: bool,
     /// The part of the contents shown, in units of their size.
     contents_rect: NSRect,
+    /// A `CATransformLayer`: opacity applies to each sublayer, not to a group.
+    transform_only: bool,
 }
 
 /// All of a layer's contents, as `-contentsRect` names it.
@@ -298,6 +300,7 @@ impl Default for Node {
             masked_corners: ALL_CORNERS,
             contents_opaque: false,
             contents_rect: WHOLE_CONTENTS,
+            transform_only: false,
         }
     }
 }
@@ -488,6 +491,11 @@ pub(crate) fn scene_has_rounded_masks_below(layer: Id, ancestor: Id) -> bool {
 /// scene snapshots the boolean on its mutator thread, not on the GPU worker.
 pub(crate) fn scene_masks_to_bounds(layer: Id) -> bool {
     read_node(layer, |node| node.is_some_and(|node| node.masks_to_bounds))
+}
+
+/// Whether `layer`'s sublayers are blended together before its opacity applies.
+pub(crate) fn composites_as_group(layer: Id) -> bool {
+    read_node(layer, |node| node.is_none_or(|node| !node.transform_only))
 }
 
 pub(crate) fn scene_corner_radius(layer: Id) -> f64 {
@@ -1127,6 +1135,13 @@ unsafe extern "C" fn set_contents_changed(receiver: Id, _sel: Sel) {
 
 unsafe extern "C" fn remove_from_superlayer(receiver: Id, _sel: Sel) {
     detach(receiver);
+}
+
+unsafe extern "C" fn transform_layer_init(receiver: Id, sel: Sel) -> Id {
+    // SAFETY: `-init` on an object `+alloc` made.
+    let receiver = unsafe { crate::layer::init(receiver, sel) };
+    with_node(receiver, |node| node.transform_only = true);
+    receiver
 }
 
 /// `-setSublayers:`: the old sublayers leave, and `layers` (or none, for
@@ -3998,6 +4013,7 @@ fn draw_layer_filtered(
         && group_alpha < 1.0
         && group_alpha > 0.0
         && !presented.sublayers.is_empty()
+        && composites_as_group(layer)
         && owns_complete_opacity_group(layer, selected, excluded);
     // The native CA compositor applies a container opacity after its children
     // are composed. Remember the destination and temporarily draw at unit
@@ -4191,8 +4207,10 @@ pub(crate) fn metal_paint_steps(root: Id, view_layers: &[usize], now: f64) -> Ve
             }
             // A fully CPU-owned ordinary group is handled by the existing
             // CA rasterizer. Cross-source groups need a separate GPU target.
-            let isolate =
-                alpha > 0.0 && alpha < 1.0 && contains_backed_view(nodes, at, view_layers, depth);
+            let isolate = alpha > 0.0
+                && alpha < 1.0
+                && !node.transform_only
+                && contains_backed_view(nodes, at, view_layers, depth);
             if isolate {
                 groups.push(crate::view::OpacityGroup {
                     id: at,
@@ -4505,6 +4523,21 @@ pub(crate) fn install() {
         "removeAnimationForKey:" => remove_animation_for_key, c"v24@0:8@16";
         "removeAllAnimations" => remove_all_animations, c"v16@0:8";
         "animationKeys" => animation_keys, c"@16@0:8";
+    });
+
+    // Core Animation ignores what a transform layer would itself draw or clip.
+    // The values read back, but stay out of the `Node` that drawing consults.
+    let transform = objc::class::lookup(c"CATransformLayer").expect("declared before its methods");
+    methods!(transform, {
+        "init" => transform_layer_init, c"@16@0:8";
+        "backgroundColor" => crate::props::get_object, c"^{CGColor=}16@0:8";
+        "setBackgroundColor:" => crate::props::set_retained, c"v24@0:8^{CGColor=}16";
+        "contents" => crate::props::get_object, c"@16@0:8";
+        "setContents:" => crate::props::set_retained, c"v24@0:8@16";
+        "masksToBounds" => crate::props::get_bool, c"c16@0:8";
+        "setMasksToBounds:" => crate::props::set_bool, c"v20@0:8c16";
+        "cornerRadius" => crate::props::get_double, c"d16@0:8";
+        "setCornerRadius:" => crate::props::set_double, c"v24@0:8d16";
     });
 
     let base = objc::class::lookup(c"CAAnimation").expect("declared before its methods");
@@ -5945,6 +5978,54 @@ pub(crate) mod tests {
             !metal_paint_steps(metal, &[], darwin::mach::media_time()).is_empty(),
             "a visible opacity transition must rediscover previously hidden descendants"
         );
+        objc::arc::pool_pop(pool);
+    }
+
+    /// Expected pixels are an Apple silicon `CARenderer`'s over white.
+    #[test]
+    fn transform_layer_draws_only_its_sublayers() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let object = objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0);
+        let view: Id = send(object, "initWithFrame:", rect(0., 0., 8., 8.));
+        let class = |name| objc::class::ptr(objc::class::lookup(name).unwrap()) as Id;
+        let metal: Id = send(class(c"CAMetalLayer"), "layer", ());
+        let group: Id = send(class(c"CATransformLayer"), "layer", ());
+        let bottom: Id = send(class(c"CALayer"), "layer", ());
+        let top: Id = send(class(c"CALayer"), "layer", ());
+        send::<Id, ()>(view, "setLayer:", metal);
+        send::<NSRect, ()>(group, "setFrame:", rect(0., 0., 2., 2.));
+        for child in [bottom, top] {
+            send::<NSRect, ()>(child, "setFrame:", rect(0., 0., 8., 8.));
+        }
+        let red = unsafe { crate::cgcontext::CGColorCreateGenericRGB(1., 0., 0., 1.) };
+        let blue = unsafe { crate::cgcontext::CGColorCreateGenericRGB(0., 0., 1., 1.) };
+        send::<CFTypeRef, ()>(group, "setBackgroundColor:", red);
+        send::<u8, ()>(group, "setMasksToBounds:", 1);
+        assert_eq!(send::<(), CFTypeRef>(group, "backgroundColor", ()), red);
+        assert_eq!(send::<(), u8>(group, "masksToBounds", ()), 1);
+        send::<f32, ()>(group, "setOpacity:", 0.5);
+        send::<Id, ()>(metal, "addSublayer:", group);
+        let middle = || {
+            let whole = Rect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            };
+            let mut image = Store::for_tests(8, 8);
+            image.pixels.fill(255);
+            render_metal_sublayers_selected(view, &mut image, whole, whole, &[], &[]);
+            <[u8; 4]>::try_from(&image.pixels[(4 * 8 + 4) * 4..(4 * 8 + 5) * 4]).unwrap()
+        };
+        assert_eq!(middle(), [255; 4], "its own background is not drawn");
+        send::<CFTypeRef, ()>(bottom, "setBackgroundColor:", red);
+        send::<CFTypeRef, ()>(top, "setBackgroundColor:", blue);
+        send::<Id, ()>(group, "addSublayer:", bottom);
+        send::<Id, ()>(group, "addSublayer:", top);
+        for (channel, expected) in middle().into_iter().zip([191u8, 63, 127, 255]) {
+            assert!(channel.abs_diff(expected) <= 1, "{channel} for {expected}");
+        }
         objc::arc::pool_pop(pool);
     }
 

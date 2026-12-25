@@ -60,6 +60,7 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
         Some("CALayer"),
         crate::layer::METAL_INSTANCE_SIZE,
     ),
+    ("CATransformLayer", Some("CALayer"), 0),
     // Basic animations; their state is `crate::coreanimation`'s side tables.
     ("CAAnimation", None, 0),
     ("CAPropertyAnimation", Some("CAAnimation"), 0),

@@ -1045,6 +1045,7 @@ fn visit_metal_scene(
                 && crate::coreanimation::has_renderable_sublayers(layer));
     let has_layer_group = !layer.is_null()
         && own_layer_opacity < 1.0
+        && crate::coreanimation::composites_as_group(layer)
         && (backed_descendants
             || crate::layer::is_metal(layer)
                 && crate::coreanimation::has_renderable_sublayers(layer));

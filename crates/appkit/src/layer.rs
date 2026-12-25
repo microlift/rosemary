@@ -114,7 +114,7 @@ unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
 }
 
 /// `-init`: the defaults that are not zero.
-unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
+pub(crate) unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
     layer_of(receiver).contents_scale = 1.0;
     if is_metal(receiver) {
         let metal = metal_layer_of(receiver);
