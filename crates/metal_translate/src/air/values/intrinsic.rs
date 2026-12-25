@@ -655,11 +655,12 @@ pub(super) fn air_texture_intrinsic(
             }))
         }
         "read" => {
-            // (texture, coordinate, [array index], level or sample index).
+            // (texture, coordinate, [array index or cube face], level or
+            //  sample index, [access qualifier]).
             let [texture, coordinate, rest @ ..] = arguments else {
                 return Err(malformed());
             };
-            let (array_index, rest) = if array {
+            let (array_index, rest) = if array || shape == "cube" {
                 let [index, rest @ ..] = rest else {
                     return Err(malformed());
                 };
@@ -667,7 +668,7 @@ pub(super) fn air_texture_intrinsic(
             } else {
                 (None, rest)
             };
-            let [selector] = rest else {
+            let ([selector] | [selector, _]) = rest else {
                 return Err(malformed());
             };
             Ok(Some(InstructionKind::TextureRead {
@@ -682,7 +683,7 @@ pub(super) fn air_texture_intrinsic(
             let [texture, coordinate, rest @ ..] = arguments else {
                 return Err(malformed());
             };
-            let (array_index, rest) = if array {
+            let (array_index, rest) = if array || shape == "cube" {
                 let [index, rest @ ..] = rest else {
                     return Err(malformed());
                 };

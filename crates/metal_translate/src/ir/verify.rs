@@ -389,6 +389,24 @@ fn coordinate_shape(
     operand_type(function, coordinate) == Some(expected)
 }
 
+/// A texel is addressed by unsigned integers. A cube's face stands beside the
+/// position within it, in the place of an array index.
+fn texel_position(
+    function: &Function,
+    coordinate: &Operand,
+    face: Option<&Operand>,
+    texture: &TextureType,
+) -> bool {
+    if texture.dimension != TextureDimension::Cube {
+        return coordinate_shape(function, coordinate, texture, Type::u32());
+    }
+    let within_face = Type::Vector {
+        element: Box::new(Type::u32()),
+        lanes: 2,
+    };
+    !texture.array && face.is_some() && operand_type(function, coordinate) == Some(within_face)
+}
+
 /// Metal always returns four components from a texture access, whatever the
 /// texture's storage format.
 fn texel_vector(texture: &TextureType) -> Type {
@@ -903,7 +921,7 @@ fn texture_is_well_typed(
             let Some(Type::Texture(texture)) = operand_type(function, texture) else {
                 return false;
             };
-            coordinate_shape(function, coordinate, &texture, Type::u32())
+            texel_position(function, coordinate, array_index.as_ref(), &texture)
                 && optional_is(function, array_index.as_ref(), &Type::u32())
                 && optional_is(function, lod.as_ref(), &Type::u32())
                 && optional_is(function, sample.as_ref(), &Type::u32())
@@ -931,7 +949,7 @@ fn texture_is_well_typed(
             };
             result.is_none()
                 && texture.access != Access::Sample
-                && coordinate_shape(function, coordinate, &texture, Type::u32())
+                && texel_position(function, coordinate, array_index.as_ref(), &texture)
                 && optional_is(function, array_index.as_ref(), &Type::u32())
                 && operand_type(function, value) == Some(texel_vector(&texture))
         }

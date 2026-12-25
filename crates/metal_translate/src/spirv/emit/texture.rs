@@ -209,6 +209,11 @@ impl Emitter {
                     mask |= ImageOperands::SAMPLE;
                     extra.push(SpirvOperand::IdRef(self.operand(sample, values)?));
                 }
+                if image_type.dimension == TextureDimension::Cube && image_type.sampled_image() {
+                    return Err(emission(
+                        "a texel read from a sampled cube texture has no Vulkan form",
+                    ));
+                }
                 // A sampled image is fetched; a storage image is read.
                 if image_type.sampled_image() {
                     self.builder
