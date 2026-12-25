@@ -1,4 +1,5 @@
 use super::*;
+use crate::ir::{Parameter, TextureType};
 
 impl Emitter {
     pub(in crate::spirv) fn declare_resources(
@@ -70,25 +71,14 @@ impl Emitter {
             // Indirect fields share their parent's Metal slot. Allocate free
             // Vulkan bindings in this stage without moving direct resources.
             let index = if resource.argument_offset.is_some() {
-                (0..BINDINGS_PER_STAGE)
-                    .find(|&index| used.insert((descriptor_set, index)))
-                    .ok_or_else(|| {
-                        emission("too many argument buffer resources in one shader stage")
-                    })?
+                free_binding(&mut used, descriptor_set).ok_or_else(|| {
+                    emission("too many argument buffer resources in one shader stage")
+                })?
             } else {
                 resource.index
             };
             let binding = entry.stage.ordinal() * BINDINGS_PER_STAGE + index;
-            self.builder.decorate(
-                variable,
-                Decoration::DescriptorSet,
-                [SpirvOperand::LiteralBit32(descriptor_set)],
-            );
-            self.builder.decorate(
-                variable,
-                Decoration::Binding,
-                [SpirvOperand::LiteralBit32(binding)],
-            );
+            self.decorate_descriptor(variable, descriptor_set, binding);
             match (storage_class, resource.access) {
                 // SPIR-V only permits these decorations on memory objects.
                 (StorageClass::StorageBuffer, Access::Read) => self.builder.decorate(
@@ -128,11 +118,48 @@ impl Emitter {
                     &parameter.ty,
                     Type::Texture(texture) if texture.dimension == TextureDimension::Buffer
                 ),
+                cube_faces: false,
                 inline_sampler: resource.inline_sampler,
                 argument_offset: resource.argument_offset,
             });
+            let Some(faces) = read_cube_faces(function, parameter) else {
+                continue;
+            };
+            let faces = self.type_id(&Type::Texture(faces))?;
+            let pointer = self
+                .builder
+                .type_pointer(None, StorageClass::UniformConstant, faces);
+            let variable =
+                self.builder
+                    .variable(pointer, None, StorageClass::UniformConstant, None);
+            let index = free_binding(&mut used, descriptor_set)
+                .ok_or_else(|| emission("too many textures in one shader stage"))?;
+            let binding = entry.stage.ordinal() * BINDINGS_PER_STAGE + index;
+            self.decorate_descriptor(variable, descriptor_set, binding);
+            if self.spirv_version >= (1, 4) {
+                self.interface.push(variable);
+            }
+            let loaded = self.builder.id();
+            self.cube_faces.insert(parameter.value, (variable, loaded));
+            if let Some(cube) = reflected.last().cloned() {
+                reflected.push(ResourceBinding {
+                    binding,
+                    cube_faces: true,
+                    ..cube
+                });
+            }
         }
         Ok(reflected)
+    }
+
+    fn decorate_descriptor(&mut self, variable: u32, descriptor_set: u32, binding: u32) {
+        for (decoration, value) in [
+            (Decoration::DescriptorSet, descriptor_set),
+            (Decoration::Binding, binding),
+        ] {
+            self.builder
+                .decorate(variable, decoration, [SpirvOperand::LiteralBit32(value)]);
+        }
     }
 
     /// Declare `gl_WorkGroupSize` as a specialization constant vector.
@@ -544,6 +571,14 @@ impl Emitter {
                 self.builder
                     .load(handle, Some(values[&parameter.value]), variable, None, [])
                     .map_err(build_error)?;
+                if let Some(&(variable, loaded)) = self.cube_faces.get(&parameter.value)
+                    && let Some(faces) = read_cube_faces(function, parameter)
+                {
+                    let faces = self.type_id(&Type::Texture(faces))?;
+                    self.builder
+                        .load(faces, Some(loaded), variable, None, [])
+                        .map_err(build_error)?;
+                }
                 continue;
             }
             let Type::Pointer { pointee, .. } = &parameter.ty else {
@@ -774,6 +809,37 @@ fn referenced_globals(function: &Function) -> BTreeSet<u32> {
         }
     }
     used
+}
+
+/// Take the lowest binding of a descriptor set no resource of the stage uses.
+fn free_binding(used: &mut BTreeSet<(u32, u32)>, descriptor_set: u32) -> Option<u32> {
+    (0..crate::ir::BINDINGS_PER_STAGE).find(|&index| used.insert((descriptor_set, index)))
+}
+
+/// The type of the faces of a sampled cube texture the function reads texels
+/// of. SPIR-V cannot fetch from a cube image.
+fn read_cube_faces(function: &Function, parameter: &Parameter) -> Option<TextureType> {
+    let Type::Texture(cube) = &parameter.ty else {
+        return None;
+    };
+    let read = cube.dimension == TextureDimension::Cube
+        && cube.sampled_image()
+        && function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|instruction| {
+                matches!(
+                    &instruction.kind,
+                    InstructionKind::TextureRead { texture: Operand::Value(value), .. }
+                        if *value == parameter.value
+                )
+            });
+    read.then(|| TextureType {
+        dimension: TextureDimension::D2,
+        array: true,
+        ..cube.clone()
+    })
 }
 
 /// Vulkan's `SampleMask`: enough words for every sample, one for Metal's.

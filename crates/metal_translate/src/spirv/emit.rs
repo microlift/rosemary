@@ -34,6 +34,9 @@ pub(super) struct Emitter {
     pub(super) buffer_types: HashMap<Type, (u32, u32)>,
     pub(super) interface: Vec<u32>,
     pub(super) parameter_pointers: HashMap<ValueId, u32>,
+    /// The descriptor variable of each sampled cube texture's faces, for the
+    /// ones whose texels are read, and the id they are loaded under.
+    pub(super) cube_faces: HashMap<ValueId, (u32, u32)>,
     /// Each module global's variable and the storage class it lives in.
     pub(super) globals: HashMap<u32, (u32, StorageClass)>,
     /// The storage class of every pointer an access chain produced, so a
@@ -97,6 +100,7 @@ impl Emitter {
             buffer_types: HashMap::new(),
             interface: Vec::new(),
             parameter_pointers: HashMap::new(),
+            cube_faces: HashMap::new(),
             globals: HashMap::new(),
             pointer_storage: HashMap::new(),
             unlaid_types: HashMap::new(),

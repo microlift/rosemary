@@ -21,6 +21,7 @@ pub(super) fn encode(key: &[u8; 32], library: &TranslatedLibrary) -> Vec<u8> {
             payload.push(access_tag(resource.access));
             payload.push(u8::from(resource.sampled));
             payload.push(u8::from(resource.texel_buffer));
+            payload.push(u8::from(resource.cube_faces));
             write_inline_sampler(&mut payload, resource.inline_sampler.as_ref());
             write_u32(&mut payload, resource.argument_offset.unwrap_or(u32::MAX));
         }
@@ -123,6 +124,7 @@ pub(super) fn decode(bytes: &[u8], key: &[u8; 32]) -> Option<TranslatedLibrary> 
                 access: access_of_tag(reader.u8()?)?,
                 sampled: reader.boolean()?,
                 texel_buffer: reader.boolean()?,
+                cube_faces: reader.boolean()?,
                 inline_sampler: read_inline_sampler(&mut reader)?,
                 argument_offset: match reader.u32()? {
                     u32::MAX => None,

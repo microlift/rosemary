@@ -549,6 +549,21 @@ impl Encoder {
                             (0, 0, 0)
                         } else if is_texel_buffer {
                             (texture.texel_view.as_raw(), 0, 0)
+                        } else if binding.cube_faces {
+                            match texture.cube_faces_view() {
+                                Ok(view) => (view.as_raw(), 0, 0),
+                                Err(reason) => {
+                                    unbound(
+                                        binding,
+                                        &format!("is a cube without a view of its faces: {reason}"),
+                                        null_descriptors,
+                                    );
+                                    if !null_descriptors {
+                                        continue;
+                                    }
+                                    (0, 0, 0)
+                                }
+                            }
                         } else {
                             (texture.image.view.as_raw(), 0, 0)
                         }

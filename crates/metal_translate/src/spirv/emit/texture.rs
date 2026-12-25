@@ -208,7 +208,21 @@ impl Emitter {
                 };
                 let (ty, result_id, narrowed) =
                     self.texel_result(&image_type, &function.values[result.0 as usize], result_id)?;
-                let image = self.operand(texture, values)?;
+                let image = match texture {
+                    _ if image_type.dimension != TextureDimension::Cube
+                        || !image_type.sampled_image() =>
+                    {
+                        self.operand(texture, values)?
+                    }
+                    Operand::Value(cube) if let Some((_, faces)) = self.cube_faces.get(cube) => {
+                        *faces
+                    }
+                    _ => {
+                        return Err(emission(
+                            "a texel read from a cube texture that is not a shader argument",
+                        ));
+                    }
+                };
                 let coordinate =
                     self.texture_coordinate(function, coordinate, array_index.as_ref(), values)?;
                 let mut mask = ImageOperands::NONE;
@@ -220,11 +234,6 @@ impl Emitter {
                 if let Some(sample) = sample {
                     mask |= ImageOperands::SAMPLE;
                     extra.push(SpirvOperand::IdRef(self.operand(sample, values)?));
-                }
-                if image_type.dimension == TextureDimension::Cube && image_type.sampled_image() {
-                    return Err(emission(
-                        "a texel read from a sampled cube texture has no Vulkan form",
-                    ));
                 }
                 // A sampled image is fetched; a storage image is read.
                 if image_type.sampled_image() {

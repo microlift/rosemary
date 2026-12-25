@@ -235,6 +235,9 @@ pub struct ResourceBinding {
     /// For a texture, whether it is a `texture_buffer`: a Vulkan texel
     /// buffer, uniform where `sampled` and storage otherwise.
     pub texel_buffer: bool,
+    /// For a sampled cube texture whose texels are read: the binding takes a
+    /// two-dimensional array view of its faces, which Vulkan can fetch from.
+    pub cube_faces: bool,
     /// Set for a sampler the shader describes itself, which the runtime binds.
     pub inline_sampler: Option<crate::ir::InlineSampler>,
     /// Byte offset of an indirect resource in the Metal buffer at this index.

@@ -10,10 +10,10 @@ pub(crate) struct Texture {
     /// The texture a texture view sees into, retained, or null for a texture
     /// which owns its image.
     pub parent: Id,
-    /// One view per mip level and array slice a render pass has attached,
-    /// made on first use. A texture usually has one and a blur pyramid has one
-    /// per level, so this is a short list rather than a map.
-    attachment_views: Mutex<Vec<((u32, u32), vk::ImageView)>>,
+    /// The views besides the image's own, made on first use. A texture usually
+    /// has one and a blur pyramid has one per level, so this is a short list
+    /// rather than a map.
+    views: Mutex<Vec<(ExtraView, vk::ImageView)>>,
     /// A texture buffer's view of its buffer's memory, and that buffer,
     /// retained; null for a texture with an image.
     pub texel_view: vk::BufferView,
@@ -22,27 +22,58 @@ pub(crate) struct Texture {
     pub(super) surface: Option<Arc<surface::SurfaceImage>>,
 }
 
+/// A view of a texture's image other than the one its type asks for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExtraView {
+    /// The framebuffer attachment for one mip level and array slice.
+    Attachment { level: u32, slice: u32 },
+    /// A cube's faces as the layers of a two-dimensional array.
+    CubeFaces,
+}
+
 impl Texture {
     /// The framebuffer attachment for one mip level and array slice.
     pub fn attachment_view(&self, level: u32, slice: u32) -> vk::ImageView {
-        // Independent command buffers may attach the same texture concurrently.
-        let mut views = self
-            .attachment_views
-            .lock()
-            .expect("texture attachment views");
-        if let Some((_, view)) = views.iter().find(|(at, _)| *at == (level, slice)) {
-            return *view;
-        }
-        match self.gpu.create_attachment_view(&self.image, level, slice) {
-            Ok(view) => {
-                views.push(((level, slice), view));
-                view
-            }
-            Err(reason) => {
+        self.extra_view(ExtraView::Attachment { level, slice })
+            .unwrap_or_else(|reason| {
                 gpu::trace(format!("render pass attachment view failed: {reason}"));
                 self.image.view
-            }
+            })
+    }
+
+    /// The view a shader reads a cube's texels through, which Vulkan does not
+    /// fetch from a cube view.
+    pub fn cube_faces_view(&self) -> Result<vk::ImageView, String> {
+        self.extra_view(ExtraView::CubeFaces)
+    }
+
+    fn extra_view(&self, wanted: ExtraView) -> Result<vk::ImageView, String> {
+        // Independent command buffers may use the same texture concurrently.
+        let mut views = self.views.lock().expect("texture views");
+        if let Some((_, view)) = views.iter().find(|(kind, _)| *kind == wanted) {
+            return Ok(*view);
         }
+        let image = &self.image;
+        let view = match wanted {
+            ExtraView::Attachment { level, slice } => {
+                self.gpu.create_attachment_view(image, level, slice)?
+            }
+            ExtraView::CubeFaces => {
+                self.gpu
+                    .create_texture_view(
+                        image,
+                        image.format,
+                        vk::ImageViewType::TYPE_2D_ARRAY,
+                        image.base_level..image.base_level + image.levels,
+                        image.base_layer..image.base_layer + image.layers,
+                        image.components,
+                        gpu::shader_aspect(self.descriptor.pixel_format),
+                    )?
+                    .view
+            }
+        };
+        views.push((wanted, view));
+        Ok(view)
     }
 
     /// Whether this is a view of a buffer's memory, which has no image.
@@ -142,10 +173,7 @@ pub(super) unsafe extern "C" fn texture_dealloc(receiver: Id, _sel: Sel) {
     let texture = unsafe { object::body::<Texture>(receiver) };
     crate::account(-texture.accounted());
     heap::leave(receiver);
-    let views = texture
-        .attachment_views
-        .get_mut()
-        .expect("texture attachment views");
+    let views = texture.views.get_mut().expect("texture views");
     for (_, view) in std::mem::take(views) {
         // SAFETY: the last reference is gone, so nothing can attach it again,
         // and a command buffer which did holds a reference until it completes.
@@ -228,7 +256,7 @@ pub(crate) fn new_internal_attachment(
             },
             image,
             parent: std::ptr::null_mut(),
-            attachment_views: Mutex::default(),
+            views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
             surface: None,
@@ -267,7 +295,7 @@ pub(crate) fn new_texture_in(
             descriptor,
             image,
             parent: std::ptr::null_mut(),
-            attachment_views: Mutex::default(),
+            views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
             surface: None,
@@ -321,7 +349,7 @@ pub(super) fn of_surface(
             descriptor,
             image,
             parent: std::ptr::null_mut(),
-            attachment_views: Mutex::default(),
+            views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
             surface: Some(shared),
@@ -352,7 +380,7 @@ pub(crate) fn drawable_texture(gpu: &'static Gpu, image: GpuImage, pixel_format:
             descriptor,
             image,
             parent: std::ptr::null_mut(),
-            attachment_views: Mutex::default(),
+            views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
             surface: None,
@@ -1116,7 +1144,7 @@ fn texture_view(
             descriptor,
             image,
             parent: objc::arc::retain(owner),
-            attachment_views: Mutex::default(),
+            views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
             surface: None,
@@ -1216,7 +1244,7 @@ pub(super) unsafe extern "C" fn buffer_new_texture(
                 ..GpuImage::none()
             },
             parent: std::ptr::null_mut(),
-            attachment_views: Mutex::default(),
+            views: Mutex::default(),
             texel_view,
             buffer: objc::arc::retain(receiver),
             surface: None,

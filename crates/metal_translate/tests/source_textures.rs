@@ -1,4 +1,4 @@
-use metal_translate::ir::{Builtin, StageBinding};
+use metal_translate::ir::{Builtin, ResourceKind, StageBinding, TextureDimension, Type};
 use metal_translate::{TargetProfile, emit_spirv, parse_msl, translate_msl};
 use rspirv::spirv::Op;
 
@@ -12,6 +12,40 @@ fn count(instructions: &[rspirv::dr::Instruction], op: Op) -> usize {
         .iter()
         .filter(|instruction| instruction.class.opcode == op)
         .count()
+}
+
+/// SPIR-V cannot fetch from a cube image, so its faces are read as the layers
+/// of a two-dimensional array.
+#[test]
+fn a_cube_texel_read_fetches_from_a_view_of_the_faces() {
+    let source = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        kernel void faces(texture2d_array<float> cube [[texture(2)]],\n\
+                          device float4 *out [[buffer(0)]],\n\
+                          uint id [[thread_position_in_grid]]) {\n\
+            out[id] = cube.read(uint2(id, 0), 3u, 1u);\n\
+        }\n";
+    // The MSL front end has no cube reads; AIR's have this form.
+    let mut module = parse_msl(source).unwrap();
+    let function = &mut module.functions[0];
+    let resources = module.entries[0].resources.iter_mut().map(|r| &mut r.ty);
+    let parameters = function.parameters.iter_mut().map(|p| &mut p.ty);
+    for ty in resources.chain(parameters).chain(&mut function.values) {
+        if let Type::Texture(texture) = ty {
+            texture.dimension = TextureDimension::Cube;
+            texture.array = false;
+        }
+    }
+    let library = emit_spirv(&module, &TargetProfile::vulkan_1_3()).unwrap();
+    let entry = &library.entries[0];
+    let textures: Vec<_> = entry
+        .resources
+        .iter()
+        .filter(|resource| resource.kind == ResourceKind::Texture)
+        .map(|resource| (resource.metal_index, resource.cube_faces))
+        .collect();
+    assert_eq!(textures, [(2, false), (2, true)]);
+    assert_eq!(count(&instructions(&entry.words), Op::ImageFetch), 1);
 }
 
 #[test]
