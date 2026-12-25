@@ -1837,6 +1837,60 @@ pub(super) unsafe extern "C" fn new_compute_encoder_with_dispatch_type(
     encoder
 }
 
+/// `MTLComputePassDescriptor`.
+///
+/// Counter sampling is the rest of one, and the device says it samples none.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ComputePassDescriptor {
+    dispatch_type: u64,
+}
+
+pub(super) unsafe extern "C" fn new_compute_pass_descriptor(_class: Id, _sel: Sel) -> Id {
+    objc::arc::autorelease(object::make(
+        c"MTLComputePassDescriptor",
+        ComputePassDescriptor::default(),
+    ))
+}
+
+pub(super) unsafe extern "C" fn copy_compute_pass_descriptor(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *mut std::ffi::c_void,
+) -> Id {
+    // SAFETY: a compute pass descriptor of this crate's.
+    let copied = *unsafe { object::body::<ComputePassDescriptor>(receiver) };
+    object::make(c"MTLComputePassDescriptor", copied)
+}
+
+pub(super) unsafe extern "C" fn compute_pass_dispatch_type(receiver: Id, _sel: Sel) -> u64 {
+    // SAFETY: a compute pass descriptor of this crate's.
+    unsafe { object::body::<ComputePassDescriptor>(receiver) }.dispatch_type
+}
+
+pub(super) unsafe extern "C" fn set_compute_pass_dispatch_type(
+    receiver: Id,
+    _sel: Sel,
+    dispatch_type: u64,
+) {
+    // SAFETY: a compute pass descriptor of this crate's.
+    unsafe { object::body::<ComputePassDescriptor>(receiver) }.dispatch_type = dispatch_type;
+}
+
+pub(super) unsafe extern "C" fn new_compute_encoder_with_descriptor(
+    receiver: Id,
+    sel: Sel,
+    descriptor: Id,
+) -> Id {
+    if descriptor.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: a command buffer and a descriptor of this crate's.
+    unsafe {
+        let dispatch_type = compute_pass_dispatch_type(descriptor, sel);
+        new_compute_encoder_with_dispatch_type(receiver, sel, dispatch_type)
+    }
+}
+
 pub(super) unsafe extern "C" fn new_blit_encoder(receiver: Id, _sel: Sel) -> Id {
     new_encoder(receiver, Kind::Blit)
 }

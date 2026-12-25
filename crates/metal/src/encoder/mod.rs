@@ -1099,10 +1099,24 @@ pub(crate) fn install() {
         }
     }
 
+    let compute_pass = object::register::<ComputePassDescriptor>(c"MTLComputePassDescriptor");
+    compute_pass.metaclass().replace_method(
+        objc::sel::get("computePassDescriptor"),
+        new_compute_pass_descriptor as *const std::ffi::c_void,
+        c"@16@0:8",
+    );
+    methods!(compute_pass, {
+        "copyWithZone:" => copy_compute_pass_descriptor, c"@24@0:8^{_NSZone=}16";
+        "dispatchType" => compute_pass_dispatch_type, c"Q16@0:8";
+        "setDispatchType:" => set_compute_pass_dispatch_type, c"v24@0:8Q16";
+    });
+
     methods!(command, {
         "computeCommandEncoder" => new_compute_encoder, c"@16@0:8";
         "computeCommandEncoderWithDispatchType:" => new_compute_encoder_with_dispatch_type,
             c"@24@0:8Q16";
+        "computeCommandEncoderWithDescriptor:" => new_compute_encoder_with_descriptor,
+            c"@24@0:8@16";
         "blitCommandEncoder" => new_blit_encoder, c"@16@0:8";
         "renderCommandEncoderWithDescriptor:" => new_render_encoder, c"@24@0:8@16";
         "parallelRenderCommandEncoderWithDescriptor:" => new_parallel_encoder,
