@@ -206,6 +206,10 @@ pub fn xattr_is_missing(_: &io::Error) -> bool {
     false
 }
 
+pub fn hardware_address(_name: &std::ffi::CStr) -> Option<[u8; 6]> {
+    None
+}
+
 pub fn link_medium(_name: &std::ffi::CStr) -> Option<crate::net::Link> {
     None
 }

@@ -661,6 +661,20 @@ pub fn xattr_is_missing(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ENODATA)
 }
 
+pub fn hardware_address(name: &std::ffi::CStr) -> Option<[u8; 6]> {
+    let path = std::path::Path::new("/sys/class/net")
+        .join(name.to_str().ok()?)
+        .join("address");
+    let text = std::fs::read_to_string(path).ok()?;
+    let octets: Vec<u8> = text
+        .trim()
+        .split(':')
+        .map(|octet| u8::from_str_radix(octet, 16))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    octets.try_into().ok()
+}
+
 /// What `/sys/class/net/<name>` says carries the interface.
 pub fn link_medium(name: &std::ffi::CStr) -> Option<crate::net::Link> {
     use crate::net::Link;

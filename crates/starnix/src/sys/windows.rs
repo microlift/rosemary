@@ -776,8 +776,8 @@ pub fn xattr_is_missing(_: &io::Error) -> bool {
     false
 }
 
-pub fn link_medium(name: &CStr) -> Option<crate::net::Link> {
-    use crate::net::Link;
+/// What the interface table says about the interface called `name`.
+fn interface_row(name: &CStr) -> Option<MIB_IFROW> {
     let mut row = MIB_IFROW {
         // SAFETY: a NUL-terminated name.
         dwIndex: unsafe { libc::if_nametoindex(name.as_ptr()) },
@@ -787,6 +787,20 @@ pub fn link_medium(name: &CStr) -> Option<crate::net::Link> {
     if row.dwIndex == 0 || unsafe { GetIfEntry(&mut row) } != 0 {
         return None;
     }
+    Some(row)
+}
+
+pub fn hardware_address(name: &CStr) -> Option<[u8; 6]> {
+    let row = interface_row(name)?;
+    row.bPhysAddr
+        .get(..row.dwPhysAddrLen as usize)?
+        .try_into()
+        .ok()
+}
+
+pub fn link_medium(name: &CStr) -> Option<crate::net::Link> {
+    use crate::net::Link;
+    let row = interface_row(name)?;
     Some(match row.dwType {
         IF_TYPE_ETHERNET_CSMACD => Link::Wired,
         IF_TYPE_IEEE80211 => Link::Wifi,
