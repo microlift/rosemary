@@ -282,6 +282,8 @@ pub const CLASSES: &[&str] = &[
     "NSMutableString",
     "NSArray",
     "NSMutableArray",
+    "NSConstantArray",
+    "NSConstantDictionary",
     // CoreFoundation's, as on macOS, where a read stream is toll-free bridged.
     "NSStream",
     "NSInputStream",
