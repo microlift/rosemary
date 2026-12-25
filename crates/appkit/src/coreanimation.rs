@@ -1021,6 +1021,40 @@ pub(crate) fn retained_sublayers(layer: Id) -> Vec<Id> {
     })
 }
 
+/// `-resizeSublayersWithOldSize:`.
+pub(crate) unsafe extern "C" fn resize_sublayers(receiver: Id, _sel: Sel, old: NSSize) {
+    let resize = objc::sel::get("resizeWithOldSuperlayerSize:");
+    for sublayer in retained_sublayers(receiver) {
+        // SAFETY: `-resizeWithOldSuperlayerSize:` is `void (id, SEL, CGSize)`
+        // on a layer held across the call.
+        unsafe {
+            objc::msg_send!(sublayer, resize, old => NSSize; ());
+            objc::arc::release(sublayer);
+        }
+    }
+}
+
+/// `-resizeWithOldSuperlayerSize:`: put this layer where its autoresizing mask
+/// says, its superlayer having been `old`.
+pub(crate) unsafe extern "C" fn resize_with_old_superlayer_size(
+    receiver: Id,
+    _sel: Sel,
+    old: NSSize,
+) {
+    let superlayer = read_node(receiver, |node| node.map_or(0, |node| node.superlayer)) as Id;
+    if superlayer.is_null() {
+        return;
+    }
+    let before = frame_of(receiver);
+    let new = crate::layer::bounds_of(superlayer).size;
+    let mask = crate::layer::autoresizing_mask_of(receiver);
+    let after = crate::view::autoresized(mask as usize, before, old, new);
+    if after != before {
+        // SAFETY: `-setFrame:` is `void (id, SEL, CGRect)`.
+        unsafe { objc::msg_send!(receiver, objc::sel::get("setFrame:"), after => NSRect; ()) };
+    }
+}
+
 fn insert(receiver: Id, layer: Id, index: Option<usize>) {
     if layer.is_null() || layer == receiver {
         return;

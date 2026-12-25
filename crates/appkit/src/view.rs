@@ -1654,8 +1654,24 @@ unsafe extern "C" fn resize_with_old_superview_size(receiver: Id, _sel: Sel, old
         return;
     }
     let new = view_of(superview).frame.size;
-    let mask = view.autoresizing_mask;
     let before = view.frame;
+    let frame = autoresized(view.autoresizing_mask, before, old, new);
+    if frame == before {
+        return;
+    }
+    // Sent rather than written, for the reason `-[NSWindow setContentView:]`
+    // sends it: a view that tracks its own size overrides `-setFrame:`, and
+    // this path also has to reach the subviews and observers of *this* view.
+    // SAFETY: `-setFrame:` is `void (id, SEL, NSRect)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc::msg::entry());
+        f(receiver, objc::sel::get("setFrame:"), frame);
+    }
+}
+
+/// Where `mask` puts a frame whose parent went from `old` to `new`, for a view
+/// or, `CAAutoresizingMask` being the same bits, a layer.
+pub(crate) fn autoresized(mask: usize, before: NSRect, old: NSSize, new: NSSize) -> NSRect {
     let (x, width) = distribute(
         mask & autoresizing::MIN_X_MARGIN != 0,
         mask & autoresizing::WIDTH_SIZABLE != 0,
@@ -1674,20 +1690,9 @@ unsafe extern "C" fn resize_with_old_superview_size(receiver: Id, _sel: Sel, old
         old.height,
         new.height,
     );
-    let frame = NSRect {
+    NSRect {
         origin: NSPoint { x, y },
         size: NSSize { width, height },
-    };
-    if frame == before {
-        return;
-    }
-    // Sent rather than written, for the reason `-[NSWindow setContentView:]`
-    // sends it: a view that tracks its own size overrides `-setFrame:`, and
-    // this path also has to reach the subviews and observers of *this* view.
-    // SAFETY: `-setFrame:` is `void (id, SEL, NSRect)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("setFrame:"), frame);
     }
 }
 

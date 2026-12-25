@@ -180,6 +180,13 @@ pub(crate) fn bounds_of(layer: Id) -> NSRect {
     }
 }
 
+pub(crate) fn autoresizing_mask_of(layer: Id) -> u32 {
+    match is_layer(layer) {
+        true => layer_of(layer).autoresizing_mask,
+        false => 0,
+    }
+}
+
 pub(crate) fn set_bounds_of(layer: Id, bounds: NSRect) {
     if is_layer(layer) {
         store_bounds(layer, bounds);
@@ -201,10 +208,20 @@ pub(crate) fn set_geometry_of(layer: Id, bounds: NSRect, frame: NSRect) {
 /// Set `-bounds`, and ask for display when the layer was told to on a change.
 fn store_bounds(receiver: Id, bounds: NSRect) {
     let layer = layer_of(receiver);
-    let changed = layer.bounds != bounds;
-    layer.bounds = bounds;
+    let old = std::mem::replace(&mut layer.bounds, bounds);
+    let changed = old != bounds;
     if changed {
         invalidate_layout(receiver);
+    }
+    if old.size != bounds.size {
+        // SAFETY: `-resizeSublayersWithOldSize:` is `void (id, SEL, CGSize)`.
+        unsafe {
+            objc::msg_send!(
+                receiver,
+                objc::sel::get("resizeSublayersWithOldSize:"),
+                old.size => NSSize; ()
+            );
+        }
     }
     if changed && layer.needs_display_on_bounds_change != 0 {
         // SAFETY: a layer of this crate's.
@@ -305,7 +322,6 @@ unsafe extern "C" fn set_contents_scale(receiver: Id, _sel: Sel, scale: f64) {
     }
 }
 
-// FIXME (ACCURACY): automatic sublayer layout does not yet apply the mask.
 unsafe extern "C" fn set_autoresizing_mask(receiver: Id, _sel: Sel, mask: u32) {
     layer_of(receiver).autoresizing_mask = mask;
 }
@@ -731,6 +747,10 @@ pub(crate) fn install() {
         "contentsScale" => contents_scale, c"d16@0:8";
         "setContentsScale:" => set_contents_scale, c"v24@0:8d16";
         "autoresizingMask" => autoresizing_mask, c"I16@0:8";
+        "resizeSublayersWithOldSize:" => crate::coreanimation::resize_sublayers,
+            c"v32@0:8{CGSize=dd}16";
+        "resizeWithOldSuperlayerSize:" => crate::coreanimation::resize_with_old_superlayer_size,
+            c"v32@0:8{CGSize=dd}16";
         "setAutoresizingMask:" => set_autoresizing_mask, c"v20@0:8I16";
         "setOpaque:" => set_opaque, c"v20@0:8c16";
         "isOpaque" => is_opaque, c"c16@0:8";
@@ -835,6 +855,35 @@ mod tests {
             assert_eq!(get(layer, mask), WIDTH_AND_HEIGHT);
             objc::arc::release(layer);
         }
+    }
+
+    #[test]
+    fn a_sublayer_follows_its_superlayers_size_by_its_mask() {
+        const WIDTH_AND_HEIGHT: u32 = (1 << 1) | (1 << 4);
+        let (parent, child, fixed) = (layer(), layer(), layer());
+        for sublayer in [child, fixed] {
+            send_id(parent, "addSublayer:", sublayer);
+        }
+        // SAFETY: CAAutoresizingMask is an unsigned int.
+        unsafe {
+            set_autoresizing_mask(
+                child,
+                objc::sel::get("setAutoresizingMask:"),
+                WIDTH_AND_HEIGHT,
+            )
+        };
+        let size = NSSize {
+            width: 1200.0,
+            height: 900.0,
+        };
+        let bounds = NSRect {
+            origin: Default::default(),
+            size,
+        };
+        // SAFETY: a layer this test made.
+        unsafe { set_bounds(parent, objc::sel::get("setBounds:"), bounds) };
+        assert_eq!(bounds_of(child).size, size);
+        assert_eq!(bounds_of(fixed).size, NSSize::default());
     }
 
     /// A mask is a strong property: the layer that was set is the layer that
