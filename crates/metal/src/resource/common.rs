@@ -79,7 +79,8 @@ pub(super) fn install_texture(class: &'static objc::class::Class) {
         "parentTexture" => crate::nil, c"@16@0:8";
         "rootResource" => crate::nil, c"@16@0:8";
         "buffer" => crate::nil, c"@16@0:8";
-        "iosurface" => crate::nil, c"^{__IOSurface=}16@0:8";
+        "iosurface" => surface::texture_surface, c"^{__IOSurface=}16@0:8";
+        "iosurfacePlane" => crate::zero, c"Q16@0:8";
         "parentRelativeLevel" => crate::zero, c"Q16@0:8";
         "parentRelativeSlice" => crate::zero, c"Q16@0:8";
     });

@@ -31,6 +31,7 @@ mod pipeline_buffers;
 mod queue_order;
 mod short_fallback;
 mod source_constants;
+mod surfaces;
 mod texture_threads;
 mod viewports;
 

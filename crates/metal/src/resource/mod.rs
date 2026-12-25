@@ -3,6 +3,7 @@ mod common;
 mod depth_stencil;
 mod heap;
 pub(crate) mod sampler;
+pub(crate) mod surface;
 mod texture;
 mod vertex;
 

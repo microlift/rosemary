@@ -1270,6 +1270,7 @@ pub(crate) fn begin_render_pass(
         // Memory another resource may share is not ordered by its image.
         encoder.writes_elsewhere |= hazards::tracked_image(texture).is_none();
         command.retain(texture);
+        command.note_surface_write(texture);
     }
     for texture in owned_textures {
         objc::arc::release(texture);

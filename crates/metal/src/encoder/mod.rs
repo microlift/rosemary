@@ -32,6 +32,8 @@ use visibility::*;
 
 use objc::address::AddressSet;
 
+use crate::resource::surface::{self, SurfaceImage};
+
 #[cfg(target_os = "macos")]
 pub(crate) use pass::AttachmentDescriptor;
 pub(crate) use pass::RenderPassDescriptor;
@@ -279,6 +281,8 @@ pub(crate) struct CommandBuffer {
     snapshots: Vec<Snapshot>,
     /// Upload memory for snapshots too large for an upload chunk.
     staging: Vec<GpuBuffer>,
+    /// Surfaces its passes and copies wrote, copied out at commit.
+    surface_writes: Vec<Arc<SurfaceImage>>,
     framebuffers: Vec<vk::Framebuffer>,
     /// Sub-encoders' secondary command buffers this one executes.
     secondaries: Vec<gpu::SecondaryContext>,
@@ -598,6 +602,66 @@ impl CommandBuffer {
         if !object.is_null() && self.retained_set.insert(object as usize) {
             self.retained.push(OwnedObjcRef::retain(object));
         }
+    }
+
+    /// Remember that work recorded here writes `texture`, if a surface is
+    /// its memory.
+    pub(super) fn note_surface_write(&mut self, texture: Id) {
+        if let Some(image) = surface::of_texture(texture) {
+            self.add_surface_write(image);
+        }
+    }
+
+    fn add_surface_write(&mut self, image: Arc<SurfaceImage>) {
+        if !self
+            .surface_writes
+            .iter()
+            .any(|other| Arc::ptr_eq(other, &image))
+        {
+            self.surface_writes.push(image);
+        }
+    }
+
+    /// Bring the surface images this command buffer uses up to date, and
+    /// record the copies out of those it writes.
+    fn synchronize_surfaces(&mut self) -> Vec<(Arc<SurfaceImage>, GpuBuffer)> {
+        if !surface::any() {
+            return Vec::new();
+        }
+        let mut used = Vec::new();
+        for object in &self.retained {
+            let id = object.as_id();
+            if !object::is_kind(id, c"RosemaryMTLTexture") {
+                continue;
+            }
+            if let Some(image) = surface::of_texture(id) {
+                // SAFETY: a texture of this crate's.
+                let texture = unsafe { object::body_ref::<Texture>(id) };
+                // What a shader wrote is not known, only what it could.
+                let shader_writes = texture.descriptor.usage & gpu::USAGE_SHADER_WRITE != 0;
+                used.push((image, shader_writes));
+            }
+        }
+        for (image, shader_writes) in used {
+            if let Err(reason) = image.refresh() {
+                gpu::trace(format!(
+                    "copying a surface into its texture failed: {reason}"
+                ));
+            }
+            if shader_writes {
+                self.add_surface_write(image);
+            }
+        }
+        let mut copies = Vec::new();
+        for image in std::mem::take(&mut self.surface_writes) {
+            match image.record_copy_out(self.command_buffer) {
+                Ok(staging) => copies.push((image, staging)),
+                Err(reason) => {
+                    gpu::trace(format!("copying a texture to its surface failed: {reason}"))
+                }
+            }
+        }
+        copies
     }
 
     /// A set this command buffer already wrote with exactly `entries`.

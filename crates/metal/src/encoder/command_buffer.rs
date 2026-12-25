@@ -72,6 +72,7 @@ pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> I
             upload_used: 0,
             snapshots: Vec::new(),
             staging: Vec::new(),
+            surface_writes: Vec::new(),
             framebuffers: Vec::new(),
             secondaries: Vec::new(),
             secondary: false,
@@ -376,6 +377,7 @@ pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
     // Later submissions, and the presentation of what this one drew, see
     // everything it wrote.
     command.flush_hazards();
+    let surface_copies = command.synchronize_surfaces();
     command.make_writes_host_visible();
     if command.timestamps != vk::QueryPool::null() {
         // SAFETY: recording into this command buffer, which has not ended.
@@ -424,6 +426,7 @@ pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
         },
         uploads: std::mem::take(&mut command.uploads),
         staging: std::mem::take(&mut command.staging),
+        surface_copies,
         framebuffers: std::mem::take(&mut command.framebuffers),
         secondaries: std::mem::take(&mut command.secondaries),
         captures: std::mem::take(&mut command.captures),

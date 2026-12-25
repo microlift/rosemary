@@ -282,6 +282,8 @@ pub fn bootstrap() {
                 c"@48@0:8^v16Q24Q32@?40";
             "newBufferWithBytes:length:options:" => new_buffer_with_bytes, c"@40@0:8^v16Q24Q32";
             "newTextureWithDescriptor:" => new_texture, c"@24@0:8@16";
+            "newTextureWithDescriptor:iosurface:plane:" => resource::surface::new_surface_texture,
+                c"@40@0:8@16^{__IOSurface=}24Q32";
             "newSamplerStateWithDescriptor:" => new_sampler_state, c"@24@0:8@16";
             "newDepthStencilStateWithDescriptor:" => new_depth_stencil_state, c"@24@0:8@16";
             "newDefaultLibrary" => new_default_library, c"@16@0:8";

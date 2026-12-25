@@ -591,6 +591,9 @@ impl Encoder {
             self.command().order_copies();
             self.copy_accesses.clear();
         }
+        if let Operand::Texture(texture, ..) = to {
+            self.command().note_surface_write(texture);
+        }
         self.copy_accesses.note(from, false);
         self.copy_accesses.note(to, true);
         match destination {

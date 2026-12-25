@@ -1,6 +1,6 @@
 use super::*;
 use crate::constants::*;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub(crate) struct Texture {
     pub argument: crate::argument::Token,
@@ -18,6 +18,8 @@ pub(crate) struct Texture {
     /// retained; null for a texture with an image.
     pub texel_view: vk::BufferView,
     buffer: Id,
+    /// The image this is a view of, for a texture over an `IOSurface`.
+    pub(super) surface: Option<Arc<surface::SurfaceImage>>,
 }
 
 impl Texture {
@@ -52,7 +54,7 @@ impl Texture {
     /// Read from the image rather than the descriptor, so that the figure a
     /// deallocation subtracts is the one its creation added.
     pub fn accounted(&self) -> i64 {
-        if !self.parent.is_null() {
+        if !self.parent.is_null() || self.surface.is_some() {
             return 0;
         }
         i64::from(gpu::texel_size(self.image.format))
@@ -169,7 +171,7 @@ pub(super) unsafe extern "C" fn texture_dealloc(receiver: Id, _sel: Sel) {
     }
     let image = std::mem::replace(&mut texture.image, GpuImage::none());
     if !leaking() {
-        if texture.parent.is_null() {
+        if texture.parent.is_null() && texture.surface.is_none() {
             texture.gpu.destroy_image(image);
         } else {
             texture.gpu.destroy_view(image);
@@ -229,6 +231,7 @@ pub(crate) fn new_internal_attachment(
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            surface: None,
         },
     );
     // SAFETY: the texture this function just made.
@@ -267,6 +270,7 @@ pub(crate) fn new_texture_in(
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            surface: None,
         },
     );
     // SAFETY: the texture this call just made.
@@ -302,6 +306,29 @@ pub(crate) fn image_description(descriptor: &TextureDescriptor) -> Option<ImageD
     })
 }
 
+/// A texture over an `IOSurface`: a view of the image its textures share.
+pub(super) fn of_surface(
+    gpu: &'static Gpu,
+    descriptor: TextureDescriptor,
+    image: GpuImage,
+    shared: Arc<surface::SurfaceImage>,
+) -> Id {
+    object::make(
+        c"RosemaryMTLTexture",
+        Texture {
+            argument: Default::default(),
+            gpu,
+            descriptor,
+            image,
+            parent: std::ptr::null_mut(),
+            attachment_views: Mutex::default(),
+            texel_view: vk::BufferView::null(),
+            buffer: std::ptr::null_mut(),
+            surface: Some(shared),
+        },
+    )
+}
+
 /// Wrap an existing image as a Metal texture, for presentation, whose images
 /// are created and destroyed by the layer rather than by `-newTexture...`.
 pub(crate) fn drawable_texture(gpu: &'static Gpu, image: GpuImage, pixel_format: u64) -> Id {
@@ -328,6 +355,7 @@ pub(crate) fn drawable_texture(gpu: &'static Gpu, image: GpuImage, pixel_format:
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            surface: None,
         },
     )
 }
@@ -586,6 +614,13 @@ pub(super) unsafe extern "C" fn replace_region(
     // SAFETY: the guest promised `total` readable bytes. They are copied
     // into staging before this returns, as Metal copies them.
     let source = unsafe { std::slice::from_raw_parts(bytes, total as usize) };
+    if let Some(shared) = surface::of_texture(receiver) {
+        // The texture's memory is the surface's, which the CPU reaches.
+        let [x, y, _] = checked.origin.map(|axis| axis as usize);
+        let [width, height, _] = checked.size.map(|axis| axis as usize);
+        shared.write([x, y], [width, height], source, row_bytes as usize);
+        return;
+    }
     // A buffer offset of a copy into an image must be a whole number of texel
     // blocks, and of four bytes for a depth/stencil one.
     let alignment = lcm(texel.max(1), 16);
@@ -741,6 +776,15 @@ pub(super) unsafe extern "C" fn get_bytes_slice(
              describe a {}x{}x{images} region",
             checked.size[0], checked.size[1]
         ));
+    }
+    if let Some(shared) = surface::of_texture(receiver) {
+        let [x, y, _] = checked.origin.map(|axis| axis as usize);
+        let [width, height, _] = checked.size.map(|axis| axis as usize);
+        let length = row_stride * (rows - 1) + tight_row;
+        // SAFETY: the guest promised its region at its own stride.
+        let to = unsafe { std::slice::from_raw_parts_mut(bytes, length as usize) };
+        shared.read([x, y], [width, height], to, row_stride as usize);
+        return;
     }
     let staging = match texture.gpu.acquire_staging_buffer(tight_image * images) {
         Ok(staging) => staging,
@@ -1075,6 +1119,7 @@ fn texture_view(
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            surface: None,
         },
     )
 }
@@ -1174,6 +1219,7 @@ pub(super) unsafe extern "C" fn buffer_new_texture(
             attachment_views: Mutex::default(),
             texel_view,
             buffer: objc::arc::retain(receiver),
+            surface: None,
         },
     )
 }
