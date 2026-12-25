@@ -1199,6 +1199,23 @@ pub(crate) fn install() {
             c"v32@0:8@16Q24",
         ),
     ];
+    let clamped: [(&str, *const std::ffi::c_void, &std::ffi::CStr); 3] = [
+        (
+            "setSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+            set_sampler_clamped::<COMPUTE> as *const std::ffi::c_void,
+            c"v40@0:8@16f24f28Q32",
+        ),
+        (
+            "setVertexSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+            set_sampler_clamped::<VERTEX> as *const std::ffi::c_void,
+            c"v40@0:8@16f24f28Q32",
+        ),
+        (
+            "setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+            set_sampler_clamped::<FRAGMENT> as *const std::ffi::c_void,
+            c"v40@0:8@16f24f28Q32",
+        ),
+    ];
     let ranged: [(&str, *const std::ffi::c_void, &std::ffi::CStr); 9] = [
         (
             "setBuffers:offsets:withRange:",
@@ -1246,7 +1263,7 @@ pub(crate) fn install() {
             c"v40@0:8r^@16{_NSRange=QQ}24",
         ),
     ];
-    for (selector, implementation, types) in per_stage.into_iter().chain(ranged) {
+    for (selector, implementation, types) in per_stage.into_iter().chain(clamped).chain(ranged) {
         encoder.replace_method(objc::sel::get(selector), implementation, types);
     }
     let raster: [(&str, unsafe extern "C" fn(Id, Sel, u64)); 4] = [
