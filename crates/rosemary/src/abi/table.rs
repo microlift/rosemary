@@ -873,6 +873,12 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         P,
         P
     ),
+    sig!("AuthorizationCreate", I32, P, P, U32, P),
+    sig!("AuthorizationCopyRights", I32, P, P, P, U32, P),
+    sig!("AuthorizationExecuteWithPrivileges", I32, P, P, U32, P, P),
+    sig!("AuthorizationFree", I32, P, U32),
+    sig!("AuthorizationRightGet", I32, P, P),
+    sig!("AuthorizationRightSet", I32, P, P, P, P, P, P),
     sig!("CFMachPortInvalidate", V, P),
     sig!("CFStringIsHyphenationAvailableForLocale", BOOL, P),
     sig!("CFErrorGetDomain", P, P),
