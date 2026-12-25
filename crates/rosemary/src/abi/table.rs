@@ -860,6 +860,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("VTPixelTransferSessionInvalidate", V, P),
     sig!("VTSessionSetProperties", I32, P, P),
     sig!("VTSessionCopySupportedPropertyDictionary", I32, P, P),
+    sig!("MTLRemoveDeviceObserver", V, P),
+    sig!("MTLCopyAllDevicesWithObserver", P, P, P),
     sig!("CTFontCopyVariationAxesInternal", P, P),
     sig!("CTFontDescriptorCopyAttributes", P, P),
     sig!("CTFontDescriptorCopyLocalizedAttribute", P, P, P, P),
