@@ -323,8 +323,37 @@ static COUNTS: [std::sync::atomic::AtomicU32; 32] =
 pub(crate) fn count(kind: u64) {
     if let Some(counter) = COUNTS.get(kind as usize) {
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now = STARTED.elapsed().as_nanos() as u64;
+        LAST[kind as usize].store(now, std::sync::atomic::Ordering::Relaxed);
     }
 }
+
+#[static_init::dynamic]
+static STARTED: std::time::Instant = std::time::Instant::now();
+
+/// When each type of event last arrived, in nanoseconds after [`STARTED`].
+static LAST: [std::sync::atomic::AtomicU64; COUNTS.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; COUNTS.len()];
+
+/// `CFTimeInterval CGEventSourceSecondsSinceLastEventType(CGEventSourceStateID,
+/// CGEventType)`
+///
+/// FIXME (ACCURACY): only this process's own events are seen, so a user busy
+/// in another program looks idle since this one started.
+#[allow(non_snake_case)]
+pub extern "C" fn CGEventSourceSecondsSinceLastEventType(_state: u32, kind: u32) -> f64 {
+    let load =
+        |last: &std::sync::atomic::AtomicU64| last.load(std::sync::atomic::Ordering::Relaxed);
+    let last = match kind {
+        ANY_INPUT_EVENT => LAST.iter().map(load).max().unwrap_or(0),
+        _ => LAST.get(kind as usize).map_or(0, load),
+    };
+    let last = std::time::Duration::from_nanos(last);
+    STARTED.elapsed().saturating_sub(last).as_secs_f64()
+}
+
+/// `kCGAnyInputEventType`
+const ANY_INPUT_EVENT: u32 = u32::MAX;
 
 /// `uint32_t CGEventSourceCounterForEventType(CGEventSourceStateID, CGEventType)`
 ///
@@ -333,11 +362,9 @@ pub(crate) fn count(kind: u64) {
 /// the sum of every type.
 #[allow(non_snake_case)]
 pub extern "C" fn CGEventSourceCounterForEventType(_state: u32, kind: u32) -> u32 {
-    /// `kCGAnyInputEventType`.
-    const ANY_INPUT: u32 = u32::MAX;
     let load = |c: &std::sync::atomic::AtomicU32| c.load(std::sync::atomic::Ordering::Relaxed);
     match kind {
-        ANY_INPUT => COUNTS.iter().map(load).fold(0, u32::wrapping_add),
+        ANY_INPUT_EVENT => COUNTS.iter().map(load).fold(0, u32::wrapping_add),
         _ => COUNTS.get(kind as usize).map_or(0, load),
     }
 }
@@ -357,6 +384,74 @@ pub extern "C" fn CGEventTapCreate(
     _info: *mut c_void,
 ) -> *mut c_void {
     std::ptr::null_mut()
+}
+
+/// `void CGEventTapEnable(CFMachPortRef tap, bool enable)`: of the taps
+/// [`CGEventTapCreate`] never makes.
+#[allow(non_snake_case)]
+pub extern "C" fn CGEventTapEnable(_tap: *const c_void, _enable: bool) {}
+
+/// `CGEventRef CGEventCreateNextEvent(CGSConnectionID)`: none, as events are
+/// read from SDL and queued as `NSEvent`s.
+#[allow(non_snake_case)]
+pub extern "C" fn CGEventCreateNextEvent(_connection: u32) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// An event as [`CGEventCreateData`] flattens it. The format is private to
+/// Darwin, and to this module here.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Flattened {
+    x: f64,
+    y: f64,
+    flags: u64,
+    kind: u32,
+    key_code: u32,
+}
+
+/// `CFDataRef CGEventCreateData(CFAllocatorRef, CGEventRef)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventCreateData(_allocator: CFTypeRef, event: CFTypeRef) -> CFTypeRef {
+    let Some((kind, flags, key_code, location)) = parts(event) else {
+        return std::ptr::null();
+    };
+    let flat = Flattened {
+        x: location.x,
+        y: location.y,
+        flags,
+        kind: kind as u32,
+        key_code: key_code.into(),
+    };
+    // SAFETY: a structure with no padding, read as its bytes.
+    let bytes = unsafe {
+        std::slice::from_raw_parts((&raw const flat).cast::<u8>(), size_of::<Flattened>())
+    };
+    corefoundation::collections::new_data(bytes.to_vec())
+}
+
+/// `CGEventRef CGEventCreateFromData(CFAllocatorRef, CFDataRef)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventCreateFromData(
+    _allocator: CFTypeRef,
+    data: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: null or a CFData, whose bytes outlive this call.
+    let flat = unsafe {
+        if data.is_null()
+            || corefoundation::api::CFDataGetLength(data) != size_of::<Flattened>() as isize
+        {
+            return std::ptr::null();
+        }
+        corefoundation::api::CFDataGetBytePtr(data)
+            .cast::<Flattened>()
+            .read_unaligned()
+    };
+    let location = NSPoint {
+        x: flat.x,
+        y: flat.y,
+    };
+    new_with(location, flat.kind, flat.flags, flat.key_code as u16)
 }
 
 /// The keyboard's modifiers now. The flags are NSEvent's modifier bits, which
