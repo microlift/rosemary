@@ -254,6 +254,8 @@ fn parse_packed_air(
         )));
     };
     let body = function_blocks[entry];
+    let value_table = values::ValueTable::decode(module_block, body, &types, parameters)?;
+    let inline_samplers = metadata.inline_sampler_states();
     let callees = Callees {
         module_block,
         function_records,
@@ -261,11 +263,10 @@ fn parse_packed_air(
         types: &types,
         names,
         prefix,
+        inline_samplers: &inline_samplers,
         lowered: Default::default(),
         active: Default::default(),
     };
-    let value_table = values::ValueTable::decode(module_block, body, &types, parameters)?;
-    let inline_samplers = metadata.inline_sampler_states();
     let mut inline_resources = Vec::new();
     for (position, &state) in inline_samplers.iter().enumerate() {
         let word = value_table
@@ -486,6 +487,9 @@ pub(super) struct Callees<'a> {
     types: &'a [DecodedType],
     names: &'a HashMap<usize, String>,
     prefix: usize,
+    /// The module's inline sampler states. Every callee takes all of them
+    /// after its own parameters, as the entry point does.
+    pub(super) inline_samplers: &'a [usize],
     /// By function, and by the Metal types of the textures and samplers it is
     /// passed, which LLVM leaves opaque.
     lowered: std::cell::RefCell<HashMap<(usize, Handles), std::rc::Rc<Function>>>,
@@ -550,7 +554,7 @@ impl Callees<'_> {
                 result_type: result,
                 opaque_types: &key.1.iter().cloned().collect(),
                 callees: Some(self),
-                inline_samplers: &[],
+                inline_samplers: self.inline_samplers,
             },
         );
         self.active.borrow_mut().pop();

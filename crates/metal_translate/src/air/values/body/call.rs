@@ -50,6 +50,13 @@ impl BodyLowering<'_> {
                     }
                     actual.push(value);
                 }
+                for state in callees.inline_samplers {
+                    actual.push(
+                        self.operands.get(state).cloned().ok_or_else(|| {
+                            semantic("AIR caller was not given an inline sampler")
+                        })?,
+                    );
+                }
                 let function = callees.lower(callee, handles)?;
                 let returns = self.inline(&function, actual)?;
                 if matches!(self.types[*result], DecodedType::Void) {
