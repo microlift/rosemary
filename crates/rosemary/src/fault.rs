@@ -457,7 +457,13 @@ fn keep_the_fault_signals() {
     if !std::env::var_os(KEEP_FAULT_HANDLER_ENV).is_some_and(|v| v != "0") {
         return;
     }
-    for signal in [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT, libc::SIGILL] {
+    for signal in [
+        libc::SIGSEGV,
+        libc::SIGBUS,
+        libc::SIGABRT,
+        libc::SIGILL,
+        libc::SIGTRAP,
+    ] {
         // The registry is keyed by Darwin's numbering, which is what the guest's
         // `sigaction` is given. `SIGBUS` is 10 there and 7 here.
         if let Some(darwin) = darwin::signal::signal_from_host(signal) {
@@ -466,7 +472,7 @@ fn keep_the_fault_signals() {
     }
     darwin::signal::retain_altstack();
     eprintln!(
-        "rosemary: the guest's own handlers for SIGSEGV, SIGBUS, SIGABRT and SIGILL will be \
+        "rosemary: the guest's own handlers for SIGSEGV, SIGBUS, SIGABRT, SIGILL and SIGTRAP will be \
          accepted and ignored ({KEEP_FAULT_HANDLER_ENV} is set)"
     );
 }
@@ -908,6 +914,9 @@ fn say_caller(out: &mut Buffer, context: *mut libc::c_void) {
     /// How far to walk before giving up. A guest calling into a host library
     /// is a handful of frames; a hundred means the chain is not one.
     const FRAMES: usize = 128;
+    /// How many of them to name: enough to reach past a program's own
+    /// assertion and callback plumbing.
+    const SHOWN: usize = 24;
 
     let Some((mut fp, sp, lr)) = host_frame(context) else {
         return;
@@ -920,20 +929,24 @@ fn say_caller(out: &mut Buffer, context: *mut libc::c_void) {
     // A translation under the emulated backend, and an image the loader mapped
     // under the native one - where there are no translations at all, so looking
     // only for those answers "nothing" for every fault the program has.
-    let found = candidates
+    let mut found = candidates
         .take(FRAMES)
-        .find(|&ret| in_translation(ret) || in_image(ret));
-    let Some(ret) = found else {
+        .filter(|&ret| in_translation(ret) || in_image(ret))
+        .take(SHOWN)
+        .peekable();
+    if found.peek().is_none() {
         out.str("\n  reached from: no host frame returns into guest code");
         return;
-    };
-    out.str("\n  reached from host pc ");
-    out.hex(ret);
-    if in_translation(ret) {
-        say_region(out, ret);
-    } else {
-        out.str(" in");
-        let _ = say_image(out, ret);
+    }
+    for ret in found {
+        out.str("\n  reached from host pc ");
+        out.hex(ret);
+        if in_translation(ret) {
+            say_region(out, ret);
+        } else {
+            out.str(" in");
+            let _ = say_image(out, ret);
+        }
     }
 }
 
@@ -1030,7 +1043,29 @@ fn call_target(ret: u64) -> Option<u64> {
         return None;
     }
     let words = ((instruction << 6) as i32 >> 6) as i64;
-    Some((ret - 4).wrapping_add((words * 4) as u64))
+    let target = (ret - 4).wrapping_add((words * 4) as u64);
+    Some(range_thunk_target(target).unwrap_or(target))
+}
+
+/// Where the thunk at `at` goes, if it is one a linker puts within reach of a
+/// call whose target is not: `adrp x16`, `add x16, x16`, `br x16`.
+#[cfg(target_arch = "aarch64")]
+fn range_thunk_target(at: u64) -> Option<u64> {
+    const PAGE: u64 = 0x1000;
+    const BR_X16: u32 = 0xd61f_0200;
+    if !in_image(at) || !in_image(at + 11) {
+        return None;
+    }
+    // SAFETY: three aligned instructions inside a mapped guest image.
+    let [adrp, add, br] = unsafe { std::ptr::read(at as *const [u32; 3]) };
+    if adrp & 0x9f00_001f != 0x9000_0010 || add & 0xffc0_03ff != 0x9100_0210 || br != BR_X16 {
+        return None;
+    }
+    // A signed 21-bit page count, its low two bits apart from the rest.
+    let pages = (adrp >> 5 & 0x7_ffff) << 2 | adrp >> 29 & 3;
+    let pages = i64::from((pages << 11) as i32 >> 11);
+    let base = (at & !(PAGE - 1)).wrapping_add_signed(pages * PAGE as i64);
+    Some(base + u64::from(add >> 10 & 0xfff))
 }
 
 #[cfg(not(target_arch = "aarch64"))]
