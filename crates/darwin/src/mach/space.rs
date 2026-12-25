@@ -82,6 +82,8 @@ pub enum Right {
         entry: Arc<super::entry::Entry>,
         refs: u32,
     },
+    /// A send right to an open file, from `fileport_makeport`.
+    File { file: Arc<OwnedFd>, refs: u32 },
     /// A send right to a task: another guest's, from `task_for_pid`, by its
     /// guest pid. Every question about the task goes to the process server,
     /// and every change to it to the task itself through the server.
@@ -113,7 +115,10 @@ impl Right {
             // it as a send right because that is what the task and host ports
             // are on a real system.
             Right::Semaphore(_) | Right::Special => type_of(RIGHT_SEND),
-            Right::Task { .. } | Right::Thread { .. } | Right::Memory { .. } => type_of(RIGHT_SEND),
+            Right::Task { .. }
+            | Right::Thread { .. }
+            | Right::Memory { .. }
+            | Right::File { .. } => type_of(RIGHT_SEND),
         }
     }
 }
@@ -490,7 +495,8 @@ fn release(space: &mut Space, name: Name) -> i32 {
         | Right::Dead { refs }
         | Right::Task { refs, .. }
         | Right::Thread { refs, .. }
-        | Right::Memory { refs, .. } => {
+        | Right::Memory { refs, .. }
+        | Right::File { refs, .. } => {
             *refs -= 1;
             if *refs == 0 {
                 space.names.remove(&name);
@@ -638,7 +644,8 @@ pub extern "C" fn mach_port_mod_refs(task: Name, name: Name, right: u32, delta: 
             | Right::Dead { refs }
             | Right::Task { refs, .. }
             | Right::Thread { refs, .. }
-            | Right::Memory { refs, .. } => {
+            | Right::Memory { refs, .. }
+            | Right::File { refs, .. } => {
                 let updated = *refs as i64 + delta as i64;
                 if updated < 0 {
                     return KERN_INVALID_VALUE;
@@ -690,9 +697,13 @@ pub unsafe extern "C" fn mach_port_get_refs(
     };
     let refs = match (held, held.type_bits() & type_of(right) != 0) {
         (_, false) => 0,
-        (Right::Send { refs, .. } | Right::Dead { refs } | Right::Memory { refs, .. }, true) => {
-            *refs
-        }
+        (
+            Right::Send { refs, .. }
+            | Right::Dead { refs }
+            | Right::Memory { refs, .. }
+            | Right::File { refs, .. },
+            true,
+        ) => *refs,
         (Right::Receive { send_refs, .. }, true) if right == RIGHT_SEND => *send_refs,
         (_, true) => 1,
     };

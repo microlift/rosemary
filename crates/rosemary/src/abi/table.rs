@@ -4664,6 +4664,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("vm_purgable_control", I32, U32, U64, I32, P),
     sig!("mach_vm_purgable_control", I32, U32, U64, I32, P),
     sig!("voucher_mach_msg_set", I32, P),
+    sig!("fileport_makeport", I32, I32, P),
+    sig!("fileport_makefd", I32, U32),
     sig!("mach_port_get_refs", I32, U32, U32, U32, P),
     sig!("mach_port_move_member", I32, U32, U32, U32),
     sig!("mach_port_set_attributes", I32, U32, U32, I32, P, U32),

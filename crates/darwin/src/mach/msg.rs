@@ -333,6 +333,9 @@ mod refkind {
     /// A send right to a memory entry: its object is the descriptor at
     /// `fd_index`, its window `size` bytes from `address`.
     pub const MEMORY: u8 = 6;
+    /// A send right to an open file, from `fileport_makeport`: the descriptor
+    /// at `fd_index`.
+    pub const FILE: u8 = 7;
 }
 
 #[derive(Clone, Copy)]
@@ -494,6 +497,15 @@ impl Reference {
                 ),
                 None => MACH_PORT_DEAD,
             },
+            refkind::FILE => match usize::try_from(self.fd_index)
+                .ok()
+                .and_then(|index| message.take_fd(index))
+            {
+                // SAFETY: a descriptor that arrived over `SCM_RIGHTS`, now
+                // owned by this process.
+                Some(fd) => super::fileport::insert(unsafe { OwnedFd::from_raw_fd(fd) }),
+                None => MACH_PORT_DEAD,
+            },
             _ => MACH_PORT_NULL,
         }
     }
@@ -519,6 +531,11 @@ enum Pending {
         entry: std::sync::Arc<super::entry::Entry>,
         moved: Option<Name>,
     },
+    /// The same for an open file.
+    File {
+        file: std::sync::Arc<OwnedFd>,
+        moved: Option<Name>,
+    },
 }
 
 impl Pending {
@@ -528,7 +545,8 @@ impl Pending {
             Pending::Copied
             | Pending::Moved(_)
             | Pending::Deallocate { .. }
-            | Pending::Memory { .. } => {}
+            | Pending::Memory { .. }
+            | Pending::File { .. } => {}
             Pending::Receive { moved, address } => {
                 // SAFETY: the descriptors taken out of the space above, never
                 // handed to anything else.
@@ -548,9 +566,14 @@ impl Pending {
     /// The send succeeded: consume what the disposition said it would.
     fn commit(self) {
         match self {
-            Pending::Copied | Pending::Memory { moved: None, .. } => {}
+            Pending::Copied
+            | Pending::Memory { moved: None, .. }
+            | Pending::File { moved: None, .. } => {}
             Pending::Moved(name)
             | Pending::Memory {
+                moved: Some(name), ..
+            }
+            | Pending::File {
                 moved: Some(name), ..
             } => {
                 super::space::mach_port_deallocate(space::TASK_SELF, name);
@@ -600,6 +623,21 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>), 
             },
             Some(Pending::Memory {
                 entry,
+                moved: (disposition == MOVE_SEND).then_some(name),
+            }),
+        ));
+    }
+    if matches!(disposition, COPY_SEND | MOVE_SEND)
+        && let Some(file) = super::fileport::lookup(name)
+    {
+        return Ok((
+            Reference {
+                kind: refkind::FILE,
+                disposition: MOVE_SEND as u8,
+                ..Reference::NONE
+            },
+            Some(Pending::File {
+                file,
                 moved: (disposition == MOVE_SEND).then_some(name),
             }),
         ));
@@ -799,6 +837,12 @@ fn attach(
             if let Some(Pending::Memory { entry, .. }) = held {
                 reference.fd_index = fds.len() as i16;
                 fds.push(entry.object.fd());
+            }
+        }
+        refkind::FILE => {
+            if let Some(Pending::File { file, .. }) = held {
+                reference.fd_index = fds.len() as i16;
+                fds.push(file.as_raw_fd());
             }
         }
         refkind::SEND if reference.disposition as u32 != MOVE_SEND_ONCE => {

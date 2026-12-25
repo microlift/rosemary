@@ -426,6 +426,7 @@ static SHARED_MODULES: &[exports::Module] = &[
     sysdir::MODULE,
     signal::entry::MODULE,
     mach::MODULE,
+    mach::fileport::MODULE,
     fs::MODULE,
     libgen::MODULE,
     libmacho::MODULE,
