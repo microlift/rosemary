@@ -898,6 +898,34 @@ fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
+/// What [`send`] answers for a destination with no room for the message now,
+/// which is no `mach_msg_return_t`: the caller waits for room instead.
+const QUEUE_FULL: i32 = -1;
+
+/// [`send`], waiting for room at the destination as long as the caller would.
+///
+/// A host with a send that waits for a full queue never gets here; XNU's
+/// datagram sockets refuse at once and have nothing to wait on.
+///
+/// # Safety
+///
+/// As [`send`].
+unsafe fn send_waiting(msg: *const u8, send_size: u32, option: i32, timeout: u32) -> i32 {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(1);
+    let deadline = wire::Deadline::after(match option & SEND_TIMEOUT != 0 {
+        true => timeout.min(i32::MAX as u32) as i32,
+        false => -1,
+    });
+    loop {
+        // SAFETY: the caller's obligation.
+        match unsafe { send(msg, send_size) } {
+            QUEUE_FULL if deadline.remaining_ms() == 0 => return MACH_SEND_TIMED_OUT,
+            QUEUE_FULL => std::thread::sleep(POLL),
+            result => return result,
+        }
+    }
+}
+
 /// # Safety
 ///
 /// `msg` addresses a `mach_msg_header_t` and `send_size` readable bytes.
@@ -1121,10 +1149,13 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
             }
             MACH_MSG_SUCCESS
         }
-        Err(error) => failure(
-            pending,
-            send_failure(error.errno().unwrap_or(libc::ECONNREFUSED)),
-        ),
+        Err(error) => {
+            let code = match error.errno() {
+                Some(libc::ENOBUFS | libc::EAGAIN) => QUEUE_FULL,
+                errno => send_failure(errno.unwrap_or(libc::ECONNREFUSED)),
+            };
+            failure(pending, code)
+        }
     }
 }
 
@@ -1653,12 +1684,9 @@ pub unsafe extern "C" fn mach_msg(
     let msg = msg.cast::<u8>();
     if option & SEND_MSG != 0 {
         // SAFETY: the caller's message, of the size it passed.
-        let sent = unsafe { send(msg, send_size) };
+        let sent = unsafe { send_waiting(msg, send_size, option, timeout) };
         if sent != MACH_MSG_SUCCESS {
-            return match option & SEND_TIMEOUT != 0 && sent == MACH_SEND_NO_BUFFER {
-                true => MACH_SEND_TIMED_OUT,
-                false => sent,
-            };
+            return sent;
         }
     }
     if option & RCV_MSG != 0 {
@@ -1700,7 +1728,7 @@ pub unsafe extern "C" fn mach_msg_overwrite(
     }
     if option & SEND_MSG != 0 {
         // SAFETY: the caller's message, of the size it passed.
-        let sent = unsafe { send(msg.cast(), send_size) };
+        let sent = unsafe { send_waiting(msg.cast(), send_size, option, timeout) };
         if sent != MACH_MSG_SUCCESS {
             return sent;
         }

@@ -549,10 +549,41 @@ fn socket() -> std::io::Result<c_int> {
         unsafe { libc::close(fd) };
         return Err(error);
     }
-    match fd < 0 {
-        true => Err(std::io::Error::last_os_error()),
-        false => Ok(fd),
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = make_room(fd) {
+        // SAFETY: the descriptor opened above, which nothing else holds.
+        unsafe { libc::close(fd) };
+        return Err(error);
+    }
+    Ok(fd)
+}
+
+/// XNU starts a datagram socket with room to send 2 KB and to queue 4, which is
+/// less than one message may be.
+#[cfg(target_os = "macos")]
+fn make_room(fd: c_int) -> std::io::Result<()> {
+    /// A message, the pid in front of it and the control data beside it.
+    const SEND: c_int = 2 * MAX_MESSAGE as c_int;
+    const RECEIVE: c_int = 16 * MAX_MESSAGE as c_int;
+    for (option, room) in [(libc::SO_SNDBUF, SEND), (libc::SO_RCVBUF, RECEIVE)] {
+        // SAFETY: an `int` option read from a live local of that size.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                option,
+                (&raw const room).cast(),
+                core::mem::size_of::<c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// Wait for `fd` to have a datagram. `timeout_ms` of `-1` waits forever.
