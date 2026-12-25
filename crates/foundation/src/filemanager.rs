@@ -55,7 +55,11 @@ unsafe fn no_error(slot: *mut Id) {
 /// # Safety
 ///
 /// `slot` must be null or writable.
-unsafe fn report(slot: *mut Id, path: &std::path::Path, result: std::io::Result<()>) -> u8 {
+pub(crate) unsafe fn report(
+    slot: *mut Id,
+    path: &std::path::Path,
+    result: std::io::Result<()>,
+) -> u8 {
     let Err(cause) = result else {
         return 1;
     };
