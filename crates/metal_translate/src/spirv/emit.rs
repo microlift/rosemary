@@ -46,6 +46,8 @@ pub(super) struct Emitter {
     pub(super) unlaid_composites: HashMap<Operand, u32>,
     pub(super) undefs: HashMap<Type, u32>,
     pub(super) global_invocation_id: Option<u32>,
+    /// The specialization constant `get_num_samples` reads.
+    pub(super) sample_count: Option<u32>,
     pub(super) glsl_std_450: u32,
     pub(super) stage_inputs: HashMap<ValueId, u32>,
     /// The signed type a stage input is declared with, where it differs from
@@ -91,6 +93,7 @@ impl Emitter {
             unlaid_composites: HashMap::new(),
             undefs: HashMap::new(),
             global_invocation_id: None,
+            sample_count: None,
             glsl_std_450,
             stage_inputs: HashMap::new(),
             signed_inputs: HashMap::new(),
@@ -261,6 +264,7 @@ impl Emitter {
                 self.emit_texture(function, instruction, values, result_id)
             }
             InstructionKind::GlobalInvocationId
+            | InstructionKind::SampleCount
             | InstructionKind::DiscardFragment
             | InstructionKind::Barrier { .. }
             | InstructionKind::Atomic { .. }

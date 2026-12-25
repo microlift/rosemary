@@ -5,6 +5,7 @@ use super::*;
 pub(crate) fn instruction_name(kind: &InstructionKind) -> &'static str {
     match kind {
         InstructionKind::GlobalInvocationId => "global invocation ID",
+        InstructionKind::SampleCount => "sample count",
         InstructionKind::LocalVariable { .. } => "local variable",
         InstructionKind::Load { .. } => "load",
         InstructionKind::Store { .. } => "store",
@@ -126,7 +127,7 @@ pub(crate) fn instruction_operands(kind: &InstructionKind) -> Vec<&Operand> {
             vec![vector]
         }
         InstructionKind::VectorSplat { value, .. } => vec![value],
-        InstructionKind::GlobalInvocationId => vec![],
+        InstructionKind::GlobalInvocationId | InstructionKind::SampleCount => vec![],
         InstructionKind::TextureWrite {
             texture,
             coordinate,
@@ -183,6 +184,7 @@ pub(crate) fn instruction_operands_mut(kind: &mut InstructionKind) -> Vec<&mut O
     match kind {
         InstructionKind::LocalVariable { .. }
         | InstructionKind::GlobalInvocationId
+        | InstructionKind::SampleCount
         | InstructionKind::DiscardFragment
         | InstructionKind::Barrier { .. } => Vec::new(),
         InstructionKind::Load { pointer } => vec![pointer],

@@ -203,6 +203,18 @@ impl Lowerer<'_, '_> {
             return Ok(self.float_unary(op, value));
         }
         match (name, values.as_slice()) {
+            ("get_num_samples", []) => {
+                if self.stage != Stage::Fragment {
+                    return Err(syntax_error(
+                        line,
+                        "get_num_samples outside a fragment function",
+                    ));
+                }
+                Ok(Value {
+                    op: self.emit(Type::u32(), InstructionKind::SampleCount),
+                    ty: Ty::Scalar(Scalar::UINT),
+                })
+            }
             ("abs", [value]) => {
                 let value = value.clone();
                 match value.ty.scalar() {

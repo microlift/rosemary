@@ -657,6 +657,8 @@ pub enum ConvertOp {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InstructionKind {
     GlobalInvocationId,
+    /// How many samples each pixel of the render pass has.
+    SampleCount,
     /// A function-scope variable: LLVM's `alloca`, which Metal spells as a
     /// `thread` local. The type is what the variable holds.
     LocalVariable {

@@ -204,6 +204,10 @@ impl Default for TargetProfile {
 /// dispatch, because Metal names the threadgroup size at dispatch time.
 pub const WORKGROUP_SIZE_SPEC_IDS: [u32; 3] = [0, 1, 2];
 
+/// The specialization constant of a fragment entry point that asks for the
+/// render pass's sample count, which the runtime sets to the pipeline's.
+pub const SAMPLE_COUNT_SPEC_ID: u32 = 3;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequiredFeatures {
     pub capabilities: Vec<String>,

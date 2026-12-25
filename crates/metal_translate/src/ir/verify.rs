@@ -332,6 +332,7 @@ fn verify_instruction_types(
             texture_is_well_typed(function, &instruction.kind, result)
         }
         InstructionKind::GlobalInvocationId
+        | InstructionKind::SampleCount
         | InstructionKind::DiscardFragment
         | InstructionKind::Barrier { .. }
         | InstructionKind::Atomic { .. }
@@ -935,6 +936,7 @@ fn sync_is_well_typed(function: &Function, kind: &InstructionKind, result: Optio
                     lanes: 3,
                 })
         }
+        InstructionKind::SampleCount => result == Some(Type::u32()),
         InstructionKind::DiscardFragment => result.is_none(),
         InstructionKind::Barrier { .. } => result.is_none(),
         InstructionKind::Atomic { pointer, value, .. } => {
