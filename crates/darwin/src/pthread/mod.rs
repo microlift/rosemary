@@ -139,24 +139,64 @@ mod thread_ids {
         }
     }
 
+    /// What `CURRENT` holds once the thread's destructors have run: guest TSD
+    /// destructors can still ask who they are, and must not register again.
+    /// Also while it is being registered, which allocates and so may ask too.
+    const GONE: *const Registration = std::ptr::without_provenance(usize::MAX);
+
+    // A host pthread key frees the registration, not a destructor of Rust's:
+    // `pthread_self` is called by guest allocators that are the default malloc
+    // zone (PartitionAlloc), and Rust allocates from that zone, with its list
+    // of destructors borrowed, to note one.
     thread_local! {
-        static CURRENT: Registration =
-            Registration::new(super::thread_bits(unsafe { libc::pthread_self() }));
+        static CURRENT: std::cell::Cell<*const Registration> =
+            const { std::cell::Cell::new(std::ptr::null()) };
+    }
+
+    static KEY: std::sync::LazyLock<libc::pthread_key_t> = std::sync::LazyLock::new(|| {
+        let mut key = 0;
+        // SAFETY: a live out-parameter and a destructor for what `current` stores.
+        let rc = unsafe { libc::pthread_key_create(&mut key, Some(forget)) };
+        assert_eq!(rc, 0, "no pthread key left to track threads with");
+        key
+    });
+
+    unsafe extern "C" fn forget(registration: *mut std::ffi::c_void) {
+        CURRENT.with(|current| current.set(GONE));
+        // SAFETY: the box `current` leaked, which nothing reaches any more.
+        drop(unsafe { Box::from_raw(registration.cast::<Registration>()) });
+    }
+
+    /// The calling thread, registered on first sight; `None` as it ends.
+    fn current() -> Option<&'static Thread> {
+        let mut at = CURRENT.with(std::cell::Cell::get);
+        if at == GONE {
+            return None;
+        }
+        if at.is_null() {
+            CURRENT.with(|current| current.set(GONE));
+            let host = super::thread_bits(unsafe { libc::pthread_self() });
+            at = Box::into_raw(Box::new(Registration::new(host)));
+            CURRENT.with(|current| current.set(at));
+            // SAFETY: a live key.
+            unsafe { libc::pthread_setspecific(*KEY, at.cast()) };
+        }
+        // SAFETY: the box lives until `forget`, which this thread runs last.
+        Some(unsafe { &(*at).thread })
     }
 
     pub fn register() {
-        // Guest TSD destructors can still call pthread_self during teardown.
-        let _ = CURRENT.try_with(|_| {});
+        current();
     }
 
     pub fn set_qos(qos: u64) {
-        let _ = CURRENT.try_with(|me| me.thread.qos.store(qos, Ordering::Release));
+        if let Some(me) = current() {
+            me.qos.store(qos, Ordering::Release);
+        }
     }
 
     pub fn current_qos() -> u64 {
-        CURRENT
-            .try_with(|me| me.thread.qos.load(Ordering::Acquire))
-            .unwrap_or_default()
+        current().map_or(0, |me| me.qos.load(Ordering::Acquire))
     }
 
     pub fn qos(thread: u64) -> Option<u64> {
@@ -188,8 +228,8 @@ mod thread_ids {
         loop {
             // Never enter cancellation cleanup with an internal lock held.
             unsafe { super::testcancel() };
-            let registered = CURRENT.try_with(|me| {
-                let mut wait = me.thread.wait.lock().unwrap_or_else(|e| e.into_inner());
+            let registered = current().map(|me| {
+                let mut wait = me.wait.lock().unwrap_or_else(|e| e.into_inner());
                 // Cancellation between testcancel and registration needs a recheck.
                 if std::mem::take(&mut wait.check_cancel) {
                     return false;
@@ -204,13 +244,9 @@ mod thread_ids {
     }
 
     pub fn end_wait() {
-        let _ = CURRENT.try_with(|me| {
-            me.thread
-                .wait
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .condition = None;
-        });
+        if let Some(me) = current() {
+            me.wait.lock().unwrap_or_else(|e| e.into_inner()).condition = None;
+        }
     }
 
     #[test]
