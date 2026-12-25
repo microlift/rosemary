@@ -102,6 +102,7 @@ mod tab;
 mod table;
 pub mod text;
 pub mod textinput;
+mod tooltip;
 mod transaction;
 mod transform;
 pub mod transform3d;
@@ -120,6 +121,7 @@ pub fn bootstrap() {
         decor::install();
         classes::install();
         accessibility::install();
+        tooltip::install();
         ctline::install();
         view_controller::install();
         bindings::install();

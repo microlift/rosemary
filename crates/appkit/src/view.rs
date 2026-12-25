@@ -3223,30 +3223,6 @@ unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
     std::ptr::null_mut()
 }
 
-/// `(view, retained tool tip)`. Kept for `-toolTip`; nothing here shows one.
-fn tool_tips() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
-    static TIPS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-    &TIPS
-}
-
-unsafe extern "C" fn set_tool_tip(receiver: Id, _sel: Sel, tip: Id) {
-    let mut tips = tool_tips().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(at) = tips.iter().position(|(view, _)| *view == receiver as usize) {
-        let (_, old) = tips.remove(at);
-        objc::arc::release(old as Id);
-    }
-    if !tip.is_null() {
-        tips.push((receiver as usize, objc::arc::retain(tip) as usize));
-    }
-}
-
-unsafe extern "C" fn tool_tip(receiver: Id, _sel: Sel) -> Id {
-    let tips = tool_tips().lock().unwrap_or_else(|e| e.into_inner());
-    tips.iter()
-        .find(|(view, _)| *view == receiver as usize)
-        .map_or(std::ptr::null_mut(), |(_, tip)| *tip as Id)
-}
-
 /// `-tag`: a plain view has none, which Apple spells -1. `NSControl`
 /// overrides it with a stored one.
 unsafe extern "C" fn tag(_receiver: Id, _sel: Sel) -> isize {
@@ -3989,8 +3965,6 @@ pub(crate) fn install() {
         "convertSize:fromView:" => convert_size_from_view, c"{CGSize=dd}40@0:8{CGSize=dd}16@32";
         "tag" => tag, c"q16@0:8";
         "setNextKeyView:" => set_next_key_view, c"v24@0:8@16";
-        "setToolTip:" => set_tool_tip, c"v24@0:8@16";
-        "toolTip" => tool_tip, c"@16@0:8";
         "nextKeyView" => next_key_view, c"@16@0:8";
         "nextValidKeyView" => next_valid_key_view, c"@16@0:8";
         "viewWithTag:" => view_with_tag, c"@24@0:8q16";

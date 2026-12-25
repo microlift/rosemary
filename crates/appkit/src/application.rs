@@ -1227,12 +1227,25 @@ pub(crate) unsafe extern "C" fn current_event(_receiver: Id, _sel: Sel) -> Id {
     CURRENT_EVENT.load(Ordering::Acquire) as Id
 }
 
+/// The events that take a tooltip down: any press or scroll.
+const ENDS_TOOL_TIP: u64 = {
+    use crate::nsevent::kind::*;
+    1 << LEFT_MOUSE_DOWN
+        | 1 << RIGHT_MOUSE_DOWN
+        | 1 << OTHER_MOUSE_DOWN
+        | 1 << KEY_DOWN
+        | 1 << SCROLL_WHEEL
+};
+
 /// `-sendEvent:`, the entry point a subclass overrides and then calls up into.
 ///
 /// Every event passes through here on its way to its window: SDL's
 /// `SDL3Application` handles the keyboard in its override and nowhere else,
 /// and `QNSApplication` filters before calling `super`.
 unsafe extern "C" fn send_event(_receiver: Id, _sel: Sel, event: Id) {
+    if ENDS_TOOL_TIP & 1 << crate::nsevent::kind_of(event) != 0 {
+        crate::tooltip::dismiss();
+    }
     crate::event::route_from_application(event);
 }
 
