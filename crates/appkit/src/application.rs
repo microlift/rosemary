@@ -150,7 +150,78 @@ unsafe extern "C" fn delegate(receiver: Id, _sel: Sel) -> Id {
 /// this one's.
 unsafe extern "C" fn set_delegate(receiver: Id, _sel: Sel, value: Id) {
     // SAFETY: an application.
-    unsafe { (*(receiver as *mut Application)).delegate = value };
+    let old = std::mem::replace(
+        unsafe { &mut (*(receiver as *mut Application)).delegate },
+        value,
+    );
+    observe_as_delegate(receiver, old, value);
+}
+
+/// The notifications AppKit makes a delegate which implements the method an
+/// observer of. A program may post one itself and expect its delegate to hear.
+const DELEGATE_NOTIFICATIONS: [(&str, &str); 15] = [
+    (WILL_FINISH_LAUNCHING, "applicationWillFinishLaunching:"),
+    (DID_FINISH_LAUNCHING, "applicationDidFinishLaunching:"),
+    (WILL_BECOME_ACTIVE, "applicationWillBecomeActive:"),
+    (DID_BECOME_ACTIVE, "applicationDidBecomeActive:"),
+    (WILL_RESIGN_ACTIVE, "applicationWillResignActive:"),
+    (
+        "NSApplicationDidResignActiveNotification",
+        "applicationDidResignActive:",
+    ),
+    ("NSApplicationWillHideNotification", "applicationWillHide:"),
+    ("NSApplicationDidHideNotification", "applicationDidHide:"),
+    (
+        "NSApplicationWillUnhideNotification",
+        "applicationWillUnhide:",
+    ),
+    (
+        "NSApplicationDidUnhideNotification",
+        "applicationDidUnhide:",
+    ),
+    (
+        "NSApplicationWillUpdateNotification",
+        "applicationWillUpdate:",
+    ),
+    (
+        "NSApplicationDidUpdateNotification",
+        "applicationDidUpdate:",
+    ),
+    (WILL_TERMINATE, "applicationWillTerminate:"),
+    (
+        DID_CHANGE_SCREEN_PARAMETERS,
+        "applicationDidChangeScreenParameters:",
+    ),
+    (
+        "NSApplicationDidChangeOcclusionStateNotification",
+        "applicationDidChangeOcclusionState:",
+    ),
+];
+
+fn observe_as_delegate(app: Id, old: Id, new: Id) {
+    let center = foundation::notification::default_center_object();
+    for (name, selector) in DELEGATE_NOTIFICATIONS {
+        let sel = objc::sel::get(selector);
+        let name = foundation::string::from_str(name);
+        // SAFETY: the center's own methods, with a delegate that is live or nil.
+        unsafe {
+            if !old.is_null() {
+                objc::msg_send!(
+                    center,
+                    objc::sel::get("removeObserver:name:object:"),
+                    old => Id, name => Id, app => Id; ()
+                );
+            }
+            if objc::object::class_of(new).is_some_and(|class| class.method(sel).is_some()) {
+                objc::msg_send!(
+                    center,
+                    objc::sel::get("addObserver:selector:name:object:"),
+                    new => Id, sel => Sel, name => Id, app => Id; ()
+                );
+            }
+        }
+        objc::arc::release(name);
+    }
 }
 
 unsafe extern "C" fn main_menu(receiver: Id, _sel: Sel) -> Id {
@@ -225,10 +296,8 @@ unsafe extern "C" fn is_active(receiver: Id, _sel: Sel) -> u8 {
 /// tracks focus from the notifications instead - Unity does, and drops keyboard
 /// input until it hears - needs them said once.
 ///
-/// The delegate is sent each directly as well as through the notification
-/// center, because AppKit registers a delegate for the notifications it declares
-/// the moment it is set, and a program that only implements the delegate method
-/// never registers as an observer of anything.
+/// The delegate hears each through the notification center, which
+/// `-setDelegate:` registered it with.
 ///
 /// `aevt`/`oapp` is raised where Apple raises it - after the program has had
 /// `applicationWillFinishLaunching:` to install its handlers, and before it is
@@ -238,11 +307,11 @@ unsafe extern "C" fn is_active(receiver: Id, _sel: Sel) -> u8 {
 unsafe extern "C" fn finish_launching(receiver: Id, _sel: Sel) {
     // SAFETY: an application.
     let delegate = unsafe { (*(receiver as *const Application)).delegate };
-    for (name, selector) in [
-        (WILL_FINISH_LAUNCHING, "applicationWillFinishLaunching:"),
-        (DID_FINISH_LAUNCHING, "applicationDidFinishLaunching:"),
-        (WILL_BECOME_ACTIVE, "applicationWillBecomeActive:"),
-        (DID_BECOME_ACTIVE, "applicationDidBecomeActive:"),
+    for name in [
+        WILL_FINISH_LAUNCHING,
+        DID_FINISH_LAUNCHING,
+        WILL_BECOME_ACTIVE,
+        DID_BECOME_ACTIVE,
     ] {
         if name == DID_FINISH_LAUNCHING {
             // SAFETY: an application, and a delegate the program set.
@@ -257,9 +326,6 @@ unsafe extern "C" fn finish_launching(receiver: Id, _sel: Sel) {
                 );
             }
         }
-        let notification = foundation::notification::make(name, receiver, std::ptr::null_mut());
-        // SAFETY: a delegate method is `void (id, SEL, NSNotification *)`.
-        unsafe { send_if_implemented(delegate, selector, notification) };
         foundation::notification::post(name, receiver, std::ptr::null_mut());
     }
     // After the delegate has built its menus, and before any key press, so
@@ -743,12 +809,6 @@ unsafe extern "C" fn terminate(receiver: Id, _sel: Sel, _sender: Id) {
     if !unsafe { should_terminate(receiver) } {
         return;
     }
-    // SAFETY: an application.
-    let delegate = unsafe { (*(receiver as *const Application)).delegate };
-    let notification =
-        foundation::notification::make(WILL_TERMINATE, receiver, std::ptr::null_mut());
-    // SAFETY: a delegate method is `void (id, SEL, NSNotification *)`.
-    unsafe { send_if_implemented(delegate, "applicationWillTerminate:", notification) };
     foundation::notification::post(WILL_TERMINATE, receiver, std::ptr::null_mut());
     darwin::exit::finalize(0);
     std::process::exit(0);
@@ -1323,34 +1383,6 @@ unsafe extern "C" fn run_modal_for_window(receiver: Id, sel: Sel, window: Id) ->
     unsafe { (*(receiver as *const Application)).modal_code }
 }
 
-/// Send `selector` to `target` if it has one, and do nothing if it does not.
-///
-/// An *optional* protocol method, which `applicationDidFinishLaunching:` is - so
-/// a delegate that does not implement one is a program making a choice, not a
-/// program that is broken. Everything else in this tree that cannot find a
-/// method reports it; this is the one place where not finding it is the answer.
-///
-/// # Safety
-///
-/// `target` must be null or live, and `selector` must name a method taking one
-/// object and returning nothing.
-unsafe fn send_if_implemented(target: Id, selector: &str, argument: Id) {
-    if target.is_null() {
-        return;
-    }
-    let sel = objc::sel::get(selector);
-    let Some(method) = (unsafe { objc::object::class_of(target) }).and_then(|c| c.method(sel))
-    else {
-        return;
-    };
-    let f: unsafe extern "C" fn(Id, Sel, Id) = unsafe {
-        std::mem::transmute::<*const c_void, unsafe extern "C" fn(Id, Sel, Id)>(
-            method.implementation(),
-        )
-    };
-    unsafe { f(target, sel, argument) };
-}
-
 /// `BOOL NSApplicationLoad(void)`: makes sure `NSApp` exists - the program's
 /// own, if it made one - so Cocoa can be used from code that did not start
 /// with `NSApplicationMain`.
@@ -1875,6 +1907,42 @@ mod tests {
             *SEEN.lock().expect("no panic"),
             ["will", "example-player://experiences/start?id=1", "did"]
         );
+    }
+
+    /// Chromium posts this notification rather than sending `-terminate:`.
+    #[test]
+    fn a_delegate_hears_a_notification_the_program_posts() {
+        crate::bootstrap();
+        static HEARD: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+        unsafe extern "C" fn will_terminate(_receiver: Id, _sel: Sel, _notification: Id) {
+            *HEARD.lock().expect("no panic") += 1;
+        }
+        let class = corefoundation::base::register(
+            c"RosemaryTestTerminateDelegate",
+            objc::class::lookup(c"NSObject"),
+            size_of::<usize>(),
+            false,
+        );
+        class.add_method(
+            objc::sel::get("applicationWillTerminate:"),
+            will_terminate as *const c_void,
+            c"v24@0:8@16",
+        );
+        let delegate = objc::object::create_instance(class, 0);
+        let app = objc::object::create_instance(
+            objc::class::lookup(c"NSApplication").expect("NSApplication"),
+            INSTANCE_SIZE,
+        );
+        let sel = objc::sel::get("setDelegate:");
+        // SAFETY: an application and a delegate this test made.
+        unsafe { set_delegate(app, sel, delegate) };
+        foundation::notification::post(WILL_TERMINATE, app, std::ptr::null_mut());
+        assert_eq!(*HEARD.lock().expect("no panic"), 1);
+        // SAFETY: as above.
+        unsafe { set_delegate(app, sel, std::ptr::null_mut()) };
+        foundation::notification::post(WILL_TERMINATE, app, std::ptr::null_mut());
+        assert_eq!(*HEARD.lock().expect("no panic"), 1);
+        objc::arc::release(delegate);
     }
 
     #[test]
