@@ -775,6 +775,14 @@ const AV_CONSTANTS: &[(&str, &str)] = &[
         "AVCaptureSessionRuntimeErrorNotification",
     ),
     ("_AVCaptureSessionErrorKey", "AVCaptureSessionErrorKey"),
+    (
+        "_AVCaptureDeviceTypeContinuityCamera",
+        "AVCaptureDeviceTypeContinuityCamera",
+    ),
+    (
+        "_AVCaptureDeviceTypeMicrophone",
+        "AVCaptureDeviceTypeMicrophone",
+    ),
     ("_AVMediaTypeVideo", "vide"),
     ("_AVMediaTypeAudio", "soun"),
     ("_AVMediaTypeText", "text"),
