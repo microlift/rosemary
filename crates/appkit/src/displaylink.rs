@@ -265,7 +265,7 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
 }
 
 unsafe extern "C" fn add_to_run_loop(receiver: Id, _sel: Sel, _run_loop: Id, _mode: Id) {
-    // One loop and one mode in this runtime: see `NSRunLoop`'s `addTimer:`.
+    // FIXME (ACCURACY): always the main loop's default mode, whichever is asked.
     schedule(receiver);
 }
 
