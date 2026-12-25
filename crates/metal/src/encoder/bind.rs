@@ -393,7 +393,7 @@ impl Encoder {
         let token = unsafe { record.read_unaligned() };
         let gpu = self.command().gpu;
         if token == 0 {
-            return gpu.null_descriptors.then_some((std::ptr::null_mut(), 0));
+            return Some((std::ptr::null_mut(), 0));
         }
         let id = argument::resolve(token, kind, gpu)?;
         self.command().retain(id);
