@@ -246,6 +246,31 @@ pub struct Resource {
     pub inline_sampler: Option<InlineSampler>,
     /// Byte offset of an indirect resource in the Metal buffer at this index.
     pub argument_offset: Option<u32>,
+    /// The boolean global this argument exists under; see [`StageOutput`].
+    pub gate: Option<u32>,
+}
+
+/// The layout of one argument buffer, as `-newArgumentEncoderWithBufferIndex:`
+/// writes it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArgumentBuffer {
+    /// The Metal buffer index the buffer is bound at.
+    pub index: u32,
+    pub size: u32,
+    pub alignment: u32,
+    /// In the order of their IDs.
+    pub members: Vec<ArgumentMember>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArgumentMember {
+    /// The `[[id(n)]]` of the first element.
+    pub id: u32,
+    pub count: u32,
+    /// `None` for data held in the buffer itself.
+    pub resource: Option<ResourceKind>,
+    pub offset: u32,
+    pub stride: u32,
 }
 
 /// A `constexpr sampler`, in the values of the `MTLSampler*` enumerations the
@@ -384,6 +409,7 @@ pub struct EntryPoint {
     pub stage: Stage,
     /// Test depth and stencil before executing a fragment function.
     pub early_fragment_tests: bool,
+    pub argument_buffers: Vec<ArgumentBuffer>,
     pub resources: Vec<Resource>,
     pub inputs: Vec<StageInput>,
     pub outputs: Vec<StageOutput>,

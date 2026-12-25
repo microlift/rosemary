@@ -186,6 +186,7 @@ fn fog_module() -> Module {
     let module = Module {
         functions: vec![kernel],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,

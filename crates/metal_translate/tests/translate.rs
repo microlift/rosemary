@@ -1669,6 +1669,7 @@ fn emits_a_writable_3d_texture_descriptor_in_its_metal_namespace() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,
@@ -1763,6 +1764,7 @@ fn emits_structured_merges_for_a_loop_containing_a_conditional() {
         globals: Vec::new(),
         functions: vec![function],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Fragment,
@@ -1843,6 +1845,7 @@ fn gives_each_short_circuit_selection_its_own_merge() {
         globals: Vec::new(),
         functions: vec![function],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Fragment,
@@ -1903,6 +1906,7 @@ fn routes_several_returns_through_one_exit_block() {
             ],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Fragment,
@@ -2021,6 +2025,7 @@ fn a_module_constant_table_becomes_a_private_variable() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,
@@ -2148,6 +2153,7 @@ fn a_local_variable_is_declared_in_the_entry_block() {
             ],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,
@@ -2220,6 +2226,7 @@ fn buffer_kernel(values: Vec<Type>, instructions: Vec<Instruction>) -> Module {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,
@@ -2267,6 +2274,7 @@ fn typed_buffer_kernel(element: Type, values: Vec<Type>, instructions: Vec<Instr
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,
@@ -2691,6 +2699,7 @@ fn a_constant_address_space_pointer_phi_keeps_its_buffer_storage_class() {
             ],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,
@@ -2743,6 +2752,7 @@ fn fragment_demote_is_negotiated_and_fully_reflected() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Fragment,
@@ -2871,6 +2881,7 @@ fn a_signed_texture_is_read_through_a_signed_image_type() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,
@@ -2939,6 +2950,7 @@ fn a_signed_vertex_attribute_is_declared_signed() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Vertex,
@@ -3090,6 +3102,7 @@ fn sample_with_offset(offset: Operand) -> (rspirv::dr::Module, Vec<rspirv::dr::O
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,

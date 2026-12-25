@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, mpsc};
 
-use crate::ir::{Access, ResourceKind, Stage};
+use crate::ir::{Access, ArgumentBuffer, ArgumentMember, ResourceKind, Stage};
 use crate::sha256::{self, Sha256};
 use crate::{
     AirInput, EntryArtifact, FunctionConstantInfo, FunctionConstantValues, FunctionReflection,

@@ -242,6 +242,8 @@ pub struct EntryArtifact {
     pub stage: Stage,
     pub words: Vec<u32>,
     pub resources: Vec<ResourceBinding>,
+    /// The argument buffers the function takes.
+    pub argument_buffers: Vec<crate::ir::ArgumentBuffer>,
     pub required: RequiredFeatures,
     /// A vertex function's attributes, for `-[MTLFunction vertexAttributes]`.
     pub vertex_inputs: Vec<StageVariable>,
@@ -501,6 +503,7 @@ fn emit_entry(
         .map_err(|error| emission(format!("emitted SPIR-V could not be parsed: {error}")))?;
     let (vertex_inputs, varyings) = interface_reflection(entry, function);
     Ok(EntryArtifact {
+        argument_buffers: entry.argument_buffers.clone(),
         name: function.name.clone(),
         stage: entry.stage,
         words,

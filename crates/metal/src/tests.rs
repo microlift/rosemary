@@ -1507,6 +1507,7 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
         globals: Vec::new(),
         entries: vec![
             ir::EntryPoint {
+                argument_buffers: Vec::new(),
                 early_fragment_tests: false,
                 function: 0,
                 stage: ir::Stage::Vertex,
@@ -1528,6 +1529,7 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
                 }],
             },
             ir::EntryPoint {
+                argument_buffers: Vec::new(),
                 early_fragment_tests: false,
                 function: 1,
                 stage: ir::Stage::Fragment,

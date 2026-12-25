@@ -166,6 +166,7 @@ pub(super) fn parse_minimal_store_bitcode(bitcode: &Bitcode) -> Result<Module, T
         functions: vec![function],
         globals: Vec::new(),
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,
@@ -364,6 +365,7 @@ fn parse_packed_air(
         functions: vec![function],
         globals,
         entries: vec![EntryPoint {
+            argument_buffers: arguments.buffers,
             early_fragment_tests: false,
             function: 0,
             stage,

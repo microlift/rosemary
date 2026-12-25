@@ -3,12 +3,16 @@
 //! field numbers for ordinary data addressed through the same structure.
 use super::*;
 use crate::air::metadata::MetadataResource;
-use crate::ir::{ARGUMENT_HANDLE_SIZE, ARGUMENT_POINTER_SIZE, StructField, StructType};
+use crate::ir::{
+    ARGUMENT_HANDLE_SIZE, ARGUMENT_POINTER_SIZE, ArgumentBuffer, ArgumentMember, StructField,
+    StructType,
+};
 
 #[derive(Default)]
 pub(in crate::air) struct Arguments {
     pub(super) parents: HashMap<u32, Type>,
     pub(in crate::air) resources: Vec<Resource>,
+    pub(in crate::air) buffers: Vec<ArgumentBuffer>,
     fields: HashMap<(u32, u32), (u32, u32)>,
 }
 
@@ -47,9 +51,10 @@ impl Arguments {
                 alignment: 1,
                 packed: false,
             };
+            let mut members = Vec::new();
             for (i, (&field, info)) in fields.iter().zip(&parent.fields).enumerate() {
-                let (ty, size, alignment) = if let Some(member) = info {
-                    let count = member.count;
+                let (ty, size, alignment) = if let Some(member) = &info.resource {
+                    let count = info.count;
                     if count == 0 || count > crate::ir::BINDINGS_PER_STAGE {
                         return Err(semantic("unsupported AIR argument buffer array length"));
                     }
@@ -121,6 +126,16 @@ impl Arguments {
                 data.size = offset
                     .checked_add(size)
                     .ok_or_else(|| semantic("AIR argument layout overflow"))?;
+                if info.count == 0 {
+                    return Err(semantic("empty AIR argument buffer member"));
+                }
+                members.push(ArgumentMember {
+                    id: info.id,
+                    count: info.count,
+                    resource: info.resource.as_ref().map(|resource| resource.kind),
+                    offset,
+                    stride: size / info.count,
+                });
                 data.fields.push(StructField {
                     name: None,
                     ty,
@@ -128,6 +143,12 @@ impl Arguments {
                 });
             }
             data.size = types::align(data.size, data.alignment)?;
+            result.buffers.push(ArgumentBuffer {
+                index: parent.index,
+                size: data.size,
+                alignment: data.alignment,
+                members,
+            });
             result.parents.insert(
                 parent.argument,
                 Type::Pointer {

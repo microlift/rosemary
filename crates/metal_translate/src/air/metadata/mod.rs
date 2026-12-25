@@ -322,13 +322,21 @@ pub(super) struct MetadataResource {
     /// LLVM type is opaque. A buffer's type comes from LLVM instead.
     pub ty: Option<Type>,
     /// One entry per structure field. Inline data has no descriptor.
-    pub fields: Vec<Option<IndirectResource>>,
+    pub fields: Vec<ArgumentField>,
+}
+
+/// One member of an argument buffer.
+#[derive(Clone, Debug)]
+pub(super) struct ArgumentField {
+    pub id: u32,
+    pub count: u32,
+    /// `None` for data held in the buffer itself.
+    pub resource: Option<IndirectResource>,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct IndirectResource {
     pub kind: ResourceKind,
-    pub count: u32,
     pub access: Access,
     pub name: Option<String>,
     pub ty: Option<Type>,
@@ -485,7 +493,7 @@ impl Metadata {
         items: &[Item<'_>],
         values: &ValueTable,
         types: &[DecodedType],
-    ) -> Result<Vec<Option<IndirectResource>>, TranslateError> {
+    ) -> Result<Vec<ArgumentField>, TranslateError> {
         let [Item::Node(node), ..] = keyed(items, "air.struct_type_info") else {
             return Err(semantic("AIR argument buffer has no structure metadata"));
         };
@@ -499,8 +507,13 @@ impl Metadata {
             let [Item::Number(_), Item::Text(tag), ..] = items.as_slice() else {
                 return Err(semantic("invalid AIR indirect argument"));
             };
+            let (id, count) = (location_index(&items)?, location_count(&items)?);
             if *tag == "air.indirect_constant" {
-                result.push(None);
+                result.push(ArgumentField {
+                    id,
+                    count,
+                    resource: None,
+                });
                 continue;
             }
             let kind = resource_kind(tag)
@@ -512,13 +525,16 @@ impl Metadata {
                 ResourceKind::Buffer => None,
                 _ => return Err(semantic("nested AIR argument buffer")),
             };
-            result.push(Some(IndirectResource {
-                kind,
-                count: location_count(&items)?,
-                access,
-                name: argument_name(&items),
-                ty,
-            }));
+            result.push(ArgumentField {
+                id,
+                count,
+                resource: Some(IndirectResource {
+                    kind,
+                    access,
+                    name: argument_name(&items),
+                    ty,
+                }),
+            });
         }
         Ok(result)
     }

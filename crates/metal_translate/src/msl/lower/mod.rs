@@ -1313,6 +1313,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
         lowerer.globals_base = globals.len() as u32;
         let mut parameters = Vec::new();
         let mut entry = EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: function.early_fragment_tests,
             function: index,
             stage,
