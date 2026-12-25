@@ -323,6 +323,10 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
     );
     add(&["CGRectContainsPoint"], vec![S(BOOL), rect(), point()]);
     add(
+        &["CGContextConvertRectToDeviceSpace"],
+        vec![rect(), S(P), rect()],
+    );
+    add(
         &["CFStringGetRangeOfCharacterClusterAtIndex"],
         vec![range(), S(P), S(I64), S(I64)],
     );
@@ -982,6 +986,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGColorCreateCopyByMatchingToColorSpace", P, P, I32, P, P),
     sig!("CGColorSpaceCopyICCData", P, P),
     sig!("CGColorSpaceCreateICCBased", P, U64, P, P, P),
+    sig!("CGContextShowGlyphsAtPositions", V, P, P, P, U64),
     sig!("CGDataProviderCopyData", P, P),
     sig!("CGDisplayCopyColorSpace", P, U32),
     sig!("CGImageGetBitmapInfo", U32, P),

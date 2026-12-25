@@ -375,6 +375,16 @@ pub unsafe extern "C" fn CGContextGetCTM(context: CFTypeRef) -> CGAffineTransfor
     gstate(context).map_or(IDENTITY, |state| state.ctm)
 }
 
+/// `CGRect CGContextConvertRectToDeviceSpace(CGContextRef, CGRect)`: the box
+/// around the rectangle's image.
+pub unsafe extern "C" fn CGContextConvertRectToDeviceSpace(
+    context: CFTypeRef,
+    rect: NSRect,
+) -> NSRect {
+    // SAFETY: the caller's context.
+    unsafe { CGRectApplyAffineTransform(rect, CGContextGetCTM(context)) }
+}
+
 /// `CGContextSetCTM`, private but exported, and used by Cairo to put back a
 /// transform it read with `CGContextGetCTM`.
 pub unsafe extern "C" fn CGContextSetCTM(context: CFTypeRef, transform: CGAffineTransform) {
@@ -1254,6 +1264,31 @@ pub unsafe extern "C" fn CGContextShowGlyphsWithAdvances(
     show_glyphs(context, glyphs, &advances);
 }
 
+/// `void CGContextShowGlyphsAtPositions(CGContextRef, const CGGlyph *, const
+/// CGPoint *, size_t)`: each glyph at its own place in text space.
+pub unsafe extern "C" fn CGContextShowGlyphsAtPositions(
+    context: CFTypeRef,
+    glyphs: *const u16,
+    positions: *const NSPoint,
+    count: usize,
+) {
+    if glyphs.is_null() || positions.is_null() || count == 0 {
+        return;
+    }
+    let Some((face, size)) = state_face(context) else {
+        return;
+    };
+    // SAFETY: the caller supplies `count` of each.
+    let (glyphs, positions) = unsafe {
+        (
+            std::slice::from_raw_parts(glyphs, count),
+            std::slice::from_raw_parts(positions, count),
+        )
+    };
+    let positions: Vec<(f64, f64)> = positions.iter().map(|p| (p.x, p.y)).collect();
+    quartz::draw_glyphs(context, &face, size, glyphs, &positions);
+}
+
 pub unsafe extern "C" fn CGContextShowGlyphs(context: CFTypeRef, glyphs: *const u16, count: usize) {
     if glyphs.is_null() || count == 0 {
         return;
@@ -1553,6 +1588,8 @@ const NULL_RECT: NSRect = NSRect {
 
 exports::exports! {
     functions {
+        "CGContextConvertRectToDeviceSpace" => CGContextConvertRectToDeviceSpace,
+        "CGContextShowGlyphsAtPositions" => CGContextShowGlyphsAtPositions,
         "CGBitmapContextCreate" => CGBitmapContextCreate,
         "CGBitmapContextCreateWithData" => CGBitmapContextCreateWithData,
         "CGBitmapContextGetData" => CGBitmapContextGetData,
