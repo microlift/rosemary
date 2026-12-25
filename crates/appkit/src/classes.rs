@@ -192,6 +192,7 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     // What `-draggingEntered:` is passed; Apple's private class for it.
     ("NSDragDestination", None, 0),
     ("NSDraggingSession", None, 0),
+    ("NSDraggingItem", None, 0),
     // One tooltip rectangle and its text; see `crate::tooltip`.
     ("NSToolTip", None, crate::tooltip::INSTANCE_SIZE),
     ("NSAccessibilityElement", None, 0),
