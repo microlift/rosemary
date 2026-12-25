@@ -681,9 +681,102 @@ pub unsafe extern "C" fn SCNetworkServiceGetInterface(_service: CFTypeRef) -> CF
     std::ptr::null()
 }
 
+/// An `SCNetworkInterfaceRef`, whose strings live as long as it does.
+struct NetworkInterface {
+    name: CFTypeRef,
+    kind: CFTypeRef,
+    hardware: CFTypeRef,
+}
+
+impl Drop for NetworkInterface {
+    fn drop(&mut self) {
+        for string in [self.name, self.kind, self.hardware] {
+            if !string.is_null() {
+                // SAFETY: a string this object owns.
+                unsafe { crate::api::CFRelease(string) };
+            }
+        }
+    }
+}
+
+fn interface_class() -> &'static Class {
+    static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let ptr = *CLASS.get_or_init(|| {
+        let class = crate::boxed::register::<NetworkInterface>(c"SCNetworkInterface", None, true);
+        objc::class::ptr(class) as usize
+    });
+    // SAFETY: the cell holds a pointer to a class this function registered.
+    unsafe { objc::class::from_ptr(ptr as *const Class).expect("a class") }
+}
+
+/// `CFArrayRef SCNetworkInterfaceCopyAll(void)`: the interfaces a network
+/// service can be configured on, which leaves out loopback and tunnels.
+pub extern "C" fn SCNetworkInterfaceCopyAll() -> CFTypeRef {
+    use starnix::net::Link;
+    let text = |s: &str| crate::string::from_bytes(s.as_bytes(), false);
+    let interfaces: Vec<CFTypeRef> = starnix::net::interfaces()
+        .into_iter()
+        .filter_map(|interface| {
+            let kind = match interface.link {
+                Link::Wired => "Ethernet",
+                Link::Wifi => "IEEE80211",
+                Link::Cellular => "WWAN",
+                Link::Loopback | Link::Other => return None,
+            };
+            let hardware = starnix::net::hardware_address(&interface.name).map(|address| {
+                let octets = address.map(|octet| format!("{octet:02x}"));
+                text(&octets.join(":"))
+            });
+            let contents = NetworkInterface {
+                name: text(&interface.name),
+                kind: text(kind),
+                hardware: hardware.unwrap_or(std::ptr::null()),
+            };
+            Some(crate::boxed::make(interface_class(), contents))
+        })
+        .collect();
+    let array = crate::collections::new_array(
+        &interfaces,
+        crate::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    for interface in interfaces {
+        // SAFETY: the reference this made, which the array has its own of.
+        unsafe { crate::api::CFRelease(interface) };
+    }
+    array
+}
+
+/// # Safety
+///
+/// `interface` is null or an object this runtime allocated.
+unsafe fn interface_field(
+    interface: CFTypeRef,
+    field: impl Fn(&NetworkInterface) -> CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: the caller's obligation, and the class registered for the type.
+    unsafe { crate::boxed::contents::<NetworkInterface>(interface, interface_class()) }
+        .map_or(std::ptr::null(), |contents| field(contents))
+}
+
 /// `CFStringRef SCNetworkInterfaceGetInterfaceType(SCNetworkInterfaceRef)`
-pub unsafe extern "C" fn SCNetworkInterfaceGetInterfaceType(_interface: CFTypeRef) -> CFTypeRef {
-    std::ptr::null()
+pub unsafe extern "C" fn SCNetworkInterfaceGetInterfaceType(interface: CFTypeRef) -> CFTypeRef {
+    // SAFETY: the caller's interface.
+    unsafe { interface_field(interface, |i| i.kind) }
+}
+
+/// `CFStringRef SCNetworkInterfaceGetBSDName(SCNetworkInterfaceRef)`
+pub unsafe extern "C" fn SCNetworkInterfaceGetBSDName(interface: CFTypeRef) -> CFTypeRef {
+    // SAFETY: the caller's interface.
+    unsafe { interface_field(interface, |i| i.name) }
+}
+
+/// `CFStringRef SCNetworkInterfaceGetHardwareAddressString(SCNetworkInterfaceRef)`
+pub unsafe extern "C" fn SCNetworkInterfaceGetHardwareAddressString(
+    interface: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: the caller's interface.
+    unsafe { interface_field(interface, |i| i.hardware) }
 }
 
 /// The characters of a string of this runtime's, or `None` for anything else.
@@ -813,6 +906,9 @@ exports::exports! {
         "SCPreferencesGetValue" => SCPreferencesGetValue,
         "SCNetworkServiceCopy" => SCNetworkServiceCopy,
         "SCNetworkServiceGetInterface" => SCNetworkServiceGetInterface,
+        "SCNetworkInterfaceCopyAll" => SCNetworkInterfaceCopyAll,
+        "SCNetworkInterfaceGetBSDName" => SCNetworkInterfaceGetBSDName,
+        "SCNetworkInterfaceGetHardwareAddressString" => SCNetworkInterfaceGetHardwareAddressString,
         "SCNetworkInterfaceGetInterfaceType" => SCNetworkInterfaceGetInterfaceType,
     }
 }

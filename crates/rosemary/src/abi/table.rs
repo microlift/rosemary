@@ -821,6 +821,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("notify_suspend", U32, I32),
     sig!("notify_resume", U32, I32),
     sig!("notify_is_valid_token", BOOL, I32),
+    sig!("SCNetworkInterfaceCopyAll", P),
+    sig!("SCNetworkInterfaceGetHardwareAddressString", P, P),
     sig!("sandbox_check", I32, I32, P, I32),
     sig!("sandbox_extension_issue_file", P, P, P, U32),
     sig!("sandbox_extension_consume", I64, P),
