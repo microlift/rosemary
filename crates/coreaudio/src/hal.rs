@@ -1327,6 +1327,60 @@ unsafe extern "C" fn capture(
     }
 }
 
+/// `OSStatus AudioHardwareCreateAggregateDevice(CFDictionaryRef, AudioObjectID *)`
+///
+/// Refused, as each of these is: SDL has no device made of others and no way to
+/// listen to another program.
+///
+/// # Safety
+///
+/// `out` is null or writable.
+pub unsafe extern "C" fn AudioHardwareCreateAggregateDevice(
+    _description: *const c_void,
+    out: *mut u32,
+) -> i32 {
+    if !out.is_null() {
+        // SAFETY: writable, per the caller; zero is `kAudioObjectUnknown`.
+        unsafe { out.write(0) };
+    }
+    UNSUPPORTED
+}
+
+/// `OSStatus AudioHardwareDestroyAggregateDevice(AudioObjectID)`
+pub extern "C" fn AudioHardwareDestroyAggregateDevice(_device: u32) -> i32 {
+    UNSUPPORTED
+}
+
+/// `OSStatus AudioHardwareCreateProcessTap(CATapDescription *, AudioObjectID *)`
+///
+/// # Safety
+///
+/// As [`AudioHardwareCreateAggregateDevice`].
+pub unsafe extern "C" fn AudioHardwareCreateProcessTap(
+    description: *const c_void,
+    out: *mut u32,
+) -> i32 {
+    // SAFETY: the caller's obligation, unchanged.
+    unsafe { AudioHardwareCreateAggregateDevice(description, out) }
+}
+
+/// `OSStatus AudioHardwareDestroyProcessTap(AudioObjectID)`
+pub extern "C" fn AudioHardwareDestroyProcessTap(_tap: u32) -> i32 {
+    UNSUPPORTED
+}
+
+/// `OSStatus AudioDeviceDuck(AudioDeviceID, Float32 level, const AudioTimeStamp *,
+/// Float32 ramp)`: how loud the other programs may be. Nothing here turns them
+/// down, so there is nothing to turn back up.
+pub extern "C" fn AudioDeviceDuck(
+    _device: u32,
+    _level: f32,
+    _start: *const c_void,
+    _ramp: f32,
+) -> i32 {
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

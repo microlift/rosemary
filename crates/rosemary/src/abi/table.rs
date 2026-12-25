@@ -848,6 +848,11 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     ),
     sig!("SCNetworkInterfaceCopyAll", P),
     sig!("SCNetworkInterfaceGetHardwareAddressString", P, P),
+    sig!("AudioHardwareCreateAggregateDevice", I32, P, P),
+    sig!("AudioHardwareDestroyAggregateDevice", I32, U32),
+    sig!("AudioHardwareCreateProcessTap", I32, P, P),
+    sig!("AudioHardwareDestroyProcessTap", I32, U32),
+    sig!("AudioDeviceDuck", I32, U32, F32, P, F32),
     sig!("_CSCheckFixDisable", V),
     sig!(
         "_LSSetApplicationLaunchServicesServerConnectionStatus",
