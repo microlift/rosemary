@@ -275,6 +275,7 @@ pub const CLASSES: &[&str] = &[
     "NSIndexSet",
     "NSMutableIndexSet",
     "NSURLComponents",
+    "NSURLQueryItem",
     "NSHTTPCookie",
     "NSHTTPCookieStorage",
     "NSUserDefaults",

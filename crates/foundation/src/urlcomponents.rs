@@ -193,6 +193,15 @@ unsafe fn query_item<'a>(receiver: Id) -> Option<&'a (String, Option<String>)> {
     unsafe { (*(receiver as *mut QueryItem)).item.as_ref() }
 }
 
+/// `+queryItemWithName:value:`.
+unsafe extern "C" fn query_item_with(_class: Id, _sel: Sel, name: Id, value: Id) -> Id {
+    // SAFETY: NSStrings, of which the value may be nil.
+    let text =
+        |string| unsafe { String::from_utf8_lossy(&crate::string::bytes(string)).into_owned() };
+    let value = (!value.is_null()).then(|| text(value));
+    objc::arc::autorelease(new_query_item(text(name), value))
+}
+
 unsafe extern "C" fn query_item_name(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an `NSURLQueryItem`.
     let Some((name, _)) = (unsafe { query_item(receiver) }) else {
@@ -279,6 +288,9 @@ pub(crate) fn install() {
         "URL" => url, c"@16@0:8";
         "queryItems" => query_items, c"@16@0:8";
         "dealloc" => dealloc, c"v16@0:8"
+    });
+    class_methods!(query_item_class(), {
+        "queryItemWithName:value:" => query_item_with, c"@32@0:8@16@24"
     });
     methods!(query_item_class(), {
         "name" => query_item_name, c"@16@0:8";
