@@ -7,7 +7,7 @@ use super::kern::*;
 use super::local;
 use super::ool;
 use super::space::{self, MACH_PORT_DEAD, MACH_PORT_NULL, Name};
-use super::wire::{self, Datagram, MAX_RIGHTS, Receiver};
+use super::wire::{self, Arrival, Datagram, MAX_RIGHTS, Receiver};
 
 /// `MACH_MSG_TYPE_*`, the dispositions a header field or descriptor can carry.
 pub const MOVE_RECEIVE: u32 = 16;
@@ -1182,12 +1182,17 @@ fn announce_unsupported(kind: u8) {
     }
 }
 
-/// Take the next message for `rcv_name`, and the port it actually arrived on -
-/// which is a member when the caller is receiving on a port set.
-fn next_message(rcv_name: Name, timeout_ms: i32) -> Result<(Datagram, Name), i32> {
+/// Take the next message for `rcv_name` that `takes` accepts, and the port it
+/// actually arrived on - which is a member when the caller is receiving on a
+/// port set. One it turns down stays queued.
+fn next_message(
+    rcv_name: Name,
+    timeout_ms: i32,
+    takes: Option<&dyn Fn(&[u8]) -> bool>,
+) -> Result<(Arrival, Name), i32> {
     if let Some(port) = space::receiver(rcv_name) {
-        return match port.receive(timeout_ms) {
-            Ok(Some(message)) => Ok((message, rcv_name)),
+        return match port.receive_if(timeout_ms, takes) {
+            Ok(Some(arrival)) => Ok((arrival, rcv_name)),
             Ok(None) => Err(MACH_RCV_TIMED_OUT),
             Err(error) => Err(receive_failure(&error)),
         };
@@ -1203,13 +1208,6 @@ fn next_message(rcv_name: Name, timeout_ms: i32) -> Result<(Datagram, Name), i32
     if ports.is_empty() {
         return Err(MACH_RCV_INVALID_NAME);
     }
-    // A message held back from a too-small buffer is not on the socket any more,
-    // so the set has to be asked about it before anything is polled.
-    for (name, port) in &ports {
-        if let Some(held) = port.take_held() {
-            return Ok((held, *name));
-        }
-    }
     let fds: Vec<_> = ports.iter().map(|(_, port)| port.fd()).collect();
     let deadline = wire::Deadline::after(timeout_ms);
     loop {
@@ -1217,8 +1215,8 @@ fn next_message(rcv_name: Name, timeout_ms: i32) -> Result<(Datagram, Name), i32
             return Err(MACH_RCV_TIMED_OUT);
         };
         let (name, port) = &ports[index];
-        match port.receive(0) {
-            Ok(Some(message)) => return Ok((message, *name)),
+        match port.receive_if(0, takes) {
+            Ok(Some(arrival)) => return Ok((arrival, *name)),
             // Another thread receiving on the same set took it first, or it
             // was refused; either way the wait goes on.
             Ok(None) => continue,
@@ -1366,64 +1364,30 @@ unsafe fn receive(
     let large = option & RCV_LARGE != 0;
     let elements = ((option >> TRAILER_ELEMENTS_SHIFT) & TRAILER_ELEMENTS_MASK) as usize;
     let trailer_size = trailer::SIZES[elements.min(trailer::SIZES.len() - 1)];
-    let (mut message, arrived_on) = match next_message(rcv_name, timeout_ms) {
-        Ok(taken) => taken,
+    let fits = |size: usize| size + trailer_size <= rcv_size as usize;
+    // With `MACH_RCV_LARGE` a message the buffer has no room for stays queued,
+    // for a second call with a bigger one or for another thread's.
+    let takes = |bytes: &[u8]| Layout::parse(bytes).is_none_or(|layout| fits(layout.size()));
+    let takes: Option<&dyn Fn(&[u8]) -> bool> = match large {
+        true => Some(&takes),
+        false => None,
+    };
+    let (arrival, arrived_on) = match next_message(rcv_name, timeout_ms, takes) {
+        Ok(found) => found,
         Err(code) => return code,
     };
-
-    let bytes = &message.bytes;
-    if bytes.len() < envelope::FIXED
-        || word(bytes, 0) != envelope::MAGIC
-        || word(bytes, 4) != envelope::VERSION
-    {
-        return MACH_RCV_BODY_ERROR;
-    }
-    let sender_bits = word(bytes, envelope::BITS_AT);
-    let id = word(bytes, envelope::ID_AT) as i32;
-    let count = word(bytes, envelope::RECORDS_AT) as usize;
-    let reference_count = word(bytes, envelope::REFERENCES_AT) as usize;
-    let payload_len = word(bytes, envelope::PAYLOAD_AT) as usize;
-    let memory_fd = word(bytes, envelope::MEMORY_FD_AT) as i32;
-    let memory_len = u64::from_le_bytes(
-        bytes[envelope::MEMORY_LEN_AT..envelope::MEMORY_LEN_AT + 8]
-            .try_into()
-            .unwrap(),
-    );
-    let references_at = envelope::FIXED + count * RECORD;
-    let payload_at = references_at + reference_count * REFERENCE;
-    if reference_count > MAX_RIGHTS || bytes.len() < payload_at + payload_len {
-        return MACH_RCV_BODY_ERROR;
-    }
-    let records: Vec<Record> = (0..count)
-        .filter_map(|i| Record::decode(&bytes[envelope::FIXED + i * RECORD..]))
-        .collect();
-    if !records
-        .iter()
-        .all(|record| record.fits(reference_count, memory_len))
-    {
-        return MACH_RCV_BODY_ERROR;
-    }
-
-    let complex = count > 0 || sender_bits & BITS_COMPLEX != 0;
-    let body = match complex {
-        true => BODY + records.iter().map(Record::received_len).sum::<usize>(),
-        false => 0,
-    };
-    let size = HEADER + body + payload_len;
-    if size + trailer_size > rcv_size as usize {
-        // Without `MACH_RCV_LARGE` the message is destroyed, which is what
-        // dropping `message` does - including any rights it carried. With it,
-        // the caller means to come back with a bigger buffer, so the message is
-        // kept for the next receive on the same port.
-        if large {
-            if rcv_size as usize >= HEADER {
+    let mut message = match arrival {
+        Arrival::Message(message) => message,
+        Arrival::Left(bytes) => {
+            if let Some(layout) = Layout::parse(&bytes)
+                && rcv_size as usize >= HEADER
+            {
+                let size = layout.size() as u32;
                 // SAFETY: at least a header's worth of the caller's buffer,
                 // just checked.
-                unsafe { write_header(msg, 0, size as u32, MACH_PORT_NULL, arrived_on, id) };
+                unsafe { write_header(msg, 0, size, MACH_PORT_NULL, arrived_on, layout.id) };
             }
-            if let Some(port) = space::receiver(arrived_on) {
-                port.hold(message);
-            }
+            return MACH_RCV_TOO_LARGE;
         }
     };
     let Some(layout) = Layout::parse(&message.bytes) else {

@@ -205,13 +205,17 @@ pub struct Receiver {
     /// could not be made - in which case no-senders is never reported.
     senders: c_int,
     address: Address,
-    /// A message that was too large for the buffer a caller offered.
-    ///
-    /// Mach leaves such a message queued when the caller asked for
-    /// `MACH_RCV_LARGE`, so that a second call with a bigger buffer gets it. A
-    /// datagram socket has no way to put one back, so it is held here instead
-    /// and handed to the next receive on this port.
-    held: Mutex<Option<Datagram>>,
+    /// Held between looking at a message and taking it, so the one taken is
+    /// the one that was looked at.
+    taking: Mutex<()>,
+}
+
+/// What [`Receiver::receive_if`] found.
+pub enum Arrival {
+    Message(Datagram),
+    /// The bytes of a message the caller would not take, which is still queued
+    /// for whoever receives next.
+    Left(Vec<u8>),
 }
 
 impl Drop for Receiver {
@@ -301,7 +305,7 @@ impl Receiver {
                 fd,
                 senders,
                 address,
-                held: Mutex::new(None),
+                taking: Mutex::new(()),
             }));
         }
         let taken = std::io::Error::last_os_error();
@@ -345,7 +349,7 @@ impl Receiver {
             fd,
             senders,
             address,
-            held: Mutex::new(None),
+            taking: Mutex::new(()),
         }
     }
 
@@ -377,23 +381,15 @@ impl Receiver {
         moved
     }
 
-    /// A message held back because the last caller's buffer was too small.
-    pub fn take_held(&self) -> Option<Datagram> {
-        self.held.lock().unwrap_or_else(|e| e.into_inner()).take()
-    }
-
-    /// Keep `message` for the next receive on this port.
-    pub fn hold(&self, message: Datagram) {
-        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
-    }
-
     /// Whether a message is waiting, without taking it.
     pub fn ready(&self) -> bool {
-        self.held
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-            || poll_one(self.fd, 0)
+        poll_one(self.fd, 0)
+    }
+
+    /// The bytes of the next message, which stays queued.
+    pub fn peek(&self) -> std::io::Result<Option<Vec<u8>>> {
+        let _taking = self.taking.lock().unwrap_or_else(|e| e.into_inner());
+        peek_from(self.fd)
     }
 
     /// Take the next message, or `None` if none arrived within `timeout_ms`.
@@ -401,9 +397,19 @@ impl Receiver {
     /// `timeout_ms` of `-1` waits forever, which is what a `mach_msg` without
     /// `MACH_RCV_TIMEOUT` asks for.
     pub fn receive(&self, timeout_ms: i32) -> std::io::Result<Option<Datagram>> {
-        if let Some(held) = self.take_held() {
-            return Ok(Some(held));
-        }
+        Ok(match self.receive_if(timeout_ms, None)? {
+            Some(Arrival::Message(message)) => Some(message),
+            _ => None,
+        })
+    }
+
+    /// [`receive`](Self::receive), leaving a message `takes` turns down where
+    /// it is: another thread may be waiting for it on the same port.
+    pub fn receive_if(
+        &self,
+        timeout_ms: i32,
+        takes: Option<&dyn Fn(&[u8]) -> bool>,
+    ) -> std::io::Result<Option<Arrival>> {
         // A refused datagram is not the message the caller waits for, so the
         // wait resumes with whatever time is left.
         let deadline = Deadline::after(timeout_ms);
@@ -411,8 +417,15 @@ impl Receiver {
             if !poll_one(self.fd, deadline.remaining_ms()) {
                 return Ok(None);
             }
+            let _taking = self.taking.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(takes) = takes
+                && let Some(bytes) = peek_from(self.fd)?
+                && !takes(&bytes)
+            {
+                return Ok(Some(Arrival::Left(bytes)));
+            }
             if let Some(message) = receive_from(self.fd)? {
-                return Ok(Some(message));
+                return Ok(Some(Arrival::Message(message)));
             }
         }
     }
@@ -844,6 +857,68 @@ fn receive_from(fd: c_int) -> std::io::Result<Option<Datagram>> {
     Ok(Some(Datagram { bytes, fds, sender }))
 }
 
+/// The bytes of the datagram [`receive_from`] would take next from `fd`.
+///
+/// `None` when nothing is waiting, or when it would be refused by [`admit`],
+/// in which case it is taken off the queue.
+fn peek_from(fd: c_int) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = vec![0u8; STATED_PID + MAX_MESSAGE];
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_mut_ptr().cast(),
+        iov_len: bytes.len(),
+    };
+    // SAFETY: as in [`send`].
+    let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    // Only Linux says who sent it there. XNU's peek would copy out the rights
+    // as the kernel holds them, not as descriptors.
+    #[cfg(target_os = "linux")]
+    let mut control = vec![0u8; receive_control_len()];
+    #[cfg(target_os = "linux")]
+    {
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = control.len() as _;
+    }
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+    let received = loop {
+        // SAFETY: `msg` describes live buffers of the lengths recorded in it.
+        let rc = unsafe { libc::recvmsg(fd, &mut msg, flags) };
+        if rc >= 0 {
+            break rc as usize;
+        }
+        let error = std::io::Error::last_os_error();
+        match error.errno() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => return Ok(None),
+            _ => return Err(error),
+        }
+    };
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `msg` was just filled in by `recvmsg`.
+        let Some((fds, _)) = (unsafe { admit(&msg) }) else {
+            receive_from(fd)?;
+            return Ok(None);
+        };
+        for fd in fds {
+            // SAFETY: this peek's own copies; the queued message keeps its own.
+            unsafe { libc::close(fd) };
+        }
+    }
+    // Too short to be a message, or the end of a socket shut for reading;
+    // `receive_from` tells the two apart.
+    if received <= STATED_PID {
+        return Ok(None);
+    }
+    bytes.truncate(received);
+    bytes.drain(..STATED_PID);
+    Ok(Some(bytes))
+}
+
 /// Whether `fd` reads as at its end: nothing queued, and no waiting either.
 fn at_end(fd: c_int) -> bool {
     let mut byte = 0u8;
@@ -1016,10 +1091,15 @@ mod tests {
     fn a_message_too_large_for_the_caller_is_kept_for_the_next_receive() {
         let port = Receiver::bind().expect("bind");
         send(port.address(), b"first", &[]).expect("send");
-        let held = port.receive(1000).expect("receive").expect("a message");
-        port.hold(held);
+        let refuse: &dyn Fn(&[u8]) -> bool = &|bytes| {
+            assert_eq!(bytes, b"first");
+            false
+        };
+        let left = port.receive_if(1000, Some(refuse)).expect("receive");
+        assert!(matches!(left, Some(Arrival::Left(bytes)) if bytes == b"first"));
         assert!(port.ready());
-        let again = port.receive(0).expect("receive").expect("the held message");
+        assert_eq!(port.peek().expect("peek").as_deref(), Some(&b"first"[..]));
+        let again = port.receive(0).expect("receive").expect("the same message");
         assert_eq!(again.bytes, b"first");
     }
 
