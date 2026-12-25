@@ -446,6 +446,7 @@ static SHARED_MODULES: &[exports::Module] = &[
     sprintf::MODULE,
     strfmt::MODULE,
     xpc::MODULE,
+    bsd::codesign::MODULE,
 ];
 
 /// Builtin modules whose guest exports are not yet ported to macOS.
