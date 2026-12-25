@@ -71,6 +71,30 @@ const SWIFT_FOUNDATION: &str = "/usr/lib/swift/libswiftFoundation.dylib";
 // against a real install. A row standing for several frameworks - AppKit with
 // CoreGraphics - answers for all of them wherever any one is linked.
 
+/// A framework of the `unavailable` crate. Its few functions are published with
+/// each, all under names of their own.
+macro_rules! unavailable {
+    ($leaf:literal) => {
+        Framework {
+            leaf: $leaf,
+            version: 'A',
+            umbrellas: &[],
+            provide: Some(unavailable::provide),
+            data: Some(|| unavailable::constants::of($leaf)),
+            symbol: Some(unavailable::symbol),
+            links: Links {
+                reexports: &[],
+                dependencies: &[
+                    framework!("Foundation"),
+                    framework!("CoreFoundation"),
+                    LIBOBJC,
+                    LIBSYSTEM,
+                ],
+            },
+        }
+    };
+}
+
 static FRAMEWORKS: &[Framework] = &[
     Framework {
         leaf: "CoreFoundation",
@@ -504,6 +528,22 @@ static FRAMEWORKS: &[Framework] = &[
             ],
         },
     },
+    unavailable!("Accessibility"),
+    unavailable!("ScreenCaptureKit"),
+    unavailable!("AVFAudio"),
+    unavailable!("AuthenticationServices"),
+    unavailable!("CoreBluetooth"),
+    unavailable!("CoreHaptics"),
+    unavailable!("CoreImage"),
+    unavailable!("CoreLocation"),
+    unavailable!("IOBluetooth"),
+    unavailable!("MediaAccessibility"),
+    unavailable!("MediaPlayer"),
+    unavailable!("NetworkExtension"),
+    unavailable!("OpenDirectory"),
+    unavailable!("ServiceManagement"),
+    unavailable!("UserNotifications"),
+    unavailable!("Vision"),
 ];
 
 /// Frameworks that macOS keeps in `/System/Library/PrivateFrameworks`.

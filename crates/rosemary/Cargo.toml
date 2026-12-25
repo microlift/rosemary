@@ -26,6 +26,7 @@ iosurface.workspace = true
 coretext.workspace = true
 coreaudio.workspace = true
 contacts.workspace = true
+unavailable.workspace = true
 avfoundation.workspace = true
 security.workspace = true
 gamecontroller.workspace = true

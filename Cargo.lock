@@ -3094,6 +3094,7 @@ dependencies = [
  "sha2 0.11.3",
  "starnix",
  "static_init",
+ "unavailable",
  "videotoolbox",
  "webkit",
 ]
@@ -3847,6 +3848,16 @@ dependencies = [
  "memoffset",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "unavailable"
+version = "0.6.1"
+dependencies = [
+ "appkit",
+ "corefoundation",
+ "coretext",
+ "exports",
 ]
 
 [[package]]
