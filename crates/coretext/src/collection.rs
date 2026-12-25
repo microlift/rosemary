@@ -36,12 +36,56 @@ pub unsafe extern "C" fn CTFontCollectionCreateMatchingFontDescriptors(
     }
 }
 
+/// `CFArrayRef CTFontCollectionCreateMatchingFontDescriptorsForFamily(
+/// CTFontCollectionRef, CFStringRef, CFDictionaryRef options)`.
+pub unsafe extern "C" fn CTFontCollectionCreateMatchingFontDescriptorsForFamily(
+    collection: CFTypeRef,
+    family: CFTypeRef,
+    _options: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: a string, or something `bytes` answers empty for.
+    let wanted =
+        String::from_utf8_lossy(&unsafe { foundation::string::bytes(family as _) }).into_owned();
+    // SAFETY: null or an object this runtime allocated.
+    let Some(array) = (unsafe { collections::array(collection) }) else {
+        return std::ptr::null();
+    };
+    let found: Vec<CFTypeRef> = array
+        .values
+        .iter()
+        .copied()
+        .filter(|face| {
+            get_string(*face, "CTFontFamilyNameAttribute")
+                .is_some_and(|name| name.eq_ignore_ascii_case(&wanted))
+        })
+        .collect();
+    match found.is_empty() {
+        true => std::ptr::null(),
+        false => collections::new_array(&found, crate::type_policy(), false),
+    }
+}
+
 /// `CFRange`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CFRange {
     pub location: isize,
     pub length: isize,
+}
+
+/// `CTFontRef CTFontCreateForStringWithLanguage(CTFontRef, CFStringRef,
+/// CFRange, CFStringRef language)`.
+///
+/// FIXME (ACCURACY): the language does not choose between faces that both have
+/// the characters, as it does for Han text.
+pub unsafe extern "C" fn CTFontCreateForStringWithLanguage(
+    current: CFTypeRef,
+    text: CFTypeRef,
+    range: CFRange,
+    _language: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: the same arguments.
+    unsafe { CTFontCreateForString(current, text, range) }
 }
 
 /// `CTFontRef CTFontCreateForString(CTFontRef current, CFStringRef, CFRange)`:

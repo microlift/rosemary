@@ -99,6 +99,12 @@ const ATTRIBUTE_GLOBALS: &[(&str, &str)] = &[
         "CTTypesetterOptionForcedEmbeddingLevel",
     ),
     ("_kCTVerticalFormsAttributeName", "CTVerticalForms"),
+    // Font names and collections.
+    (
+        "_kCTFontCollectionRemoveDuplicatesOption",
+        "NSCTFontCollectionRemoveDuplicatesOption",
+    ),
+    ("_kCTFontDisplayNameAttribute", "NSFontVisibleNameAttribute"),
 ];
 
 /// Where a resolved font's face lives. Private to this runtime, so a guest
@@ -931,6 +937,42 @@ pub unsafe extern "C" fn CTFontDescriptorCopyAttribute(
     }
 }
 
+/// `CFTypeRef CTFontDescriptorCopyLocalizedAttribute(CTFontDescriptorRef,
+/// CFStringRef, CFStringRef *language)`: names here have no localizations, so
+/// no language is reported.
+pub unsafe extern "C" fn CTFontDescriptorCopyLocalizedAttribute(
+    descriptor: CFTypeRef,
+    attribute: CFTypeRef,
+    language: *mut CFTypeRef,
+) -> CFTypeRef {
+    if !language.is_null() {
+        // SAFETY: the caller's out-parameter.
+        unsafe { language.write(std::ptr::null()) };
+    }
+    // SAFETY: the same descriptor and attribute.
+    unsafe { CTFontDescriptorCopyAttribute(descriptor, attribute) }
+}
+
+/// `CFDictionaryRef CTFontDescriptorCopyAttributes(CTFontDescriptorRef)`: a
+/// descriptor is its attributes.
+pub unsafe extern "C" fn CTFontDescriptorCopyAttributes(descriptor: CFTypeRef) -> CFTypeRef {
+    // SAFETY: null, or a descriptor this runtime made.
+    unsafe { CTFontDescriptorCreateWithAttributes(descriptor) }
+}
+
+/// `CFTypeID CTFontDescriptorGetTypeID(void)`: a dictionary's, which is what
+/// `CFGetTypeID` answers for one.
+pub extern "C" fn CTFontDescriptorGetTypeID() -> corefoundation::base::CFTypeID {
+    // SAFETY: no arguments.
+    unsafe { corefoundation::api::CFDictionaryGetTypeID() }
+}
+
+/// `bool CTFontDescriptorIsSystemUIFont(CTFontDescriptorRef)`.
+pub unsafe extern "C" fn CTFontDescriptorIsSystemUIFont(descriptor: CFTypeRef) -> bool {
+    get_string(descriptor, "CTFontFamilyNameAttribute")
+        .is_some_and(|family| fonts::default_family(false) == Some(family))
+}
+
 pub unsafe extern "C" fn CTFontCopyAttribute(font: CFTypeRef, attribute: CFTypeRef) -> CFTypeRef {
     unsafe { CTFontDescriptorCopyAttribute(font, attribute) }
 }
@@ -1416,6 +1458,14 @@ exports::exports! {
         "CTFontCopyAvailableTables" => CTFontCopyAvailableTables,
         "CTFontCopyCharacterSet" => CTFontCopyCharacterSet,
         "CTFontCopyVariation" => CTFontCopyVariation,
+        "CTFontCreateForStringWithLanguage" => CTFontCreateForStringWithLanguage,
+        "CTFontCollectionCreateMatchingFontDescriptorsForFamily" => CTFontCollectionCreateMatchingFontDescriptorsForFamily,
+        "CTFontDescriptorCopyAttributes" => CTFontDescriptorCopyAttributes,
+        "CTFontDescriptorCopyLocalizedAttribute" => CTFontDescriptorCopyLocalizedAttribute,
+        "CTFontDescriptorGetTypeID" => CTFontDescriptorGetTypeID,
+        "CTFontDescriptorIsSystemUIFont" => CTFontDescriptorIsSystemUIFont,
+        // CoreText's own unlocalized form of the public call.
+        "CTFontCopyVariationAxesInternal" => CTFontCopyVariationAxes,
         "CTFontCreateForString" => CTFontCreateForString,
         "CTFontCollectionCreateFromAvailableFonts" => CTFontCollectionCreateFromAvailableFonts,
         "CTFontCollectionCreateMatchingFontDescriptors" => CTFontCollectionCreateMatchingFontDescriptors,

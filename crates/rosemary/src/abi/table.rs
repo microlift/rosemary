@@ -372,6 +372,10 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
         &["CTFontCreateForString"],
         vec![S(P), S(P), S(P), structure(&[I64; 2])],
     );
+    add(
+        &["CTFontCreateForStringWithLanguage"],
+        vec![S(P), S(P), S(P), structure(&[I64; 2]), S(P)],
+    );
     add(&["CFUUIDGetUUIDBytes"], vec![uuid(), S(P)]);
     add(&["CFUUIDCreateFromUUIDBytes"], vec![S(P), S(P), uuid()]);
     add(
@@ -830,6 +834,18 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("notify_suspend", U32, I32),
     sig!("notify_resume", U32, I32),
     sig!("notify_is_valid_token", BOOL, I32),
+    sig!("CTFontCopyVariationAxesInternal", P, P),
+    sig!("CTFontDescriptorCopyAttributes", P, P),
+    sig!("CTFontDescriptorCopyLocalizedAttribute", P, P, P, P),
+    sig!("CTFontDescriptorGetTypeID", I64),
+    sig!("CTFontDescriptorIsSystemUIFont", I32, P),
+    sig!(
+        "CTFontCollectionCreateMatchingFontDescriptorsForFamily",
+        P,
+        P,
+        P,
+        P
+    ),
     sig!("SCNetworkInterfaceCopyAll", P),
     sig!("SCNetworkInterfaceGetHardwareAddressString", P, P),
     sig!("sandbox_check", I32, I32, P, I32),
