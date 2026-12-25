@@ -814,6 +814,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFNotificationCenterGetDarwinNotifyCenter", P),
     sig!("CFNotificationCenterGetDistributedCenter", P),
     sig!("CFNotificationCenterGetLocalCenter", P),
+    sig!("CFNotificationCenterGetDarwinNotifyCenter", P),
     sig!("notify_post", U32, P),
     sig!("notify_register_check", U32, P, P),
     sig!("notify_register_plain", U32, P, P),
