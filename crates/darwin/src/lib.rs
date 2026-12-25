@@ -584,6 +584,7 @@ pub mod library {
     pub const SYSTEM_PLATFORM: &str = "/usr/lib/system/libsystem_platform.dylib";
     pub const SYSTEM_PTHREAD: &str = "/usr/lib/system/libsystem_pthread.dylib";
     pub const SYSTEM_SANDBOX: &str = "/usr/lib/system/libsystem_sandbox.dylib";
+    pub const SANDBOX: &str = "/usr/lib/libsandbox.1.dylib";
     pub const SYSTEM_TRACE: &str = "/usr/lib/system/libsystem_trace.dylib";
     pub const UNWIND: &str = "/usr/lib/system/libunwind.dylib";
     pub const XPC: &str = "/usr/lib/system/libxpc.dylib";
