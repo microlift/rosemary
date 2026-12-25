@@ -388,6 +388,8 @@ pub struct StageInput {
     /// stays signless, but Vulkan matches the input's signedness against the
     /// attribute's `SINT` or `UINT` format.
     pub signed: bool,
+    /// The boolean global this argument exists under; see [`StageOutput`].
+    pub gate: Option<u32>,
 }
 
 /// One component of an entry point's returned value.
@@ -401,6 +403,10 @@ pub struct StageOutput {
     pub name: Option<String>,
     /// `[[invariant]]`: computed identically by every pipeline using it.
     pub invariant: bool,
+    /// `[[function_constant(name)]]`: the `bool` global without which there
+    /// is no such output. Specialization settles it, and emission never sees
+    /// one it could.
+    pub gate: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -958,6 +964,19 @@ pub enum Terminator {
     Unreachable,
 }
 
+impl EntryPoint {
+    /// The globals deciding which arguments and outputs exist.
+    pub(crate) fn gates(&self) -> impl Iterator<Item = usize> {
+        let resources = self.resources.iter().filter_map(|resource| resource.gate);
+        let inputs = self.inputs.iter().filter_map(|input| input.gate);
+        let outputs = self.outputs.iter().filter_map(|output| output.gate);
+        resources
+            .chain(inputs)
+            .chain(outputs)
+            .map(|index| index as usize)
+    }
+}
+
 impl Module {
     pub fn verify(&self) -> Result<(), TranslateError> {
         let mut diagnostics = Vec::new();
@@ -995,11 +1014,15 @@ impl Module {
                         format!("{} has an empty resource array", function.name),
                     ));
                 }
-                if !bindings.insert((
-                    resource_namespace(resource.kind),
-                    resource.index,
-                    resource.argument_offset,
-                )) {
+                // Gated arguments may share an index: specialization leaves the
+                // ones which exist.
+                if resource.gate.is_none()
+                    && !bindings.insert((
+                        resource_namespace(resource.kind),
+                        resource.index,
+                        resource.argument_offset,
+                    ))
+                {
                     diagnostics.push(Diagnostic::new(
                         Phase::IrVerification,
                         format!("{} has a duplicate Metal resource index", function.name),

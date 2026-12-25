@@ -906,6 +906,7 @@ fn argument_buffer_load_uses_a_descriptor_instead_of_a_pointer_in_memory() {
         },
     ];
     let parent = MetadataResource {
+        gate: None,
         argument: 0,
         index: 3,
         kind: ResourceKind::ArgumentBuffer,

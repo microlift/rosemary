@@ -257,7 +257,8 @@ impl Emitter {
                 self.builder.decorate(variable, Decoration::Invariant, []);
             }
             self.interface.push(variable);
-            self.stage_outputs.push(variable);
+            let field = output.field.unwrap_or_default();
+            self.stage_outputs.push((variable, field));
         }
         Ok(())
     }

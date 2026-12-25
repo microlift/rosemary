@@ -65,6 +65,14 @@ impl ValueTable {
         Self::decode_inner(module, None, types, &[])
     }
 
+    /// The module global an LLVM value is the address of.
+    pub(super) fn global_index(&self, id: usize) -> Option<u32> {
+        match self.values.get(id)?.constant {
+            Some(Constant::Global(index)) => Some(index),
+            _ => None,
+        }
+    }
+
     pub(super) fn decode(
         module: &BitcodeBlock,
         body: &BitcodeBlock,

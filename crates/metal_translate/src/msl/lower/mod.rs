@@ -1325,7 +1325,17 @@ impl<'c, 'p> Lowerer<'c, 'p> {
         // links a vertex function's to a fragment function's by name.
         let mut next_location = 0u32;
         for param in &function.params {
-            lowerer.parameter(param, &mut parameters, &mut entry, &mut next_location)?;
+            let gate = lowerer.gate(&param.attributes)?;
+            let mut param = param.clone();
+            param.attributes.retain(|a| a.name != "function_constant");
+            let (resources, inputs) = (entry.resources.len(), entry.inputs.len());
+            lowerer.parameter(&param, &mut parameters, &mut entry, &mut next_location)?;
+            for resource in &mut entry.resources[resources..] {
+                resource.gate = gate;
+            }
+            for input in &mut entry.inputs[inputs..] {
+                input.gate = gate;
+            }
         }
         lowerer.returns(function, &mut entry)?;
         lowerer.statements(&function.body)?;
@@ -1407,6 +1417,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 };
                 let (argument, root) = self.add_parameter(parameters, &param.name, ty.clone());
                 entry.resources.push(Resource {
+                    gate: None,
                     argument,
                     kind: ResourceKind::Buffer,
                     index,
@@ -1451,6 +1462,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 let ty = self.context.ir(&param.ty);
                 let (argument, op) = self.add_parameter(parameters, &param.name, ty.clone());
                 entry.resources.push(Resource {
+                    gate: None,
                     argument,
                     kind: ResourceKind::Sampler,
                     index,
@@ -1518,6 +1530,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     let (argument, op) =
                         self.add_parameter(parameters, &field.name, self.context.ir(&interface));
                     entry.inputs.push(StageInput {
+                        gate: None,
                         argument,
                         binding: input.0,
                         name: Some(input.1),
@@ -1540,6 +1553,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 let (argument, op) =
                     self.add_parameter(parameters, &param.name, self.context.ir(&natural));
                 entry.inputs.push(StageInput {
+                    gate: None,
                     argument,
                     binding: StageBinding::Builtin(builtin),
                     name: Some(param.name.clone()),
@@ -1679,6 +1693,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                             .attributes
                             .iter()
                             .any(|attribute| attribute.name == "invariant"),
+                        gate: self.gate(&field.attributes)?,
                     });
                     let ty = interface_ty(&field.ty, field.line)?;
                     layout.push(StructField {
@@ -1713,6 +1728,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     binding,
                     name: None,
                     invariant: false,
+                    gate: None,
                 });
                 let interface = interface_ty(ty, line)?;
                 self.result = self.context.ir(&interface);
@@ -1724,6 +1740,25 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             _ => return Err(syntax_error(line, "unsupported entry point return type")),
         }
         Ok(())
+    }
+
+    /// `[[function_constant(name)]]`: the constant an argument or output
+    /// exists under.
+    fn gate(&self, attributes: &[Attribute]) -> Result<Option<u32>> {
+        let Some(attribute) = attributes.iter().find(|a| a.name == "function_constant") else {
+            return Ok(None);
+        };
+        let gate = match &single(attribute)?.kind {
+            ExprKind::Ident(name) => self.context.globals.get(name),
+            _ => None,
+        };
+        match gate {
+            Some((index, Ty::Scalar(Scalar::Bool))) => Ok(Some(*index)),
+            _ => Err(syntax_error(
+                attribute.line,
+                "function_constant() on an argument or output needs the name of a bool constant",
+            )),
+        }
     }
 
     /// `[[index(n)]]`: which source of its attachment's blending an output is.
@@ -1765,6 +1800,8 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 ),
                 // Read with the `color` it qualifies.
                 ("index", Stage::Fragment) => continue,
+                // Read as the output's gate.
+                ("function_constant", _) => continue,
                 // Fragment interpolation qualifiers matter on the input side.
                 (
                     "flat"

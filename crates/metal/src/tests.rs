@@ -1513,6 +1513,7 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
                 stage: ir::Stage::Vertex,
                 resources: Vec::new(),
                 inputs: vec![ir::StageInput {
+                    gate: None,
                     argument: 0,
                     binding: ir::StageBinding::Location {
                         location: 0,
@@ -1526,6 +1527,7 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
                     binding: ir::StageBinding::Builtin(ir::Builtin::Position),
                     name: None,
                     invariant: false,
+                    gate: None,
                 }],
             },
             ir::EntryPoint {
@@ -1543,6 +1545,7 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
                     },
                     name: None,
                     invariant: false,
+                    gate: None,
                 }],
             },
         ],

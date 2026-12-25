@@ -98,7 +98,8 @@ pub(crate) fn reject_undefined_entries(
         let Some(function) = module.functions.get(entry.function) else {
             continue;
         };
-        let missing = undefined_globals(module, function);
+        let mut missing = undefined_globals(module, function);
+        missing.extend(entry.gates());
         if let Some(index) = missing
             .iter()
             .copied()

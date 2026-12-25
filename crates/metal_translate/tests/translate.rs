@@ -1674,6 +1674,7 @@ fn emits_a_writable_3d_texture_descriptor_in_its_metal_namespace() {
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Texture,
                 index: 7,
@@ -2030,6 +2031,7 @@ fn a_module_constant_table_becomes_a_private_variable() {
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -2158,6 +2160,7 @@ fn a_local_variable_is_declared_in_the_entry_block() {
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -2231,6 +2234,7 @@ fn buffer_kernel(values: Vec<Type>, instructions: Vec<Instruction>) -> Module {
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -2279,6 +2283,7 @@ fn typed_buffer_kernel(element: Type, values: Vec<Type>, instructions: Vec<Instr
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -2704,6 +2709,7 @@ fn a_constant_address_space_pointer_phi_keeps_its_buffer_storage_class() {
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -2886,6 +2892,7 @@ fn a_signed_texture_is_read_through_a_signed_image_type() {
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Texture,
                 index: 0,
@@ -2956,6 +2963,7 @@ fn a_signed_vertex_attribute_is_declared_signed() {
             stage: Stage::Vertex,
             resources: Vec::new(),
             inputs: vec![StageInput {
+                gate: None,
                 argument: 0,
                 binding: StageBinding::Location {
                     location: 0,
@@ -3108,6 +3116,7 @@ fn sample_with_offset(offset: Operand) -> (rspirv::dr::Module, Vec<rspirv::dr::O
             stage: Stage::Kernel,
             resources: vec![
                 Resource {
+                    gate: None,
                     argument: 0,
                     kind: ResourceKind::Texture,
                     index: 0,
@@ -3119,6 +3128,7 @@ fn sample_with_offset(offset: Operand) -> (rspirv::dr::Module, Vec<rspirv::dr::O
                     argument_offset: None,
                 },
                 Resource {
+                    gate: None,
                     argument: 1,
                     kind: ResourceKind::Sampler,
                     index: 0,

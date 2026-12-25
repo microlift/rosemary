@@ -108,6 +108,7 @@ impl Lowerer<'_, '_> {
             };
             let (argument, root) = self.add_parameter(parameters, &param.name, ty.clone());
             entry.resources.push(Resource {
+                gate: None,
                 argument,
                 kind: ResourceKind::Buffer,
                 index: slot,
@@ -174,6 +175,7 @@ impl Lowerer<'_, '_> {
                 let name = format!("{}.{}[{i}]", param.name, field.name);
                 let (argument, op) = self.add_parameter(parameters, &name, ty.clone());
                 entry.resources.push(Resource {
+                    gate: None,
                     argument,
                     kind,
                     index: slot,

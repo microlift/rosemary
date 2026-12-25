@@ -171,6 +171,7 @@ pub(super) fn parse_minimal_store_bitcode(bitcode: &Bitcode) -> Result<Module, T
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -277,6 +278,7 @@ fn parse_packed_air(
             .and_then(|position| position.checked_add(crate::ir::INLINE_SAMPLER_BASE))
             .ok_or_else(|| semantic("AIR module has too many inline samplers"))?;
         inline_resources.push(Resource {
+            gate: None,
             argument: (parameters.len() + position) as u32,
             kind: ResourceKind::Sampler,
             index,
@@ -334,6 +336,7 @@ fn parse_packed_air(
                 .get(resource.argument as usize)
                 .ok_or_else(|| semantic("AIR resource names a missing argument"))?;
             Ok(Resource {
+                gate: resource.gate,
                 argument: resource.argument,
                 kind: if resource.kind == ResourceKind::ArgumentBuffer {
                     ResourceKind::Buffer

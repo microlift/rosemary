@@ -99,6 +99,7 @@ impl Arguments {
                     );
                     for n in 0..count {
                         result.resources.push(Resource {
+                            gate: parent.gate,
                             argument: (first + result.resources.len()) as u32,
                             kind: member.kind,
                             index: parent.index,

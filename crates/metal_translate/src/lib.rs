@@ -164,6 +164,7 @@ pub fn entry_function_constants(module: &ir::Module) -> Vec<Vec<FunctionConstant
                 .get(entry.function)
                 .into_iter()
                 .flat_map(function_globals)
+                .chain(entry.gates())
                 .flat_map(|index| dependencies[index].iter().copied())
                 .collect();
             module

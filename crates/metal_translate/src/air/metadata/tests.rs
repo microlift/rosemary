@@ -95,11 +95,13 @@ fn decodes_a_fragment_stage_interface_from_metadata() {
             },
             name: None,
             invariant: false,
+            gate: None,
         }]
     );
     assert_eq!(
         interface.inputs,
         vec![StageInput {
+            gate: None,
             argument: 0,
             binding: StageBinding::Location {
                 location: 3,

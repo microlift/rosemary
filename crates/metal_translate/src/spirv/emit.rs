@@ -55,7 +55,8 @@ pub(super) struct Emitter {
     pub(super) signed_inputs: HashMap<ValueId, u32>,
     /// Output variables in the order of the entry point's output list; each
     /// receives one component of the returned value.
-    pub(super) stage_outputs: Vec<u32>,
+    /// The variable of each stage output, and the returned field it holds.
+    pub(super) stage_outputs: Vec<(u32, u32)>,
     /// The Metal result type of the entry function, needed to decompose a
     /// returned structure into stage outputs.
     pub(super) return_type: Option<Type>,
@@ -534,15 +535,16 @@ impl Emitter {
                 if self.stage_outputs.is_empty() {
                     return self.builder.ret_value(value).map_err(build_error);
                 }
-                for (position, variable) in self.stage_outputs.clone().into_iter().enumerate() {
+                for (variable, position) in self.stage_outputs.clone() {
                     let component = match &operand_type {
                         Some(Type::Struct(structure)) => {
-                            let field = structure.fields.get(position).ok_or_else(|| {
-                                emission("stage output has no matching returned field")
-                            })?;
+                            let field =
+                                structure.fields.get(position as usize).ok_or_else(|| {
+                                    emission("stage output has no matching returned field")
+                                })?;
                             let ty = self.type_id(&field.ty)?;
                             self.builder
-                                .composite_extract(ty, None, value, [position as u32])
+                                .composite_extract(ty, None, value, [position])
                                 .map_err(build_error)?
                         }
                         _ => value,
