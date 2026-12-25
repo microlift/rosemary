@@ -152,6 +152,7 @@ exports::exports! {
         "objc_retainAutorelease" => api::objc_retainAutorelease,
         "objc_retainAutoreleaseReturnValue" => api::objc_retainAutoreleaseReturnValue,
         "objc_retainAutoreleasedReturnValue" => api::objc_retainAutoreleasedReturnValue,
+        "objc_claimAutoreleasedReturnValue" => api::objc_claimAutoreleasedReturnValue,
         "objc_unsafeClaimAutoreleasedReturnValue" => api::objc_unsafeClaimAutoreleasedReturnValue,
         "objc_storeStrong" => api::objc_storeStrong,
         "objc_initWeak" => api::objc_initWeak,

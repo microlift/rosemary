@@ -230,6 +230,7 @@ pub(super) static RUNTIME: &[Runtime] = &[
     // `objc_storeWeak`'s *value* is the exception, and it is the ordinary one:
     // a guest may legally weakly reference a class, and a class is the one
     // pointer that means something different on each side.
+    rtc!([0], "objc_claimAutoreleasedReturnValue", P, P),
     rt!("objc_copyClassNamesForImage", P, P, P),
     rt!("objc_copyProtocolList", P, P),
     // `void objc_copyStruct(void *dest, const void *src, ptrdiff_t size,
