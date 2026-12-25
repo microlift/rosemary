@@ -80,6 +80,15 @@ pub struct Interposition {
     pub replacee: Word,
 }
 
+/// A dependency that is an image of the same link.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ImageLink {
+    /// Its place in [`LinkReport::images`].
+    pub image: usize,
+    /// `LC_LOAD_UPWARD_DYLIB`: the image initializes without waiting for it.
+    pub upward: bool,
+}
+
 /// Everything binding one image produced.
 #[derive(Clone, Debug, Default)]
 pub struct ImageReport {
@@ -91,6 +100,9 @@ pub struct ImageReport {
     pub path: String,
     /// Install names of the libraries the image links against, in order.
     pub dependencies: Vec<String>,
+    /// The images of this link those dependencies loaded, in order. One that a
+    /// provider answers for, or that is missing, is not among them.
+    pub links: Vec<ImageLink>,
     pub base: Word,
     pub slide: Word,
     /// Which fixup encoding the image used, from
@@ -253,6 +265,44 @@ impl LinkReport {
         self.images.first()
     }
 
+    /// The images in the order dyld initializes them: each after everything it
+    /// links against, in load command order. An upward link's target comes
+    /// after the images that need it only upward, unless another asks first.
+    pub fn initialization_order(&self) -> Vec<&ImageReport> {
+        let mut order = Vec::with_capacity(self.images.len());
+        let mut visited = alloc::vec![false; self.images.len()];
+        let mut pending: alloc::collections::VecDeque<usize> = (0..self.images.len()).collect();
+        while let Some(root) = pending.pop_front() {
+            let mut upward = Vec::new();
+            self.visit_dependencies_first(root, &mut visited, &mut order, &mut upward);
+            for image in upward.into_iter().rev() {
+                pending.push_front(image);
+            }
+        }
+        order
+    }
+
+    fn visit_dependencies_first<'r>(
+        &'r self,
+        index: usize,
+        visited: &mut [bool],
+        order: &mut Vec<&'r ImageReport>,
+        upward: &mut Vec<usize>,
+    ) {
+        if core::mem::replace(&mut visited[index], true) {
+            return;
+        }
+        let image = &self.images[index];
+        for link in &image.links {
+            if link.upward {
+                upward.push(link.image);
+            } else {
+                self.visit_dependencies_first(link.image, visited, order, upward);
+            }
+        }
+        order.push(image);
+    }
+
     /// Every binding across every image.
     pub fn bindings(&self) -> impl Iterator<Item = &BindingRecord> {
         self.images.iter().flat_map(|i| i.bindings.iter())
@@ -284,5 +334,58 @@ fn push_usize(s: &mut String, mut v: usize) {
     }
     for &b in &buf[i..] {
         s.push(b as char);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A link report whose images are named by index and link as `links` says.
+    fn report(links: &[&[(usize, bool)]]) -> LinkReport {
+        let images = links.iter().enumerate().map(|(index, links)| ImageReport {
+            base: index as Word,
+            links: links
+                .iter()
+                .map(|&(image, upward)| ImageLink { image, upward })
+                .collect(),
+            ..ImageReport::default()
+        });
+        LinkReport {
+            images: images.collect(),
+        }
+    }
+
+    fn order(links: &[&[(usize, bool)]]) -> Vec<Word> {
+        let report = report(links);
+        report
+            .initialization_order()
+            .iter()
+            .map(|image| image.base)
+            .collect()
+    }
+
+    /// Chromium's sandbox library is listed ahead of the framework so that it
+    /// takes over malloc before the framework does.
+    #[test]
+    fn dependencies_initialize_in_the_order_they_are_listed() {
+        assert_eq!(order(&[&[(1, false), (2, false)], &[], &[]]), [1, 2, 0]);
+    }
+
+    #[test]
+    fn a_dependency_initializes_before_its_dependents() {
+        let shared = [(3, false)];
+        assert_eq!(
+            order(&[&[(1, false), (2, false)], &shared, &shared, &[]]),
+            [3, 1, 2, 0]
+        );
+    }
+
+    #[test]
+    fn an_upward_dependency_does_not_hold_its_dependent_back() {
+        assert_eq!(
+            order(&[&[(1, false)], &[(2, true)], &[(1, false)]]),
+            [1, 0, 2]
+        );
     }
 }
