@@ -1214,6 +1214,21 @@ impl Parser<'_> {
             if self.eat("&") {
                 return self.reference(space, Some(ty), out);
             }
+            if self.is_punct("*")
+                && matches!(self.peek_at(1), Some(Kind::Ident(word)) if word == "const")
+            {
+                self.at += 2;
+                let name = self.ident()?;
+                self.expect("=")?;
+                let space = space
+                    .ok_or_else(|| syntax_error(line, "a pointer local with no address space"))?;
+                out.push(Stmt::Pointer {
+                    ty: Ty::Pointer(space, Box::new(ty)),
+                    name,
+                    init: self.assignment()?,
+                });
+                return Ok(());
+            }
             if matches!(self.peek(), Some(Kind::Ident(_))) {
                 if space == Some(Space::Threadgroup) {
                     loop {

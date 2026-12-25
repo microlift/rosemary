@@ -200,6 +200,13 @@ pub(super) enum Stmt {
         init: Expr,
         line: usize,
     },
+    /// `SPACE T* const name = init`: a pointer that always names what it was
+    /// given.
+    Pointer {
+        ty: Ty,
+        name: String,
+        init: Expr,
+    },
     /// A `threadgroup` variable, shared by the threadgroup and therefore
     /// never initialized where it is declared.
     Threadgroup {

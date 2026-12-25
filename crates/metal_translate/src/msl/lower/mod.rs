@@ -951,6 +951,11 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 self.store(&lvalue, value, *line)?;
                 self.bind(name, Binding::LValue(lvalue));
             }
+            Stmt::Pointer { ty, name, init } => {
+                let ty = self.resolve(ty, init.line)?;
+                let pointer = self.typed_pointer(init, &ty)?;
+                self.bind(name, Binding::Pointer(pointer));
+            }
             Stmt::Reference {
                 space,
                 ty,

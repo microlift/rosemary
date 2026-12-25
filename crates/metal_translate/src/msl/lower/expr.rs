@@ -181,23 +181,7 @@ impl Lowerer<'_, '_> {
             && let LValue::Bytes(bytes) = &object
         {
             let index = self.index_operand(index)?;
-            return self.bytes_element(bytes, index, line);
-        }
-        if let Some(element) = element {
-            let LValue::Memory(place) = object else {
-                return Err(syntax_error(line, "an array which is not in memory"));
-            };
-            let index = self.index_operand(index)?;
-            let mut indices = place.indices;
-            if indices.is_empty() {
-                indices.push(Operand::u32(0));
-            }
-            indices.push(index);
-            return Ok(LValue::Memory(Place {
-                indices,
-                ty: element,
-                ..place
-            }));
+            return self.array_element(object, index, line);
         }
         match ty {
             Ty::Vector(scalar, lanes) => {
@@ -219,6 +203,71 @@ impl Lowerer<'_, '_> {
                 "indexing something not an array or vector",
             )),
         }
+    }
+
+    /// An element of an array, or a column of a matrix.
+    pub(super) fn array_element(
+        &mut self,
+        object: LValue,
+        index: Operand,
+        line: usize,
+    ) -> Result<LValue> {
+        let ty = object.ty();
+        let element = match &ty {
+            Ty::Array(element, _) => (**element).clone(),
+            ty => ty.column().expect("an array or a matrix"),
+        };
+        let place = match object {
+            LValue::Bytes(bytes) => return self.bytes_element(&bytes, index, line),
+            LValue::Memory(place) => place,
+            _ => return Err(syntax_error(line, "an array which is not in memory")),
+        };
+        let mut indices = place.indices;
+        if indices.is_empty() {
+            indices.push(Operand::u32(0));
+        }
+        if self.is_whole_buffer(&place.root, &indices, &ty, line)? {
+            indices[0] = self.add(indices[0].clone(), index);
+            indices.push(Operand::u32(0));
+        } else {
+            indices.push(index);
+        }
+        Ok(LValue::Memory(Place {
+            indices,
+            ty: element,
+            ..place
+        }))
+    }
+
+    /// Whether `ty` is an `array<T, 1>` that is all its buffer's element
+    /// holds, as shaders spell a buffer of as many `T`s as were bound. SPIR-V
+    /// lets nothing index past its one element, so the buffer's own elements,
+    /// which are as far apart, are indexed instead.
+    fn is_whole_buffer(
+        &self,
+        root: &Operand,
+        indices: &[Operand],
+        ty: &Ty,
+        line: usize,
+    ) -> Result<bool> {
+        let (Ty::Array(element, 1), Operand::Value(root)) = (ty, root) else {
+            return Ok(false);
+        };
+        let Type::Pointer {
+            space: AddressSpace::Device | AddressSpace::Constant,
+            pointee,
+        } = &self.values[root.0 as usize]
+        else {
+            return Ok(false);
+        };
+        if indices.len() == 1 {
+            return Ok(true);
+        }
+        let (size, align) = self.context.size_align(element, line)?;
+        Ok(match &**pointee {
+            Type::Struct(layout) => layout.size == size.next_multiple_of(align),
+            _ => false,
+        })
     }
 
     pub fn field_position(&self, index: usize, member: &str, line: usize) -> Result<usize> {
@@ -252,24 +301,44 @@ impl Lowerer<'_, '_> {
         )
     }
 
+    /// The type of each element of an aggregate in `thread` or `threadgroup`
+    /// memory, which is moved one element at a time: a variable there has no
+    /// explicit layout, and so has a different Vulkan type from the laid-out
+    /// aggregate value a load or store would name.
+    fn local_elements(&self, place: &Place) -> Option<Vec<Ty>> {
+        if !matches!(
+            place.space,
+            AddressSpace::Thread | AddressSpace::Threadgroup
+        ) {
+            return None;
+        }
+        match &place.ty {
+            Ty::Array(element, count) => Some(vec![(**element).clone(); *count as usize]),
+            Ty::Matrix { columns, .. } => Some(vec![place.ty.column()?; usize::from(*columns)]),
+            Ty::Packed(scalar, lanes) => Some(vec![Ty::Scalar(*scalar); usize::from(*lanes)]),
+            Ty::Struct(index) => Some(
+                self.context.program.structs[*index]
+                    .fields
+                    .iter()
+                    .map(|field| field.ty.clone())
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
     pub fn load(&mut self, lvalue: &LValue, line: usize) -> Result<Value> {
         match lvalue {
             LValue::Memory(place) => {
-                if let Ty::Struct(index) = place.ty
-                    && place.space == AddressSpace::Thread
-                {
-                    let _ = index;
-                    return Err(syntax_error(line, "a structure in thread memory"));
-                }
-                let op = match local_elements(place) {
+                let op = match self.local_elements(place) {
                     // An aggregate local is read element by element: see
                     // `local_elements`.
-                    Some((element, count)) => {
+                    Some(elements) => {
                         let ir = self.context.ir(&place.ty);
                         let mut op = Operand::Undef(ir.clone());
-                        for index in 0..count {
-                            let part = self.load(&element_of(place, index, &element), line)?;
-                            let part = self.pack(part, &element);
+                        for (index, element) in (0..).zip(&elements) {
+                            let part = self.load(&element_of(place, index, element), line)?;
+                            let part = self.pack(part, element);
                             op = self.emit(
                                 ir.clone(),
                                 InstructionKind::CompositeInsert {
@@ -351,10 +420,10 @@ impl Lowerer<'_, '_> {
                     return Err(syntax_error(line, "an assignment to constant memory"));
                 }
                 let value = self.pack(value, &place.ty);
-                if let Some((element, count)) = local_elements(place) {
-                    for index in 0..count {
+                if let Some(elements) = self.local_elements(place) {
+                    for (index, element) in (0..).zip(&elements) {
                         let part = self.emit(
-                            self.context.ir(&element),
+                            self.context.ir(element),
                             InstructionKind::CompositeExtract {
                                 composite: value.clone(),
                                 index,
@@ -364,7 +433,7 @@ impl Lowerer<'_, '_> {
                             op: part,
                             ty: element.clone(),
                         });
-                        self.store(&element_of(place, index, &element), part, line)?;
+                        self.store(&element_of(place, index, element), part, line)?;
                     }
                     return Ok(());
                 }
