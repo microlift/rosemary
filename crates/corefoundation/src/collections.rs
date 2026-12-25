@@ -73,7 +73,10 @@ pub fn new_array(values: &[CFTypeRef], policy: Policy, mutable: bool) -> CFTypeR
 ///
 /// As [`contents`].
 pub unsafe fn array<'a>(object: CFTypeRef) -> Option<&'a mut ArrayContents> {
-    unsafe { contents(object, array_class()) }
+    match unsafe { contents(object, array_class()) } {
+        None => unsafe { crate::literal::array(object) },
+        found => found,
+    }
 }
 
 //
@@ -379,7 +382,10 @@ pub fn new_dictionary(
 ///
 /// As [`contents`].
 pub unsafe fn dictionary<'a>(object: CFTypeRef) -> Option<&'a mut DictionaryContents> {
-    unsafe { contents(object, dictionary_class()) }
+    match unsafe { contents(object, dictionary_class()) } {
+        None => unsafe { crate::literal::dictionary(object) },
+        found => found,
+    }
 }
 
 //

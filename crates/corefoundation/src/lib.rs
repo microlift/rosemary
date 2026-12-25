@@ -20,6 +20,7 @@ pub mod eightbit;
 #[cfg(target_os = "macos")]
 pub mod foreign;
 mod fsevents;
+mod literal;
 mod messageport;
 pub mod plist;
 pub mod preferences;
@@ -58,6 +59,7 @@ pub fn bootstrap() {
         // FIXME (ACCURACY): this tree's own CF type classes descend from `NSObject`
         // directly rather than from it.
         base::abstract_class(c"__NSCFType", None);
+        literal::install();
     });
 }
 
@@ -336,6 +338,15 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         (
             "___NSDictionary0__".to_string(),
             base::global_cell("___NSDictionary0__", empty_dictionary as u64),
+        ),
+        (
+            // The empty literals themselves, where the two above point to them.
+            "___NSArray0__struct".to_string(),
+            empty_array as u64,
+        ),
+        (
+            "___NSDictionary0__struct".to_string(),
+            empty_dictionary as u64,
         ),
         (
             "___CFConstantStringClassReference".to_string(),
