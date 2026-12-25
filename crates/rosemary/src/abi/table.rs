@@ -889,6 +889,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("AXObserverCreateWithInfoCallback", I32, I32, P, P),
     sig!("AXObserverAddNotification", I32, P, P, P, P),
     sig!("AXObserverGetRunLoopSource", P, P),
+    sig!("SetApplicationIsDaemon", I32, U8),
     sig!("_CSCheckFixDisable", V),
     sig!(
         "_LSSetApplicationLaunchServicesServerConnectionStatus",
