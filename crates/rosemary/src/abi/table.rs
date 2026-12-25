@@ -322,6 +322,7 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
         vec![S(BOOL), rect(), rect()],
     );
     add(&["CGRectContainsPoint"], vec![S(BOOL), rect(), point()]);
+    add(&["CGPDFPageGetBoxRect"], vec![rect(), S(P), S(I32)]);
     add(
         &["CGContextConvertRectToDeviceSpace"],
         vec![rect(), S(P), rect()],
@@ -986,13 +987,21 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGColorCreateCopyByMatchingToColorSpace", P, P, I32, P, P),
     sig!("CGColorSpaceCopyICCData", P, P),
     sig!("CGColorSpaceCreateICCBased", P, U64, P, P, P),
+    sig!("CGContextDrawPDFPage", V, P, P),
     sig!("CGContextShowGlyphsAtPositions", V, P, P, P, U64),
+    sig!("CGDataConsumerCreateWithCFData", P, P),
     sig!("CGDataProviderCopyData", P, P),
     sig!("CGDisplayCopyColorSpace", P, U32),
     sig!("CGImageGetBitmapInfo", U32, P),
     sig!("CGImageGetBitsPerPixel", U64, P),
     sig!("CGImageGetBytesPerRow", U64, P),
     sig!("CGImageGetDataProvider", P, P),
+    sig!("CGPDFContextClose", V, P),
+    sig!("CGPDFContextCreate", P, P, P, P),
+    sig!("CGPDFDocumentCreateWithProvider", P, P),
+    sig!("CGPDFDocumentGetNumberOfPages", U64, P),
+    sig!("CGPDFDocumentGetPage", P, P, U64),
+    sig!("CGPDFPageGetRotationAngle", I32, P),
     sig!(
         "IOConnectCallMethod",
         I32,

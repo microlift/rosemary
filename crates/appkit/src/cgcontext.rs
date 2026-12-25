@@ -1361,6 +1361,9 @@ unsafe extern "C" fn CGContextBeginPage(_context: CFTypeRef, _media: *const NSRe
 /// `CGContextRef CGPDFContextCreateWithURL(CFURLRef, const CGRect *,
 /// CFDictionaryRef)`: NULL - there is no PDF writer, and a program printing to
 /// a file gets the failure it already handles.
+///
+/// `CGPDFContextCreate(CGDataConsumerRef, const CGRect *, CFDictionaryRef)` is
+/// the same for a consumer.
 unsafe extern "C" fn CGPDFContextCreateWithURL(
     _url: CFTypeRef,
     _media: *const NSRect,
@@ -1586,8 +1589,58 @@ const NULL_RECT: NSRect = NSRect {
     },
 };
 
+/// `CGDataConsumerRef CGDataConsumerCreateWithCFData(CFMutableDataRef)`: NULL,
+/// as only the PDF writer would write to one.
+unsafe extern "C" fn CGDataConsumerCreateWithCFData(_data: CFTypeRef) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `void CGPDFContextClose(CGContextRef)`, of the contexts never made.
+extern "C" fn CGPDFContextClose(_context: CFTypeRef) {}
+
+/// `CGPDFDocumentRef CGPDFDocumentCreateWithProvider(CGDataProviderRef)`: NULL,
+/// as for a file that is not a PDF.
+///
+/// FIXME (ACCURACY): `NSPDFImageRep`'s reader is not behind these calls.
+extern "C" fn CGPDFDocumentCreateWithProvider(_provider: CFTypeRef) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `size_t CGPDFDocumentGetNumberOfPages(CGPDFDocumentRef)`
+extern "C" fn CGPDFDocumentGetNumberOfPages(_document: CFTypeRef) -> usize {
+    0
+}
+
+/// `CGPDFPageRef CGPDFDocumentGetPage(CGPDFDocumentRef, size_t)`
+extern "C" fn CGPDFDocumentGetPage(_document: CFTypeRef, _page: usize) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `CGRect CGPDFPageGetBoxRect(CGPDFPageRef, CGPDFBox)`: `CGRectNull`, as for a
+/// page that is not there.
+extern "C" fn CGPDFPageGetBoxRect(_page: CFTypeRef, _box: i32) -> NSRect {
+    crate::geometry::CG_RECT_NULL
+}
+
+/// `int CGPDFPageGetRotationAngle(CGPDFPageRef)`
+extern "C" fn CGPDFPageGetRotationAngle(_page: CFTypeRef) -> i32 {
+    0
+}
+
+/// `void CGContextDrawPDFPage(CGContextRef, CGPDFPageRef)`
+extern "C" fn CGContextDrawPDFPage(_context: CFTypeRef, _page: CFTypeRef) {}
+
 exports::exports! {
     functions {
+        "CGDataConsumerCreateWithCFData" => CGDataConsumerCreateWithCFData,
+        "CGPDFContextCreate" => CGPDFContextCreateWithURL,
+        "CGPDFContextClose" => CGPDFContextClose,
+        "CGPDFDocumentCreateWithProvider" => CGPDFDocumentCreateWithProvider,
+        "CGPDFDocumentGetNumberOfPages" => CGPDFDocumentGetNumberOfPages,
+        "CGPDFDocumentGetPage" => CGPDFDocumentGetPage,
+        "CGPDFPageGetBoxRect" => CGPDFPageGetBoxRect,
+        "CGPDFPageGetRotationAngle" => CGPDFPageGetRotationAngle,
+        "CGContextDrawPDFPage" => CGContextDrawPDFPage,
         "CGContextConvertRectToDeviceSpace" => CGContextConvertRectToDeviceSpace,
         "CGContextShowGlyphsAtPositions" => CGContextShowGlyphsAtPositions,
         "CGBitmapContextCreate" => CGBitmapContextCreate,
