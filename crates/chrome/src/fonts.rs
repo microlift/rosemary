@@ -621,7 +621,14 @@ fn glyph_corner(face: &Face<'_>, glyph: u16) -> Option<(i16, i16)> {
 // for the lifetime of each guest process. Callers' Arcs survive eviction.
 const FACE_CACHE_ENTRIES: usize = 128;
 
-type FaceKey = (String, u32);
+/// A position on one variation axis: its tag and value.
+pub type Variation = (u32, f32);
+
+struct FaceKey {
+    path: String,
+    index: u32,
+    variations: Vec<Variation>,
+}
 
 struct FaceCache<T> {
     entries: VecDeque<(FaceKey, Arc<T>)>,
@@ -636,12 +643,11 @@ impl<T> FaceCache<T> {
         }
     }
 
-    fn get(&mut self, path: &str, index: u32) -> Option<Arc<T>> {
+    fn get(&mut self, path: &str, index: u32, variations: &[Variation]) -> Option<Arc<T>> {
         // Used faces move to the back, so the one asked for is usually there.
-        let position = self
-            .entries
-            .iter()
-            .rposition(|(key, _)| key.1 == index && key.0 == path)?;
+        let position = self.entries.iter().rposition(|(key, _)| {
+            key.index == index && key.path == path && key.variations == variations
+        })?;
         let entry = self.entries.remove(position)?;
         let face = Arc::clone(&entry.1);
         self.entries.push_back(entry);
@@ -658,10 +664,15 @@ impl<T> FaceCache<T> {
 
 /// The parsed face at `path` and `index`, from a bounded working-set cache.
 pub fn load(path: &str, index: u32) -> Option<Arc<LoadedFace>> {
+    load_varied(path, index, &[])
+}
+
+/// [`load`], with a variable face moved to `variations`.
+pub fn load_varied(path: &str, index: u32, variations: &[Variation]) -> Option<Arc<LoadedFace>> {
     static CACHE: Mutex<Option<FaceCache<LoadedFace>>> = Mutex::new(None);
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let cache = guard.get_or_insert_with(|| FaceCache::new(FACE_CACHE_ENTRIES));
-    if let Some(face) = cache.get(path, index) {
+    if let Some(face) = cache.get(path, index, variations) {
         return Some(face);
     }
     // The high half picks a variable font's named instance, which
@@ -675,8 +686,16 @@ pub fn load(path: &str, index: u32) -> Option<Arc<LoadedFace>> {
             loaded.face.set_variation(axis, value);
         }
     }
+    for &(axis, value) in variations {
+        loaded.face.set_variation(Tag(axis), value);
+    }
     let face = Arc::new(loaded);
-    cache.insert((path.to_string(), index), Arc::clone(&face));
+    let key = FaceKey {
+        path: path.to_string(),
+        index,
+        variations: variations.to_vec(),
+    };
+    cache.insert(key, Arc::clone(&face));
     Some(face)
 }
 
@@ -806,7 +825,11 @@ mod tests {
     use super::*;
 
     fn key(path: &str, index: u32) -> FaceKey {
-        (path.to_string(), index)
+        FaceKey {
+            path: path.to_string(),
+            index,
+            variations: Vec::new(),
+        }
     }
 
     #[test]
@@ -820,7 +843,7 @@ mod tests {
             cache.insert(key("collection", index), face);
             assert!(cache.entries.len() <= 2);
         }
-        assert!(cache.get("collection", 0).is_none());
+        assert!(cache.get("collection", 0, &[]).is_none());
         assert_eq!(&*first, &[1; 4]);
         drop(first);
         assert!(weak.upgrade().is_none());
@@ -832,10 +855,10 @@ mod tests {
         for index in 0..2 {
             cache.insert(key("font", index), Arc::new(index));
         }
-        let first = cache.get("font", 0).unwrap();
+        let first = cache.get("font", 0, &[]).unwrap();
         cache.insert(key("font", 2), Arc::new(2));
-        assert!(Arc::ptr_eq(&first, &cache.get("font", 0).unwrap()));
-        assert!(cache.get("font", 1).is_none());
+        assert!(Arc::ptr_eq(&first, &cache.get("font", 0, &[]).unwrap()));
+        assert!(cache.get("font", 1, &[]).is_none());
     }
 
     #[test]

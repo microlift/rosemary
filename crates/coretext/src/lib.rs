@@ -419,6 +419,7 @@ static CACHE_GUARD_KEY: u8 = 0;
 #[derive(Clone)]
 struct FontEntry {
     source: Option<(Arc<str>, u32)>,
+    variations: Arc<[fonts::Variation]>,
     face: Weak<LoadedFace>,
     size: f64,
 }
@@ -429,8 +430,13 @@ impl FontEntry {
             let index = get_number(font, INDEX_KEY).unwrap_or(0.0) as u32;
             (Arc::from(path), index)
         });
+        let variations = face::variation_by_tag(font)
+            .into_iter()
+            .map(|(axis, value)| (axis, value as f32))
+            .collect();
         Self {
             source,
+            variations,
             face: Weak::new(),
             size: get_number(font, "CTFontSizeAttribute").unwrap_or(0.0),
         }
@@ -438,7 +444,7 @@ impl FontEntry {
 
     fn load(&self) -> Option<Arc<LoadedFace>> {
         let (path, index) = self.source.as_ref()?;
-        fonts::load(path, *index)
+        fonts::load_varied(path, *index, &self.variations)
     }
 }
 
@@ -1596,6 +1602,37 @@ mod tests {
             assert_eq!(CTFontGetSize(copy), 20.0);
             assert_eq!(CTFontGetSize(original), 12.0);
             for object in [copy, overrides, size, original, name] {
+                release(object);
+            }
+        }
+    }
+
+    /// Skia's weight axis widens its glyphs as they get heavier.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_variation_changes_the_glyphs_a_font_measures() {
+        const WEIGHT_AXIS: i64 = i32::from_be_bytes(*b"wght") as i64;
+        foundation::bootstrap();
+        let name = string("Skia");
+        let advance = |font| {
+            let (mut glyph, mut size) = (0, NSSize::default());
+            // SAFETY: one character, glyph and advance each.
+            unsafe {
+                CTFontGetGlyphsForCharacters(font, &u16::from(b'm'), &mut glyph, 1);
+                CTFontGetAdvancesForGlyphs(font, 0, &glyph, &mut size, 1);
+            }
+            size.width
+        };
+        // SAFETY: live CoreFoundation objects.
+        unsafe {
+            let font = CTFontCreateWithName(name, 100.0, std::ptr::null());
+            let axis = collections::new_number(Number::Integer(WEIGHT_AXIS));
+            let heavy = collections::new_number(Number::Float(3.0));
+            let variation = new_dictionary(&[(axis, heavy)]);
+            let attributes = new_dictionary(&[(key("NSCTFontVariationAttribute"), variation)]);
+            let varied = CTFontCreateCopyWithAttributes(font, 0.0, std::ptr::null(), attributes);
+            assert!(advance(varied) > advance(font) + 1.0);
+            for object in [varied, attributes, variation, heavy, axis, font, name] {
                 release(object);
             }
         }
