@@ -22,6 +22,7 @@ const ATTR_CMN_NAME: u32 = 0x0000_0001;
 const ATTR_CMN_DEVID: u32 = 0x0000_0002;
 const ATTR_CMN_FSID: u32 = 0x0000_0004;
 const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+const ATTR_CMN_OBJTAG: u32 = 0x0000_0010;
 const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
 const ATTR_CMN_CHGTIME: u32 = 0x0000_0800;
 const ATTR_CMN_ACCTIME: u32 = 0x0000_1000;
@@ -50,6 +51,7 @@ const ATTR_FILE_DATAALLOCSIZE: u32 = 0x0000_0400;
 const COMMON: u32 = ATTR_CMN_DEVID
     | ATTR_CMN_FSID
     | ATTR_CMN_OBJTYPE
+    | ATTR_CMN_OBJTAG
     | ATTR_CMN_MODTIME
     | ATTR_CMN_CHGTIME
     | ATTR_CMN_ACCTIME
@@ -77,6 +79,9 @@ const FSOPT_NOFOLLOW: u64 = 0x1;
 const FSOPT_REPORT_FULLSIZE: u64 = 0x4;
 const FSOPT_PACK_INVAL_ATTRS: u64 = 0x8;
 const OPTIONS: u64 = FSOPT_NOFOLLOW | FSOPT_REPORT_FULLSIZE | FSOPT_PACK_INVAL_ATTRS;
+
+/// `VT_APFS` of `enum vtagtype`: every volume a guest sees reads as APFS.
+const VT_APFS: u32 = 26;
 
 /// `enum vtype`, which `ATTR_CMN_OBJTYPE` reports.
 fn object_type(mode: u16) -> u32 {
@@ -251,6 +256,9 @@ fn pack(
     }
     if common & ATTR_CMN_OBJTYPE != 0 {
         u32_(&mut out, object_type(st.mode));
+    }
+    if common & ATTR_CMN_OBJTAG != 0 {
+        u32_(&mut out, VT_APFS);
     }
     if common & ATTR_CMN_MODTIME != 0 {
         time(&mut out, st.mtime);
