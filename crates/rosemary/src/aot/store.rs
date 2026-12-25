@@ -170,7 +170,16 @@ pub fn map(path: &Path) -> std::io::Result<Option<Mapped>> {
 /// Held while one process builds a cache file; released when dropped.
 #[derive(Debug)]
 pub struct BuildLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        // Closing is not enough: a child forked meanwhile shares the open file, and
+        // would hold the lock for as long as it lives.
+        // SAFETY: `flock` on a descriptor this owns.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// The sidecar beside `path` that [`try_lock`] takes.
@@ -195,7 +204,7 @@ pub fn try_lock(path: &Path) -> std::io::Result<Option<BuildLock>> {
         .open(lock_path(path))?;
     // SAFETY: `flock` on a descriptor this function owns.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(BuildLock { _file: file }));
+        return Ok(Some(BuildLock { file }));
     }
     let error = std::io::Error::last_os_error();
     match error.raw_os_error() {
@@ -288,6 +297,19 @@ mod tests {
         assert!(try_lock(&path).unwrap().is_none());
         drop(first);
         assert!(try_lock(&path).unwrap().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_build_lock_is_free_while_a_copy_of_its_descriptor_lives() {
+        let dir = scratch("lock-copy");
+        let path = dir.join("d.rmc");
+        let first = try_lock(&path).unwrap().unwrap();
+        // What a child forked now would hold.
+        let copy = first.file.try_clone().unwrap();
+        drop(first);
+        assert!(try_lock(&path).unwrap().is_some());
+        drop(copy);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

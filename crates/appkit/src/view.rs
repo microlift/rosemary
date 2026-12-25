@@ -1899,10 +1899,10 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
     }
     crate::layer::set_contents_gravity_for_placement(layer, contents_placement(receiver));
     send_object(receiver, "setLayer:", layer);
-    // `-setLayer:` may be overridden to refuse; the flag describes the layer
-    // the view ended up with.
+    // `-setLayer:` may be overridden to refuse, or to wrap the layer in one of
+    // its own as Qt does; the flag describes the layer the view ended up with.
     let view = view_of(receiver);
-    if view.layer == layer {
+    if !view.layer.is_null() {
         view.layer_backing |= BACKING_LAYER;
     }
 }
@@ -3643,6 +3643,7 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     objc::arc::release(subviews);
     crate::layout::forget(receiver);
     crate::backing::forget(receiver);
+    crate::drag::forget(receiver);
     let tracking_areas = std::mem::replace(&mut view.tracking_areas, std::ptr::null_mut());
     objc::arc::release(tracking_areas);
     let layer = std::mem::replace(&mut view.layer, std::ptr::null_mut());
@@ -3863,8 +3864,6 @@ pub fn is_hidden_or_has_hidden_ancestor(view: Id) -> bool {
 
 unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
 
-unsafe extern "C" fn ignored_object(_receiver: Id, _sel: Sel, _object: Id) {}
-
 unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
 
 unsafe extern "C" fn ignored_integer(_receiver: Id, _sel: Sel, _value: isize) {}
@@ -4052,10 +4051,6 @@ pub(crate) fn install() {
         // Drawing focus rings belongs to AppKit's control renderer, which this
         // view does not have; accepting the policy still lets Qt construct it.
         "setFocusRingType:" => ignored_integer, c"v24@0:8Q16";
-        // Drag delivery is not wired to SDL yet, but registration itself has
-        // no observable result other than which future drag messages arrive.
-        "registerForDraggedTypes:" => ignored_object, c"v24@0:8@16";
-        "unregisterDraggedTypes" => ignored, c"v16@0:8";
         "setAutoresizingMask:" => set_autoresizing_mask, c"v24@0:8Q16";
         "autoresizingMask" => autoresizing_mask, c"Q16@0:8";
         "setAutoresizesSubviews:" => set_autoresizes_subviews, c"v20@0:8c16";
@@ -4853,6 +4848,10 @@ mod tests {
     /// Whichever was last given a picture: a view that takes a new surface
     /// gives its overlay up and sets it again.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
     fn overlapping_overlays_are_stacked_as_their_views_are() {
         const BELOW: [u8; 4] = [0, 0, 255, 255];
         const ABOVE: [u8; 4] = [0, 255, 0, 255];
@@ -4900,6 +4899,34 @@ mod tests {
         show(above, ABOVE);
         show(below, BELOW);
         assert_eq!(crate::backing::shown_pixel_for_tests(window, 32, 32), ABOVE);
+
+        // A GPU frame below the pixels must not cover them on presentation.
+        use crate::backing::{Dmabuf, GpuPicture, Overlay, Picture, Store};
+        let picture = std::sync::Arc::new(Dmabuf {
+            width: 1,
+            height: 1,
+            fourcc: crate::backing::DRM_FORMAT_XRGB8888,
+            modifier: crate::backing::DRM_FORMAT_MOD_INVALID,
+            planes: Vec::new(),
+            surface: None,
+        });
+        crate::backing::set_overlay(
+            below,
+            Overlay {
+                width: 1,
+                height: 1,
+                picture: Picture::Dmabuf(picture),
+            },
+        );
+        let sdl = unsafe { crate::window::sdl_window(window) };
+        let overlays = crate::backing::gpu_overlay_instances_for_tests(sdl, &Store::new(64, 64));
+        assert_eq!(overlays.len(), 2);
+        assert!(matches!(overlays[0].picture, GpuPicture::Dmabuf(_)));
+        let GpuPicture::Pixels(pixels) = &overlays[1].picture else {
+            panic!("missing foreground pixels")
+        };
+        assert_eq!(overlays[1].view, above as usize);
+        assert_eq!(&pixels[..4], &ABOVE);
     }
 
     /// A drawable larger than its layer, under a gravity other than `resize`,
@@ -7561,7 +7588,7 @@ mod tests {
         assert!(
             overlays
                 .iter()
-                .all(|overlay| std::sync::Arc::ptr_eq(&overlay.picture, &shared))
+                .all(|overlay| matches!(&overlay.picture, crate::backing::GpuPicture::Dmabuf(p) if std::sync::Arc::ptr_eq(p, &shared)))
         );
         // A 6K DMA source is accepted without a full CPU allocation and
         // must remain an independent top layer rather than being flattened.

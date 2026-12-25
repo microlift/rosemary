@@ -541,8 +541,13 @@ mod tests {
         let held = barrier.clone();
         let other = std::thread::Builder::new()
             .name("tasks-probe".into())
-            .spawn(move || held.wait())
+            .spawn(move || {
+                held.wait();
+                held.wait();
+            })
             .unwrap();
+        // A thread names itself as it starts.
+        barrier.wait();
         let (mut threads, mut count) = (std::ptr::null_mut(), 0);
         assert_eq!(
             unsafe { task_threads(TASK_SELF, &mut threads, &mut count) },

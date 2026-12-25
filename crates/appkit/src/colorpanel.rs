@@ -820,6 +820,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
     fn the_panel_is_shared_and_answers_the_colour_it_was_given() {
         crate::bootstrap();
         let class = objc::class::ptr(class(c"NSColorPanel")) as Id;

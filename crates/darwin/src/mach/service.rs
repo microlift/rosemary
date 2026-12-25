@@ -230,6 +230,7 @@ fn on_service_stack(body: extern "C" fn(*mut c_void), argument: *mut c_void) {
 /// The handler the kernel enters.
 extern "C" fn entry(_signo: i32, info: *mut libc::siginfo_t, raw: *mut c_void) {
     let _host = crate::syscall::ScopedHostSyscallContext::new();
+    starnix::fp::enter_default_modes();
     let errno = starnix::errno::get();
     // SAFETY: the kernel's own `siginfo_t`.
     let info = unsafe { starnix::signal::info(info) };

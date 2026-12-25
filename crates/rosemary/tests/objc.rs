@@ -238,7 +238,7 @@ fn an_ivar_under_a_foundation_superclass_is_patched() {
     let _lock = serialized();
     const SRC: &str = r#"
     #import <Foundation/Foundation.h>
-    @interface PatchedFmt : NSFormatter { int _b; }
+    @interface PatchedFmt : NSDateFormatter { int _b; }
     - (int)get;
     - (void)put:(int)v;
     @end
@@ -264,20 +264,17 @@ fn an_ivar_under_a_foundation_superclass_is_patched() {
         "the ivar offset word was not rewritten"
     );
 
-    // NSFormatter is bigger than NSObject, so the guest's compile-time guess
-    // would have been wrong had it made one. It did not: it loads the word this
-    // pass rewrote.
+    // NSDateFormatter is bigger than its header says, so the offset the guest
+    // compiled is wrong. It loads the word this pass rewrote instead.
     let cls = class_named("PatchedFmt");
     let name = std::ffi::CString::new("_b").unwrap();
     // SAFETY: `cls` is registered; `name` outlives the call.
     let ivar = unsafe { host::class_getInstanceVariable(cls, name.as_ptr()) };
     // SAFETY: `ivar` was just returned for `cls`.
     let host_offset = unsafe { host::ivar_getOffset(ivar) };
-    // Not asserted to be anything in particular: NSFormatter declares no ivars
-    // of its own today, so the runtime's answer happens to equal what a
-    // fragile layout would have given. The claim under test is not the number
-    // -- it is that the guest *loads* it from the word this pass rewrote,
-    // which the round-trip below is what actually shows.
+    // Not asserted to be anything in particular: the claim under test is not
+    // the number, it is that the guest *loads* it from the word this pass
+    // rewrote, which the round-trip below is what actually shows.
     assert!(host_offset >= 8, "an ivar cannot precede the isa");
 
     // The end-to-end claim: `put:` stores through the offset word this pass

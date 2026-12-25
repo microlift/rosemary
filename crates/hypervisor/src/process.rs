@@ -455,7 +455,10 @@ fn start_thread(
     let spawned = std::thread::Builder::new()
         .name("guest thread".into())
         .spawn(move || {
-            let mut thread = Kernel::new_thread(process);
+            // Dropping `started` tells the parent there is no such thread.
+            let Ok(mut thread) = Kernel::new_thread(process) else {
+                return;
+            };
             thread.is_main = true;
             apply_cwd(&mut thread);
             if let Err(e) = setup(&mut thread) {
@@ -468,14 +471,17 @@ fn start_thread(
             let stop = thread.run();
             end_thread(&mut thread, stop);
         });
-    if spawned.is_err() {
-        child.family.lock().stillborn = true;
-        request_exit(&child, exited(CRASH_EXIT_CODE));
-        finish_process(k, child);
-        return Err(libc::EAGAIN);
-    }
     // Restoring ACTLR_EL1 in a forked child needs a vCPU before it can reply.
-    k.wait(|_| result.recv().unwrap_or(Err(libc::EAGAIN)))
+    if spawned.is_ok()
+        && let Ok(result) = k.wait(|_| result.recv())
+    {
+        return result;
+    }
+    // No guest thread was made to free what the child holds as it ends.
+    child.family.lock().stillborn = true;
+    request_exit(&child, exited(CRASH_EXIT_CODE));
+    finish_process(k, child);
+    Err(libc::EAGAIN)
 }
 
 /// `fork()` (and `vfork()`, which may be a fork): a child process with a
@@ -943,13 +949,16 @@ pub fn end_thread(k: &mut Kernel, stop: Stop) {
     match stop {
         Stop::ThreadExited => {}
         Stop::Exited(code) => request_exit(&k.process, exited(code)),
-        Stop::Crashed(why) => {
-            if !k.process.is_exiting() {
-                eprintln!("rosemary-hv: pid {}: {why}", k.process.pid);
-            }
-            request_exit(&k.process, exited(CRASH_EXIT_CODE));
-        }
+        Stop::Crashed(why) => crash(&k.process, &why),
     }
+}
+
+/// End `process` because of `why`, which nothing can recover from.
+pub(crate) fn crash(process: &Arc<Process>, why: &str) {
+    if !process.is_exiting() {
+        eprintln!("rosemary-hv: pid {}: {why}", process.pid);
+    }
+    request_exit(process, exited(CRASH_EXIT_CODE));
 }
 
 /// End `process` with wait status `status`: its threads stop running guest

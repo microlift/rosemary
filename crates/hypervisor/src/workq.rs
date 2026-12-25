@@ -126,14 +126,20 @@ fn sched_priority(pp: u64) -> u64 {
     }
 }
 
+/// A thread parked in `WQOPS_THREAD_RETURN`.
+struct Parked {
+    kport: u32,
+    wake: Arc<Condvar>,
+    /// What it was granted and has yet to wake for.
+    granted: Option<Request>,
+}
+
 struct State {
     open: bool,
     /// Requested and not yet granted a thread.
     pending: VecDeque<Request>,
-    /// Granted, waiting for a parked thread to take them.
-    ready: VecDeque<Request>,
-    /// Threads parked in `WQOPS_THREAD_RETURN`.
-    idle: usize,
+    /// In the order they parked.
+    parked: Vec<Parked>,
     /// Threads running a constrained (non-overcommit) item and not blocked.
     constrained_running: usize,
     event_manager_priority: u64,
@@ -144,8 +150,7 @@ impl Default for State {
         State {
             open: false,
             pending: VecDeque::new(),
-            ready: VecDeque::new(),
-            idle: 0,
+            parked: Vec::new(),
             constrained_running: 0,
             event_manager_priority: DEFAULT_EVENT_MANAGER_PRIORITY,
         }
@@ -155,7 +160,6 @@ impl Default for State {
 /// The process's workqueue.
 pub struct Workqueue {
     state: Mutex<State>,
-    ready: Condvar,
     /// How many constrained items may run at once: one per CPU, as xnu allows.
     constrained_limit: usize,
 }
@@ -164,7 +168,6 @@ impl Default for Workqueue {
     fn default() -> Self {
         Workqueue {
             state: Mutex::default(),
-            ready: Condvar::new(),
             constrained_limit: std::thread::available_parallelism().map_or(1, |n| n.get()),
         }
     }
@@ -188,6 +191,11 @@ unsafe extern "C" {
     fn mach_thread_self() -> u32;
 }
 
+thread_local! {
+    /// What this thread parks on.
+    static WAKE: Arc<Condvar> = Arc::new(Condvar::new());
+}
+
 impl Workqueue {
     /// Forget every request and setting, as exec leaves a process no workqueue.
     pub fn reset(&self) {
@@ -196,15 +204,18 @@ impl Workqueue {
 
     /// Wake every parked thread, to see that it is ending.
     pub fn wake_all(&self) {
-        let _state = self.lock();
-        self.ready.notify_all();
+        for thread in &self.lock().parked {
+            thread.wake.notify_one();
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Grant pending requests that may run now. Returns the ones no parked
+    /// Grant pending requests that may run now, each to the thread parked
+    /// last, as xnu does: its state is the warmest, and those a lighter load
+    /// leaves over stay parked and end. Returns the requests no parked
     /// thread will take, each needing a new thread.
     ///
     /// FIXME (ACCURACY): one FIFO for every QoS. xnu serves higher QoS
@@ -219,11 +230,13 @@ impl Workqueue {
                 state.constrained_running += 1;
             }
             state.pending.pop_front();
-            if state.idle > state.ready.len() {
-                state.ready.push_back(request);
-                self.ready.notify_one();
-            } else {
-                spawn.push(request);
+            let mut parked = state.parked.iter_mut().rev();
+            match parked.find(|t| t.granted.is_none()) {
+                Some(thread) => {
+                    thread.granted = Some(request);
+                    thread.wake.notify_one();
+                }
+                None => spawn.push(request),
             }
         }
         spawn
@@ -282,7 +295,14 @@ fn spawn_all(process: &Arc<Process>, requests: Vec<Request>) {
 }
 
 fn worker(process: Arc<Process>, request: Request) {
-    let mut k = Kernel::new_thread(process);
+    let mut k = match Kernel::new_thread(process.clone()) {
+        Ok(k) => k,
+        Err(e) => {
+            // As for a stack: the request cannot be served or given back.
+            crate::process::crash(&process, &format!("no workqueue thread: {e:?}"));
+            return;
+        }
+    };
     let layout = *k.process.pthread.lock().unwrap();
     let Some(thread) = allocate_thread(&k, &layout) else {
         let why = "no room for a workqueue thread's stack".to_string();
@@ -357,6 +377,9 @@ fn start_item(k: &mut Kernel, request: Request) -> bool {
         }
     } else {
         flags |= WQ_FLAG_THREAD_PRIO_QOS | request.qos;
+    }
+    if nkevents != 0 {
+        crate::syscall::refresh_host_copies(k);
     }
     thread.item = Some(request);
     thread.qos = request.qos;
@@ -566,22 +589,29 @@ fn park_and_run(k: &mut Kernel) {
     let process = k.process.clone();
     let workq = &process.workq;
     let control = k.control.clone();
+    let kport = k.workq.expect("a workqueue thread").kport;
+    let wake = WAKE.with(Arc::clone);
     loop {
         let (next, spawn) = k.wait(|_| {
             let mut state = workq.lock();
-            state.idle += 1;
+            state.parked.push(Parked {
+                kport,
+                wake: wake.clone(),
+                granted: None,
+            });
             let spawn = workq.grant(&mut state);
             let deadline = Instant::now() + WQ_REDUCE_POOL_WINDOW;
-            while state.ready.is_empty() && !control.is_ending() {
+            loop {
+                // Gone if exec forgot the threads it is ending.
+                let Some(at) = state.parked.iter().rposition(|t| t.kport == kport) else {
+                    return (None, spawn);
+                };
                 let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
+                if state.parked[at].granted.is_some() || control.is_ending() || left.is_zero() {
+                    return (state.parked.remove(at).granted, spawn);
                 }
-                state = workq.ready.wait_timeout(state, left).unwrap().0;
+                state = wake.wait_timeout(state, left).unwrap().0;
             }
-            let next = state.ready.pop_front();
-            state.idle -= 1;
-            (next, spawn)
         });
         spawn_all(&process, spawn);
         if control.is_ending() {
@@ -621,4 +651,55 @@ pub(crate) fn blocking<R>(k: &mut Kernel, f: impl FnOnce(&mut Kernel) -> R) -> R
     let result = k.wait(f);
     process.workq.lock().constrained_running += 1;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn park(state: &mut State, kport: u32) {
+        state.parked.push(Parked {
+            kport,
+            wake: Arc::new(Condvar::new()),
+            granted: None,
+        });
+    }
+
+    #[test]
+    fn requests_go_to_the_threads_parked_last_and_then_to_new_ones() {
+        let workq = Workqueue::default();
+        let mut state = workq.lock();
+        (1..=3).for_each(|kport| park(&mut state, kport));
+        let request = |id| Request {
+            qos: THREAD_QOS_LEGACY,
+            overcommit: true,
+            service: Service::Workloop(id),
+        };
+        let granted = |state: &State| -> Vec<_> {
+            let services = state.parked.iter().map(|t| t.granted.map(|r| r.service));
+            services.collect()
+        };
+
+        state.pending.push_back(request(1));
+        assert!(workq.grant(&mut state).is_empty());
+        assert_eq!(
+            granted(&state),
+            [None, None, Some(Service::Workloop(1))],
+            "one request wakes one thread"
+        );
+
+        state.pending.extend((2..=4).map(request));
+        assert_eq!(
+            workq
+                .grant(&mut state)
+                .iter()
+                .map(|r| r.service)
+                .collect::<Vec<_>>(),
+            [Service::Workloop(4)]
+        );
+        assert_eq!(
+            granted(&state),
+            [3, 2, 1].map(|id| Some(Service::Workloop(id)))
+        );
+    }
 }

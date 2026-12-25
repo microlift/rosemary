@@ -2,6 +2,7 @@
 //! [`crate::arm::granule`], owned and edited by the host, plus the VM map they
 //! are built from.
 
+use core::ptr::NonNull;
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,14 +12,16 @@ use machish::memory::{AddressSpace, Placement, Prot};
 use machish::raw::Word;
 
 use crate::arm::{
-    MAX_ASID, MAX_PAGE_SIZE, TLBI_VA_SHIFT, TTBR_ASID_SHIFT, USER_PAGE_SIZE, page_size, pte,
+    MAX_ASID, MAX_PAGE_SIZE, TLBI_VA_SHIFT, TTBR_ASID_SHIFT, USER_PAGE_SIZE, kernel_half,
+    page_size, pte,
 };
+use crate::frame::MAX_PAGE_INVALIDATIONS;
 use crate::hvf::HvIpa;
 use crate::phys::{PhysError, PhysMemory};
 use crate::slide::SlideInfo;
 
 /// Base of the kernel half (TTBR1), where the vector page lives.
-pub const KERNEL_BASE: u64 = 0xffff_ff80_0000_0000;
+pub const KERNEL_BASE: u64 = kernel_half::BASE;
 /// One past a 64-bit image's page zero: a hint below it is not taken, as in
 /// xnu. Fixed mappings may still go lower, which is the point.
 pub const PAGE_ZERO_END: u64 = 0x1_0000_0000;
@@ -209,9 +212,6 @@ const HOT_HOST_COPY_ROUNDS: u64 = 256;
 /// fault on each read than as a copy after every message.
 const HOT_HOST_COPY_STREAK: u32 = 4;
 
-/// Past this many pages, invalidating the whole TLB is cheaper.
-const MAX_PAGE_INVALIDATIONS: usize = 64;
-
 /// Physical memory every guest process's space draws from. Taken only
 /// briefly, and only while holding no other space's lock than one's own.
 pub type SharedPhys = Arc<Mutex<PhysMemory>>;
@@ -315,7 +315,7 @@ impl GuestSpace {
     /// The first space of a VM, which owns the kernel half's tables.
     pub fn new(phys: PhysMemory) -> Result<Self, PhysError> {
         let phys = Arc::new(Mutex::new(phys));
-        let ttbr1 = phys.lock().unwrap().alloc_page()?;
+        let ttbr1 = phys.lock().unwrap().alloc_host_page()?;
         Self::with_kernel_half(phys, ttbr1)
     }
 
@@ -420,6 +420,13 @@ impl GuestSpace {
         std::mem::take(&mut self.stale_tlb)
     }
 
+    /// Owe a full invalidation in place of one that was taken and not done,
+    /// with the pages it was to free.
+    pub fn owe_all(&mut self, freed: Vec<HvIpa>) {
+        self.invalidate_all();
+        self.stale_tlb.freed.extend(freed);
+    }
+
     /// Return pages a completed broadcast of their invalidations freed.
     pub fn reclaim(&mut self, freed: Vec<HvIpa>) {
         let mut phys = self.phys();
@@ -438,12 +445,27 @@ impl GuestSpace {
 
     /// Map one EL1-only page of kernel text at `va` in the kernel half.
     pub fn map_kernel_text(&mut self, va: u64, code: &[u8]) -> Result<(), Fault> {
-        assert!(va >= KERNEL_BASE && code.len() as u64 <= page_size());
-        let ipa = self.phys().alloc_page().map_err(|_| Fault::OutOfMemory)?;
-        let host = self.phys().host_ptr(ipa).unwrap();
-        // SAFETY: a fresh pool page of page_size() bytes.
-        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), host, code.len()) };
-        const AP_EL1_RO: u64 = 0b10 << 6;
+        assert!(code.len() as u64 <= kernel_half::PAGE_SIZE);
+        let host = self.map_kernel_page(va, pte::AP_EL1_RO)?;
+        // SAFETY: a fresh page of `PAGE_SIZE` bytes.
+        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), host.as_ptr(), code.len()) };
+        Ok(())
+    }
+
+    /// Map one zeroed page at `va` in the kernel half for EL1 to write,
+    /// never to execute. Returns where the host reaches it.
+    pub fn map_kernel_data(&mut self, va: u64) -> Result<NonNull<u8>, Fault> {
+        self.map_kernel_page(va, pte::AP_EL1_RW | pte::PXN)
+    }
+
+    fn map_kernel_page(&mut self, va: u64, access: u64) -> Result<NonNull<u8>, Fault> {
+        let index = (va - KERNEL_BASE) / kernel_half::PAGE_SIZE;
+        if index >= kernel_half::ENTRIES {
+            return Err(Fault::OutOfMemory);
+        }
+        let mut phys = self.phys();
+        let ipa = phys.alloc_host_page().map_err(|_| Fault::OutOfMemory)?;
+        let host = NonNull::new(phys.host_ptr(ipa).unwrap()).unwrap();
         let entry = (ipa & pte::ADDR_MASK)
             | pte::VALID
             | pte::TABLE_OR_PAGE
@@ -451,20 +473,16 @@ impl GuestSpace {
             | pte::SH_INNER
             | pte::AF
             | pte::UXN
-            | AP_EL1_RO;
-        let slot = self.walk(va, true)?.ok_or(Fault::OutOfMemory)?;
-        // SAFETY: `walk` returned a live level-3 slot.
-        unsafe { slot.write(entry) };
-        Ok(())
+            | access;
+        let table = phys.host_ptr(self.ttbr1).unwrap() as *mut u64;
+        // SAFETY: the kernel half's one table, `ENTRIES` long.
+        unsafe { table.add(index as usize).write(entry) };
+        Ok(host)
     }
 
     /// The level-3 slot for `va`, creating intermediate tables if `create`.
     fn walk(&mut self, va: u64, create: bool) -> Result<Option<*mut u64>, Fault> {
-        let mut table = if va >= KERNEL_BASE {
-            self.ttbr1
-        } else {
-            self.ttbr0
-        };
+        let mut table = self.ttbr0;
         if table == 0 {
             // Torn down: the process is exiting.
             return Err(Fault::Unmapped(va));

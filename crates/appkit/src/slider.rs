@@ -313,6 +313,22 @@ unsafe extern "C" fn draw_knob(cell: Id, sel: Sel) {
     unsafe { draw_knob_in(cell, sel, knob_rect_flipped(cell, sel, u8::from(flipped))) }
 }
 
+/// `-drawTickMarks`: every tick mark, in the current context.
+unsafe extern "C" fn draw_tick_marks(cell: Id, _sel: Sel) {
+    let Some((port, flipped)) = crate::cell::current_port() else {
+        return;
+    };
+    let slider = control(cell);
+    let layout = layout(slider);
+    let Some(p) = aqua::Painter::new(port, oriented(slider, layout.frame, flipped), flipped) else {
+        return;
+    };
+    let count = slider_of(slider).tick_marks as usize;
+    for tick in (0..count).filter_map(|i| layout.tick(i, count)) {
+        aqua::slider_tick(&p, oriented(slider, tick, flipped));
+    }
+}
+
 /// `-startTrackingAt:inView:`: the knob is drawn pressed until tracking stops.
 unsafe extern "C" fn start_tracking(cell: Id, _sel: Sel, _at: NSPoint, _view: Id) -> u8 {
     slider_of(control(cell)).tracking = true;
@@ -364,6 +380,7 @@ pub(crate) fn install() {
         "drawBarInside:flipped:" => draw_bar_inside,
             c"v52@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16c48";
         "drawKnob:" => draw_knob_in, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+        "drawTickMarks" => draw_tick_marks, c"v16@0:8";
         "drawKnob" => draw_knob, c"v16@0:8";
         "startTrackingAt:inView:" => start_tracking, c"c40@0:8{CGPoint=dd}16@32";
         "stopTracking:at:inView:mouseIsUp:" => stop_tracking,

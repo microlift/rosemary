@@ -1010,6 +1010,26 @@ unsafe extern "C" fn range_of_character(receiver: Id, sel: Sel, set: Id) -> NSRa
     unsafe { range_of_character_options(receiver, sel, set, 0) }
 }
 
+/// `-rangeOfComposedCharacterSequenceAtIndex:`. Past the end is Apple's range
+/// exception, which fails here by name.
+unsafe extern "C" fn range_of_composed_character(receiver: Id, _sel: Sel, index: usize) -> NSRange {
+    // SAFETY: an `NSString`.
+    let length = unsafe { api::CFStringGetLength(receiver as CFTypeRef) };
+    if index >= length as usize {
+        objc::fail!(
+            "-[NSString rangeOfComposedCharacterSequenceAtIndex:]: index {index} past the end of {length}"
+        );
+    }
+    // SAFETY: an `NSString`, and an index inside it.
+    let range = unsafe {
+        api::CFStringGetRangeOfComposedCharactersAtIndex(receiver as CFTypeRef, index as isize)
+    };
+    NSRange {
+        location: range.location as usize,
+        length: range.length as usize,
+    }
+}
+
 /// Replace `range` of a mutable string's UTF-16 units with `insertion`.
 /// Past the end is Apple's range exception, which fails here by name.
 unsafe fn splice(receiver: Id, selector: &str, range: NSRange, insertion: &[u16]) {
@@ -1370,13 +1390,24 @@ unsafe extern "C" fn get_characters(receiver: Id, sel: Sel, buffer: *mut u16) {
     }
 }
 
+/// A copy of the receiver through one of CF's case mappings, autoreleased.
+unsafe fn recased(receiver: Id, locale: Id, map: unsafe extern "C" fn(CFTypeRef, CFTypeRef)) -> Id {
+    // SAFETY: an `NSString`, a locale or nil, and the copy this makes of it.
+    unsafe {
+        let copy = api::CFStringCreateMutableCopy(std::ptr::null(), 0, receiver as CFTypeRef);
+        map(copy, locale as CFTypeRef);
+        api::CFAutorelease(copy) as Id
+    }
+}
+
 unsafe extern "C" fn lowercase(receiver: Id, _sel: Sel) -> Id {
-    // SAFETY: an `NSString`.
-    let mut whole = unsafe { bytes(receiver) };
-    whole.make_ascii_lowercase();
-    let s = corefoundation::string::from_bytes(&whole, false);
-    // SAFETY: a fresh object.
-    unsafe { api::CFAutorelease(s) as Id }
+    // SAFETY: an `NSString`; nil is Unicode's own mapping.
+    unsafe { recased(receiver, std::ptr::null_mut(), api::CFStringLowercase) }
+}
+
+unsafe extern "C" fn lowercase_with_locale(receiver: Id, _sel: Sel, locale: Id) -> Id {
+    // SAFETY: an `NSString`, and a locale or nil.
+    unsafe { recased(receiver, locale, api::CFStringLowercase) }
 }
 
 /// The receiver in a Unicode normalization form, autoreleased.
@@ -1405,12 +1436,13 @@ unsafe extern "C" fn decomposed_compatibility(receiver: Id, _sel: Sel) -> Id {
 }
 
 unsafe extern "C" fn uppercase(receiver: Id, _sel: Sel) -> Id {
-    // SAFETY: an `NSString`.
-    let mut whole = unsafe { bytes(receiver) };
-    whole.make_ascii_uppercase();
-    let s = corefoundation::string::from_bytes(&whole, false);
-    // SAFETY: a fresh object.
-    unsafe { api::CFAutorelease(s) as Id }
+    // SAFETY: an `NSString`; nil is Unicode's own mapping.
+    unsafe { recased(receiver, std::ptr::null_mut(), api::CFStringUppercase) }
+}
+
+unsafe extern "C" fn uppercase_with_locale(receiver: Id, _sel: Sel, locale: Id) -> Id {
+    // SAFETY: an `NSString`, and a locale or nil.
+    unsafe { recased(receiver, locale, api::CFStringUppercase) }
 }
 
 unsafe extern "C" fn compare(receiver: Id, _sel: Sel, other: Id) -> isize {
@@ -1981,6 +2013,8 @@ pub(crate) fn install() {
         "copyWithZone:" => copy, c"@24@0:8^v16";
         "mutableCopy" => mutable_copy, c"@16@0:8";
         "rangeOfString:" => range_of_string, c"{_NSRange=QQ}24@0:8@16";
+        "rangeOfComposedCharacterSequenceAtIndex:" => range_of_composed_character,
+            c"{_NSRange=QQ}24@0:8Q16";
         "rangeOfCharacterFromSet:" => range_of_character, c"{_NSRange=QQ}24@0:8@16";
         "rangeOfCharacterFromSet:options:" => range_of_character_options, c"{_NSRange=QQ}32@0:8@16Q24";
         "rangeOfCharacterFromSet:options:range:" => range_of_character_in_range,
@@ -1996,6 +2030,8 @@ pub(crate) fn install() {
         "componentsSeparatedByCharactersInSet:" => components_separated_by_characters, c"@24@0:8@16";
         "lowercaseString" => lowercase, c"@16@0:8";
         "uppercaseString" => uppercase, c"@16@0:8";
+        "lowercaseStringWithLocale:" => lowercase_with_locale, c"@24@0:8@16";
+        "uppercaseStringWithLocale:" => uppercase_with_locale, c"@24@0:8@16";
         "precomposedStringWithCanonicalMapping" => precomposed_canonical, c"@16@0:8";
         "decomposedStringWithCanonicalMapping" => decomposed_canonical, c"@16@0:8";
         "precomposedStringWithCompatibilityMapping" => precomposed_compatibility, c"@16@0:8";
@@ -2097,6 +2133,50 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_mapping_is_unicodes_unless_a_locale_has_its_own() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSLocale").expect("NSLocale");
+        // SAFETY: `+localeWithLocaleIdentifier:` is `id (Class, SEL, id)`.
+        let locale = unsafe {
+            objc::msg_send!(
+                objc::class::ptr(class) as Id,
+                objc::sel::get("localeWithLocaleIdentifier:"),
+                from_str("tr_TR") => Id; Id
+            )
+        };
+        let (none, sel) = (std::ptr::null_mut(), objc::sel::get("description"));
+        // SAFETY: strings, and a locale or nil.
+        unsafe {
+            assert_eq!(
+                bytes(lowercase(from_str("\u{c9}TE"), sel)),
+                "\u{e9}te".as_bytes()
+            );
+            assert_eq!(
+                bytes(uppercase_with_locale(from_str("i\u{df}"), sel, none)),
+                b"ISS"
+            );
+            assert_eq!(
+                bytes(uppercase_with_locale(from_str("i\u{df}"), sel, locale)),
+                "\u{130}SS".as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn a_composed_character_covers_its_combining_marks() {
+        crate::bootstrap();
+        // SAFETY: a string, and an index inside it.
+        let range = unsafe {
+            range_of_composed_character(
+                from_str("ae\u{301}b"),
+                objc::sel::get("rangeOfComposedCharacterSequenceAtIndex:"),
+                2,
+            )
+        };
+        assert_eq!((range.location, range.length), (1, 2));
+    }
 
     #[test]
     fn standard_compare_orders_numbers_by_value_and_ignores_case() {

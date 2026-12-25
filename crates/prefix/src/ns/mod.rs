@@ -145,19 +145,26 @@ fn published_file(
 /// unset - the order a guest's own `getenv("HOME")` would see, so the two agree
 /// about where a save file goes.
 pub fn host_home_directory() -> String {
+    known_host_home().unwrap_or_else(|| "/".to_string())
+}
+
+/// [`host_home_directory`], or `None` for a user the host knows no home for.
+pub(crate) fn known_host_home() -> Option<String> {
     if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-        return home.to_string_lossy().into_owned();
+        return Some(home.to_string_lossy().into_owned());
     }
     // SAFETY: `getpwuid` returns a pointer into the library's own storage,
     // valid until the next call to it - which this makes before returning.
     unsafe {
         let passwd = libc::getpwuid(libc::getuid());
         if passwd.is_null() || (*passwd).pw_dir.is_null() {
-            return "/".to_string();
+            return None;
         }
-        std::ffi::CStr::from_ptr((*passwd).pw_dir)
-            .to_string_lossy()
-            .into_owned()
+        Some(
+            std::ffi::CStr::from_ptr((*passwd).pw_dir)
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 }
 

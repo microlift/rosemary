@@ -6,6 +6,7 @@ use objc::object::Id;
 use objc::sel::Sel;
 
 use crate::define::{class_methods, methods};
+use crate::props::properties;
 
 #[repr(C)]
 pub struct Layer {
@@ -97,34 +98,26 @@ fn metal_layer_of<'a>(receiver: Id) -> &'a mut MetalLayer {
     unsafe { &mut *(receiver as *mut MetalLayer) }
 }
 
-/// `+[CALayer layer]`, autoreleased as a `+`-less constructor is.
+/// `+[CALayer layer]`: `alloc`, `init` and `autorelease`, so that a subclass's
+/// `-init` runs.
 unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
-    // SAFETY: `class` is `CALayer` or one of its declared subclasses.
-    let object = unsafe {
-        objc::object::create_instance(
+    // SAFETY: `class` is `CALayer` or a subclass, and the object is this
+    // call's to give away.
+    unsafe {
+        let object = objc::object::create_instance(
             objc::class::from_ptr(class as *const objc::class::Class).expect("a class"),
             0,
-        )
-    };
-    let layer = layer_of(object);
-    layer.contents_scale = 1.0;
-    layer.view = std::ptr::null_mut();
-    layer.delegate = std::ptr::null_mut();
-    layer.bounds = NSRect::default();
-    layer.mask = std::ptr::null_mut();
-    layer.opaque = 0;
-    layer.needs_display = 0;
-    layer.needs_layout = 0;
-    layer.needs_display_on_bounds_change = 0;
-    if objc::class::lookup(c"CAMetalLayer").is_some_and(|metal| {
-        // SAFETY: the receiver of a class method is a class object.
-        unsafe { objc::class::from_ptr(class as *const objc::class::Class) }.is_some_and(|actual| {
-            actual
-                .chain()
-                .any(|candidate| std::ptr::eq(candidate, metal))
-        })
-    }) {
-        let metal = metal_layer_of(object);
+        );
+        let object = objc::msg_send!(object, objc::sel::get("init"); Id);
+        corefoundation::api::CFAutorelease(object as corefoundation::base::CFTypeRef) as Id
+    }
+}
+
+/// `-init`: the defaults that are not zero.
+unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
+    layer_of(receiver).contents_scale = 1.0;
+    if is_metal(receiver) {
+        let metal = metal_layer_of(receiver);
         // CAMetalLayer, unlike CALayer, defaults to opaque. The guest can
         // opt into alpha through -setOpaque: and the presenter must honor it.
         metal.layer.opaque = 1;
@@ -132,8 +125,7 @@ unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
         metal.framebuffer_only = 1;
         metal.display_sync_enabled = 1;
     }
-    // SAFETY: a fresh object this call owns.
-    unsafe { corefoundation::api::CFAutorelease(object as corefoundation::base::CFTypeRef) as Id }
+    receiver
 }
 
 /// Record which view holds `layer`, as `-[NSView setLayer:]` decides it.
@@ -211,6 +203,9 @@ fn store_bounds(receiver: Id, bounds: NSRect) {
     let layer = layer_of(receiver);
     let changed = layer.bounds != bounds;
     layer.bounds = bounds;
+    if changed {
+        invalidate_layout(receiver);
+    }
     if changed && layer.needs_display_on_bounds_change != 0 {
         // SAFETY: a layer of this crate's.
         unsafe { set_needs_display(receiver, objc::sel::get("setNeedsDisplay")) };
@@ -443,22 +438,81 @@ unsafe extern "C" fn draw_in_context(receiver: Id, _sel: Sel, context: *const c_
     }
 }
 
-/// `-setNeedsDisplay`. A view's layer is displayed in its window's next display
-/// pass, which is where a layer that needs display is sent `-display`.
+/// `-setNeedsDisplay`. The layer is sent `-display` in the next display pass
+/// of the window it is in: with its view if it is a view's own, and in
+/// [`commit`] if it is somewhere below one.
 unsafe extern "C" fn set_needs_display(receiver: Id, _sel: Sel) {
     let layer = layer_of(receiver);
     layer.needs_display = 1;
-    if !layer.view.is_null() {
+    if layer.view.is_null() {
+        schedule_commit(receiver);
+    } else {
         crate::backing::needs_display(layer.view);
     }
+}
+
+/// `-setNeedsDisplayInRect:`. A layer is displayed whole, whatever part of it
+/// asked.
+unsafe extern "C" fn set_needs_display_in_rect(receiver: Id, sel: Sel, _rect: NSRect) {
+    // SAFETY: as this method's own caller guarantees.
+    unsafe { set_needs_display(receiver, sel) };
+}
+
+/// Have the layer tree `layer` is in committed in the next display pass, if a
+/// view shows it.
+fn schedule_commit(layer: Id) {
+    let view = crate::coreanimation::owning_view(layer);
+    if !view.is_null() {
+        crate::backing::layers_need_commit(view);
+    }
+}
+
+/// Have `layer` lay its sublayers out in the next display pass, as Core
+/// Animation does when its bounds or its sublayers change.
+pub(crate) fn invalidate_layout(layer: Id) {
+    if is_layer(layer) {
+        layer_of(layer).needs_layout = 1;
+        schedule_commit(layer);
+    }
+}
+
+/// Lay out, then display, each layer of `root`'s tree that needs it: the half
+/// of a transaction's commit that calls into the program. Layers of other
+/// views are those views' to commit.
+pub(crate) fn commit(root: Id) {
+    for_each_in_tree(root, &mut |layer| {
+        // SAFETY: a live layer.
+        unsafe { layout_if_needed(layer, objc::sel::get("layoutIfNeeded")) };
+    });
+    for_each_in_tree(root, &mut |layer| {
+        // SAFETY: a live layer.
+        unsafe { display_if_needed(layer, objc::sel::get("displayIfNeeded")) };
+    });
+}
+
+/// Calls `f` on `root` and the layers below it, parents first, each kept alive
+/// across its call. `f` may change the tree: sublayers are read after it.
+fn for_each_in_tree(root: Id, f: &mut dyn FnMut(Id)) {
+    if !is_layer(root) {
+        return;
+    }
+    objc::arc::retain(root);
+    f(root);
+    let sublayers = crate::coreanimation::retained_sublayers(root);
+    for layer in sublayers {
+        if layer_of(layer).view.is_null() {
+            for_each_in_tree(layer, f);
+        }
+        objc::arc::release(layer);
+    }
+    objc::arc::release(root);
 }
 
 unsafe extern "C" fn needs_display(receiver: Id, _sel: Sel) -> u8 {
     layer_of(receiver).needs_display
 }
 
-/// `-displayIfNeeded`. There is no transaction commit to do this implicitly,
-/// so a layer is only redrawn when asked.
+/// `-displayIfNeeded`.
 unsafe extern "C" fn display_if_needed(receiver: Id, _sel: Sel) {
     if layer_of(receiver).needs_display != 0 {
         send_void(receiver, "display");
@@ -477,7 +531,7 @@ unsafe extern "C" fn layout_sublayers(receiver: Id, _sel: Sel) {
 }
 
 unsafe extern "C" fn set_needs_layout(receiver: Id, _sel: Sel) {
-    layer_of(receiver).needs_layout = 1;
+    invalidate_layout(receiver);
 }
 
 unsafe extern "C" fn needs_layout(receiver: Id, _sel: Sel) -> u8 {
@@ -673,6 +727,7 @@ pub(crate) fn install() {
         "layer" => new_layer, c"@16@0:8";
     });
     methods!(class, {
+        "init" => init, c"@16@0:8";
         "contentsScale" => contents_scale, c"d16@0:8";
         "setContentsScale:" => set_contents_scale, c"v24@0:8d16";
         "autoresizingMask" => autoresizing_mask, c"I16@0:8";
@@ -688,6 +743,7 @@ pub(crate) fn install() {
         "display" => display, c"v16@0:8";
         "drawInContext:" => draw_in_context, c"v24@0:8^{CGContext=}16";
         "setNeedsDisplay" => set_needs_display, c"v16@0:8";
+        "setNeedsDisplayInRect:" => set_needs_display_in_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "needsDisplay" => needs_display, c"c16@0:8";
         "setNeedsDisplayOnBoundsChange:" => set_needs_display_on_bounds_change, c"v20@0:8c16";
         "needsDisplayOnBoundsChange" => needs_display_on_bounds_change, c"c16@0:8";
@@ -707,6 +763,9 @@ pub(crate) fn install() {
         // FIXME (ACCURACY): the compositor never antialiases a layer's edges,
         // so which edges may be is not kept.
         "setEdgeAntialiasingMask:" => ignore_integer, c"v20@0:8I16";
+    });
+    properties!(class, {
+        copied "name", "setName:";
     });
     let metal = objc::class::lookup(c"CAMetalLayer").expect("declared before its methods");
     methods!(metal, {
@@ -741,6 +800,13 @@ unsafe extern "C" fn ignore_integer(_receiver: Id, _sel: Sel, _value: u32) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn send_id(receiver: Id, name: &str, argument: Id) {
+        // SAFETY: a `void (id, SEL, id)` method on a live layer.
+        unsafe {
+            objc::msg_send!(receiver, objc::sel::get(name), argument => Id; ());
+        }
+    }
 
     fn layer() -> Id {
         crate::bootstrap();
@@ -988,6 +1054,53 @@ mod tests {
             display(layer, sel);
         }
         assert_eq!(take_calls(), ["displayLayer:"]);
+    }
+
+    /// A commit displays a flagged layer wherever it is in the tree, and lays
+    /// out one whose bounds changed, before displaying anything.
+    #[test]
+    fn a_commit_reaches_the_sublayers_that_need_it() {
+        let (root, root_delegate) = layer_with_delegate(c"RosemaryCommitRootDelegate", false);
+        let (child, child_delegate) = layer_with_delegate(c"RosemaryCommitChildDelegate", true);
+        send_id(root, "addSublayer:", child);
+        let mut bounds = NSRect::default();
+        bounds.size.width = 8.0;
+        // SAFETY: a live layer.
+        unsafe { set_bounds(root, objc::sel::get("setBounds:"), bounds) };
+        send_void(child, "setNeedsDisplay");
+        take_calls();
+        commit(root);
+        assert_eq!(
+            take_calls(),
+            ["layoutSublayersOfLayer:", "displayLayer:"],
+            "the root is laid out and the child displayed"
+        );
+        commit(root);
+        assert!(take_calls().is_empty(), "and neither is owed again");
+        for object in [root_delegate, child_delegate] {
+            objc::arc::release(object);
+        }
+    }
+
+    #[test]
+    fn an_initialized_layer_has_the_defaults_of_a_made_one() {
+        objc::bootstrap();
+        crate::bootstrap();
+        for name in [c"CALayer", c"CAMetalLayer"] {
+            let class = objc::class::lookup(name).expect("a layer class");
+            let layer = objc::object::create_instance(class, 0);
+            send_void(layer, "init");
+            assert_eq!(contents_scale_of(layer), 1.0);
+            objc::arc::release(layer);
+        }
+    }
+
+    #[test]
+    fn a_layers_name_is_copied_and_read_back() {
+        let layer = layer();
+        let name = foundation::string::from_str("content");
+        send_id(layer, "setName:", name);
+        assert_eq!(crate::props::object(layer, "name"), name);
     }
 
     #[test]

@@ -12,6 +12,8 @@ use crate::hvf::{self, HvError, HvIpa};
 const POOL_IPA: HvIpa = 0x4000_0000;
 /// Stage-2 mappings are made at the host's page size.
 pub const HOST_PAGE: u64 = 0x4000;
+/// The pool's page at the 4 KiB granule, the only one smaller than the host's.
+const PAGE_4K: u64 = 0x1000;
 
 /// A host region visible to the guest at `ipa`.
 struct Region {
@@ -83,6 +85,17 @@ impl std::fmt::Display for PhysError {
     }
 }
 
+/// Take the 4 KiB pages of one whole host page out of `free`, if it holds
+/// all of any. Sorts it, so only for when the rest of the pool is used up.
+fn take_host_page(free: &mut Vec<HvIpa>) -> Option<HvIpa> {
+    const PAGES: usize = (HOST_PAGE / PAGE_4K) as usize;
+    free.sort_unstable();
+    let at = free.windows(PAGES).position(|run| {
+        run[0].is_multiple_of(HOST_PAGE) && run[PAGES - 1] == run[0] + HOST_PAGE - PAGE_4K
+    })?;
+    free.drain(at..at + PAGES).next()
+}
+
 impl PhysMemory {
     /// Reserve `pool_size` bytes of host memory for guest RAM and map it at
     /// [`POOL_IPA`]. The host commits pages only as the guest touches them.
@@ -133,6 +146,26 @@ impl PhysMemory {
         }
         let ipa = self.pool.ipa + self.pool_used;
         self.pool_used += page_size();
+        Ok(ipa)
+    }
+
+    /// Zeroed pool memory of one host page, aligned to it, which is never freed.
+    pub fn alloc_host_page(&mut self) -> Result<HvIpa, PhysError> {
+        if page_size() == HOST_PAGE {
+            return self.alloc_page();
+        }
+        while !self.pool_used.is_multiple_of(HOST_PAGE) {
+            self.free_pages.push(self.pool.ipa + self.pool_used);
+            self.pool_used += page_size();
+        }
+        if self.pool_used + HOST_PAGE > self.pool.size {
+            let ipa = take_host_page(&mut self.free_pages).ok_or(PhysError::OutOfMemory)?;
+            // SAFETY: free pool pages, which are contiguous in our own mapping too.
+            unsafe { core::ptr::write_bytes(self.host_ptr(ipa).unwrap(), 0, HOST_PAGE as usize) };
+            return Ok(ipa);
+        }
+        let ipa = self.pool.ipa + self.pool_used;
+        self.pool_used += HOST_PAGE;
         Ok(ipa)
     }
 
@@ -756,6 +789,18 @@ mod tests {
         };
         assert_ne!(p, libc::MAP_FAILED);
         p as u64
+    }
+
+    #[test]
+    fn a_host_page_is_taken_from_free_pages_only_when_all_of_it_is_free() {
+        // Four adjacent pages that straddle two host pages, then a whole one.
+        let mut free = vec![
+            0xb000, 0x9000, 0x3000, 0x8000, 0x4000, 0xa000, 0x5000, 0x2000,
+        ];
+        assert_eq!(take_host_page(&mut free), Some(0x8000));
+        assert_eq!(free, [0x2000, 0x3000, 0x4000, 0x5000]);
+        assert_eq!(take_host_page(&mut free), None);
+        assert_eq!(free.len(), 4);
     }
 
     #[test]

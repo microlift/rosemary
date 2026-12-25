@@ -9,7 +9,10 @@
 //! vCPUs take, and queues the ones that changed; a vCPU retires them on its
 //! next exit. A guest can only reach memory mapped at a recycled address
 //! after learning the address, so IOKit replies carrying an address in a
-//! watched region check it at once. Until a region is retired, the companion
+//! watched region check it at once. A thread that checks must find every
+//! changed region still watched, queued or being retired, whatever other
+//! threads do meanwhile, or it takes the new address back to the guest while
+//! the old memory is still there. Until a region is retired, the companion
 //! reaches it through a [`HostView`], which shows what the guest still sees.
 
 use std::collections::BTreeMap;
@@ -116,7 +119,7 @@ impl Index {
 /// Regions watched and regions found stale; [`WATCH`] is the process's.
 struct Watch {
     watched: Mutex<Index>,
-    /// Regions found stale and not yet retired, by IPA.
+    /// Regions found stale and not yet retired, by IPA. Locked after `watched`.
     stale: Mutex<Vec<HvIpa>>,
     /// Whether `stale` is nonempty; changed only with it locked.
     pending: AtomicBool,
@@ -176,11 +179,15 @@ impl Watch {
     }
 
     fn add(&self, ipa: HvIpa, mapping: HostMapping) {
-        let mut index = self.watched.lock().unwrap();
-        index.longest = index.longest.max(mapping.size);
-        index
-            .by_host
-            .insert((mapping.host, ipa), Arc::new(Watched { ipa, mapping }));
+        let key = (mapping.host, ipa);
+        let watched = Arc::new(Watched { ipa, mapping });
+        {
+            let mut index = self.watched.lock().unwrap();
+            index.longest = index.longest.max(watched.mapping.size);
+            index.by_host.insert(key, watched.clone());
+        }
+        // A reply checked since the capture could not find this region.
+        self.check(&[watched]);
     }
 
     fn stale_pending(&self) -> bool {
@@ -217,29 +224,26 @@ impl Watch {
             return;
         }
         // Only the check that stops watching a region queues it, so one two
-        // checks find at once is queued once.
-        let mut queued = Vec::new();
-        {
-            let mut index = self.watched.lock().unwrap();
-            for w in changed {
-                let key = (w.mapping.host, w.ipa);
-                if index
-                    .by_host
-                    .get(&key)
-                    .is_some_and(|now| Arc::ptr_eq(now, w))
-                {
-                    index.by_host.remove(&key);
-                    queued.push(w.ipa);
-                }
+        // checks find at once is queued once. Both under the one lock, so
+        // that no other check finds it neither watched nor queued.
+        let mut index = self.watched.lock().unwrap();
+        let mut stale = self.stale.lock().unwrap();
+        let queued = stale.len();
+        for w in changed {
+            let key = (w.mapping.host, w.ipa);
+            if index
+                .by_host
+                .get(&key)
+                .is_some_and(|now| Arc::ptr_eq(now, w))
+            {
+                index.by_host.remove(&key);
+                stale.push(w.ipa);
             }
         }
-        if queued.is_empty() {
-            return;
+        if stale.len() != queued {
+            crate::stats::count(crate::stats::Event::RetireFound);
+            self.pending.store(true, Ordering::Release);
         }
-        crate::stats::count(crate::stats::Event::RetireFound);
-        let mut stale = self.stale.lock().unwrap();
-        stale.extend(queued);
-        self.pending.store(true, Ordering::Release);
     }
 
     fn check_addresses_in(&self, bytes: &[u8]) {
@@ -500,16 +504,18 @@ mod tests {
         assert_eq!(r, -1);
     }
 
-    /// What makes holding the object necessary: unheld, a replacement's id
-    /// is the original's.
+    /// What makes holding the object necessary: unheld, a later object gets a
+    /// freed one's id. How many are freed in between depends on xnu's per-CPU
+    /// caches, so this looks for any of them.
     #[test]
     fn unheld_object_ids_are_recycled() {
         const ATTEMPTS: usize = 1024;
         let host = map_shared(0, HOST_PAGE);
+        let mut freed = Vec::new();
         let recycled = (0..ATTEMPTS).any(|_| {
-            let before = host_identity(host, HOST_PAGE);
-            recycle(host, HOST_PAGE);
-            host_identity(host, HOST_PAGE) == before
+            freed.push(host_identity(host, HOST_PAGE).unwrap());
+            map_shared(host, HOST_PAGE);
+            freed.contains(&host_identity(host, HOST_PAGE).unwrap())
         });
         assert!(recycled);
     }
@@ -576,6 +582,56 @@ mod tests {
         watch.check_addresses_in(&(host + HOST_PAGE).to_le_bytes());
         watch.check_addresses_in(&host.to_le_bytes()[..7]);
         assert!(!watch.stale_pending());
+    }
+
+    /// As a driver can replace memory between the capture and the watch.
+    #[test]
+    fn a_region_replaced_before_it_is_watched_is_retired() {
+        let watch = Watch::new();
+        let host = map_shared(0, HOST_PAGE);
+        let driver = alias(host, HOST_PAGE);
+        let mapping = HostMapping::capture(host, HOST_PAGE, true).unwrap();
+        // SAFETY: the test's own second mapping.
+        assert_eq!(
+            unsafe { libc::munmap(driver as *mut _, HOST_PAGE as usize) },
+            0
+        );
+        recycle(host, HOST_PAGE);
+        watch.add(0x1000, mapping);
+        assert_eq!(watch.take_stale(), [0x1000]);
+    }
+
+    /// However another check of the same region is going, a thread that checks
+    /// the address it was given knows something is stale before it goes on.
+    #[test]
+    fn a_reply_check_never_misses_a_region_a_sweep_is_queueing() {
+        const ROUNDS: usize = 4000;
+        let watch = Watch::new();
+        let (start, end) = (Barrier::new(2), Barrier::new(2));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..ROUNDS {
+                    start.wait();
+                    watch.sweep();
+                    end.wait();
+                }
+            });
+            let missed = (0..ROUNDS)
+                .filter(|&round| {
+                    let host = watch_new(&watch, 0x1000, HOST_PAGE);
+                    recycle(host, HOST_PAGE);
+                    start.wait();
+                    // Spread the checks over the sweep.
+                    (0..round % 512).for_each(|_| std::hint::spin_loop());
+                    watch.check_addresses_in(&host.to_le_bytes());
+                    let missed = !watch.stale_pending();
+                    end.wait();
+                    watch.take_stale();
+                    missed
+                })
+                .count();
+            assert_eq!(missed, 0);
+        });
     }
 
     /// Sweeps and reply checks racing over the same changed regions queue

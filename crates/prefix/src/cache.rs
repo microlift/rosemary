@@ -11,6 +11,7 @@ pub struct Cache {
 
 /// `ROSEMARY_ROOTFS_CACHE`, then `$XDG_CACHE_HOME/rosemary/rootfs`, then
 /// `$HOME/.cache/rosemary/rootfs` - the same shape as the shader cache's.
+/// [`Cache::from_env`] takes an unset `$HOME` from the password database.
 pub fn base_directory_from(
     override_directory: Option<OsString>,
     xdg_cache_home: Option<OsString>,
@@ -44,7 +45,8 @@ impl Cache {
         base_directory_from(
             std::env::var_os("ROSEMARY_ROOTFS_CACHE"),
             std::env::var_os("XDG_CACHE_HOME"),
-            std::env::var_os("HOME"),
+            // A guest may `execve` a child with any environment it likes.
+            crate::ns::known_host_home().map(OsString::from),
         )
         .map(Cache::at)
     }

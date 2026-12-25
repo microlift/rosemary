@@ -138,6 +138,25 @@ fn image_of<'a>(receiver: Id) -> &'a mut Image {
     unsafe { &mut *(receiver as *mut Image) }
 }
 
+/// The size `receiver` reports. An image made without one takes its first
+/// representation's when it is first asked, and keeps it.
+fn settled_size(receiver: Id) -> NSSize {
+    let image = image_of(receiver);
+    // SAFETY: null or the array `-addRepresentation:` made.
+    let reps = unsafe { corefoundation::collections::array(image.reps as *const c_void) };
+    if image.size == NSSize::default()
+        && let Some(first) = reps.and_then(|reps| reps.values.first())
+    {
+        // SAFETY: `-size` is `NSSize (id, SEL)` on a representation.
+        image.size = unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) -> NSSize =
+                std::mem::transmute(objc::msg::entry());
+            f(*first as Id, objc::sel::get("size"))
+        };
+    }
+    image.size
+}
+
 /// `NSCompositingOperationCopy`.
 const COMPOSITE_COPY: usize = 1;
 
@@ -164,7 +183,7 @@ fn pixel_extent(size: NSSize) -> Option<(usize, usize)> {
 /// starting from what it already shows, until `-unlockFocus`.
 unsafe extern "C" fn lock_focus_flipped(receiver: Id, _sel: Sel, flipped: u8) {
     let image = image_of(receiver);
-    let Some((width, height)) = pixel_extent(image.size) else {
+    let Some((width, height)) = pixel_extent(settled_size(receiver)) else {
         return;
     };
     let key = receiver as usize;
@@ -312,7 +331,7 @@ fn is_image(object: Id) -> bool {
 /// differ, and a cursor's point is in points.
 pub fn declared_size(object: Id) -> NSSize {
     match is_image(object) {
-        true => image_of(object).size,
+        true => settled_size(object),
         false => NSSize::default(),
     }
 }
@@ -840,7 +859,7 @@ unsafe extern "C" fn copy_with_zone(receiver: Id, _sel: Sel, _zone: *mut c_void)
 }
 
 unsafe extern "C" fn size(receiver: Id, _sel: Sel) -> NSSize {
-    image_of(receiver).size
+    settled_size(receiver)
 }
 
 unsafe extern "C" fn set_size(receiver: Id, _sel: Sel, size: NSSize) {
@@ -853,7 +872,7 @@ unsafe extern "C" fn alignment_rect(receiver: Id, _sel: Sel) -> NSRect {
         true => image.alignment_rect,
         false => NSRect {
             origin: NSPoint::default(),
-            size: image.size,
+            size: settled_size(receiver),
         },
     }
 }
@@ -927,9 +946,10 @@ fn draw(
     let Some((width, height, pixels)) = crate::graphics::image_bgra(cg_image) else {
         return;
     };
+    let size = settled_size(receiver);
     let whole = from.size.width <= 0.0 || from.size.height <= 0.0;
     let pieces = match whole && image.cap_insets != EdgeInsets::default() {
-        true => nine_parts(image.size, image.cap_insets, destination, respect_flipped),
+        true => nine_parts(size, image.cap_insets, destination, respect_flipped),
         false => vec![(destination, from)],
     };
     for (destination, from) in pieces {
@@ -937,7 +957,7 @@ fn draw(
             &pixels,
             width,
             height,
-            image.size,
+            size,
             destination,
             from,
             operation,
@@ -1097,7 +1117,7 @@ pub unsafe extern "C" fn NSDrawNinePartImage(
             width: 0.0,
             height: 0.0,
         },
-        false => image_of(image).size,
+        false => settled_size(image),
     };
     let (tl, br) = (size(top_left), size(bottom_right));
     let x = [
@@ -1313,6 +1333,40 @@ mod tests {
         NSRect {
             origin: NSPoint { x, y },
             size: NSSize { width, height },
+        }
+    }
+
+    #[test]
+    fn an_image_without_a_size_keeps_its_first_representations() {
+        crate::bootstrap();
+        let instance = |name| objc::object::create_instance(objc::class::lookup(name).unwrap(), 0);
+        let sized = |width, height| {
+            let rep = instance(c"NSBitmapImageRep");
+            // SAFETY: `-setSize:` is `void (id, SEL, NSSize)`.
+            unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, NSSize) =
+                    std::mem::transmute(objc::msg::entry());
+                f(rep, objc::sel::get("setSize:"), NSSize { width, height });
+            }
+            rep
+        };
+        let sel = objc::sel::get("size");
+        let (small, large) = (sized(32.0, 16.0), sized(100.0, 50.0));
+        // SAFETY: this module's own methods, on images made here.
+        unsafe {
+            let image = init_with_size(instance(c"NSImage"), sel, NSSize::default());
+            assert_eq!(size(image, sel), NSSize::default());
+            add_representation(image, sel, small);
+            add_representation(image, sel, large);
+            assert_eq!(size(image, sel).width, 32.0);
+
+            let told = NSSize {
+                width: 7.0,
+                height: 8.0,
+            };
+            let image = init_with_size(instance(c"NSImage"), sel, told);
+            add_representation(image, sel, small);
+            assert_eq!(size(image, sel), told);
         }
     }
 

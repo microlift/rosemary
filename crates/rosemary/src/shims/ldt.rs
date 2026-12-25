@@ -26,6 +26,7 @@ pub fn emulation_provider() -> SyntheticDylib {
     // Imports name libSystem, which re-exports libsystem_kernel's definition.
     lib.flat(true)
         .define_fn("_i386_set_ldt", i386_set_ldt as *const ());
+    super::fenv::provide(&mut lib);
     lib
 }
 

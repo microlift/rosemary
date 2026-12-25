@@ -3158,7 +3158,7 @@ fn stage_native_scene_source_effective(
         let output =
             BackingImageLease::create_for_window(gpu, frame.window as usize, &description)?;
         let overlay = [appkit::backing::GpuOverlay {
-            picture: Arc::clone(picture),
+            picture: appkit::backing::GpuPicture::Dmabuf(Arc::clone(picture)),
             view: layer.id & !appkit::backing::NATIVE_SOURCE_BIT,
             rect: appkit::backing::Rect {
                 x: -i64::from(native.dma_sample.map_or(0, |sample| sample.crop_x)),
@@ -4308,21 +4308,21 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
 }
 
 impl Swapchain {
-    /// Move an obsolete direct drawable to its WSI submit fence so that a
-    /// source cannot be released while the GPU is still copying from it.
+    /// Return a replaced drawable if its copy has finished so a thread
+    /// in `nextDrawable` need not wait for the next poll.
     fn retire_direct(&mut self) {
         let Some(mut direct) = self.direct.take() else {
             return;
         };
         if let Some(slot) = direct.submitted_slot
             && self.frames[slot].submitted
+            && !matches!(self.gpu.fence_signaled(self.frames[slot].done), Ok(true))
         {
             debug_assert!(self.frames[slot].source.is_none());
             debug_assert!(self.frames[slot].backing.is_none());
             self.frames[slot].source = direct.owner.take();
             self.frames[slot].backing = direct.backing.take();
         }
-        // An unsubmitted drawable or a completed WSI copy is safe to release.
     }
 
     fn queue_direct(

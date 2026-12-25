@@ -388,87 +388,63 @@ pub mod entry {
         }
     }
 
+    /// The unit of `st_blocks`.
+    const BLOCK: i64 = 512;
+
+    /// Reserves space without changing the file's size, as Darwin does.
     unsafe fn preallocate(fd: libc::c_int, store: *mut Fstore) -> libc::c_int {
+        let fail = |error| {
+            crate::errno::set(error);
+            -1
+        };
         if store.is_null() {
-            crate::errno::set(libc::EINVAL);
-            return -1;
+            return fail(libc::EINVAL);
         }
         // SAFETY: the caller supplied the readable and writable `fstore_t`.
         let request = unsafe { *store };
+        // The offset is on the volume, a hint for where to look for space.
+        let offset_fits = match request.posmode {
+            preallocate::F_PEOFPOSMODE => request.offset == 0,
+            preallocate::F_VOLPOSMODE => request.offset > 0,
+            _ => false,
+        };
+        if !offset_fits {
+            return fail(libc::EINVAL);
+        }
+        // SAFETY: as above.
         unsafe { (*store).bytes_allocated = 0 };
-        if !matches!(
-            request.flags,
-            preallocate::F_ALLOCATECONTIG | preallocate::F_ALLOCATEALL
-        ) || request.offset < 0
-            || request.length < 0
-        {
-            crate::errno::set(libc::EINVAL);
-            return -1;
+        if request.length < 0 {
+            return fail(libc::EINVAL);
         }
-        let offset = match request.posmode {
-            preallocate::F_PEOFPOSMODE => {
-                let mut status: libc::stat = unsafe { std::mem::zeroed() };
-                // SAFETY: `status` is writable and `fd` is the caller's descriptor.
-                if unsafe { libc::fstat(fd, &mut status) } < 0 {
-                    return -1;
-                }
-                match status.st_size.checked_add(request.offset) {
-                    Some(offset) => offset,
-                    None => {
-                        crate::errno::set(libc::EOVERFLOW);
-                        return -1;
-                    }
-                }
-            }
-            preallocate::F_VOLPOSMODE => request.offset,
-            _ => {
-                crate::errno::set(libc::EINVAL);
-                return -1;
-            }
-        };
-        // `posix_fallocate` returns an errno value directly.
-        let error = unsafe { libc::posix_fallocate(fd, offset, request.length) };
-        if error == libc::EOPNOTSUPP {
-            // SAFETY: as above.
-            return unsafe { extend_instead(fd, offset, request.length, store) };
+        if request.length == 0 {
+            return 0;
         }
-        if error != 0 {
-            crate::errno::set(error);
-            return -1;
-        }
-        unsafe { (*store).bytes_allocated = request.length };
-        0
-    }
-
-    /// `F_PREALLOCATE` on a file system that cannot reserve blocks, such as
-    /// FreeBSD's ZFS, which is copy-on-write and refuses `posix_fallocate`.
-    ///
-    /// FIXME (ACCURACY): the file reaches the size `posix_fallocate` would have
-    /// given it, but no space is reserved, so a later write can still fail
-    /// with `ENOSPC`.
-    ///
-    /// # Safety
-    ///
-    /// `store` is the caller's writable `fstore_t`.
-    unsafe fn extend_instead(
-        fd: libc::c_int,
-        offset: libc::off_t,
-        length: libc::off_t,
-        store: *mut Fstore,
-    ) -> libc::c_int {
-        let Some(end) = offset.checked_add(length) else {
-            crate::errno::set(libc::EFBIG);
-            return -1;
-        };
+        // SAFETY: zero is a valid `stat`, which `fstat` overwrites.
         let mut status: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `status` is writable and `fd` is the caller's descriptor.
         if unsafe { libc::fstat(fd, &mut status) } < 0 {
             return -1;
         }
-        // SAFETY: the caller's descriptor; only ever grown.
-        if status.st_size < end && unsafe { libc::ftruncate(fd, end) } < 0 {
-            return -1;
+        let end = status.st_size.max(status.st_blocks.saturating_mul(BLOCK));
+        let length = match request.posmode {
+            preallocate::F_PEOFPOSMODE => request.length,
+            // The length of the whole file, rather than of what is added.
+            _ => request.length - end,
+        };
+        if length < 0 {
+            return fail(libc::EINVAL);
         }
+        if length > 0
+            && let Err(error) = starnix::fs::reserve(fd, end, length)
+        {
+            // FIXME (ACCURACY): nothing is reserved, so a later write can still
+            // fail with `ENOSPC`. FreeBSD can reserve only by growing the file,
+            // and some filesystems not at all.
+            if error.kind() != std::io::ErrorKind::Unsupported {
+                return fail(error.raw_os_error().unwrap_or(libc::EIO));
+            }
+        }
+        // SAFETY: as above.
         unsafe { (*store).bytes_allocated = length };
         0
     }
@@ -697,22 +673,27 @@ mod tests {
         assert_eq!(flags_to_guest(host), guest);
     }
 
-    #[test]
-    #[cfg(not(target_os = "macos"))]
-    fn f_preallocate_allocates_from_the_end_of_file() {
+    /// `F_PREALLOCATE` on a new file of `size` bytes: what it returned, the bytes
+    /// it reports allocated, and the file's size afterwards.
+    fn preallocated(size: u64, posmode: i32, offset: i64, length: i64) -> (i32, i64, u64) {
         use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
 
         let path = std::env::temp_dir().join(format!(
             "rosemary-preallocate-{}-{}",
             std::process::id(),
-            std::thread::current().name().unwrap_or("test")
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let file = std::fs::File::create(&path).expect("a temporary file");
+        std::fs::remove_file(path).expect("the file just made");
+        file.set_len(size).expect("a sized file");
         let mut store = Fstore {
             flags: preallocate::F_ALLOCATEALL,
-            posmode: preallocate::F_PEOFPOSMODE,
-            length: 102_400,
-            ..Fstore::default()
+            posmode,
+            offset,
+            length,
+            bytes_allocated: -1,
         };
         // SAFETY: a live descriptor and writable Darwin `fstore_t`.
         let result = unsafe {
@@ -722,42 +703,32 @@ mod tests {
                 (&raw mut store) as usize,
             )
         };
-        assert_eq!(result, 0);
-        assert_eq!(store.bytes_allocated, 102_400);
-        assert_eq!(file.metadata().unwrap().len(), 102_400);
-        drop(file);
-        let _ = std::fs::remove_file(path);
+        let size = file.metadata().unwrap().len();
+        (result, store.bytes_allocated, size)
     }
 
     #[test]
-    fn f_preallocate_inside_the_file_keeps_its_size() {
-        use std::os::fd::AsRawFd;
+    fn f_preallocate_past_the_end_keeps_the_files_size() {
+        let past_end = |size, length| preallocated(size, preallocate::F_PEOFPOSMODE, 0, length);
+        assert_eq!(past_end(0, 102_400), (0, 102_400, 0));
+        assert_eq!(past_end(8192, 4096), (0, 4096, 8192));
+        assert_eq!(past_end(8192, 0), (0, 0, 8192));
+        assert_eq!(past_end(8192, -1), (-1, 0, 8192));
+        let offset = preallocated(8192, preallocate::F_PEOFPOSMODE, 4096, 4096);
+        assert_eq!(offset, (-1, -1, 8192));
+    }
 
-        let path = std::env::temp_dir().join(format!(
-            "rosemary-preallocate-inside-{}",
-            std::process::id()
-        ));
-        let file = std::fs::File::create(&path).expect("a temporary file");
-        file.set_len(8192).expect("a sized file");
-        let mut store = Fstore {
-            flags: preallocate::F_ALLOCATEALL,
-            posmode: preallocate::F_VOLPOSMODE,
-            length: 4096,
-            ..Fstore::default()
+    /// With a volume position the length is the whole file's, and the offset is
+    /// where on the volume to look, which cannot be its first byte.
+    #[test]
+    fn f_preallocate_at_a_volume_position_takes_the_files_whole_length() {
+        let on_volume = |offset, length| {
+            let posmode = preallocate::F_VOLPOSMODE;
+            preallocated(8192, posmode, offset, length)
         };
-        // SAFETY: a live descriptor and writable Darwin `fstore_t`.
-        let result = unsafe {
-            entry::fcntl(
-                file.as_raw_fd(),
-                cmd::F_PREALLOCATE,
-                (&raw mut store) as usize,
-            )
-        };
-        assert_eq!(result, 0);
-        assert_eq!(store.bytes_allocated, 4096);
-        assert_eq!(file.metadata().unwrap().len(), 8192);
-        drop(file);
-        let _ = std::fs::remove_file(path);
+        assert_eq!(on_volume(4096, 16384), (0, 8192, 8192));
+        assert_eq!(on_volume(4096, 4096), (-1, 0, 8192));
+        assert_eq!(on_volume(0, 16384), (-1, -1, 8192));
     }
 
     /// A host-only status bit is dropped rather than reported: `F_GETFL` answers

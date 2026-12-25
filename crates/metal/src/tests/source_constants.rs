@@ -298,3 +298,35 @@ fn function_constant_reflection_is_per_entry_point() {
         objc::arc::release(library);
     }
 }
+
+#[test]
+fn specialized_function_does_not_reflect_lazy_module_constants() {
+    isolate_metal_fixture!();
+    let device = device_for_tests();
+    let name = foundation::string::from_str("output_width");
+    let mut error = std::ptr::null_mut();
+    // SAFETY: live objects created here, with no concurrent users.
+    unsafe {
+        let library = source_library(device, OPTIONAL_WIDTH, &[("BIAS".into(), "2u".into())]);
+        let constants = constant_values();
+        set_uint(constants, 3, 12);
+        let function =
+            new_function_with_constants(library, std::ptr::null(), name, constants, &mut error);
+        assert!(!function.is_null());
+        // Seed the lazy cache with the same reflection without requiring an AIR compiler.
+        let body = object::body::<Library>(library);
+        assert_eq!(body.translated.function_reflection[0].constants.len(), 1);
+        body.air.push(AirModule {
+            bitcode: Vec::new(),
+            functions: Vec::new(),
+            translation: std::sync::OnceLock::from(Ok(body.translated.clone())),
+        });
+        object::body::<Function>(function).air_module = Some(0);
+        let dictionary = send(function, "functionConstantsDictionary") as CFTypeRef;
+        assert_eq!(corefoundation::api::CFDictionaryGetCount(dictionary), 0);
+        objc::arc::release(function);
+        objc::arc::release(constants);
+        objc::arc::release(library);
+        objc::arc::release(name);
+    }
+}

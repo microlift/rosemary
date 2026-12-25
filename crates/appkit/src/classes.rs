@@ -187,6 +187,9 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
         None,
         crate::pasteboard::ITEM_INSTANCE_SIZE,
     ),
+    // What `-draggingEntered:` is passed; Apple's private class for it.
+    ("NSDragDestination", None, 0),
+    ("NSDraggingSession", None, 0),
     ("NSWorkspace", None, 0),
     ("NSRunningApplication", None, 0),
     ("NSWorkspaceOpenConfiguration", None, 0),

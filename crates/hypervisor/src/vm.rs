@@ -769,6 +769,17 @@ pub fn adopt(k: &mut Kernel, va: u64) -> bool {
 /// replaced behind the guest's back from the guest and from stage 2. Every
 /// vCPU's TLB is flushed between the two, so none can still reach the old pages.
 pub fn retire_stale_host(k: &mut Kernel) {
+    if crate::watch::stale_pending() {
+        retire_stale_host_now(k);
+    }
+}
+
+/// As [`retire_stale_host`], also waiting for any other thread that is at it,
+/// for a caller about to give the guest an address the host has mapped anew:
+/// a region taken off the queue may still be mapped there.
+pub fn retire_stale_host_now(k: &mut Kernel) {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let turn = TURN.lock().unwrap();
     if !crate::watch::stale_pending() {
         return;
     }
@@ -780,6 +791,7 @@ pub fn retire_stale_host(k: &mut Kernel) {
             process.space().unmap_retired(&retired);
         }
     }
+    drop(turn);
     crate::stats::event(crate::stats::Event::RetireStale, timer);
     if retired.is_empty() {
         return;

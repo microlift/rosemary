@@ -147,6 +147,7 @@ class RosemaryAotView(BinaryView):
     def __init__(self, data):
         settings = Settings()
         self.image = rmc.Image(data.read, data.length)
+        self.extended_context = self.image.header.version == rmc.IMAGE_FORMAT_V8
         lift = settings.get_string(SETTING_GUEST_ADDRESSES, data) == "lift"
         slide = 0 if lift else lay.file_slide(self.image)
         self.layout = lay.build(self.image, guest_slide=slide)
@@ -230,7 +231,7 @@ class RosemaryAotView(BinaryView):
             enum = cx.ENUMS[name]
             enum_class = NamedTypeReferenceClass.EnumNamedTypeClass
             return Type.named_type_reference(enum_class, name, name, enum.size, enum.size)
-        layout = cx.layout_of(name)
+        layout = cx.layout_of(name, native_fp=self.extended_context)
         variant = NamedTypeReferenceClass.StructNamedTypeClass
         if cx.TYPES[name].union:
             variant = NamedTypeReferenceClass.UnionNamedTypeClass
@@ -254,7 +255,7 @@ class RosemaryAotView(BinaryView):
         for name, enum in cx.ENUMS.items():
             self.define_type(name, name, Type.enumeration(self.arch, list(enum.members), enum.size))
         for name, aggregate in cx.TYPES.items():
-            layout = cx.layout_of(name)
+            layout = cx.layout_of(name, native_fp=self.extended_context)
             builder = StructureBuilder.create(
                 type=StructureVariant.UnionStructureType if aggregate.union else StructureVariant.StructStructureType
             )
@@ -395,6 +396,8 @@ class RosemaryAotView(BinaryView):
             if start:
                 self.add_comment(body + start, f"guest {self.guest(va):#x}")
                 count += 1
+        for offset, va in meta.fault_sites:
+            self.add_comment(body + offset, f"fault site for guest {self.guest(va):#x}")
         return count
 
     def _add_parts(self, index: int, meta: rmc.RegionMeta) -> None:

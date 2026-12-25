@@ -29,6 +29,8 @@ const OUTSIDER_GRACE: Duration = Duration::from_secs(3);
 const LAUNCHD_GRACE: Duration = Duration::from_secs(30);
 /// How long what is left once launchd is gone has before SIGKILL.
 const DRAIN_GRACE: Duration = Duration::from_secs(3);
+/// How long a new server waits for whoever holds the lock to listen or let go.
+const HANDOVER: Duration = Duration::from_secs(5);
 
 /// The prefix's launchd, which the server starts before any guest runs.
 pub struct Init {
@@ -64,11 +66,17 @@ pub fn run(options: &Options) -> io::Result<Outcome> {
         .truncate(false)
         .write(true)
         .open(location::lock_in(&options.directory))?;
-    // SAFETY: a valid descriptor this function owns for as long as it serves.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Ok(Outcome::AlreadyRunning);
-    }
     let socket = location::socket_in(&options.directory);
+    let deadline = Instant::now() + HANDOVER;
+    // SAFETY: a valid descriptor this function owns for as long as it serves.
+    while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        // A holder that does not listen may be on its way out, and leaving the
+        // prefix to it would leave the prefix without a server.
+        if UnixStream::connect(&socket).is_ok() || Instant::now() >= deadline {
+            return Ok(Outcome::AlreadyRunning);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     // The lock is held, so a socket file still here is a dead server's.
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)?;
@@ -630,7 +638,10 @@ fn check_in(
     shared.mailboxes.open(pid, image, serviceable);
     if !system && shared.stopping.load(Ordering::Relaxed) {
         shared.registry().forget(pid);
-        return Reply::Refused("the prefix is shutting down".into());
+        return match shared.shutdown.load(Ordering::Relaxed) {
+            true => Reply::Refused("the prefix is shutting down".into()),
+            false => Reply::Leaving,
+        };
     }
     state.checked_in = Some(pid);
     if system && !state.system {

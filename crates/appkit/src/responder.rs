@@ -392,7 +392,11 @@ unsafe extern "C" fn target_for_action_only(_receiver: Id, _sel: Sel, action: Se
 /// taken by none unless one of them - a guest's override - takes it.
 unsafe extern "C" fn view_perform_key_equivalent(receiver: Id, sel: Sel, event: Id) -> u8 {
     // SAFETY: a view this method was installed on.
-    for child in unsafe { crate::view::children(receiver) } {
+    let children = unsafe { crate::view::children(receiver) };
+    for child in &children {
+        crate::event::keep_through_event(*child);
+    }
+    for child in children {
         // SAFETY: `-performKeyEquivalent:` is `BOOL (id, SEL, NSEvent *)`.
         let taken = unsafe {
             let f: unsafe extern "C" fn(Id, Sel, Id) -> u8 =
@@ -412,6 +416,8 @@ unsafe extern "C" fn window_perform_key_equivalent(receiver: Id, sel: Sel, event
     if content.is_null() {
         return 0;
     }
+    crate::event::keep_through_event(receiver);
+    crate::event::keep_through_event(content);
     // SAFETY: `-performKeyEquivalent:` is `BOOL (id, SEL, NSEvent *)`.
     unsafe {
         let f: unsafe extern "C" fn(Id, Sel, Id) -> u8 = std::mem::transmute(objc::msg::entry());

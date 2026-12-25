@@ -47,12 +47,16 @@ fn a_function_is_found_in_system_framework_by_name() {
     let Some(guest) = common::build_x86_64("system_framework", SYSTEM_FRAMEWORK_C, FLAGS) else {
         skip!("cannot build x86_64 fixtures")
     };
-    let (status, out, err) = common::run_guest(&guest, &[]);
-    assert_eq!(status, Some(0), "stdout: {out}\nstderr: {err}");
-    assert_eq!(
-        out, "find 0\nbundle 1\nloaded 1\nfree 1\nmissing 0\n",
-        "stderr: {err}"
-    );
+    // Optimized code calls imports directly, and unoptimized code does not.
+    for tiers in ["0", "1"] {
+        let (status, out, err) =
+            common::run_guest_env(&[("ROSEMARY_NO_JIT_TIERS", tiers)], &guest, &[]);
+        assert_eq!(status, Some(0), "stdout: {out}\nstderr: {err}");
+        assert_eq!(
+            out, "find 0\nbundle 1\nloaded 1\nfree 1\nmissing 0\n",
+            "stderr: {err}"
+        );
+    }
 }
 
 #[test]

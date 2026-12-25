@@ -941,17 +941,18 @@ mod tests {
         let moved = Receiver::bind().expect("the right being moved");
         let address = moved.address();
 
-        let moved = moved.into_parts();
-        let (fd, senders) = (moved.fd, moved.senders);
+        let mut moved = Some(moved.into_parts());
+        let fd = moved.as_ref().unwrap().fd;
         send(mailbox.address(), b"carrying a right", &[fd]).expect("send");
-        // SAFETY: the sender's own copies, no longer used - the kernel holds the
-        // in-flight reference until the receive below.
-        unsafe {
-            libc::close(fd);
-            libc::close(senders);
+        // The kernel holds the in-flight reference, except where `handoff` has to.
+        if !crate::mach::handoff::NEEDED {
+            moved.take().unwrap().close();
         }
 
         let mut message = mailbox.receive(1000).expect("receive").expect("a message");
+        if let Some(moved) = moved {
+            moved.close();
+        }
         let carried = message.take_fd(0).expect("a right came with it");
         // SAFETY: the descriptor just received, bound to `address`.
         let adopted = unsafe { Receiver::adopt(carried, -1, Vec::new(), true, address) };

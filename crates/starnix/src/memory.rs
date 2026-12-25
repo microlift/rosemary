@@ -362,6 +362,22 @@ mod tests {
         (at.cast(), page)
     }
 
+    /// A page with a hole after it. Placed far from where the host puts a
+    /// mapping it chooses the address of, or another test's could fill the hole.
+    fn map_before_a_hole(prot: libc::c_int) -> (*mut u8, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const FAR: usize = 0x2000_0000_0000;
+        const APART: usize = 1 << 30;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let page = crate::system::page_size() as usize;
+        let hint = FAR + NEXT.fetch_add(1, Ordering::Relaxed) * APART;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        // SAFETY: a fresh anonymous mapping; the address is only a hint.
+        let at = unsafe { libc::mmap(hint as *mut c_void, page, prot, flags, -1, 0) };
+        assert_eq!(at as usize, hint, "the host did not take the hint");
+        (at.cast(), page)
+    }
+
     #[test]
     fn anonymous_memory_reads_zero_and_takes_writes() {
         let page = crate::system::page_size() as usize;
@@ -429,9 +445,7 @@ mod tests {
 
     #[test]
     fn a_hole_is_unmapped_and_stops_where_it_starts() {
-        let (at, page) = map(libc::PROT_READ | libc::PROT_WRITE);
-        // Leave the second page a hole.
-        unsafe { libc::munmap(at.add(page).cast(), page) };
+        let (at, page) = map_before_a_hole(libc::PROT_READ | libc::PROT_WRITE);
         let mut out = [0u8; 16];
         let fault = read(at as usize + page - 8, &mut out).unwrap_err();
         assert_eq!(
@@ -469,8 +483,7 @@ mod tests {
 
     #[test]
     fn the_pipe_fallback_agrees() {
-        let (at, page) = map(libc::PROT_READ);
-        unsafe { libc::munmap(at.add(page).cast(), page) };
+        let (at, page) = map_before_a_hole(libc::PROT_READ);
         assert_eq!(unsafe { piped::write(at as usize, b"abc") }, 0);
         let mut out = [9u8; 4];
         assert_eq!(piped::read(at as usize + page - 2, &mut out), 2);

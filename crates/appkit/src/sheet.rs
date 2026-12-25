@@ -52,6 +52,7 @@ pub(crate) fn end(sheet: Id, code: i64) -> bool {
     }) else {
         return false;
     };
+    let _held = objc::arc::Held::new(ended.parent as Id);
     send(sheet, "orderOut:", std::ptr::null_mut());
     crate::event::post_for(ended.parent as Id, DID_END);
     // Out of the borrow: a handler often begins the next sheet.

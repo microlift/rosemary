@@ -160,7 +160,10 @@ pub fn create(k: &mut Kernel, a: &Args) -> SysResult {
     let spawn = std::thread::Builder::new()
         .name("guest thread".into())
         .spawn(move || {
-            let mut thread = Kernel::new_thread(process);
+            let Ok(mut thread) = Kernel::new_thread(process) else {
+                let _ = started.send(Err(libc::EAGAIN));
+                return;
+            };
             thread.signals = signals;
             // SAFETY: returns a send right to this host thread, which the
             // guest owns from here and releases in bsdthread_terminate.
@@ -211,9 +214,8 @@ pub fn terminate(k: &mut Kernel, a: &Args) -> Stop {
             space.insert(stack, free_size, Prot::NONE, Backing::Anon);
         }
     }
-    if let Err(why) = k.flush_tlb_now() {
-        return Stop::Crashed(why);
-    }
+    // The joiner, or any other thread, broadcasts the invalidation this owes
+    // before it runs guest code again.
     let joiner = sem_or_ulock & PORT_NAME_LOW_BITS != PORT_NAME_LOW_BITS;
     if sem_or_ulock != 0 && joiner {
         if let Ok(word) = crate::sync::host_address(k, sem_or_ulock) {

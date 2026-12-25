@@ -1847,14 +1847,15 @@ fn lookup_from(handle: u64, name: &str, caller: Option<Scope>) -> Option<u64> {
 
 /// `name` behind `handle`, a library the host's loader opened as `path`.
 fn native_lookup(handle: u64, name: &str, path: String) -> Option<u64> {
-    if crate::gl::owns(name) {
-        return crate::gl::symbol(name).map(|addr| remember_native_symbol(addr, name, Some(path)));
-    }
     let c = CString::new(name).ok()?;
     // SAFETY: a handle the host's loader holds open, and a null-terminated name.
     let found = unsafe { libc::dlsym(handle as usize as *mut libc::c_void, c.as_ptr()) };
     if found.is_null() {
         return None;
+    }
+    // Only for a library that links OpenGL, which the host's answer says.
+    if crate::gl::owns(name) {
+        return crate::gl::symbol(name).map(|addr| remember_native_symbol(addr, name, Some(path)));
     }
     Some(remember_native_symbol(
         selected_native_symbol(found as usize as u64, name),

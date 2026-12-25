@@ -241,6 +241,7 @@ TYPES: Dict[str, Aggregate] = {
             Field("side_stack", U64),
             Field("matched_returns", U64),
             Field("missed_returns", U64),
+            Field("host_fp_control", U64),
         ),
         # `Align16` on `xmm` raises the whole struct's alignment.
         align=16,
@@ -274,12 +275,15 @@ class Layout:
     align: int
 
 
-def layout_of(name: str) -> Layout:
+def layout_of(name: str, *, native_fp: bool = True) -> Layout:
     aggregate = TYPES[name]
+    fields = aggregate.fields
+    if name == REGISTER_CONTEXT and not native_fp:
+        fields = fields[:-1]
     offsets = []
     end = 0
     align = aggregate.align or 1
-    for field in aggregate.fields:
+    for field in fields:
         size, natural = size_align(field.spec)
         field_align = field.align or natural
         offset = 0 if aggregate.union else _align_up(end, field_align)
@@ -311,6 +315,7 @@ def guest_register_at(offset: int, size: int) -> Optional[str]:
 # AArch64 encodings an entry thunk is made of: frame setup, context spills and reloads, loads of
 # guest registers from the context, and the GOT load of the body it calls.
 _LDR_X_UIMM = (0xFFC00000, 0xF9400000)  # ldr Xt, [Xn, #imm12 * 8]
+_LDR_W_UIMM = (0xFFC00000, 0xB9400000)  # ldr Wt, [Xn, #imm12 * 4]
 _LDR_Q_UIMM = (0xFFC00000, 0x3DC00000)  # ldr Qt, [Xn, #imm12 * 16]
 _LDUR_X = (0xFFE00C00, 0xF8400000)  # ldur Xt, [Xn, #simm9]
 _STR_X_UIMM = (0xFFC00000, 0xF9000000)  # str Xt, [Xn, #imm12 * 8]
@@ -323,6 +328,10 @@ _MOVZ = (0x7F800000, 0x52800000)  # movz Rd, #imm16, lsl #hw
 _CBZ_CBNZ = (0x7E000000, 0x34000000)  # cbz/cbnz Rt, label
 _CMP_X = (0xFF20001F, 0xEB00001F)  # cmp Xn, Xm (subs xzr, Xn, Xm)
 _B_COND = (0xFF000010, 0x54000000)  # b.cond label
+_LOGICAL_IMM = (0x1F800000, 0x12000000)  # and/orr/eor/ands immediate
+_UBFM = (0x7F800000, 0x53000000)  # includes lsl/lsr immediate
+_MRS_FP = (0xFFFFFFC0, 0xD53B4400)  # mrs Xt, FPCR/FPSR
+_MSR_FP = (0xFFFFFFC0, 0xD51B4400)  # msr FPCR/FPSR, Xt
 _ZR = 31
 _ADD_SUB_X_IMM = (0xBF800000, 0x91000000)  # add/sub Xd, Xn, #imm
 _ADRP = (0x9F000000, 0x90000000)  # adrp Xd, page
@@ -333,6 +342,10 @@ _LDR_IMM12 = 0x003FFC00
 _SP = 31
 # `extern "C"`: the host passes the context as the first argument.
 _AARCH64_HOST_CTX = 0
+# Tail conventions reserve these GPRs even when the thunk uses them as temporaries.
+_TAIL_RESERVED = frozenset((0, 1, 8, 16, 17, 18, 21, 29, 30, 31))
+_CTX_VALUE = "ctx"
+_ThunkValue = Union[str, int, frozenset]
 
 # Microlift `x86_64::lazy_flags`: with flags pinned, a thunk entering with the context's flags
 # packs them into the operation form `Op::Explicit`: `kc` holds CF, `a` the other flag bytes,
@@ -406,25 +419,21 @@ def _lazy_slots(flags: Dict[int, frozenset], zeros: set, after: Sequence[int]) -
 def _decode_thunk(words: Sequence[int]) -> Optional[Tuple[PinnedAbi, List[int], int]]:
     """The thunk's ABI, the index of every GOT load (`adrp`, then `ldr` through the same register)
     on the way to its `blr`, and the index just past the `blr`."""
-    # Registers and stack offsets holding the incoming context.
-    context = {_AARCH64_HOST_CTX}
-    spills = set()
+    # GPRs and stack slots may hold the context, a guest GPR, packed flags, or zero.
+    registers: Dict[int, _ThunkValue] = {_AARCH64_HOST_CTX: _CTX_VALUE}
+    spills: Dict[int, _ThunkValue] = {}
     slots: Dict[str, PinnedSlot] = {}
-    # Registers holding context flag bytes (or values packed from them), and registers holding zero.
-    flags: Dict[int, frozenset] = {}
-    zeros = set()
     flag_bytes = _flag_bytes()
     got_loads: List[int] = []
     reload = None
 
-    def write(register: int) -> None:
+    def write(register: int, value: Optional[_ThunkValue] = None) -> None:
         nonlocal reload
         if register == reload:
             reload = None
-        context.discard(register)
-        slots.pop(f"x{register}", None)
-        flags.pop(register, None)
-        zeros.discard(register)
+        registers.pop(register, None)
+        if value is not None and register != _ZR:
+            registers[register] = value
 
     index = 0
     while index < len(words):
@@ -436,10 +445,23 @@ def _decode_thunk(words: Sequence[int]) -> Optional[Tuple[PinnedAbi, List[int], 
             # The body takes the context in the register it was last reloaded into.
             if reload is None:
                 return None
+            callee = (word >> 5) & 0x1F
+            args = {r: value for r, value in registers.items() if r not in _TAIL_RESERVED and r != callee}
+            flags = {r: value for r, value in args.items() if isinstance(value, frozenset)}
+            zeros = {r for r, value in args.items() if value == 0}
             lazy = _lazy_slots(flags, zeros, words[index:])
             if lazy is None:
                 return None
-            return PinnedAbi(f"x{reload}", tuple(slots.values()) + tuple(lazy)), got_loads, index
+            # Lazy arguments follow the guest GPRs. Higher registers can still hold scratch copies.
+            end = int(lazy[0].register[1:]) if lazy else _ZR
+            gprs = tuple(
+                PinnedSlot(f"x{r}", value, False)
+                for r, value in sorted(args.items())
+                if r < end and isinstance(value, str) and value != _CTX_VALUE
+            )
+            if len({slot.guest for slot in gprs}) != len(gprs):
+                return None
+            return PinnedAbi(f"x{reload}", gprs + tuple(slots.values()) + tuple(lazy)), got_loads, index
         rn, rt = (word >> 5) & 0x1F, word & 0x1F
         rm, shift = (word >> 16) & 0x1F, (word >> 10) & 0x3F
         if _matches(word, _B_COND):
@@ -449,64 +471,54 @@ def _decode_thunk(words: Sequence[int]) -> Optional[Tuple[PinnedAbi, List[int], 
             if offset & 0x40000 or offset == 0:
                 return None
             index += offset - 1
-        elif _matches(word, _CMP_X):
+        elif _matches(word, _CMP_X) or _matches(word, _MSR_FP):
             pass
         elif _matches(word, _LDR_X_UIMM) or _matches(word, _LDUR_X):
             offset = ((word >> 10) & 0xFFF) * 8 if _matches(word, _LDR_X_UIMM) else _simm9(word)
-            from_context = rn != _SP and rn in context
-            write(rt)
-            if rn == _SP and offset in spills:
-                context.add(rt)
+            value = None
+            if rn == _SP:
+                value = spills.get(offset)
+            elif registers.get(rn) == _CTX_VALUE:
+                value = guest_register_at(offset, 8)
+            write(rt, value)
+            if value == _CTX_VALUE:
                 reload = rt
-            elif from_context:
-                guest = guest_register_at(offset, 8)
-                if guest is not None:
-                    slots[f"x{rt}"] = PinnedSlot(f"x{rt}", guest, False)
         elif _matches(word, _LDR_Q_UIMM):
             slots.pop(f"q{rt}", None)
-            if rn != _SP and rn in context:
+            if registers.get(rn) == _CTX_VALUE:
                 guest = guest_register_at(((word >> 10) & 0xFFF) * 16, 16)
                 if guest is not None:
                     slots[f"q{rt}"] = PinnedSlot(f"q{rt}", guest, True)
         elif _matches(word, _STR_X_UIMM) or _matches(word, _STUR_X):
             if rn == _SP:
                 offset = ((word >> 10) & 0xFFF) * 8 if _matches(word, _STR_X_UIMM) else _simm9(word)
-                if rt in context:
-                    spills.add(offset)
+                if rt in registers:
+                    spills[offset] = registers[rt]
                 else:
-                    spills.discard(offset)
+                    spills.pop(offset, None)
         elif _matches(word, _LDRB_UIMM):
-            field = flag_bytes.get((word >> 10) & 0xFFF) if rn != _SP and rn in context else None
-            write(rt)
-            if field is not None:
-                flags[rt] = frozenset((field,))
+            field = flag_bytes.get((word >> 10) & 0xFFF) if registers.get(rn) == _CTX_VALUE else None
+            write(rt, frozenset((field,)) if field is not None else None)
         elif _matches(word, _UXTB):
-            source = flags.get(rn)
-            write(rt)
-            if source is not None:
-                flags[rt] = source
+            source = registers.get(rn)
+            write(rt, source if isinstance(source, frozenset) and len(source) == 1 else None)
         elif _matches(word, _ORR_SHIFTED):
             if rn == _ZR and shift == 0 and (word >> 22) & 3 == 0:
-                # mov Rd, Rm, of a value this follows
-                source, zero = flags.get(rm), rm in zeros
-                if source is None and not zero:
-                    return None
-                write(rt)
-                if source is not None:
-                    flags[rt] = source
-                if zero:
-                    zeros.add(rt)
+                # A 32-bit copy does not preserve a guest GPR, context pointer, or packed flags.
+                source = 0 if rm == _ZR else registers.get(rm)
+                wide = word >> 31
+                small = source == 0 or (isinstance(source, frozenset) and len(source) == 1)
+                write(rt, source if wide or small else None)
             else:
-                # Packing flag bytes: each operand must already hold some.
-                if rn not in flags or rm not in flags:
-                    return None
-                packed = flags[rn] | flags[rm]
-                write(rt)
-                flags[rt] = packed
+                # FP control is assembled with ORR too, from operands that do not hold flags.
+                left, right = registers.get(rn), registers.get(rm)
+                packed = left | right if isinstance(left, frozenset) and isinstance(right, frozenset) else None
+                write(rt, packed)
         elif _matches(word, _MOVZ):
+            write(rt, 0 if (word >> 5) & 0xFFFF == 0 else None)
+        elif any(_matches(word, encoding) for encoding in (_LDR_W_UIMM, _LOGICAL_IMM, _UBFM, _MRS_FP)):
+            # MXCSR and host FP registers are scratch values for ABI inference.
             write(rt)
-            if (word >> 5) & 0xFFFF == 0:
-                zeros.add(rt)
         elif _matches(word, _STORE_PAIR):
             # Callee-saved registers; a context spilled this way is not followed, so the thunk is rejected.
             pass

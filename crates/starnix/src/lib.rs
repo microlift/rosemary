@@ -18,12 +18,14 @@
 //! * [`xattr`] - extended attributes by descriptor or path.
 //! * [`fd`] - a path that reaches what a descriptor has open.
 //! * [`signal`] - what the kernel hands a signal handler.
+//! * [`fp`] - this thread's floating-point modes and sticky exception flags.
 //! * [`memory`] - copies of this process's memory that fail instead of faulting,
 //!   and anonymous shared-memory objects.
 //! * [`ordering`] - whether this thread runs under x86's memory model in hardware.
 
 pub mod errno;
 pub mod fd;
+pub mod fp;
 pub mod fs;
 pub mod memory;
 pub mod net;

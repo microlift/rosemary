@@ -1168,24 +1168,59 @@ pub unsafe extern "C" fn CFStringAppendCString(
     unsafe { append(target, bytes) };
 }
 
-/// `void CFStringUppercase(CFMutableStringRef, CFLocaleRef locale)`.
-///
-/// The locale is not consulted: this runtime has no case-mapping tables of its
-/// own, so the mapping is Unicode's default one. What that costs is the
-/// language-specific pairs - a Turkish locale uppercases `i` to `I` here where
-/// Apple's gives `U+0130`. Everything else, including the multi-character
-/// mappings such as `ss` to `SS`, is the same answer.
-pub unsafe extern "C" fn CFStringUppercase(target: CFTypeRef, _locale: CFTypeRef) {
-    unsafe { recase(target, str::to_uppercase) }
+/// `void CFStringUppercase(CFMutableStringRef, CFLocaleRef locale)`. A null
+/// locale is Unicode's own mapping, without any language's exceptions.
+pub unsafe extern "C" fn CFStringUppercase(target: CFTypeRef, locale: CFTypeRef) {
+    // SAFETY: the caller's string and locale.
+    unsafe {
+        recase(target, locale, |mapper, text, language| {
+            mapper.uppercase_to_string(text, language).into_owned()
+        })
+    }
 }
 
 /// `void CFStringLowercase(CFMutableStringRef, CFLocaleRef locale)`, with the
 /// same treatment of the locale as [`CFStringUppercase`].
-pub unsafe extern "C" fn CFStringLowercase(target: CFTypeRef, _locale: CFTypeRef) {
-    unsafe { recase(target, str::to_lowercase) }
+pub unsafe extern "C" fn CFStringLowercase(target: CFTypeRef, locale: CFTypeRef) {
+    // SAFETY: the caller's string and locale.
+    unsafe {
+        recase(target, locale, |mapper, text, language| {
+            mapper.lowercase_to_string(text, language).into_owned()
+        })
+    }
 }
 
-/// Rewrite a mutable string through a case mapping, keeping the representation.
+/// One case mapping of a text in a language.
+type CaseMapping = fn(
+    icu_casemap::CaseMapperBorrowed<'static>,
+    &str,
+    &icu_locale_core::LanguageIdentifier,
+) -> String;
+
+/// Rewrite a mutable string through a case mapping.
+///
+/// # Safety
+///
+/// `target` is null or an object this runtime allocated; `locale` is null or a
+/// live `CFLocale`.
+unsafe fn recase(target: CFTypeRef, locale: CFTypeRef, map: CaseMapping) {
+    let language = match locale.is_null() {
+        true => None,
+        // SAFETY: the caller's live locale.
+        false => unsafe { locale_language(locale as Id) },
+    };
+    let language = icu_locale_core::LanguageIdentifier {
+        language: language
+            .and_then(|l| icu_locale_core::subtags::Language::try_from_utf8(&l).ok())
+            .unwrap_or(icu_locale_core::subtags::Language::UNKNOWN),
+        ..icu_locale_core::LanguageIdentifier::UNKNOWN
+    };
+    let mapper = icu_casemap::CaseMapperBorrowed::new();
+    // SAFETY: the caller's string.
+    unsafe { rewrite(target, |text| map(mapper, text, &language)) }
+}
+
+/// Rewrite a mutable string through a mapping, keeping the representation.
 ///
 /// An immutable string is left alone rather than written through: Apple's would
 /// be a crash, and there is nothing this can return to say so.
@@ -1193,7 +1228,7 @@ pub unsafe extern "C" fn CFStringLowercase(target: CFTypeRef, _locale: CFTypeRef
 /// # Safety
 ///
 /// `target` is null or an object this runtime allocated.
-unsafe fn recase(target: CFTypeRef, map: fn(&str) -> String) {
+unsafe fn rewrite(target: CFTypeRef, map: impl Fn(&str) -> String) {
     let Some(s) = (unsafe { string::as_string(target) }) else {
         return;
     };
@@ -1205,6 +1240,25 @@ unsafe fn recase(target: CFTypeRef, map: fn(&str) -> String) {
     }
     let mapped = map(&String::from_utf8_lossy(&s.utf8()));
     unsafe { string::set_bytes(target, mapped.as_bytes()) };
+}
+
+/// The language subtag of a locale's identifier.
+///
+/// # Safety
+///
+/// `locale` is a live `CFLocale`.
+unsafe fn locale_language(locale: Id) -> Option<Vec<u8>> {
+    // SAFETY: a live object, and a method that takes nothing and answers one.
+    let identifier =
+        unsafe { crate::send::send0_usize(locale, objc::sel::get("localeIdentifier")) };
+    // SAFETY: a string or nil.
+    let mut identifier = unsafe { string::as_string(identifier as CFTypeRef) }?.utf8();
+    let end = identifier
+        .iter()
+        .position(|b| !b.is_ascii_alphabetic())
+        .unwrap_or(identifier.len());
+    identifier.truncate(end);
+    Some(identifier)
 }
 
 fn nfd(text: &str) -> String {
@@ -1271,7 +1325,7 @@ pub unsafe extern "C" fn CFStringNormalize(target: CFTypeRef, form: CFIndex) {
         3 => nfkc,
         _ => return,
     };
-    unsafe { recase(target, map) }
+    unsafe { rewrite(target, map) }
 }
 
 pub const TRANSFORM_STRIP_COMBINING_MARKS: &str = "kCFStringTransformStripCombiningMarks";
@@ -1446,8 +1500,8 @@ pub unsafe extern "C" fn CFStringHasSuffix(string: CFTypeRef, suffix: CFTypeRef)
 
 #[repr(C)]
 pub struct CFRange {
-    location: CFIndex,
-    length: CFIndex,
+    pub location: CFIndex,
+    pub length: CFIndex,
 }
 
 /// `Boolean CFStringFindWithOptions(CFStringRef, CFStringRef, CFRange,
@@ -1921,13 +1975,9 @@ unsafe fn comparison(locale: CFTypeRef, options: u64) -> Comparison {
     };
     // The collator identifier is the locale's own while no collation order is
     // set, and this tree has no setting for one.
-    let identifier = send(locale, "localeIdentifier");
-    // SAFETY: a string or nil.
-    let language = unsafe { string::as_string(identifier as CFTypeRef) }.map(|s| s.utf8());
-    comparison.turkic = language
-        .as_deref()
-        .and_then(|l| l.get(..2))
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"tr") || p.eq_ignore_ascii_case(b"az"));
+    // SAFETY: a live locale.
+    comparison.turkic = unsafe { locale_language(locale) }
+        .is_some_and(|l| l.eq_ignore_ascii_case(b"tr") || l.eq_ignore_ascii_case(b"az"));
     comparison
 }
 

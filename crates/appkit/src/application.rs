@@ -685,6 +685,23 @@ unsafe extern "C" fn next_event(
     queued_event(mask, dequeue != 0)
 }
 
+/// The next event `mask` takes, or null after a short wait, for a loop of
+/// AppKit's own that tracks the pointer.
+pub(crate) fn tracking_event(mask: u64) -> Id {
+    register_common_modes();
+    crate::event::pump(shared());
+    let event = queued_event(mask, true);
+    if !event.is_null() {
+        return event;
+    }
+    // SAFETY: on the main thread, called from a guest's event handler.
+    unsafe { service_run_loop(EVENT_TRACKING_MODE, 0.002) };
+    queued_event(mask, true)
+}
+
+/// `NSEventTrackingRunLoopMode`, the mode AppKit tracks the pointer in.
+pub(crate) const EVENT_TRACKING_MODE: &str = "NSEventTrackingRunLoopMode";
+
 /// `-stop:`, which ends the loop above after the current turn.
 unsafe extern "C" fn stop(receiver: Id, _sel: Sel, _sender: Id) {
     // SAFETY: an application.

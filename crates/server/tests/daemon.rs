@@ -464,3 +464,53 @@ fn launchd_is_started_first_and_asked_to_stop_last() {
     assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "stopped");
     let _ = std::fs::remove_file(&marker);
 }
+
+#[test]
+fn a_guest_that_meets_an_idle_server_leaving_is_told_to_wait_for_the_next() {
+    let _serial = serial();
+    let directory = scratch("leaving");
+    // A launchd that takes its time, which is how long the server is leaving.
+    let script = "trap 'sleep 2; exit 0' TERM; while :; do sleep 0.02; done";
+    let options = Options {
+        directory: directory.clone(),
+        linger: Duration::from_millis(50),
+        init: Some(daemon::Init {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            current_dir: std::env::temp_dir(),
+            console: None,
+            ready: None,
+        }),
+    };
+    let server = std::thread::spawn(move || daemon::run(&options).unwrap());
+    let socket = location::socket_in(&directory);
+    let told = (0..50).any(|_| {
+        // Long enough for the server to have been idle.
+        std::thread::sleep(Duration::from_millis(400));
+        let reply = Client::connect(&socket).and_then(|mut client| client.call(&checkin("/a")));
+        matches!(reply, Ok(Reply::Leaving))
+    });
+    assert!(told);
+    assert!(matches!(server.join().unwrap(), Outcome::Finished));
+}
+
+#[test]
+fn a_server_started_while_the_last_one_leaves_takes_its_place() {
+    use std::os::fd::AsRawFd;
+    let _serial = serial();
+    let directory = scratch("handover");
+    location::prepare(&directory).unwrap();
+    // A server past listening, which holds the lock a little longer.
+    let last = std::fs::File::create(location::lock_in(&directory)).unwrap();
+    // SAFETY: a descriptor this test owns.
+    assert_eq!(unsafe { libc::flock(last.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let options = Options {
+        directory: directory.clone(),
+        linger: Duration::ZERO,
+        init: None,
+    };
+    let next = std::thread::spawn(move || daemon::run(&options).unwrap());
+    std::thread::sleep(Duration::from_millis(100));
+    drop(last);
+    assert!(matches!(next.join().unwrap(), Outcome::Finished));
+}

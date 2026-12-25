@@ -238,9 +238,10 @@ fn bin_ls_agrees_with_the_hosts_own_ls() {
     }
     // A directory with entries of both kinds, and content that is stable while
     // the test runs - `ls` of anything shared would race with the rest of the
-    // system.
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ls-fixture");
-    let _ = std::fs::remove_dir_all(&dir);
+    // system. `-a` lists the parent too, so that is this test's own as well.
+    let parent = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ls-fixture");
+    let _ = std::fs::remove_dir_all(&parent);
+    let dir = parent.join("listed");
     std::fs::create_dir_all(dir.join("subdir")).expect("create fixture dir");
     for name in ["alpha", "beta", "gamma"] {
         std::fs::write(dir.join(name), name).expect("write fixture file");
@@ -258,7 +259,9 @@ fn bin_ls_agrees_with_the_hosts_own_ls() {
             .args(&args)
             .output()
             .expect("running the host's ls");
-        let (status, out, err) = run_guest("/bin/ls", &args);
+        // Without a prefix, where the guest sees the host's own files.
+        let (status, out, err) =
+            common::run_guest_env(&[("ROSEMARY_PREFIX", "off")], "/bin/ls", &args);
 
         assert_eq!(status, host.status.code(), "ls {args:?}: stderr: {err}");
         assert_eq!(
@@ -407,8 +410,22 @@ fn the_mode_a_guest_opens_with_is_the_mode_the_file_gets() {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a directory the guest can write to");
 
-        let (status, out, err) = run_guest_with(extra, &path, &[dir.to_str().unwrap()]);
-        assert_eq!(status, Some(0), "stdout: {out:?} stderr: {err}");
+        // Without a prefix, where the guest's files are the host's own.
+        let output = common::driver_command()
+            .env("ROSEMARY_PREFIX", "off")
+            .arg("run")
+            .args(extra)
+            .arg(&path)
+            .arg(&dir)
+            .output()
+            .expect("running the driver");
+        let out = String::from_utf8_lossy(&output.stdout);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stdout: {out:?} stderr: {err}"
+        );
         // `sem 110`: the semaphore was created holding exactly the two the
         // guest asked for, which is the pair of optional arguments a variadic
         // callee would have looked for on the stack.

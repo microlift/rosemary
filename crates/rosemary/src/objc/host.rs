@@ -154,6 +154,9 @@ pub fn deny_foreign_classes(provider: &mut machish::resolve::NativeDylibProvider
     for prefix in ["_OBJC_CLASS_$_", "_OBJC_METACLASS_$_", "_OBJC_EHTYPE_$_"] {
         provider.deny_prefix(prefix);
     }
+    // `@catch (id)`'s record: Apple's has Apple's vtable, which libc++abi would
+    // call. `objcexc::bind` publishes this runtime's own.
+    provider.deny("_OBJC_EHTYPE_id");
 }
 
 /// `objc_allocateClassPair`, for the guest's compiled `objc_class` at `guest`

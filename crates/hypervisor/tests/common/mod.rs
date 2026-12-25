@@ -74,7 +74,8 @@ pub fn run_guest_on_vcpus(fixture: &str, args: &[&str], vcpus: usize) {
         .env("ROSEMARY_HV_VCPUS", vcpus.to_string())
         .spawn()
         .expect("start guest fixture");
-    let timeout = Duration::from_secs(10);
+    // Only to end a guest that hangs: a loaded machine takes seconds over these.
+    let timeout = Duration::from_secs(60);
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait().expect("check guest fixture") {

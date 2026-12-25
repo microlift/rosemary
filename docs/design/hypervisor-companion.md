@@ -33,15 +33,18 @@ XNU-like kernel owns. That gives three things the host process cannot:
 ```
 host process (rosemary-hv)                      VM
 +---------------------------------+             +-------------------------------+
-| kernel: VM map, page tables,    |  hvc #vec   | EL1: vector page only         |
-| syscall forwarding, exec        | <---------- |   (hvc to host, eret back)    |
-| Hypervisor.framework            |  resume at  | EL0: dyld -> Rosemary -> libs |
+| kernel: VM map, page tables,    |  hvc #vec   | EL1: vector page and frames   |
+| syscall forwarding, exec        | <---------- |   (save, hvc, restore, eret)  |
+| Hypervisor.framework            | resume past | EL0: dyld -> Rosemary -> libs |
 |                                 | ----------> |                               |
-+---------------------------------+  eret stub  +-------------------------------+
++---------------------------------+   the hvc   +-------------------------------+
 ```
 
-* **EL1 is a stub.** Every vector is `hvc #<index>`. The host reads ESR/ELR/FAR_EL1, services the exception
-  and resumes at an `eret` (or `tlbi vmalle1; eret`) in the same page. All kernel logic is host code for now.
+* **EL1 only exchanges state.** The synchronous vector stores the thread's registers in its `Frame` (`frame.rs`),
+  memory EL1 and the host share, and exits with `hvc`. The host services the exception on the frame and resumes
+  after the `hvc`, where EL1 broadcasts any TLB invalidation the thread owes, loads the registers and returns to
+  EL0. Reading each register from the host instead costs a Hypervisor.framework call. Every other vector is an
+  `hvc #<index>` that ends the process. All kernel logic is host code for now.
   Paths that prove hot (page faults, `ulock`, futex-like waits) are the first candidates to move into real
   EL1 code.
 * **Guest physical memory** is an 8 GiB `MAP_NORESERVE` pool mapped once at IPA `0x4000_0000`. The host
@@ -90,7 +93,7 @@ lets stage 2 take device-mapped pages is unknown.
 
 Hypervisor.framework refuses read-only host memory (`HV_ERROR`), even when mapped read-only. Such memory is
 `Backing::HostCopy`: pool pages copied from the host on touch and invalidated whenever a Mach message or event
-reaches the guest, since that is when a service tells a client it has changed. A one-time copy is not
+reaches the guest (from a receive, a `kevent_qos` that can return events, or a workqueue upcall that carries some), since that is when a service tells a client it has changed. A one-time copy is not
 enough: CarbonCore's lookups in the `coreservicesd` universe missed entries added after the copy, and fell
 back to an unbounded parent walk.
 
@@ -164,14 +167,15 @@ while others run, so threads that wait briefly keep theirs and long sleepers mak
 between use the saved copy. Because a thread keeps its vCPU through a wait only while 8 are free, waiting threads
 never hold them all. Threads queue for a vCPU in order. While they do, the head of the queue asks holders that are not waiting and
 have run a 10 ms quantum to yield (`hv_vcpus_exit`), longest holders first and one per queued thread. It repeats the
-kick every millisecond until they do, since a kick that lands just before a vCPU enters the guest is lost. A holder may stop anywhere in EL0. Its PC and PSTATE are folded
-into ELR_EL1/SPSR_EL1, as an exception would have left them, so it resumes through the same `eret`.
+kick every millisecond until they do, since a kick that lands just before a vCPU enters the guest is lost. A holder may stop anywhere in EL0. The host
+then fills its frame as the vector would have, so it resumes the same way.
 `ROSEMARY_HV_VCPUS=<n>` caps the pool below the host's limit, to exercise sharing with few threads.
 
-TLB maintenance is broadcast (`tlbi vmalle1is`). Every change to a live translation bumps a generation, and a
-vCPU flushes on its way back to EL0 if the generation moved since it last flushed. A terminating thread never
-returns to EL0, so it runs a flush stub that ends in `hvc` instead. `FIXME (ACCURACY)`: `unmap` frees a page
-before the other vCPUs flush.
+TLB maintenance is broadcast. A change to a live translation is recorded in its space, and the next thread to return
+to EL0 takes what is recorded into its frame for EL1 to broadcast (`tlbi vaae1is` per page, or `vmalle1is` past 64).
+A counter EL1 and the host share says how many threads have taken some and not finished, and no thread enters EL0
+until it is zero. Pages an unmap frees return to the pool once the broadcast for them is done. The host can also run
+one at once (`flush_tlb_now`), which exits after the broadcast.
 
 `ulock` and `psynch` (the host's `kern.pthread_mutex_default_policy` keeps mutexes on `psynch`) are forwarded to
 the host on the host address of the guest word. Guest pages are host memory, so all guest threads reach the same
@@ -185,7 +189,8 @@ thread is a host thread with its own vCPU. Its stack, `pthread_t` and kevent are
 `workq_create_threadstack` lays them out. A thread that returns from an item parks on the host and later re-enters
 `start_wqthread` with `WQ_FLAG_THREAD_REUSE`. One parked for 5 s (`wq_reduce_pool_window`) is sent into
 `start_wqthread` with `WQ_EXIT_THREAD_NKEVENT`, which makes libpthread end it with `bsdthread_terminate`, as
-`workq_unpark_for_death_and_unlock` does. Constrained items are limited to one per CPU. A constrained thread
+`workq_unpark_for_death_and_unlock` does. A request goes to the thread parked last, as in xnu, so a light load reuses
+a few warm threads and the rest end. Constrained items are limited to one per CPU. A constrained thread
 that blocks in a forwarded wait (`ulock`, `psynch`, `mach_msg`, semaphores) stops counting against the limit, as xnu's
 scheduler callback arranges. `FIXME (ACCURACY)`: requests are served FIFO, not by QoS.
 

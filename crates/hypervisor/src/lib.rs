@@ -15,6 +15,7 @@ mod dtrace;
 pub mod exec;
 pub mod fd;
 mod forward;
+mod frame;
 pub mod hvf;
 mod iokit;
 pub mod kernel;

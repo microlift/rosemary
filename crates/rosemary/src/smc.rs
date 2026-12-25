@@ -695,10 +695,14 @@ mod tests {
     use super::*;
 
     fn map(len: usize) -> *mut u8 {
-        // SAFETY: a fresh anonymous mapping.
+        map_near(std::ptr::null_mut(), len)
+    }
+
+    fn map_near(hint: *mut libc::c_void, len: usize) -> *mut u8 {
+        // SAFETY: a fresh anonymous mapping; the address is only a hint.
         let p = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                hint,
                 len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANON,
@@ -780,9 +784,13 @@ mod tests {
 
     #[test]
     fn an_unmapped_range_has_changed_as_a_whole() {
+        // Far from where the host puts a mapping it chooses the address of, or
+        // another test's could take the place of the unmapped one.
+        const FAR: usize = 0x2000_0000_0000;
         let _ = init();
         let size = page_size() as usize;
-        let p = map(size);
+        let p = map_near(FAR as *mut libc::c_void, size);
+        assert_eq!(p as usize, FAR, "the host did not take the hint");
         track(p as u64, size as u64, libc::PROT_READ | libc::PROT_EXEC);
         let ranges = vec![(p as u64, vec![0u8; 16].into_boxed_slice())];
         assert!(changed(&ranges).is_empty());

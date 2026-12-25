@@ -621,11 +621,16 @@ pub fn fast_import(
     use microlift::core::FastImport;
     let provider = provider(site, promotion);
     match promotion.abi {
-        PromotedAbi::Scalar(abi) => FastImport::new(
-            provider,
-            dynamic_symbol(abi, promotion.address),
-            guest_call_abi(),
-        ),
+        PromotedAbi::Scalar(abi) => match extending_signature(abi) {
+            Some(signature) => {
+                FastImport::aggregate(provider, abi.name, promotion.address as usize, signature)
+            }
+            None => FastImport::new(
+                provider,
+                dynamic_symbol(abi, promotion.address),
+                guest_call_abi(),
+            ),
+        },
         PromotedAbi::Aggregate(name, signature) => FastImport::aggregate(
             provider,
             name,
@@ -633,6 +638,30 @@ pub fn fast_import(
             signature.clone(),
         ),
     }
+}
+
+/// The signature to call `abi` with when it takes an argument narrower than 32 bits.
+///
+/// The host's callee expects the caller to have extended those, and of Microlift's two
+/// lowerings only the one for struct signatures does.
+fn extending_signature(
+    abi: &FunctionAbi,
+) -> Option<std::sync::Arc<microlift::core::aggregate::AggregateSignature>> {
+    use microlift::core::aggregate::{AggregateSignature, Shape};
+    let narrow = |ty: &ArgType| {
+        matches!(
+            ty,
+            ArgType::SignedByte
+                | ArgType::UnsignedByte
+                | ArgType::SignedHalfword
+                | ArgType::UnsignedHalfword
+        )
+    };
+    if !abi.types.iter().skip(1).any(narrow) {
+        return None;
+    }
+    let shapes: Vec<Shape> = abi.types.iter().copied().map(Shape::Scalar).collect();
+    AggregateSignature::new(&shapes).map(std::sync::Arc::new)
 }
 
 /// The `DynamicSymbol` microlift wants for a fast import.
@@ -643,5 +672,29 @@ pub fn dynamic_symbol(abi: &FunctionAbi, host: u64) -> DynamicSymbol {
         arg_types: abi.types.to_vec(),
         is_ellipsis_function: abi.variadic,
         has_execution_side_effects: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use microlift::core::FastImport;
+    use microlift::cranelift_codegen::ir::ArgumentExtension;
+
+    fn known(symbol: &str) -> &'static FunctionAbi {
+        match table::lookup(0, symbol) {
+            Lookup::Known(abi) => abi,
+            _ => panic!("{symbol} has no signature"),
+        }
+    }
+
+    #[test]
+    fn a_direct_call_extends_its_narrow_arguments() {
+        let signature = extending_signature(known("_FSFindFolder")).expect("a narrow argument");
+        let host = FastImport::aggregate("", "FSFindFolder", 0, signature).host_signature();
+        let extensions: Vec<_> = host.params.iter().map(|param| param.extension).collect();
+        use ArgumentExtension::{None, Sext, Uext};
+        assert_eq!(extensions, [Sext, None, Uext, None]);
+        assert!(extending_signature(known("_strlen")).is_none());
     }
 }

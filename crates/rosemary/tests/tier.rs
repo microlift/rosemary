@@ -60,6 +60,9 @@ fn a_loop_that_only_links_reaches_its_upgrade() {
             }
             // Its next return to `main` leaves the old code, once.
             wait_until("a superseded exit", || superseded_exits() > 0)?;
+            // The entry that follows it is counted before the loop runs again.
+            let left = count();
+            wait_until("the loop to run its upgrade", || count() > left + 1000)?;
             let entries = rosemary::stats::snapshot().entries;
             let from = count();
             wait_until("more iterations", || count() > from + 100_000)?;

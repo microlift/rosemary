@@ -177,9 +177,10 @@ fn a_writable_segment_is_not_handed_to_the_lifter_as_constant_data() {
     // The whole point of `LifterConfig::segments` is that microlift may fold a
     // load from one to a constant, so a `__DATA` page described as read-only is
     // a wrong value baked into the code - the guest stores to it at run time and
-    // the lift never sees that. Every mapped byte still has to be described, so
-    // this checks both halves: writability matches the image's own `initprot`,
-    // and the pieces still tile each mapped region exactly.
+    // the lift never sees that. A writable range is left out altogether, and
+    // everything else has to be described, so this checks both halves: no piece
+    // is of a segment whose `initprot` is writable, and the pieces and the
+    // writable segments together tile each mapped region.
     let Some(path) = common::hello() else {
         skip!("cannot build x86_64 fixtures")
     };
@@ -195,10 +196,11 @@ fn a_writable_segment_is_not_handed_to_the_lifter_as_constant_data() {
                 let Some(piece) = config.segments.iter().find(|s| s.contains(va)) else {
                     continue;
                 };
-                assert_eq!(
-                    piece.writable, seg.writable,
-                    "{} {} at {va:#x} was described as writable={}",
-                    image.name, seg.name, piece.writable
+                assert!(
+                    !seg.writable && !piece.writable,
+                    "{} {} at {va:#x} is writable and was described",
+                    image.name,
+                    seg.name
                 );
                 checked += 1;
             }
@@ -218,12 +220,21 @@ fn a_writable_segment_is_not_handed_to_the_lifter_as_constant_data() {
         "the fixture has no writable segment, so the read-only case is vacuous"
     );
 
-    // No byte lost and none described twice, which is what makes the split
-    // above equivalent to handing each region over whole.
+    // No read-only byte lost and none described twice, which is what makes the
+    // split above equivalent to handing each region over whole.
     let mut pieces: Vec<(u64, u64)> = config
         .segments
         .iter()
         .map(|s| (s.address, s.address + s.data.len() as u64))
+        .chain(
+            program
+                .report
+                .images
+                .iter()
+                .flat_map(|i| &i.segments)
+                .filter(|s| s.writable && s.vmsize > 0)
+                .map(|s| (s.vmaddr, s.vmaddr + s.vmsize)),
+        )
         .collect();
     pieces.sort_unstable();
     for regions in program.memory.regions() {

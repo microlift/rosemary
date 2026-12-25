@@ -1792,13 +1792,10 @@ pub(crate) fn run_while_open(menu: Id) -> bool {
             .is_some_and(|t| t.levels[0].menu == menu)
     }) {
         // SAFETY: the shared application.
-        unsafe { crate::application::turn(app, EVENT_TRACKING_MODE) };
+        unsafe { crate::application::turn(app, crate::application::EVENT_TRACKING_MODE) };
     }
     CHOSEN.get()
 }
-
-/// `NSEventTrackingRunLoopMode`, the mode AppKit tracks a menu in.
-const EVENT_TRACKING_MODE: &str = "NSEventTrackingRunLoopMode";
 
 thread_local! {
     static TRACKING: RefCell<Option<Tracking>> = const { RefCell::new(None) };

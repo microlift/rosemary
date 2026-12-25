@@ -11,6 +11,7 @@ license = "GPL-3.0-only"
 [workspace.dependencies]
 hashbrown = { version = "0.17", default-features = false }
 icu_casemap = { version = "2.3", default-features = false, features = ["compiled_data"] }
+icu_locale_core = { version = "2.3", default-features = false }
 icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
 icu_segmenter = { version = "2.3", default-features = false, features = ["compiled_data"] }
@@ -57,6 +58,7 @@ libm = "0.2"
 backtrace = "0.3"
 gimli = "0.34"
 getrandom = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
 webpki-roots = "1"
