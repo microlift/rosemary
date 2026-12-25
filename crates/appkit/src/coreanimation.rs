@@ -847,9 +847,13 @@ fn read_all_nodes<T>(f: impl FnOnce(&HashMap<usize, Node>) -> T) -> T {
     }
 }
 
+unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
+    frame_of(receiver)
+}
+
 /// `-frame`: the bounds as the transform, about the anchor point, leaves
 /// them in the superlayer.
-unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
+fn frame_of(receiver: Id) -> NSRect {
     let bounds = crate::layer::bounds_of(receiver);
     let (position, anchor, transform) = read_node(receiver, |node| {
         node.map_or(
@@ -1090,6 +1094,35 @@ unsafe extern "C" fn add_sublayer(receiver: Id, _sel: Sel, layer: Id) {
 
 unsafe extern "C" fn insert_sublayer_at_index(receiver: Id, _sel: Sel, layer: Id, index: u32) {
     insert(receiver, layer, Some(index as usize));
+}
+
+/// Insert `layer` `past` places after `sibling`, or on top of everything when
+/// that is not one of the receiver's.
+fn insert_beside(receiver: Id, layer: Id, sibling: Id, past: usize) {
+    if layer == sibling {
+        return;
+    }
+    // Out of the list first, since leaving it can move the sibling.
+    objc::arc::retain(layer);
+    detach(layer);
+    let at = read_node(receiver, |node| {
+        node.and_then(|node| node.sublayers.iter().position(|l| *l == sibling as usize))
+    });
+    insert(receiver, layer, at.map(|at| at + past));
+    objc::arc::release(layer);
+}
+
+unsafe extern "C" fn insert_sublayer_above(receiver: Id, _sel: Sel, layer: Id, sibling: Id) {
+    insert_beside(receiver, layer, sibling, 1);
+}
+
+unsafe extern "C" fn insert_sublayer_below(receiver: Id, _sel: Sel, layer: Id, sibling: Id) {
+    insert_beside(receiver, layer, sibling, 0);
+}
+
+/// `-setContentsChanged`: the contents object is the same one with new pixels.
+unsafe extern "C" fn set_contents_changed(receiver: Id, _sel: Sel) {
+    changed(receiver);
 }
 
 unsafe extern "C" fn remove_from_superlayer(receiver: Id, _sel: Sel) {
@@ -4415,6 +4448,9 @@ pub(crate) fn install() {
         "contentsOpaque" => contents_opaque, c"c16@0:8";
         "setContentsOpaque:" => set_contents_opaque, c"v20@0:8c16";
         "insertSublayer:atIndex:" => insert_sublayer_at_index, c"v28@0:8@16I24";
+        "insertSublayer:above:" => insert_sublayer_above, c"v32@0:8@16@24";
+        "insertSublayer:below:" => insert_sublayer_below, c"v32@0:8@16@24";
+        "setContentsChanged" => set_contents_changed, c"v16@0:8";
         "removeFromSuperlayer" => remove_from_superlayer, c"v16@0:8";
         "masksToBounds" => masks_to_bounds, c"c16@0:8";
         "setMasksToBounds:" => set_masks_to_bounds, c"v20@0:8c16";
