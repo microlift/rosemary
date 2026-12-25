@@ -233,6 +233,75 @@ unsafe extern "C" fn locale_with_identifier(_class: Id, _sel: Sel, identifier: I
     objc::arc::autorelease(new_named(identifier))
 }
 
+/// `+localeIdentifierFromComponents:`: `language-Script_REGION_VARIANT`, then
+/// any keywords after an `@`.
+unsafe extern "C" fn identifier_from_components(_class: Id, _sel: Sel, components: Id) -> Id {
+    let component = |key: &str| {
+        let key = crate::string::from_str(key);
+        // SAFETY: an `NSDictionary`, or nil; its strings, or nil.
+        let text = unsafe {
+            let value = objc::msg_send!(components, objc::sel::get("objectForKey:"), key => Id; Id);
+            crate::string::bytes(value)
+        };
+        objc::arc::release(key);
+        String::from_utf8_lossy(&text).into_owned()
+    };
+    let mut identifier = component("kCFLocaleLanguageCode");
+    let script = component("kCFLocaleScriptCode");
+    if !script.is_empty() {
+        identifier.push('-');
+        identifier.push_str(&script);
+    }
+    for key in ["kCFLocaleCountryCode", "kCFLocaleVariantCode"] {
+        let part = component(key);
+        if !part.is_empty() {
+            identifier.push('_');
+            identifier.push_str(&part);
+        }
+    }
+    objc::arc::autorelease(crate::string::from_str(&identifier))
+}
+
+/// `text` with its parts in the case each is written in, joined by
+/// `separator` before a region and `-` before a script.
+///
+/// FIXME (ACCURACY): the old names Apple maps to codes, such as `English`, are
+/// not known and come back as they are.
+fn canonical(text: &str, separator: char) -> String {
+    let mut canonical = String::new();
+    for (index, part) in text.split(['_', '-']).filter(|p| !p.is_empty()).enumerate() {
+        let alphabetic = part.bytes().all(|b| b.is_ascii_alphabetic());
+        match (index, part.len(), alphabetic) {
+            (0, 2..=3, true) => canonical.push_str(&part.to_ascii_lowercase()),
+            (0, ..) => canonical.push_str(part),
+            (_, 4, true) => {
+                canonical.push('-');
+                canonical.push_str(&part[..1].to_ascii_uppercase());
+                canonical.push_str(&part[1..].to_ascii_lowercase());
+            }
+            _ => {
+                canonical.push(separator);
+                canonical.push_str(&part.to_ascii_uppercase());
+            }
+        }
+    }
+    canonical
+}
+
+unsafe extern "C" fn canonical_language_identifier(_class: Id, _sel: Sel, text: Id) -> Id {
+    // SAFETY: an `NSString`, or nil.
+    let text = unsafe { crate::string::bytes(text) };
+    let canonical = canonical(&String::from_utf8_lossy(&text), '-');
+    objc::arc::autorelease(crate::string::from_str(&canonical))
+}
+
+unsafe extern "C" fn canonical_locale_identifier(_class: Id, _sel: Sel, text: Id) -> Id {
+    // SAFETY: an `NSString`, or nil.
+    let text = unsafe { crate::string::bytes(text) };
+    let canonical = canonical(&String::from_utf8_lossy(&text), '_');
+    objc::arc::autorelease(crate::string::from_str(&canonical))
+}
+
 /// `-initWithLocaleIdentifier:`.
 unsafe extern "C" fn init_with_identifier(receiver: Id, _sel: Sel, identifier: Id) -> Id {
     if identifier.is_null() {
@@ -519,10 +588,37 @@ pub mod cf {
     }
 }
 
+/// The languages written right to left, by ISO 639 code.
+const RIGHT_TO_LEFT: &[&str] = &[
+    "ar", "arc", "ckb", "dv", "fa", "he", "iw", "ks", "nqo", "ps", "sd", "syr", "ug", "ur", "yi",
+];
+
+/// `+characterDirectionForLanguage:`, an `NSLocaleLanguageDirection`.
+///
+/// FIXME (ACCURACY): by language alone, so a script subtag (`az-Arab`) that
+/// changes the direction is not seen.
+unsafe extern "C" fn character_direction(_class: Id, _sel: Sel, language: Id) -> usize {
+    const UNKNOWN: usize = 0;
+    const LEFT_TO_RIGHT: usize = 1;
+    const RIGHT_TO_LEFT_DIRECTION: usize = 2;
+    // SAFETY: an NSString or nil.
+    let text = String::from_utf8_lossy(&unsafe { crate::string::bytes(language) }).into_owned();
+    let code = text.split(['-', '_']).next().unwrap_or_default();
+    match code {
+        "" => UNKNOWN,
+        code if RIGHT_TO_LEFT.contains(&code) => RIGHT_TO_LEFT_DIRECTION,
+        _ => LEFT_TO_RIGHT,
+    }
+}
+
 pub(crate) fn install() {
     let class = crate::boxed::register::<Locale>(c"NSLocale", None);
     class_methods!(class, {
+        "localeIdentifierFromComponents:" => identifier_from_components, c"@24@0:8@16";
+        "canonicalLanguageIdentifierFromString:" => canonical_language_identifier, c"@24@0:8@16";
+        "canonicalLocaleIdentifierFromString:" => canonical_locale_identifier, c"@24@0:8@16";
         "localeWithLocaleIdentifier:" => locale_with_identifier, c"@24@0:8@16";
+        "characterDirectionForLanguage:" => character_direction, c"Q24@0:8@16";
         "currentLocale" => current_locale, c"@16@0:8";
         "autoupdatingCurrentLocale" => current_locale, c"@16@0:8";
         "systemLocale" => current_locale, c"@16@0:8";
