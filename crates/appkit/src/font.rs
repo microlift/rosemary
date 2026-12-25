@@ -419,12 +419,11 @@ unsafe extern "C" fn available_members_of_font_family(_receiver: Id, _sel: Sel, 
 }
 
 /// An OpenType weight class on AppKit's 0-15 scale, by the table AppKit itself
-/// uses to go the other way: 100 is 2, 400 is 5, 700 is 9, 900 is 11.
+/// uses to go the other way: 100 is 2, 300 is 3, 400 is 5, 700 is 9, 900 is 11.
 fn appkit_weight(weight: u16) -> i64 {
     match weight {
         0..=149 => 2,
-        150..=249 => 3,
-        250..=349 => 4,
+        150..=349 => 3,
         350..=449 => 5,
         450..=549 => 6,
         550..=649 => 8,
