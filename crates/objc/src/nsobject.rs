@@ -27,6 +27,12 @@ pub(crate) fn install() {
     add(meta, "superclass", superclass as Imp, c"#16@0:8");
     add(
         meta,
+        "isSubclassOfClass:",
+        is_subclass_of as Imp,
+        c"B24@0:8#16",
+    );
+    add(
+        meta,
         "instancesRespondToSelector:",
         instances_respond as Imp,
         c"B24@0:8:16",
@@ -356,6 +362,14 @@ unsafe extern "C" fn superclass(receiver: Id, _sel: Sel) -> Id {
     unsafe { as_class(receiver) }
         .superclass()
         .map_or(std::ptr::null_mut(), |c| crate::class::ptr(c) as Id)
+}
+
+/// `+isSubclassOfClass:`, which a class answers yes to for itself.
+unsafe extern "C" fn is_subclass_of(receiver: Id, _sel: Sel, class: Id) -> bool {
+    // SAFETY: a class.
+    unsafe { as_class(receiver) }
+        .chain()
+        .any(|c| std::ptr::eq(crate::class::ptr(c), class as *const Class))
 }
 
 unsafe extern "C" fn instance_superclass(receiver: Id, _sel: Sel) -> Id {
