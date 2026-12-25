@@ -164,6 +164,9 @@ exports::exports! {
         "__dispatch_source_type_signal" => source::type_signal(),
         "__dispatch_source_type_vnode" => source::type_vnode(),
         "__dispatch_source_type_timer" => source::type_timer(),
+        "__dispatch_source_type_mach_recv" => source::type_mach_recv(),
+        "__dispatch_source_type_proc" => source::type_proc(),
+        "__dispatch_source_type_memorypressure" => source::type_memorypressure(),
     }
 }
 
