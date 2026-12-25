@@ -925,6 +925,49 @@ const CV_CONSTANTS: &[(&str, &str)] = &[
         "_kCVPixelBufferPoolAllocationThresholdKey",
         "kCVPixelBufferPoolAllocationThresholdKey",
     ),
+    // Clean aperture, colour and pixel-format keys.
+    (
+        "_kCVImageBufferAmbientViewingEnvironmentKey",
+        "AmbientViewingEnvironment",
+    ),
+    ("_kCVImageBufferCleanApertureHeightKey", "Height"),
+    (
+        "_kCVImageBufferCleanApertureHorizontalOffsetKey",
+        "HorizontalOffset",
+    ),
+    (
+        "_kCVImageBufferCleanApertureVerticalOffsetKey",
+        "VerticalOffset",
+    ),
+    ("_kCVImageBufferCleanApertureWidthKey", "Width"),
+    ("_kCVImageBufferColorPrimaries_DCI_P3", "DCI_P3"),
+    ("_kCVImageBufferColorPrimaries_P3_D65", "P3_D65"),
+    (
+        "_kCVImageBufferContentLightLevelInfoKey",
+        "ContentLightLevelInfo",
+    ),
+    ("_kCVImageBufferGammaLevelKey", "CVImageBufferGammaLevel"),
+    (
+        "_kCVImageBufferMasteringDisplayColorVolumeKey",
+        "MasteringDisplayColorVolume",
+    ),
+    (
+        "_kCVImageBufferTransferFunction_ITU_R_2100_HLG",
+        "ITU_R_2100_HLG",
+    ),
+    ("_kCVImageBufferTransferFunction_Linear", "Linear"),
+    (
+        "_kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ",
+        "SMPTE_ST_2084_PQ",
+    ),
+    (
+        "_kCVImageBufferTransferFunction_SMPTE_ST_428_1",
+        "SMPTE_ST_428_1",
+    ),
+    ("_kCVImageBufferTransferFunction_UseGamma", "UseGamma"),
+    ("_kCVImageBufferTransferFunction_sRGB", "IEC_sRGB"),
+    ("_kCVPixelFormatComponentRange", "ComponentRange"),
+    ("_kCVPixelFormatComponentRange_FullRange", "FullRange"),
 ];
 
 /// CoreFoundation's `CFUserNotification` keys.
