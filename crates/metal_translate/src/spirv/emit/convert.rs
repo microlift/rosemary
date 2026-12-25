@@ -47,7 +47,7 @@ impl Emitter {
                     | ConvertOp::UnsignedToFloat
                     | ConvertOp::SignedToFloat),
                 value,
-            } if operand_type(function, value) == Some(Type::Bool) => {
+            } if is_boolean(&source_type) => {
                 let result = instruction
                     .result
                     .ok_or_else(|| emission("conversion has no result"))?;
@@ -55,13 +55,23 @@ impl Emitter {
                 let ty = self.type_id(&result_type)?;
                 // A sign extension of a set bit is all ones, that is -1;
                 // a widening or a conversion to floating point yields one.
-                let set = match (op, &result_type) {
+                let (element, lanes) = match &result_type {
+                    Type::Vector { element, lanes } => (element.as_ref(), Some(*lanes)),
+                    scalar => (scalar, None),
+                };
+                let set = match (op, element) {
                     (ConvertOp::SignExtend, Type::Int { .. }) => u64::MAX,
                     (_, Type::Float { bits: 32 }) => u64::from(1.0f32.to_bits()),
+                    (_, Type::Float { bits: 16 }) => HALF_ONE,
                     _ => 1,
                 };
-                let one = self.constant(&result_type, set)?;
-                let zero = self.constant(&result_type, 0)?;
+                let mut one = self.constant(element, set)?;
+                let mut zero = self.constant(element, 0)?;
+                if let Some(lanes) = lanes {
+                    let splat = |id| vec![id; usize::from(lanes)];
+                    one = self.builder.constant_composite(ty, splat(one));
+                    zero = self.builder.constant_composite(ty, splat(zero));
+                }
                 let value = self.operand(value, values)?;
                 self.builder
                     .select(ty, result_id, value, one, zero)
@@ -145,5 +155,15 @@ fn numeric_width(ty: &Type) -> Option<(bool, u8)> {
         Type::Float { bits } => Some((true, *bits)),
         Type::Vector { element, .. } => numeric_width(element),
         _ => None,
+    }
+}
+
+/// 1.0 in IEEE half precision.
+const HALF_ONE: u64 = 0x3c00;
+
+fn is_boolean(ty: &Type) -> bool {
+    match ty {
+        Type::Vector { element, .. } => **element == Type::Bool,
+        ty => *ty == Type::Bool,
     }
 }
