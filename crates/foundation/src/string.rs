@@ -1440,6 +1440,23 @@ unsafe extern "C" fn uppercase(receiver: Id, _sel: Sel) -> Id {
     unsafe { recased(receiver, std::ptr::null_mut(), api::CFStringUppercase) }
 }
 
+/// `-capitalizedString`: each word's first letter raised, the rest lowered.
+/// An apostrophe does not end a word.
+unsafe extern "C" fn capitalized(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: an `NSString`.
+    let text = String::from_utf8_lossy(&unsafe { bytes(receiver) }).into_owned();
+    let mut out = String::with_capacity(text.len());
+    let mut inside = false;
+    for c in text.chars() {
+        match inside {
+            true => out.extend(c.to_lowercase()),
+            false => out.extend(c.to_uppercase()),
+        }
+        inside = c.is_alphanumeric() || (inside && matches!(c, '\'' | '\u{2019}'));
+    }
+    objc::arc::autorelease(from_str(&out))
+}
+
 unsafe extern "C" fn uppercase_with_locale(receiver: Id, _sel: Sel, locale: Id) -> Id {
     // SAFETY: an `NSString`, and a locale or nil.
     unsafe { recased(receiver, locale, api::CFStringUppercase) }
@@ -1584,6 +1601,21 @@ fn numeric_order(a: &str, b: &str) -> std::cmp::Ordering {
 unsafe extern "C" fn int_value(receiver: Id, _sel: Sel) -> i32 {
     // SAFETY: an `NSString`.
     parse_leading(&unsafe { bytes(receiver) }).map_or(0, |v| v as i32)
+}
+
+/// `-boolValue`: past spaces, a sign and zeros, whether the next character is
+/// one of `YyTt1-9`.
+unsafe extern "C" fn bool_value(receiver: Id, _sel: Sel) -> bool {
+    // SAFETY: an `NSString`.
+    let text = unsafe { bytes(receiver) };
+    let text = String::from_utf8_lossy(&text);
+    let text = text.trim_start();
+    text.strip_prefix(['+', '-'])
+        .unwrap_or(text)
+        .trim_start_matches('0')
+        .starts_with([
+            'Y', 'y', 'T', 't', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+        ])
 }
 
 unsafe extern "C" fn integer_value(receiver: Id, _sel: Sel) -> i64 {
@@ -2030,6 +2062,10 @@ pub(crate) fn install() {
         "componentsSeparatedByCharactersInSet:" => components_separated_by_characters, c"@24@0:8@16";
         "lowercaseString" => lowercase, c"@16@0:8";
         "uppercaseString" => uppercase, c"@16@0:8";
+        "capitalizedString" => capitalized, c"@16@0:8";
+        "localizedLowercaseString" => lowercase, c"@16@0:8";
+        "localizedUppercaseString" => uppercase, c"@16@0:8";
+        "localizedCapitalizedString" => capitalized, c"@16@0:8";
         "lowercaseStringWithLocale:" => lowercase_with_locale, c"@24@0:8@16";
         "uppercaseStringWithLocale:" => uppercase_with_locale, c"@24@0:8@16";
         "precomposedStringWithCanonicalMapping" => precomposed_canonical, c"@16@0:8";
@@ -2044,6 +2080,7 @@ pub(crate) fn install() {
         "isLike:" => is_like, c"B24@0:8@16";
         "isCaseSensitiveLike:" => is_like, c"B24@0:8@16";
         "isCaseInsensitiveLike:" => is_case_insensitive_like, c"B24@0:8@16";
+        "boolValue" => bool_value, c"B16@0:8";
         "intValue" => int_value, c"i16@0:8";
         "integerValue" => integer_value, c"q16@0:8";
         "longLongValue" => integer_value, c"q16@0:8";
