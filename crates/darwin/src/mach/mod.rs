@@ -197,6 +197,7 @@ exports::exports! {
         "vm_purgable_control" | "mach_vm_purgable_control" => vm::vm_purgable_control,
         "vm_copy" | "mach_vm_copy" => vm::vm_copy,
 
+        "voucher_mach_msg_set" => msg::voucher_mach_msg_set,
         "mach_msg" => msg::mach_msg,
         "mach_msg_send" => msg::mach_msg_send,
         "mach_msg_receive" => msg::mach_msg_receive,

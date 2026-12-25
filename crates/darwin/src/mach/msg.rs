@@ -1047,6 +1047,13 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
     }
 }
 
+/// `boolean_t voucher_mach_msg_set(mach_msg_header_t *)`: attach the calling
+/// thread's voucher to a message, and say whether there was one. No thread
+/// here has a voucher.
+pub extern "C" fn voucher_mach_msg_set(_msg: *mut c_void) -> i32 {
+    0
+}
+
 /// Say once that a descriptor of `kind` was refused, since a guest that sends
 /// one is left with nothing but `MACH_SEND_INVALID_TYPE` to go on.
 fn announce_unsupported(kind: u8) {
