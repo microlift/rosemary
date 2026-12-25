@@ -1576,6 +1576,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CVDisplayLinkCreateWithCGDisplay", I32, U32, P),
     sig!("CVDisplayLinkGetActualOutputVideoRefreshPeriod", F64, P),
     sig!("CVDisplayLinkGetCurrentCGDisplay", U32, P),
+    sig!("CVDisplayLinkGetCurrentTime", I32, P, P),
     sig!("CVDisplayLinkRelease", V, P),
     sig!("CVDisplayLinkRetain", P, P),
     sig!("CVDisplayLinkSetCurrentCGDisplay", I32, P, U32),
