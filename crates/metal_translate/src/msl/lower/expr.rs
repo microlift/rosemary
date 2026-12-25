@@ -403,6 +403,10 @@ impl Lowerer<'_, '_> {
                 Binding::Value(value) => Ok(value.clone()),
                 _ => Err(syntax_error(line, "a pointer member used as a value")),
             },
+            LValue::Slot(slot, ty) => {
+                let binding = Box::new(self.slot(*slot, line)?);
+                self.load(&LValue::Handle(binding, ty.clone()), line)
+            }
             LValue::Fields(index, _) if self.context.has_handles(&Ty::Struct(*index)) => {
                 Err(syntax_error(
                     line,
@@ -501,7 +505,7 @@ impl Lowerer<'_, '_> {
                 let ty = old.ty;
                 self.store(base, Value { op, ty }, line)
             }
-            LValue::Handle(..) | LValue::Handles(..) => Err(syntax_error(
+            LValue::Handle(..) | LValue::Handles(..) | LValue::Slot(..) => Err(syntax_error(
                 line,
                 "a texture, sampler or pointer member assigned after its declaration",
             )),
@@ -1392,6 +1396,13 @@ impl Lowerer<'_, '_> {
             .lvalue(lhs)?
             .ok_or_else(|| syntax_error(line, "an assignment to something not assignable"))?;
         let ty = lvalue.ty();
+        if let (LValue::Slot(slot, ty), None) = (&lvalue, op) {
+            self.assign_slot(*slot, ty, rhs, line)?;
+            return Ok(Value {
+                op: Operand::Undef(Type::Void),
+                ty: Ty::Void,
+            });
+        }
         let value = match op {
             None => {
                 if let (Ty::Struct(index), LValue::Fields(..)) = (&ty, &lvalue) {

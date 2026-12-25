@@ -524,7 +524,11 @@ pub(super) enum LValue {
     /// A texture, sampler or pointer member of a structure, and its type:
     /// the resource it was initialized with. See `handle`.
     Handle(Box<Binding>, Ty),
+    /// Several handles, or structures of them, in an array.
     Handles(Vec<LValue>, Ty),
+    /// A handle of a structure declared with no initializer, by its number
+    /// among them: whatever it was last assigned. See `handle`.
+    Slot(usize, Ty),
 }
 
 impl LValue {
@@ -536,7 +540,7 @@ impl LValue {
             LValue::Lanes(_, _, ty) | LValue::Dynamic(_, _, ty) => ty.clone(),
             LValue::Fields(index, _) => Ty::Struct(*index),
             LValue::Bytes(bytes) => bytes.ty.unpacked(),
-            LValue::Handle(_, ty) | LValue::Handles(_, ty) => ty.clone(),
+            LValue::Handle(_, ty) | LValue::Handles(_, ty) | LValue::Slot(_, ty) => ty.clone(),
         }
     }
 
@@ -546,10 +550,10 @@ impl LValue {
         match self {
             LValue::Memory(place) => Some(place.space),
             LValue::Bytes(bytes) => Some(bytes.space),
-            LValue::Fields(..) => Some(AddressSpace::Thread),
-            LValue::Lanes(..) | LValue::Dynamic(..) | LValue::Handle(..) | LValue::Handles(..) => {
-                None
+            LValue::Fields(..) | LValue::Handle(..) | LValue::Handles(..) | LValue::Slot(..) => {
+                Some(AddressSpace::Thread)
             }
+            LValue::Lanes(..) | LValue::Dynamic(..) => None,
         }
     }
 }
@@ -599,6 +603,8 @@ pub(super) struct Lowerer<'c, 'p> {
     frames: Vec<inline::Frame<'p>>,
     /// The objects the full expression being lowered has still to destroy.
     temporaries: Vec<object::Temporary<'p>>,
+    /// What each [`LValue::Slot`] holds.
+    slots: Vec<handle::Slot>,
     /// How many conditional statements and operands enclose this point.
     depth: usize,
 }
@@ -641,6 +647,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             globals_base: 0,
             frames: Vec::new(),
             temporaries: Vec::new(),
+            slots: Vec::new(),
             depth: 0,
         }
     }
@@ -954,15 +961,10 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     ));
                 }
                 let lvalue = match ty {
-                    Ty::Struct(index) if self.context.has_handles(ty) => {
-                        let init = init.as_ref().ok_or_else(|| {
-                            syntax_error(
-                                *line,
-                                "a structure with a texture, sampler or pointer member must be initialized",
-                            )
-                        })?;
-                        self.handle_struct(*index, init)?
-                    }
+                    Ty::Struct(index) if self.context.has_handles(ty) => match init {
+                        Some(init) => self.handle_struct(*index, init)?,
+                        None => self.unset_handles(ty),
+                    },
                     _ if self.context.has_handles(ty) => {
                         return Err(syntax_error(
                             *line,
@@ -1528,7 +1530,11 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             }
             "texture" | "sampler" => {
                 let index = self.context.const_index(single(attribute)?)?;
-                let (kind, access) = match (&param.ty, attribute.name.as_str()) {
+                let (element, count) = match &param.ty {
+                    Ty::Array(element, count) => (&**element, Some(*count)),
+                    ty => (ty, None),
+                };
+                let (kind, access) = match (element, attribute.name.as_str()) {
                     (Ty::Texture(texture), "texture") => (ResourceKind::Texture, texture.access),
                     (Ty::Sampler, "sampler") => (ResourceKind::Sampler, Access::Read),
                     _ => return Err(syntax_error(line, "a resource attribute on the wrong type")),
@@ -1539,26 +1545,46 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                         "a texture or sampler passed by reference",
                     ));
                 }
-                let ty = self.context.ir(&param.ty);
-                let (argument, op) = self.add_parameter(parameters, &param.name, ty.clone());
-                entry.resources.push(Resource {
-                    argument,
-                    kind,
-                    index,
-                    count: 1,
-                    access,
-                    ty,
-                    name: Some(param.name.clone()),
-                    inline_sampler: None,
-                    argument_offset: None,
-                });
-                self.bind(
-                    &param.name,
-                    Binding::Value(Value {
+                let ty = self.context.ir(element);
+                let mut values = Vec::new();
+                // An array takes consecutive indices, one for each element.
+                for position in 0..count.unwrap_or(1) {
+                    let name = match count {
+                        Some(_) => format!("{}[{position}]", param.name),
+                        None => param.name.clone(),
+                    };
+                    let index = index
+                        .checked_add(position)
+                        .ok_or_else(|| syntax_error(line, "a resource index out of range"))?;
+                    let (argument, op) = self.add_parameter(parameters, &name, ty.clone());
+                    entry.resources.push(Resource {
+                        gate: None,
+                        argument,
+                        kind,
+                        index,
+                        count: 1,
+                        access,
+                        ty: ty.clone(),
+                        name: Some(name),
+                        inline_sampler: None,
+                        argument_offset: None,
+                    });
+                    values.push(Binding::Value(Value {
                         op,
-                        ty: param.ty.clone(),
-                    }),
-                );
+                        ty: element.clone(),
+                    }));
+                }
+                let binding = match count {
+                    Some(_) => Binding::LValue(LValue::Handles(
+                        values
+                            .into_iter()
+                            .map(|value| LValue::Handle(Box::new(value), element.clone()))
+                            .collect(),
+                        param.ty.clone(),
+                    )),
+                    None => values.pop().expect("one resource"),
+                };
+                self.bind(&param.name, binding);
             }
             "stage_in" => {
                 let Ty::Struct(index) = param.ty else {
