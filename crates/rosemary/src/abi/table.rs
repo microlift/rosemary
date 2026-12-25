@@ -902,6 +902,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("_NSYankFromKillRing", P),
     sig!("_NSSetKillRingToYankedState", V),
     sig!("NSAccessibilityUnignoredChildren", P, P),
+    sig!("NSPerformService", BOOL, P, P),
     sig!("_CSCheckFixDisable", V),
     sig!(
         "_LSSetApplicationLaunchServicesServerConnectionStatus",

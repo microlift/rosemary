@@ -95,6 +95,7 @@ pub mod screen;
 pub mod script;
 mod scroll;
 mod segmented;
+mod services;
 mod sheet;
 mod slider;
 mod split;
@@ -145,6 +146,7 @@ pub fn bootstrap() {
         color::install();
         graphics::install();
         cgcontext::install();
+        services::install();
         cursor::install();
         font::install();
         image::install();
@@ -390,6 +392,7 @@ exports::exports! {
         "NSAccessibilityRoleDescriptionForUIElement" => accessibility::NSAccessibilityRoleDescriptionForUIElement,
         "NSAccessibilityUnignoredAncestor" => accessibility::NSAccessibilityUnignoredAncestor,
         "NSAccessibilityUnignoredChildren" => accessibility::NSAccessibilityUnignoredChildren,
+        "NSPerformService" => services::NSPerformService,
         "NSAccessibilityFrameInView" => accessibility::NSAccessibilityFrameInView,
         // FIXME (PORTABILITY): this needs to be ported to macOS
         #[cfg(not(target_os = "macos"))]
