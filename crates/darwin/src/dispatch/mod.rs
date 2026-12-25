@@ -138,6 +138,7 @@ exports::exports! {
         "dispatch_set_finalizer_f" => object::set_finalizer_f,
         "dispatch_suspend" => queue::suspend,
         "dispatch_resume" => queue::resume,
+        "dispatch_activate" => queue::activate,
         "dispatch_source_create" => source::create,
         "dispatch_source_set_event_handler" => source::set_event_handler,
         "dispatch_source_set_event_handler_f" => source::set_event_handler_f,

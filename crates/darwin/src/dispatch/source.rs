@@ -123,6 +123,8 @@ struct State {
     cancel: Option<Handler>,
     /// Starts at one: a source does nothing until its first resume.
     suspended: u32,
+    /// Never resumed or activated, which is all `dispatch_activate` acts on.
+    inactive: bool,
     /// Merged but not yet delivered.
     pending: u64,
     /// The monitor's id for this source, once armed.
@@ -146,6 +148,7 @@ impl Default for State {
             event: None,
             cancel: None,
             suspended: 0,
+            inactive: false,
             pending: 0,
             id: None,
             scheduled: false,
@@ -502,6 +505,7 @@ pub unsafe extern "C" fn create(kind: u64, handle: u64, mask: u64, target: u64) 
         data: AtomicU64::new(0),
         state: Mutex::new(State {
             suspended: 1,
+            inactive: true,
             ..State::default()
         }),
         timer_changed: Condvar::new(),
@@ -609,6 +613,16 @@ pub unsafe extern "C" fn merge_data(handle: u64, value: u64) {
     }
 }
 
+/// `dispatch_activate` for a source: its first resume, and nothing after.
+pub(crate) fn activate(handle: u64) {
+    // SAFETY: the guest holds a reference for the call.
+    if let Some(s) = unsafe { source(handle) }
+        && std::mem::take(&mut s.lock().inactive)
+    {
+        resume(handle);
+    }
+}
+
 /// `dispatch_resume` for a source: the first one arms it.
 pub(crate) fn resume(handle: u64) -> bool {
     // SAFETY: the guest holds a reference for the call.
@@ -616,6 +630,7 @@ pub(crate) fn resume(handle: u64) -> bool {
         return false;
     };
     let mut state = s.lock();
+    state.inactive = false;
     if state.suspended == 0 {
         return true;
     }
