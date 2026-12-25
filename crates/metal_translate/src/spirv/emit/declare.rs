@@ -685,6 +685,8 @@ impl Emitter {
             let pointee = self.unlaid_type_id(&global.ty)?;
             let pointer = self.builder.type_pointer(None, storage, pointee);
             let initializer = match &global.initializer {
+                // An undefined value is what a variable without one starts as.
+                Some(Operand::Undef(_)) => None,
                 Some(operand) if storage == StorageClass::Private => {
                     Some(self.constant_operand(operand)?)
                 }
