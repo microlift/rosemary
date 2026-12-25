@@ -307,6 +307,23 @@ unsafe extern "C" fn color_named_bundle(_class: Id, _sel: Sel, name: Id, bundle:
     }
 }
 
+/// `+colorWithCatalogName:colorName:`: a system colour by name, or nil for a
+/// catalog other than the system's or a colour it does not have.
+unsafe extern "C" fn color_with_catalog_name(_class: Id, _sel: Sel, catalog: Id, name: Id) -> Id {
+    const SYSTEM: &[u8] = b"System";
+    // SAFETY: NSStrings or nil.
+    let (catalog, name) = unsafe {
+        (
+            foundation::string::bytes(catalog),
+            foundation::string::bytes(name),
+        )
+    };
+    if catalog != SYSTEM {
+        return std::ptr::null_mut();
+    }
+    named_color(&String::from_utf8_lossy(&name)).unwrap_or(std::ptr::null_mut())
+}
+
 unsafe extern "C" fn color_named(class: Id, sel: Sel, name: Id) -> Id {
     // SAFETY: the same receiver and name, and nil for the main bundle.
     unsafe { color_named_bundle(class, sel, name, std::ptr::null_mut()) }
@@ -657,6 +674,7 @@ pub(crate) fn install() {
     }
     class_methods!(class, {
         "currentControlTint" => current_control_tint, c"Q16@0:8";
+        "colorWithCatalogName:colorName:" => color_with_catalog_name, c"@32@0:8@16@24";
         "colorNamed:" => color_named, c"@24@0:8@16";
         "colorNamed:bundle:" => color_named_bundle, c"@32@0:8@16@24";
         "controlAlternatingRowBackgroundColors" => alternating_row_colors, c"@16@0:8";
