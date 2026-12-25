@@ -38,6 +38,7 @@ pub(crate) fn instruction_name(kind: &InstructionKind) -> &'static str {
         InstructionKind::TextureRead { .. } => "texture read",
         InstructionKind::TextureWrite { .. } => "texture write",
         InstructionKind::TextureQuerySize { .. } => "texture size query",
+        InstructionKind::TextureQuerySamples { .. } => "texture sample count query",
         InstructionKind::DiscardFragment => "fragment discard",
         InstructionKind::Barrier { .. } => "barrier",
         InstructionKind::Atomic { .. } => "atomic",
@@ -170,6 +171,7 @@ pub(crate) fn instruction_operands(kind: &InstructionKind) -> Vec<&Operand> {
             .chain(lod)
             .chain(sample)
             .collect(),
+        InstructionKind::TextureQuerySamples { texture } => vec![texture],
         InstructionKind::TextureQuerySize { texture, lod, .. } => {
             [texture].into_iter().chain(lod).collect()
         }
@@ -288,6 +290,7 @@ pub(crate) fn instruction_operands_mut(kind: &mut InstructionKind) -> Vec<&mut O
             operands.extend(sample);
             operands
         }
+        InstructionKind::TextureQuerySamples { texture } => vec![texture],
         InstructionKind::TextureQuerySize { texture, lod, .. } => {
             let mut operands = vec![texture];
             operands.extend(lod);

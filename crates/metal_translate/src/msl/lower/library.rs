@@ -886,6 +886,18 @@ impl Lowerer<'_, '_> {
                     ty: Ty::Void,
                 })
             }
+            "get_num_samples" if args.is_empty() => {
+                let op = self.emit(
+                    Type::u32(),
+                    InstructionKind::TextureQuerySamples {
+                        texture: texture.op,
+                    },
+                );
+                Ok(Value {
+                    op,
+                    ty: Ty::Scalar(Scalar::UINT),
+                })
+            }
             "get_width" | "get_height" | "get_depth" => {
                 let component = match name.as_str() {
                     "get_width" => 0,

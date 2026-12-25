@@ -884,6 +884,10 @@ pub enum InstructionKind {
         lod: Option<Operand>,
         component: u32,
     },
+    /// How many samples each texel of a multisampled texture has.
+    TextureQuerySamples {
+        texture: Operand,
+    },
     /// Metal `discard_fragment()`. It does not terminate the block.
     DiscardFragment,
     /// Metal's `threadgroup_barrier` and `simdgroup_barrier`, which AIR spells

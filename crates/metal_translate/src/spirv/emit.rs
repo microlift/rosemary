@@ -261,7 +261,8 @@ impl Emitter {
             InstructionKind::TextureWrite { .. }
             | InstructionKind::TextureSample { .. }
             | InstructionKind::TextureRead { .. }
-            | InstructionKind::TextureQuerySize { .. } => {
+            | InstructionKind::TextureQuerySize { .. }
+            | InstructionKind::TextureQuerySamples { .. } => {
                 self.emit_texture(function, instruction, values, result_id)
             }
             InstructionKind::GlobalInvocationId

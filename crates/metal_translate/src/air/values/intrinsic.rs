@@ -703,6 +703,12 @@ pub(super) fn air_texture_intrinsic(
                 value: value.clone(),
             }))
         }
+        "get_num_samples" => match arguments {
+            [texture] => Ok(Some(InstructionKind::TextureQuerySamples {
+                texture: texture.clone(),
+            })),
+            _ => Err(malformed()),
+        },
         "get_width" | "get_height" | "get_depth" => {
             let [texture, lod @ ..] = arguments else {
                 return Err(malformed());

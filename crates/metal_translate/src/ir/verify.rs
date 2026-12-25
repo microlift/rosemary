@@ -328,6 +328,7 @@ fn verify_instruction_types(
         InstructionKind::TextureSample { .. }
         | InstructionKind::TextureRead { .. }
         | InstructionKind::TextureQuerySize { .. }
+        | InstructionKind::TextureQuerySamples { .. }
         | InstructionKind::TextureWrite { .. } => {
             texture_is_well_typed(function, &instruction.kind, result)
         }
@@ -907,6 +908,12 @@ fn texture_is_well_typed(
                 && optional_is(function, lod.as_ref(), &Type::u32())
                 && optional_is(function, sample.as_ref(), &Type::u32())
                 && result == Some(texel_vector(&texture))
+        }
+        InstructionKind::TextureQuerySamples { texture } => {
+            matches!(
+                operand_type(function, texture),
+                Some(Type::Texture(texture)) if texture.multisampled
+            ) && result == Some(Type::u32())
         }
         InstructionKind::TextureQuerySize { texture, lod, .. } => {
             matches!(operand_type(function, texture), Some(Type::Texture(_)))

@@ -278,6 +278,14 @@ impl Emitter {
                         .map_err(build_error)?;
                 }
             }
+            InstructionKind::TextureQuerySamples { texture } => {
+                self.capability(Capability::ImageQuery)?;
+                let ty = self.type_id(&Type::u32())?;
+                let image = self.operand(texture, values)?;
+                self.builder
+                    .image_query_samples(ty, result_id, image)
+                    .map_err(build_error)?;
+            }
             _ => unreachable!("not a texture instruction"),
         }
         Ok(())
