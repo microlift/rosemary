@@ -2184,6 +2184,9 @@ pub unsafe fn describe(view: Id, depth: usize, out: &mut String) {
         },
         indent = depth * 2,
     );
+    if !v.layer.is_null() {
+        crate::coreanimation::describe(v.layer, depth + 1, out);
+    }
     // SAFETY: the subview list is an array of this runtime's, holding views.
     let children = unsafe { corefoundation::collections::array(v.subviews as *const c_void) };
     for child in children.map(|a| a.values.clone()).unwrap_or_default() {

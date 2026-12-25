@@ -4409,6 +4409,40 @@ pub(crate) fn render_metal_sublayers_selected(
 }
 
 /// Whether `layer`'s tree has anything to draw beyond the view's own pixels.
+/// The layer tree under `layer`, for [`crate::view::describe`].
+pub(crate) fn describe(layer: Id, depth: usize, out: &mut String) {
+    use std::fmt::Write;
+
+    // SAFETY: the layer a view or a parent layer holds.
+    let class = unsafe { objc::object::class_of(layer) }.map_or("?", objc::class::Class::name_str);
+    let rect = frame_of(layer);
+    let children = read_node(layer, |node| {
+        let node = node?;
+        let contents = match iosurface::pixels(node.contents as CFTypeRef) {
+            _ if node.contents == 0 => "none".to_string(),
+            Some(pixels) => format!("surface {}x{}", pixels.width, pixels.height),
+            None => format!("{:#x}", node.contents),
+        };
+        let _ = writeln!(
+            out,
+            "rosemary: appkit: {:indent$}[{class}] {layer:p} frame {}x{} at ({},{}) contents \
+             {contents} opacity {}{}",
+            "",
+            rect.size.width,
+            rect.size.height,
+            rect.origin.x,
+            rect.origin.y,
+            node.opacity,
+            if node.hidden { " hidden" } else { "" },
+            indent = depth * 2,
+        );
+        Some(node.sublayers.clone())
+    });
+    for child in children.unwrap_or_default() {
+        describe(child as Id, depth + 1, out);
+    }
+}
+
 pub(crate) fn has_tree(layer: Id) -> bool {
     read_node(layer, |node| {
         node.is_some_and(|node| {
