@@ -11,7 +11,7 @@ use crate::define::methods;
 /// ever configured; nothing removes an entry, because `-dealloc` on a guest's
 /// own subclass is not this crate's call to see and a handful of text views is
 /// what a program has.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Flags {
     field_editor: bool,
     editable: bool,
@@ -19,6 +19,18 @@ struct Flags {
     /// Unretained, as every AppKit delegate is: the delegate owns the view.
     delegate: usize,
     text_storage: usize,
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Self {
+            field_editor: false,
+            editable: true,
+            selectable: true,
+            delegate: 0,
+            text_storage: 0,
+        }
+    }
 }
 
 /// State owned by an `NSTextField`, separate from the `NSTextView` AppKit uses
@@ -860,9 +872,8 @@ unsafe extern "C" fn copy(receiver: Id, _sel: Sel, _sender: Id) {
     copy_selection(receiver);
 }
 
-// FIXME (ACCURACY): ignores isEditable, as -paste: and -deleteBackward: do.
 unsafe extern "C" fn cut(receiver: Id, _sel: Sel, sender: Id) {
-    if copy_selection(receiver) {
+    if get(receiver).editable && copy_selection(receiver) {
         // SAFETY: `receiver` is a text view of this crate's.
         unsafe { delete_backward(receiver, objc::sel::get("deleteBackward:"), sender) };
     }
@@ -871,10 +882,14 @@ unsafe extern "C" fn cut(receiver: Id, _sel: Sel, sender: Id) {
 unsafe extern "C" fn validate_user_interface_item(receiver: Id, _sel: Sel, item: Id) -> u8 {
     // SAFETY: a validated item answers `-action`, which is `SEL (id, SEL)`.
     let action = unsafe { objc::msg_send!(item, objc::sel::get("action"); Sel) };
-    let needs_selection = ["copy:", "cut:"]
-        .iter()
-        .any(|name| std::ptr::eq(action, objc::sel::get(name)));
-    (!needs_selection || !selection(&read(receiver)).is_empty()) as u8
+    let cut = std::ptr::eq(action, objc::sel::get("cut:"));
+    if cut && !get(receiver).editable {
+        return 0;
+    }
+    if cut || std::ptr::eq(action, objc::sel::get("copy:")) {
+        return (!selection(&read(receiver)).is_empty()) as u8;
+    }
+    1
 }
 
 /// `-paste:`, the standard responder action for inserting plain text from the
@@ -2345,6 +2360,28 @@ mod tests {
             Some(b"world".as_slice())
         );
         assert_eq!(read(view).text, "hello ");
+    }
+
+    #[test]
+    fn read_only_selection_allows_copy_but_cut_changes_neither_text_nor_clipboard() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let view = text_view_selecting("abcdef", 1, 2);
+        crate::pasteboard::set_general_text_and_html(Some(b"previous".to_vec()), None);
+        // SAFETY: a live text view and its declared selectors.
+        unsafe {
+            set_editable(view, objc::sel::get("setEditable:"), 0);
+            assert!(menu_enables("copy:", view));
+            assert!(!menu_enables("cut:", view));
+            cut(view, objc::sel::get("cut:"), std::ptr::null_mut());
+        }
+        assert_eq!(read(view).text, "abcdef");
+        assert_eq!(selection(&read(view)), "bc");
+        assert_eq!(
+            crate::pasteboard::general_text().as_deref(),
+            Some(b"previous".as_slice())
+        );
     }
 
     fn menu_enables(action: &str, target: Id) -> bool {
