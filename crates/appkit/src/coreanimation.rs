@@ -3295,7 +3295,11 @@ fn with_contents<T>(layer: Id, f: impl FnOnce(Source) -> T) -> Option<T> {
                 return None;
             }
         };
-        if surface.bytes_per_element != 4 || surface.width == 0 || surface.height == 0 {
+        if surface.planar
+            || surface.bytes_per_element != 4
+            || surface.width == 0
+            || surface.height == 0
+        {
             return None;
         }
         // SAFETY: the surface is retained by the layer, and its allocation

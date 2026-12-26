@@ -69,22 +69,149 @@ fn a_surface_without_a_size_is_not_made() {
     assert!(unsafe { IOSurfaceCreate(properties(&[(WIDTH, 4), (HEIGHT, -1)])) }.is_null());
 }
 
-#[test]
-fn a_planar_surface_is_refused() {
-    corefoundation::bootstrap();
-    let planes = corefoundation::collections::new_array(&[], Policy::from_type_callbacks(), false);
+/// A surface of 100 by 50 with `planes`, and `more` of its own properties.
+fn planar(planes: &[&[(&str, i64)]], more: &[(&str, i64)]) -> CFTypeRef {
+    let planes: Vec<CFTypeRef> = planes.iter().map(|plane| properties(plane)).collect();
+    let planes =
+        corefoundation::collections::new_array(&planes, Policy::from_type_callbacks(), false);
+    let mut pairs = vec![(key(PLANE_INFO), planes)];
+    for (name, value) in [(WIDTH, 100), (HEIGHT, 50)].iter().chain(more) {
+        pairs.push((key(name), new_number(Number::Integer(*value))));
+    }
     let options = new_dictionary(
-        &[
-            (key(WIDTH), new_number(Number::Integer(4))),
-            (key(HEIGHT), new_number(Number::Integer(4))),
-            (key(PLANE_INFO), planes),
-        ],
+        &pairs,
         Policy::from_key_callbacks(),
         Policy::from_type_callbacks(),
         false,
     );
-    // SAFETY: a dictionary.
-    assert!(unsafe { IOSurfaceCreate(options) }.is_null());
+    // SAFETY: a dictionary of numbers and an array of dictionaries of them.
+    unsafe { IOSurfaceCreate(options) }
+}
+
+const LUMA: &[(&str, i64)] = &[
+    (PLANE_WIDTH, 100),
+    (PLANE_HEIGHT, 50),
+    (PLANE_BYTES_PER_ELEMENT, 1),
+    (PLANE_BYTES_PER_ROW, 128),
+    (PLANE_OFFSET, 0),
+    (PLANE_SIZE, 6400),
+];
+const CHROMA: &[(&str, i64)] = &[
+    (PLANE_WIDTH, 50),
+    (PLANE_HEIGHT, 25),
+    (PLANE_BYTES_PER_ELEMENT, 2),
+    (PLANE_BYTES_PER_ROW, 128),
+    (PLANE_OFFSET, 6400),
+    (PLANE_SIZE, 3200),
+];
+
+/// `[width, height, bytes per element, bytes per row, offset]` of a plane.
+fn layout_of(surface: CFTypeRef, plane: usize) -> [usize; 5] {
+    // SAFETY: a surface this test made.
+    unsafe {
+        let base = IOSurfaceGetBaseAddress(surface) as usize;
+        [
+            IOSurfaceGetWidthOfPlane(surface, plane),
+            IOSurfaceGetHeightOfPlane(surface, plane),
+            IOSurfaceGetBytesPerElementOfPlane(surface, plane),
+            IOSurfaceGetBytesPerRowOfPlane(surface, plane),
+            IOSurfaceGetBaseAddressOfPlane(surface, plane) as usize - base,
+        ]
+    }
+}
+
+#[test]
+fn a_planar_surface_has_the_planes_it_was_given() {
+    let surface = planar(&[LUMA, CHROMA], &[(ALLOC_SIZE, 9600)]);
+    assert!(!surface.is_null());
+    // SAFETY: a surface this test made.
+    unsafe {
+        assert_eq!(IOSurfaceGetPlaneCount(surface), 2);
+        assert_eq!(IOSurfaceGetWidth(surface), 100);
+        assert_eq!(IOSurfaceGetAllocSize(surface), 9600);
+        assert_eq!(layout_of(surface, 0), [100, 50, 1, 128, 0]);
+        assert_eq!(layout_of(surface, 1), [50, 25, 2, 128, 6400]);
+        assert_eq!(IOSurfaceGetWidthOfPlane(surface, 2), 0);
+        assert!(IOSurfaceGetBaseAddressOfPlane(surface, 2).is_null());
+        assert!(pixels(surface).unwrap().planar);
+        // The last byte of the last plane is the surface's.
+        IOSurfaceGetBaseAddressOfPlane(surface, 1)
+            .cast::<u8>()
+            .add(3199)
+            .write(7);
+        corefoundation::api::CFRelease(surface);
+    }
+}
+
+#[test]
+fn planes_without_a_layout_are_laid_out_one_after_another() {
+    let surface = planar(
+        &[
+            &[(PLANE_WIDTH, 100), (PLANE_HEIGHT, 50)],
+            &[
+                (PLANE_WIDTH, 50),
+                (PLANE_HEIGHT, 25),
+                (PLANE_BYTES_PER_ELEMENT, 2),
+            ],
+        ],
+        &[],
+    );
+    assert_eq!(layout_of(surface, 0), [100, 50, 1, 128, 0]);
+    let second = (128 * 50usize).next_multiple_of(PAGE);
+    assert_eq!(layout_of(surface, 1), [50, 25, 2, 128, second]);
+    // SAFETY: a surface this test made.
+    unsafe { corefoundation::api::CFRelease(surface) };
+}
+
+#[test]
+fn planes_that_do_not_fit_make_no_surface() {
+    let with = |plane: &[(&'static str, i64)], name: &'static str, value: i64| {
+        let mut plane = plane.to_vec();
+        plane.retain(|(key, _)| *key != name);
+        plane.push((name, value));
+        plane
+    };
+    assert!(planar(&[], &[]).is_null(), "no planes");
+    assert!(planar(&[&[(PLANE_HEIGHT, 50)]], &[]).is_null(), "no width");
+    assert!(planar(&[LUMA, CHROMA], &[(ALLOC_SIZE, 4096)]).is_null());
+    for (name, value) in [
+        (PLANE_SIZE, 100),
+        (PLANE_BYTES_PER_ROW, 50),
+        (PLANE_OFFSET, -4),
+        // Over the chroma plane.
+        (PLANE_OFFSET, 6400),
+    ] {
+        let luma = with(LUMA, name, value);
+        assert!(planar(&[&luma, CHROMA], &[]).is_null(), "{name} {value}");
+    }
+    let small: &[(&str, i64)] = &[(PLANE_WIDTH, 1), (PLANE_HEIGHT, 1)];
+    assert!(!planar(&[small; MAX_PLANES], &[]).is_null());
+    assert!(planar(&[small; MAX_PLANES + 1], &[]).is_null());
+}
+
+#[test]
+fn a_planar_surface_arrives_from_another_process_with_its_planes() {
+    let surface = planar(&[LUMA, CHROMA], &[(ALLOC_SIZE, 9600)]);
+    let shared = &raw mut *state(surface).unwrap().mapping.cast::<Shared>();
+    // SAFETY: a surface this test made, and the port made from it.
+    unsafe {
+        let port = IOSurfaceCreateMachPort(surface);
+        let mine = (*shared).origin;
+        (*shared).origin = !mine;
+        let arrived = IOSurfaceLookupFromMachPort(port);
+        assert_ne!(arrived, surface);
+        for plane in 0..2 {
+            assert_eq!(layout_of(arrived, plane), layout_of(surface, plane));
+        }
+        corefoundation::api::CFRelease(arrived);
+        // A plane past the memory is not believed.
+        (*shared).planes[1].offset = 1 << 40;
+        assert!(IOSurfaceLookupFromMachPort(port).is_null());
+        (*shared).planes[1].offset = 6400;
+        (*shared).origin = mine;
+        darwin::mach::space::mach_port_deallocate(darwin::mach::space::TASK_SELF, port);
+        corefoundation::api::CFRelease(surface);
+    }
 }
 
 #[test]
