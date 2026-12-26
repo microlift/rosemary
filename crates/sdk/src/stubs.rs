@@ -191,16 +191,17 @@ const LIBSYSTEM_TRACE: StubOnly = StubOnly {
     symbols: &["_amfi_check_dyld_policy_self"],
 };
 
-const LIBSANDBOX: StubOnly = StubOnly {
-    install_name: "/usr/lib/libsandbox.dylib",
-    path: "usr/lib/libsandbox.dylib",
+const LIBSYSTEM_SANDBOX: StubOnly = StubOnly {
+    install_name: "/usr/lib/system/libsystem_sandbox.dylib",
+    path: "usr/lib/system/libsystem_sandbox.tbd",
     version: None,
     targets: BOTH,
     symbols: &[
-        "sandbox_check",
-        "sandbox_free_error",
-        "sandbox_extension_consume",
-        "sandbox_extension_release",
+        "_sandbox_check",
+        "_sandbox_extension_consume",
+        "_sandbox_extension_issue_file",
+        "_sandbox_extension_release",
+        "_sandbox_free_error",
     ],
 };
 
@@ -290,7 +291,7 @@ pub const STUBS: &[StubOnly] = &[
     LIBCOPYFILE,
     LIBSYSTEM_ASL,
     LIBSYSTEM_TRACE,
-    LIBSANDBOX,
+    LIBSYSTEM_SANDBOX,
     LIBOBJC,
     LIBICONV,
     LIBCURL,
