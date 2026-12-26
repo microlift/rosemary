@@ -176,6 +176,24 @@ fn detach(receiver: Id, at: usize) {
     list.policy.release(value);
 }
 
+/// The item of `menu` that sends `action` to `target`, or null.
+pub(crate) fn item_sending(menu: Id, action: Sel, target: Id) -> Id {
+    if !is_menu(menu) {
+        return std::ptr::null_mut();
+    }
+    items_of(menu)
+        .values
+        .iter()
+        .map(|value| *value as Id)
+        .find(|item| {
+            is_menu_item(*item) && {
+                let item = item_of(*item);
+                item.action == action && item.target == target
+            }
+        })
+        .unwrap_or(std::ptr::null_mut())
+}
+
 unsafe extern "C" fn remove_item(receiver: Id, sel: Sel, item: Id) {
     // SAFETY: `-indexOfItem:` is `NSInteger (id, SEL, id)`.
     let at = unsafe { index_of_item(receiver, sel, item) };

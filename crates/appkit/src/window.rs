@@ -3399,6 +3399,13 @@ unsafe extern "C" fn is_excluded_from_windows_menu(receiver: Id, _sel: Sel) -> u
 
 unsafe extern "C" fn set_excluded_from_windows_menu(receiver: Id, _sel: Sel, value: u8) {
     window_of(receiver).excluded_from_windows_menu = value as usize;
+    if value != 0 {
+        let app = crate::application::shared();
+        // SAFETY: `void (id, SEL, NSWindow *)`.
+        unsafe {
+            objc::msg_send!(app, objc::sel::get("removeWindowsItem:"), receiver => Id; ());
+        }
+    }
 }
 
 unsafe extern "C" fn is_key_window(receiver: Id, _sel: Sel) -> u8 {

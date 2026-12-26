@@ -1170,6 +1170,67 @@ unsafe extern "C" fn set_menu_for(receiver: Id, sel: Sel, menu: Id) {
     *slot = objc::arc::retain(menu);
 }
 
+/// The Window menu's item for `window`: the one that orders it front.
+fn windows_item(menu: Id, window: Id) -> Id {
+    crate::menu::item_sending(menu, objc::sel::get("makeKeyAndOrderFront:"), window)
+}
+
+/// `-addWindowsItem:title:filename:`. A window already listed keeps its title,
+/// and a file's name is shown as it is given.
+unsafe extern "C" fn add_windows_item(
+    receiver: Id,
+    _sel: Sel,
+    window: Id,
+    title: Id,
+    _is_filename: u8,
+) {
+    // SAFETY: an application.
+    let menu = unsafe { (*(receiver as *const Application)).windows_menu };
+    if menu.is_null() || window.is_null() || !windows_item(menu, window).is_null() {
+        return;
+    }
+    let key = foundation::string::from_str("");
+    let action = objc::sel::get("makeKeyAndOrderFront:");
+    // SAFETY: each selector's own prototype, on a menu and the item it made.
+    unsafe {
+        let add = objc::sel::get("addItemWithTitle:action:keyEquivalent:");
+        let item = objc::msg_send!(menu, add, title => Id, action => Sel, key => Id; Id);
+        objc::msg_send!(item, objc::sel::get("setTarget:"), window => Id; ());
+    }
+    objc::arc::release(key);
+}
+
+/// `-changeWindowsItem:title:filename:`, which lists a window that is not yet.
+unsafe extern "C" fn change_windows_item(
+    receiver: Id,
+    sel: Sel,
+    window: Id,
+    title: Id,
+    is_filename: u8,
+) {
+    // SAFETY: an application.
+    let menu = unsafe { (*(receiver as *const Application)).windows_menu };
+    let item = windows_item(menu, window);
+    // SAFETY: a menu item, or the caller's obligations unchanged.
+    unsafe {
+        match item.is_null() {
+            true => add_windows_item(receiver, sel, window, title, is_filename),
+            false => objc::msg_send!(item, objc::sel::get("setTitle:"), title => Id; ()),
+        }
+    }
+}
+
+/// `-removeWindowsItem:`
+unsafe extern "C" fn remove_windows_item(receiver: Id, _sel: Sel, window: Id) {
+    // SAFETY: an application.
+    let menu = unsafe { (*(receiver as *const Application)).windows_menu };
+    let item = windows_item(menu, window);
+    if !item.is_null() {
+        // SAFETY: an item of this menu's.
+        unsafe { objc::msg_send!(menu, objc::sel::get("removeItem:"), item => Id; ()) }
+    }
+}
+
 /// `-postEvent:atStart:`. The queue owns the event until it is dequeued or sent.
 unsafe extern "C" fn post_event(_receiver: Id, _sel: Sel, event: Id, at_start: u8) {
     if event.is_null() {
@@ -1579,6 +1640,9 @@ pub(crate) fn install() {
         "setServicesMenu:" => set_menu_for, c"v24@0:8@16";
         "windowsMenu" => menu_for, c"@16@0:8";
         "setWindowsMenu:" => set_menu_for, c"v24@0:8@16";
+        "addWindowsItem:title:filename:" => add_windows_item, c"v36@0:8@16@24c32";
+        "changeWindowsItem:title:filename:" => change_windows_item, c"v36@0:8@16@24c32";
+        "removeWindowsItem:" => remove_windows_item, c"v24@0:8@16";
         "helpMenu" => menu_for, c"@16@0:8";
         "setHelpMenu:" => set_menu_for, c"v24@0:8@16";
         "dockMenu" => menu_for, c"@16@0:8";
