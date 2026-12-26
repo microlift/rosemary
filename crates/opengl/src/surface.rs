@@ -269,6 +269,7 @@ struct Binding {
     target: u32,
     /// Retained for as long as the binding lasts.
     surface: usize,
+    plane: usize,
     format: u32,
     kind: u32,
     width: i32,
@@ -284,7 +285,7 @@ struct Binding {
 impl Binding {
     fn base(&self) -> *mut c_void {
         // SAFETY: a surface this binding retains.
-        unsafe { iosurface::IOSurfaceGetBaseAddress(self.surface as CFTypeRef) }
+        unsafe { iosurface::IOSurfaceGetBaseAddressOfPlane(self.surface as CFTypeRef, self.plane) }
     }
 
     fn seed(&self) -> u32 {
@@ -451,7 +452,7 @@ pub(crate) fn bind(
     if binding_of(target).is_none() {
         return error::BAD_ENUMERATION;
     }
-    if !iosurface::is_surface(surface) || plane != 0 || width <= 0 || height <= 0 {
+    if !iosurface::is_surface(surface) || width <= 0 || height <= 0 {
         return error::BAD_VALUE;
     }
     let Some(bytes) = bytes_per_pixel(format, kind) else {
@@ -461,12 +462,13 @@ pub(crate) fn bind(
         );
         return error::BAD_MATCH;
     };
-    // SAFETY: a surface, checked above.
+    let plane = plane as usize;
+    // SAFETY: a surface, checked above. A plane it does not have is empty.
     let (surface_width, surface_height, row) = unsafe {
         (
-            iosurface::IOSurfaceGetWidth(surface),
-            iosurface::IOSurfaceGetHeight(surface),
-            iosurface::IOSurfaceGetBytesPerRow(surface),
+            iosurface::IOSurfaceGetWidthOfPlane(surface, plane),
+            iosurface::IOSurfaceGetHeightOfPlane(surface, plane),
+            iosurface::IOSurfaceGetBytesPerRowOfPlane(surface, plane),
         )
     };
     let (columns, rows) = (width as usize, height as usize);
@@ -488,6 +490,7 @@ pub(crate) fn bind(
         texture,
         target,
         surface: surface as usize,
+        plane,
         format,
         kind,
         width,
