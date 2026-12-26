@@ -3435,6 +3435,32 @@ fn tell_bare(view: Id, selector: &str) {
     }
 }
 
+/// Tell `view`, and what below it is not hidden itself, that they are now
+/// hidden, or now are not.
+fn tell_hidden(view: Id, hidden: bool) {
+    let hook = match hidden {
+        true => "viewDidHide",
+        false => "viewDidUnhide",
+    };
+    tell_bare(view, hook);
+    for child in subviews_of(view) {
+        if !is_hidden_itself(child) {
+            tell_hidden(child, hidden);
+        }
+    }
+}
+
+/// `view` has left a superview that was hidden, or not, for its current one.
+///
+/// FIXME (ACCURACY): AppKit unhides a view before it takes it out of the old
+/// superview, which `-superview` still answers in `-viewDidUnhide`.
+fn tell_moved_hidden(view: Id, was_hidden: bool) {
+    let hidden = is_hidden_or_has_hidden_ancestor(view_of(view).superview);
+    if hidden != was_hidden && !is_hidden_itself(view) {
+        tell_hidden(view, hidden);
+    }
+}
+
 /// `view` and its subtree are leaving `old` for `new`: the will-move hooks.
 pub(crate) fn will_move_to_window(view: Id, old: Id, new: Id) {
     if old != new {
@@ -3510,6 +3536,7 @@ unsafe extern "C" fn add_subview(receiver: Id, sel: Sel, subview: Id) {
     let (old_window, new_window) = unsafe { (window_of(subview), window_of(receiver)) };
     will_move_to_window(subview, old_window, new_window);
     tell(subview, "viewWillMoveToSuperview:", receiver);
+    let was_hidden = is_hidden_or_has_hidden_ancestor(view_of(subview).superview);
     if !view_of(subview).superview.is_null() {
         detach_from_superview(subview);
     }
@@ -3524,6 +3551,7 @@ unsafe extern "C" fn add_subview(receiver: Id, sel: Sel, subview: Id) {
             .values
             .push(array.policy.retain(subview as *const c_void));
     }
+    tell_moved_hidden(subview, was_hidden);
     tell_bare(subview, "viewDidMoveToSuperview");
     tell(receiver, "didAddSubview:", subview);
     did_move_to_window(subview, old_window, new_window);
@@ -3626,6 +3654,7 @@ unsafe extern "C" fn remove_from_superview(receiver: Id, _sel: Sel) {
     will_move_to_window(receiver, old_window, std::ptr::null_mut());
     tell(receiver, "viewWillMoveToSuperview:", std::ptr::null_mut());
     detach_from_superview(receiver);
+    tell_moved_hidden(receiver, is_hidden_or_has_hidden_ancestor(parent));
     tell_bare(receiver, "viewDidMoveToSuperview");
     did_move_to_window(receiver, old_window, std::ptr::null_mut());
     objc::arc::release(receiver);
@@ -3874,6 +3903,9 @@ unsafe extern "C" fn set_hidden(receiver: Id, _sel: Sel, hidden: u8) {
         if crate::controls::is_arranged(receiver) {
             crate::layout::solve();
         }
+        if !is_hidden_or_has_hidden_ancestor(view_of(receiver).superview) {
+            tell_hidden(receiver, hidden != 0);
+        }
     }
 }
 
@@ -4064,6 +4096,8 @@ pub(crate) fn install() {
         "viewDidMoveToWindow" => hook, c"v16@0:8";
         "viewWillMoveToSuperview:" => hook_with_object, c"v24@0:8@16";
         "viewDidMoveToSuperview" => hook, c"v16@0:8";
+        "viewDidHide" => hook, c"v16@0:8";
+        "viewDidUnhide" => hook, c"v16@0:8";
         "didAddSubview:" => hook_with_object, c"v24@0:8@16";
         "willRemoveSubview:" => hook_with_object, c"v24@0:8@16";
         "removeFromSuperview" => remove_from_superview, c"v16@0:8";
@@ -6853,6 +6887,78 @@ mod tests {
         assert!(unsafe { presentation_frame(orphan) }.is_none());
         // SAFETY: null is one of the values this accepts.
         assert!(unsafe { presentation_frame(std::ptr::null_mut()) }.is_none());
+    }
+
+    /// The order and the cases are real AppKit's, recorded on macOS.
+    #[test]
+    fn views_are_told_when_they_or_an_ancestor_hide_and_unhide() {
+        crate::bootstrap();
+        thread_local! {
+            static TOLD: std::cell::RefCell<Vec<(Id, bool, bool)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn record(view: Id, hidden: bool) {
+            let effective = is_hidden_or_has_hidden_ancestor(view);
+            TOLD.with_borrow_mut(|told| told.push((view, hidden, effective)));
+        }
+        unsafe extern "C" fn did_hide(receiver: Id, _sel: Sel) {
+            record(receiver, true);
+        }
+        unsafe extern "C" fn did_unhide(receiver: Id, _sel: Sel) {
+            record(receiver, false);
+        }
+        let base = objc::class::lookup(c"NSView").expect("NSView");
+        let class =
+            objc::class::allocate_pair(Some(base), c"HiddenRecorder", 0).expect("a subclass");
+        for (name, hook) in [
+            ("viewDidHide", did_hide as objc::class::Imp),
+            ("viewDidUnhide", did_unhide as objc::class::Imp),
+        ] {
+            assert!(class.add_method(objc::sel::get(name), hook, c"v16@0:8"));
+        }
+        objc::class::register_pair(class);
+        let [top, middle, leaf, hidden, other] =
+            [(); 5].map(|()| objc::object::create_instance(class, 0));
+        let hide = |view, flag| {
+            // SAFETY: a view this test made.
+            unsafe { set_hidden(view, objc::sel::get("setHidden:"), flag) }
+        };
+        let add = |parent, view| {
+            // SAFETY: as above.
+            unsafe { add_subview(parent, objc::sel::get("addSubview:"), view) }
+        };
+        let expect = |views: &[Id], hidden: bool, why: &str| {
+            let told = TOLD.take();
+            let wanted: Vec<_> = views.iter().map(|view| (*view, hidden, hidden)).collect();
+            assert_eq!(told, wanted, "{why}");
+        };
+        add(top, middle);
+        add(middle, leaf);
+        expect(&[], false, "nothing is hidden");
+        hide(top, 1);
+        expect(&[top, middle, leaf], true, "an ancestor hid");
+        hide(top, 1);
+        hide(middle, 1);
+        expect(&[], true, "they were hidden already");
+        hide(top, 0);
+        expect(&[top], false, "the middle is still hidden itself");
+        hide(middle, 0);
+        expect(&[middle, leaf], false, "the last hidden ancestor showed");
+
+        for view in [hidden, other] {
+            hide(view, 1);
+            expect(&[view], true, "a view of its own hid");
+        }
+        add(hidden, middle);
+        expect(&[middle, leaf], true, "moved into a hidden view");
+        add(other, middle);
+        expect(&[], true, "moved between hidden views");
+        // SAFETY: a view this test made.
+        unsafe { remove_from_superview(middle, objc::sel::get("removeFromSuperview")) };
+        expect(&[middle, leaf], false, "taken out of a hidden view");
+        for view in [top, middle, leaf, hidden, other] {
+            objc::arc::release(view);
+        }
     }
 
     #[test]
