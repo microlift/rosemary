@@ -908,6 +908,28 @@ fn source_msl_preprocessor_macros_replace_defaults() {
 }
 
 #[test]
+fn source_msl_expands_variadic_macros() {
+    // With and without the optional bias, as ANGLE's own texture macro is used.
+    let source = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        #define SAMPLE(t, ...) sample_impl(t, linear, __VA_ARGS__)\n\
+        constexpr sampler linear(filter::linear);\n\
+        float4 sample_impl(texture2d<float> t, sampler s, float2 at)\n\
+        { return t.sample(s, at); }\n\
+        float4 sample_impl(texture2d<float> t, sampler s, float2 at, float lod)\n\
+        { return t.sample(s, at, bias(lod)); }\n\
+        struct Varyings { float4 position [[position]]; float2 at; };\n\
+        fragment float4 blend(Varyings in [[stage_in]], texture2d<float> t [[texture(0)]])\n\
+        { return SAMPLE(t, in.at) + SAMPLE(t, in.at, -0.5f); }\0";
+    let library = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap();
+    assert_eq!(library.entries.len(), 1);
+
+    let named = "#define F(a, rest...) a\n";
+    let error = translate_msl(named, &TargetProfile::vulkan_1_3()).unwrap_err();
+    assert!(error.to_string().contains("last parameter"), "{error}");
+}
+
+#[test]
 fn source_msl_compiles_a_compound_literal_and_half_values() {
     let source = "#include <metal_stdlib>\n\
         using namespace metal;\n\
