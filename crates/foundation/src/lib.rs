@@ -534,6 +534,14 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "kCFProxyTypeAutoConfigurationJavaScript",
     ),
     (
+        "_kCFProxyAutoConfigurationURLKey",
+        "kCFProxyAutoConfigurationURLKey",
+    ),
+    (
+        "_kCFProxyAutoConfigurationJavaScriptKey",
+        "kCFProxyAutoConfigurationJavaScriptKey",
+    ),
+    (
         "_kCFProxyTypeAutoConfigurationURL",
         "kCFProxyTypeAutoConfigurationURL",
     ),
