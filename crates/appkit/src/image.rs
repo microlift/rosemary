@@ -1324,6 +1324,8 @@ pub(crate) fn install() {
         "imageWithSystemSymbolName:accessibilityDescription:" => system_symbol, c"@32@0:8@16@24";
     });
     methods!(class, {
+        "resizingMode" => crate::props::get_integer, c"q16@0:8";
+        "setResizingMode:" => crate::props::set_integer, c"v24@0:8q16";
         "initWithData:" => init_with_data, c"@24@0:8@16";
         "initWithSize:" => init_with_size, c"@32@0:8{CGSize=dd}16";
         "initWithCGImage:size:" => init_with_cg_image, c"@40@0:8^{CGImage=}16{CGSize=dd}24";

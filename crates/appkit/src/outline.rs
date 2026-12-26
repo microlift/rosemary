@@ -444,9 +444,21 @@ unsafe extern "C" fn frame_of_outline_cell(_receiver: Id, _sel: Sel, _row: isize
     NSRect::default()
 }
 
+// FIXME (ACCURACY): the drag destination is tracked but has no insertion marker.
+unsafe extern "C" fn set_drop_item(receiver: Id, _sel: Sel, item: Id, index: isize) {
+    unsafe { crate::props::set_assigned(receiver, objc::sel::get("setDropItem:"), item) };
+    crate::props::set_integer_of(receiver, "dropChildIndex", index as usize);
+}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSOutlineView").expect("declared in crate::classes");
     methods!(class, {
+        // FIXME (ACCURACY): expansion persistence and automatic column resizing are pending.
+        "autoresizesOutlineColumn" => crate::props::get_bool, c"c16@0:8";
+        "setAutoresizesOutlineColumn:" => crate::props::set_bool, c"v20@0:8c16";
+        "autosaveExpandedItems" => crate::props::get_bool, c"c16@0:8";
+        "setAutosaveExpandedItems:" => crate::props::set_bool, c"v20@0:8c16";
+        "setDropItem:dropChildIndex:" => set_drop_item, c"v32@0:8@16q24";
         "expandItem:" => expand_item, c"v24@0:8@16";
         "expandItem:expandChildren:" => expand_item_children, c"v28@0:8@16c24";
         "collapseItem:" => collapse_item, c"v24@0:8@16";

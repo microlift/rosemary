@@ -107,6 +107,7 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSPopUpButtonCell", Some("NSButtonCell"), 0),
     ("NSTextFieldCell", Some("NSActionCell"), 0),
     // Gecko's native theme subclasses the first and draws with both.
+    ("NSTableHeaderCell", Some("NSTextFieldCell"), 0),
     ("NSSearchFieldCell", Some("NSTextFieldCell"), 0),
     ("NSComboBoxCell", Some("NSTextFieldCell"), 0),
     ("NSSegmentedCell", Some("NSActionCell"), 0),

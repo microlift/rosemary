@@ -384,6 +384,13 @@ unsafe extern "C" fn highlight_with_level(receiver: Id, _sel: Sel, level: CGFloa
     make(mix(r), mix(g), mix(b), a)
 }
 
+unsafe extern "C" fn blended_color(receiver: Id, _sel: Sel, fraction: CGFloat, other: Id) -> Id {
+    // SAFETY: both arguments are colors.
+    let ((r, g, b, a), (rr, gg, bb, aa)) = unsafe { (components(receiver), components(other)) };
+    let blend = |x: f64, y: f64| x + (y - x) * fraction.clamp(0.0, 1.0);
+    make(blend(r, rr), blend(g, gg), blend(b, bb), blend(a, aa))
+}
+
 /// `-colorWithAlphaComponent:`: the receiver's colour with its alpha replaced,
 /// clamped to 0...1 as AppKit clamps it.
 unsafe extern "C" fn color_with_alpha_component(receiver: Id, _sel: Sel, alpha: CGFloat) -> Id {
@@ -704,6 +711,7 @@ pub(crate) fn install() {
     });
     methods!(class, {
         "highlightWithLevel:" => highlight_with_level, c"@24@0:8d16";
+        "blendedColorWithFraction:ofColor:" => blended_color, c"@32@0:8d16@24";
         "colorWithAlphaComponent:" => color_with_alpha_component, c"@24@0:8d16";
         "setFill" => set_fill, c"v16@0:8";
         "setStroke" => set_stroke, c"v16@0:8";
