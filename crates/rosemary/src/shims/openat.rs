@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+use darwin::ipcname;
 use machish::resolve::SyntheticDylib;
 
 use microlift::arch::x86_64::context::RegisterContext;
@@ -131,6 +133,11 @@ pub unsafe extern "C" fn sem_open_with_mode(
     let Some(host_oflag) = host_flags(oflag) else {
         return DARWIN_SEM_FAILED;
     };
+    // SAFETY: the caller's string.
+    #[cfg(target_os = "macos")]
+    let host_name = unsafe { ipcname::host_name(name, ipcname::SEMAPHORE_NAME_MAX) };
+    #[cfg(target_os = "macos")]
+    let name = ipcname::pointer(&host_name);
     // Decided by the guest's flags; made with the host's.
     let sem = match darwin::fcntl::creates(oflag) {
         // SAFETY: the caller's guarantee, above. The mode is narrowed to the
@@ -152,6 +159,28 @@ pub unsafe extern "C" fn sem_open_with_mode(
         true => DARWIN_SEM_FAILED,
         false => sem,
     }
+}
+
+/// `int shm_open(const char *name, int oflag, mode_t mode)`, with the ellipsis
+/// spelled out.
+///
+/// # Safety
+///
+/// As [`sem_open_with_mode`].
+#[cfg(target_os = "macos")]
+pub unsafe extern "C" fn shm_open_with_mode(
+    name: *const libc::c_char,
+    oflag: libc::c_int,
+    mode: libc::c_uint,
+) -> libc::c_int {
+    // SAFETY: the caller's string.
+    let name = unsafe { ipcname::host_name(name, ipcname::SHARED_MEMORY_NAME_MAX) };
+    let mode = match darwin::fcntl::creates(oflag) {
+        true => mode as libc::mode_t,
+        false => 0,
+    };
+    // SAFETY: a NUL-terminated name or null, which the kernel refuses.
+    unsafe { libc::shm_open(ipcname::pointer(&name), oflag, mode as libc::c_uint) }
 }
 
 /// Darwin's `SEM_FAILED`, which is `(sem_t *)-1` where glibc's is null.
@@ -184,6 +213,35 @@ unsafe extern "C" fn native_openat(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" fn native_sem_open(
+    name: *const libc::c_char,
+    flags: i32,
+    mut args: ...
+) -> *mut libc::sem_t {
+    let (mode, value) = if darwin::fcntl::creates(flags) {
+        unsafe {
+            (
+                args.next_arg::<libc::c_uint>(),
+                args.next_arg::<libc::c_uint>(),
+            )
+        }
+    } else {
+        (0, 0)
+    };
+    unsafe { sem_open_with_mode(name, flags, mode, value) }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" fn native_shm_open(name: *const libc::c_char, flags: i32, mut args: ...) -> i32 {
+    let mode = if darwin::fcntl::creates(flags) {
+        unsafe { args.next_arg::<libc::c_uint>() }
+    } else {
+        0
+    };
+    unsafe { shm_open_with_mode(name, flags, mode) }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 unsafe extern "C" fn native_fcntl(fd: i32, command: i32, mut args: ...) -> i32 {
     let arg = if !takes_third_argument(command) || matches!(command, 63 | 74 | 77 | 85 | 107) {
         0
@@ -212,8 +270,8 @@ darwin::stack_args! {
     native_shm_open = shm_open, 2, 1;
 }
 
-/// Claim `_open`, `_openat`, `_sem_open` and, natively on an AAPCS64 host,
-/// `_shm_open` for this module's wrappers.
+/// Claim `_open`, `_openat`, `_sem_open` and, on macOS or natively on an
+/// AAPCS64 host, `_shm_open` for this module's wrappers.
 pub(crate) fn provide(lib: &mut SyntheticDylib) {
     for name in ["open", "openat", "sem_open", "shm_open", "fcntl"] {
         // The fcntl wrapper only exists for Apple arm64's variadic ABI.
@@ -242,7 +300,8 @@ pub(crate) fn host_substitute(name: &str) -> Option<u64> {
         return match name {
             "open" => Some(native_open as *const () as u64),
             "openat" => Some(native_openat as *const () as u64),
-            "sem_open" => Some(libc::sem_open as *const () as u64),
+            "sem_open" => Some(native_sem_open as *const () as u64),
+            "shm_open" => Some(native_shm_open as *const () as u64),
             "fcntl" if !darwin::libc_backend::using_builtin() => {
                 Some(libc::fcntl as *const () as u64)
             }
@@ -266,6 +325,8 @@ pub(crate) fn host_substitute(name: &str) -> Option<u64> {
         "open" => Some(open_with_mode as *const () as u64),
         "openat" => Some(openat_with_mode as *const () as u64),
         "sem_open" => Some(sem_open_with_mode as *const () as u64),
+        #[cfg(target_os = "macos")]
+        "shm_open" => Some(shm_open_with_mode as *const () as u64),
         _ => None,
     }
 }

@@ -71,6 +71,8 @@ pub mod icu;
 pub mod idle;
 pub mod images;
 pub mod ioctl;
+#[cfg(target_os = "macos")]
+pub mod ipcname;
 pub mod kqueue;
 #[cfg(not(target_os = "macos"))]
 pub mod langinfo;
@@ -410,6 +412,8 @@ static DEFAULT_MODULES: &[exports::Module] = &[
     spawn::MODULE,
     icu::MODULE,
     progname::MODULE,
+    #[cfg(target_os = "macos")]
+    ipcname::MODULE,
     #[cfg(windows)]
     zlib::MODULE,
 ];

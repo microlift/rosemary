@@ -4241,6 +4241,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("semaphore_timedwait", I32, U32, U64),
     sig!("semaphore_wait", I32, U32),
     sig!("semget", I32, I32, I32, I32),
+    sig!("shmget", I32, I32, U64, I32),
+    sig!("msgget", I32, I32, I32),
     sig!("semop", I32, I32, P, U64),
     sig!("send", I64, I32, P, U64, I32),
     sig!("sendmsg", I64, I32, P, I32),
