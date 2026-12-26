@@ -5654,6 +5654,17 @@ unsafe extern "C" fn cg_context(receiver: Id, _sel: Sel) -> *const c_void {
     crate::cgcontext::focus_context()
 }
 
+/// `-setImageInterpolation:`: `NSImageInterpolation` counts as
+/// `CGInterpolationQuality` does.
+unsafe extern "C" fn set_image_interpolation(receiver: Id, sel: Sel, quality: usize) {
+    // SAFETY: the property's own setter, and this object's context.
+    unsafe {
+        crate::props::set_integer(receiver, sel, quality);
+        let context = cg_context(receiver, objc::sel::get("CGContext"));
+        crate::cgcontext::CGContextSetInterpolationQuality(context, quality as i32);
+    }
+}
+
 unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
 
 unsafe extern "C" fn ignored_integer(_receiver: Id, _sel: Sel, _value: isize) {}
@@ -5717,6 +5728,8 @@ pub(crate) fn install() {
         "CGContext" => cg_context, c"^v16@0:8";
         "graphicsPort" => cg_context, c"^v16@0:8";
         "flushGraphics" => ignored, c"v16@0:8";
+        "imageInterpolation" => crate::props::get_integer, c"Q16@0:8";
+        "setImageInterpolation:" => set_image_interpolation, c"v24@0:8Q16";
         "compositingOperation" => zero, c"q16@0:8";
         "setCompositingOperation:" => ignored_integer, c"v24@0:8q16";
     });

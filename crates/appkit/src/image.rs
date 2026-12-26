@@ -1258,6 +1258,24 @@ unsafe extern "C" fn draw_in_rect(
     draw(receiver, sel, destination, from, operation, fraction, false);
 }
 
+/// `-drawAtPoint:fromRect:operation:fraction:`: at its own size, the whole
+/// image when no part of it is named.
+unsafe extern "C" fn draw_at_point(
+    receiver: Id,
+    sel: Sel,
+    at: foundation::geometry::NSPoint,
+    from: NSRect,
+    operation: usize,
+    fraction: f64,
+) {
+    let size = match from.size.width == 0.0 && from.size.height == 0.0 {
+        true => settled_size(receiver),
+        false => from.size,
+    };
+    let destination = NSRect { origin: at, size };
+    draw(receiver, sel, destination, from, operation, fraction, false);
+}
+
 /// Everything that still needs a decoded raster this module cannot produce.
 ///
 /// One implementation for the whole family, naming the selector it was reached
@@ -1347,6 +1365,8 @@ pub(crate) fn install() {
         "layerContentsForContentsScale:" => layer_contents_for_contents_scale, c"@24@0:8d16";
         "unlockFocus" => unlock_focus, c"v16@0:8";
         "drawInRect:" => draw_in_rect_plain, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+        "drawAtPoint:fromRect:operation:fraction:" => draw_at_point,
+            c"v80@0:8{CGPoint=dd}16{CGRect={CGPoint=dd}{CGSize=dd}}32Q64d72";
         "drawInRect:fromRect:operation:fraction:" => draw_in_rect,
             c"v96@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16{CGRect={CGPoint=dd}{CGSize=dd}}48Q80d88";
         "drawInRect:fromRect:operation:fraction:respectFlipped:hints:" =>
