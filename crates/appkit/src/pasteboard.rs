@@ -129,13 +129,24 @@ fn push_system_text(board: &mut Board, text: &[u8]) {
     };
 }
 
+// Import older desktop changes before adding a flavour, or the next read
+// could mistake them for a new copy and discard the local write.
+fn board_for_update(all: &mut Boards, receiver: Id) -> Option<&mut Board> {
+    let general = is_general(all, receiver);
+    let board = board_mut(all, receiver)?;
+    if general {
+        sync_system_text(board);
+    }
+    Some(board)
+}
+
 /// Store one flavour's bytes, replacing whatever that flavour held. Plain text
 /// on the general board goes out to the desktop as well, so another
 /// application can paste it.
 fn write_entry(receiver: Id, ty: &[u8], bytes: Vec<u8>) -> bool {
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     let general = is_general(&all, receiver);
-    let Some(board) = board_mut(&mut all, receiver) else {
+    let Some(board) = board_for_update(&mut all, receiver) else {
         return false;
     };
     let system_text = (general && ty == STRING.as_bytes()).then(|| bytes.clone());
@@ -440,7 +451,7 @@ unsafe extern "C" fn add_types(receiver: Id, _sel: Sel, types: Id, _owner: Id) -
         })
         .unwrap_or_default();
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(board) = board_mut(&mut all, receiver) else {
+    let Some(board) = board_for_update(&mut all, receiver) else {
         return 0;
     };
     for ty in requested {
@@ -504,7 +515,7 @@ unsafe extern "C" fn set_property_list(receiver: Id, _sel: Sel, value: Id, ty: I
     }
     let ty = type_bytes(ty);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(board) = board_mut(&mut all, receiver) else {
+    let Some(board) = board_for_update(&mut all, receiver) else {
         return 0;
     };
     let entry = entry_mut(board, &ty);
@@ -1062,6 +1073,46 @@ mod tests {
         Some(unsafe {
             general_pasteboard(std::ptr::null_mut(), objc::sel::get("generalPasteboard"))
         })
+    }
+
+    #[test]
+    fn older_desktop_text_does_not_erase_a_new_local_flavour() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(_board) = desktop_backed_general_board() else {
+            return;
+        };
+        assert!(sdl3::clipboard::set_text(b"earlier"));
+        let markup = b"<b>new</b>".to_vec();
+        put_flavor(CLIPBOARD, HTML.as_bytes(), markup.clone());
+        assert_eq!(flavor_data(CLIPBOARD, HTML.as_bytes()), Some(markup));
+        assert!(sdl3::clipboard::set_text(b"later"));
+        assert_eq!(flavor_data(CLIPBOARD, HTML.as_bytes()), None);
+    }
+
+    #[test]
+    fn a_property_list_survives_an_earlier_desktop_copy() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(board) = desktop_backed_general_board() else {
+            return;
+        };
+        assert!(sdl3::clipboard::set_text(b"earlier"));
+        let ty = foundation::string::from_str("custom");
+        let value = foundation::string::from_str("new");
+        // SAFETY: a live general board and strings with the declared prototypes.
+        unsafe {
+            assert_eq!(
+                set_property_list(board, objc::sel::get("setPropertyList:forType:"), value, ty),
+                1
+            );
+            assert_eq!(
+                property_list_for_type(board, objc::sel::get("propertyListForType:"), ty),
+                value
+            );
+        }
     }
 
     #[test]
