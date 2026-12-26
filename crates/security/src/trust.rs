@@ -18,6 +18,8 @@ use rustls_pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
 
 type OSStatus = i32;
 const SUCCESS: OSStatus = 0;
+/// `errSecUnimplemented`.
+const UNIMPLEMENTED: OSStatus = -4;
 /// `errSecParam`.
 const PARAM: OSStatus = -50;
 /// `errSecDecode`.
@@ -95,8 +97,8 @@ struct Trust {
     options: u32,
     /// The extended key usage policy to enforce.
     usage: Usage,
-    /// The peer name the SSL policy checks, if any.
-    server: Option<String>,
+    /// Every SSL policy must match the same leaf.
+    names: Vec<String>,
     /// `SecTrustSetAnchorCertificates`, as DER; `None` for the system's roots.
     anchors: Option<Vec<Vec<u8>>>,
     /// Whether the system's roots count besides `anchors`.
@@ -109,14 +111,12 @@ struct Trust {
 }
 
 impl Trust {
-    /// Judges `chain` against the system's roots under `usage` and optional
-    /// `server` hostname.
-    fn new(chain: Vec<Vec<u8>>, usage: Usage, server: Option<String>) -> Self {
+    fn new(chain: Vec<Vec<u8>>, usage: Usage, names: Vec<String>) -> Self {
         Self {
             chain,
             options: 0,
             usage,
-            server,
+            names,
             anchors: None,
             system_anchors: true,
             verify_time: None,
@@ -129,7 +129,7 @@ impl Trust {
             &self.chain,
             self.options,
             self.usage,
-            self.server.as_deref(),
+            self.names.iter().map(String::as_str),
             self.anchors.as_deref(),
             self.system_anchors,
             self.verify_time,
@@ -167,7 +167,11 @@ impl Drop for Trust {
 /// The trust a TLS client evaluates for a server that sent `chain`.
 pub(crate) fn for_server(chain: Vec<Vec<u8>>, server: Option<String>) -> CFTypeRef {
     // The SSL policy with no name to check still checks the usage.
-    new(Payload::Trust(Trust::new(chain, Usage::Server, server)))
+    new(Payload::Trust(Trust::new(
+        chain,
+        Usage::Server,
+        server.into_iter().collect(),
+    )))
 }
 
 /// Whether the system trusts `chain` for a TLS server named `server`.
@@ -541,20 +545,25 @@ pub unsafe extern "C" fn SecTrustCreateWithCertificates(
         }
     }
     let mut usage = Usage::Any;
-    let mut server_name = None;
+    let mut names = Vec::new();
     // SAFETY: the caller's guarantee.
     for policy in unsafe { one_or_many(policies) } {
         // SAFETY: as above.
         match unsafe { payload(policy) } {
             Some(Payload::BasicX509) => {}
             Some(Payload::Ssl { server, hostname }) => {
-                usage = if *server {
+                let required = if *server {
                     Usage::Server
                 } else {
                     Usage::Client
                 };
+                if usage != Usage::Any && usage != required {
+                    // webpki must validate both purposes on the same path.
+                    return UNIMPLEMENTED;
+                }
+                usage = required;
                 if let Some(name) = hostname {
-                    server_name = Some(name.clone());
+                    names.push(name.clone());
                 }
             }
             _ => {
@@ -567,7 +576,7 @@ pub unsafe extern "C" fn SecTrustCreateWithCertificates(
         return PARAM;
     }
     // SAFETY: writable, checked above.
-    unsafe { trust.write(new(Payload::Trust(Trust::new(chain, usage, server_name)))) };
+    unsafe { trust.write(new(Payload::Trust(Trust::new(chain, usage, names)))) };
     SUCCESS
 }
 
@@ -670,8 +679,7 @@ pub unsafe extern "C" fn SecTrustSetVerifyDate(
 
 /// `OSStatus SecTrustSetOCSPResponse(SecTrustRef, CFTypeRef responseData)`.
 ///
-/// FIXME (ACCURACY): stapled OCSP responses are validated as `CFData` (or an
-/// array of `CFData`) and accepted, but revocation status is not evaluated.
+/// Reject stapled responses until the verifier can use them.
 ///
 /// # Safety
 ///
@@ -681,21 +689,24 @@ pub unsafe extern "C" fn SecTrustSetOCSPResponse(
     response_data: CFTypeRef,
 ) -> OSStatus {
     // SAFETY: the caller's guarantee.
-    let Some(Payload::Trust(trust)) = (unsafe { payload(trust) }) else {
+    let Some(Payload::Trust(_)) = (unsafe { payload(trust) }) else {
         return PARAM;
     };
     if !response_data.is_null() {
         // SAFETY: `CFDataGetTypeID` returns a constant type id.
         let data_type = unsafe { corefoundation::api::CFDataGetTypeID() };
         // SAFETY: the caller's guarantee.
-        for item in unsafe { one_or_many(response_data) } {
+        let responses = unsafe { one_or_many(response_data) };
+        for &item in &responses {
             // SAFETY: live object from `one_or_many`.
             if item.is_null() || unsafe { corefoundation::api::CFGetTypeID(item) } != data_type {
                 return PARAM;
             }
         }
+        if !responses.is_empty() {
+            return UNIMPLEMENTED;
+        }
     }
-    trust.forget_certificates();
     SUCCESS
 }
 
@@ -733,7 +744,7 @@ pub unsafe extern "C" fn SecTrustGetCertificateAtIndex(
 }
 
 /// The extended key usage a policy asks for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Usage {
     /// The basic policy's, which is none: a certificate restricted to some
     /// purpose is still a valid X.509 certificate.
@@ -765,16 +776,16 @@ struct Evaluation {
 
 /// Evaluate `chain` (leaf first) under `options`: against `anchors`, and the
 /// built-in roots if `system_anchors`. `usage` selects the EKU policy and
-/// `server` (when non-empty) requires a matching subject name.
+/// every supplied hostname must match the leaf.
 ///
 /// FIXME (ACCURACY): the system's anchors are Mozilla's root program
 /// (`webpki-roots`), not the keychain's. The two sets largely agree for public
 /// servers; a root only Apple ships is untrusted here.
-fn evaluate(
+fn evaluate<'a>(
     chain: &[Vec<u8>],
     options: u32,
     usage: Usage,
-    server: Option<&str>,
+    names: impl IntoIterator<Item = &'a str>,
     anchors: Option<&[Vec<u8>]>,
     system_anchors: bool,
     verify_time: Option<UnixTime>,
@@ -791,7 +802,7 @@ fn evaluate(
     let Ok(end_entity) = webpki::EndEntityCert::try_from(&leaf) else {
         return failed(result::FATAL, DECODE, "invalid certificate data");
     };
-    if let Some(name) = server.filter(|name| !name.is_empty()) {
+    for name in names {
         let valid = ServerName::try_from(name)
             .is_ok_and(|name| end_entity.verify_is_valid_for_subject_name(&name).is_ok());
         if !valid {
@@ -1221,67 +1232,112 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ssl_policy_verify_date_ocsp_and_evaluate_with_error() {
+    // 2027-01-15 UTC, within the 90-day test leaf's validity period.
+    const SSL_TEST_TIME: f64 = 1_800_000_000.0;
+
+    fn with_ssl_trust(policies: &[(bool, &str)], check: impl FnOnce(OSStatus, CFTypeRef)) {
         foundation::bootstrap();
-        let root_data = data(include_bytes!("testdata/root.der"));
-        let leaf_data = data(include_bytes!("testdata/server.der"));
-        let host_ok = corefoundation::string::from_bytes(b"rosemary.test", false);
-        let host_bad = corefoundation::string::from_bytes(b"other.test", false);
-        let ocsp_data = data(b"ocsp-response-placeholder");
-        // SAFETY: objects made by this test and writable out-parameters.
+        let root_data = data(include_bytes!("testdata/ssl-root.der"));
+        let leaf_data = data(include_bytes!("testdata/ssl-server.der"));
+        // SAFETY: live test objects and a writable trust output.
         unsafe {
             let root = SecCertificateCreateWithData(std::ptr::null(), root_data);
             let leaf = SecCertificateCreateWithData(std::ptr::null(), leaf_data);
-            let policy_ok = SecPolicyCreateSSL(1, host_ok);
-            let policy_bad = SecPolicyCreateSSL(1, host_bad);
-            assert!(!policy_ok.is_null());
-
-            // Valid chain + matching SSL hostname succeeds with null error.
+            let policies: Vec<_> = policies
+                .iter()
+                .map(|&(server, name)| {
+                    let host = corefoundation::string::from_bytes(name.as_bytes(), false);
+                    let policy = SecPolicyCreateSSL(server.into(), host);
+                    corefoundation::api::CFRelease(host);
+                    policy
+                })
+                .collect();
+            let array = corefoundation::collections::new_array(
+                &policies,
+                corefoundation::callbacks::Policy::from_type_callbacks(),
+                false,
+            );
             let mut trust = std::ptr::null();
-            assert_eq!(
-                SecTrustCreateWithCertificates(leaf, policy_ok, &mut trust),
-                SUCCESS
-            );
-            assert_eq!(SecTrustSetAnchorCertificates(trust, root), SUCCESS);
-            assert_eq!(SecTrustSetAnchorCertificatesOnly(trust, 1), SUCCESS);
-            assert_eq!(SecTrustSetOCSPResponse(trust, ocsp_data), SUCCESS);
-            assert_eq!(SecTrustSetOCSPResponse(trust, std::ptr::null()), SUCCESS);
-            let mut err: CFTypeRef = 1 as CFTypeRef;
-            assert_eq!(SecTrustEvaluateWithError(trust, &mut err), 1);
-            assert!(err.is_null());
-
-            // A verify date far in the past (1970-01-02) rejects the cert with an error.
-            let ancient = foundation::timer::date_since_1970(86_400.0) as CFTypeRef;
-            assert_eq!(SecTrustSetVerifyDate(trust, ancient), SUCCESS);
-            assert_eq!(SecTrustEvaluateWithError(trust, &mut err), 0);
-            assert!(!err.is_null());
-            corefoundation::api::CFRelease(err);
-
-            // Resetting verify date to null restores current clock.
-            assert_eq!(SecTrustSetVerifyDate(trust, std::ptr::null()), SUCCESS);
-            assert_eq!(SecTrustEvaluateWithError(trust, &mut err), 1);
-            assert!(err.is_null());
-            corefoundation::api::CFRelease(trust);
-
-            // Wrong hostname fails and populates CFError.
-            let mut trust_bad = std::ptr::null();
-            assert_eq!(
-                SecTrustCreateWithCertificates(leaf, policy_bad, &mut trust_bad),
-                SUCCESS
-            );
-            assert_eq!(SecTrustSetAnchorCertificates(trust_bad, root), SUCCESS);
-            assert_eq!(SecTrustEvaluateWithError(trust_bad, &mut err), 0);
-            assert!(!err.is_null());
-            corefoundation::api::CFRelease(err);
-
-            for obj in [
-                trust_bad, policy_bad, policy_ok, leaf, root, ocsp_data, host_bad, host_ok,
-                leaf_data, root_data,
-            ] {
+            let status = SecTrustCreateWithCertificates(leaf, array, &mut trust);
+            if status == SUCCESS {
+                assert_eq!(SecTrustSetAnchorCertificates(trust, root), SUCCESS);
+                let date = foundation::timer::date_since_1970(SSL_TEST_TIME) as CFTypeRef;
+                assert_eq!(SecTrustSetVerifyDate(trust, date), SUCCESS);
+            }
+            check(status, trust);
+            if !trust.is_null() {
+                corefoundation::api::CFRelease(trust);
+            }
+            for obj in policies
+                .into_iter()
+                .chain([array, root, leaf, root_data, leaf_data])
+            {
                 corefoundation::api::CFRelease(obj);
             }
         }
+    }
+
+    const SERVER: (bool, &str) = (true, "rosemary.test");
+
+    #[test]
+    fn every_ssl_hostname_must_match_in_either_order() {
+        let wrong = (true, "other.test");
+        for policies in [[wrong, SERVER], [SERVER, wrong]] {
+            with_ssl_trust(&policies, |status, trust| {
+                assert_eq!(status, SUCCESS);
+                let mut error = std::ptr::null();
+                // SAFETY: the helper owns the trust for this call.
+                unsafe {
+                    assert_eq!(SecTrustEvaluateWithError(trust, &mut error), 0);
+                    assert!(!error.is_null());
+                    corefoundation::api::CFRelease(error);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn mixed_ssl_purposes_are_not_silently_reduced_to_one() {
+        let client = (false, "rosemary.test");
+        for policies in [[client, SERVER], [SERVER, client]] {
+            with_ssl_trust(&policies, |status, _| assert_eq!(status, UNIMPLEMENTED));
+        }
+    }
+
+    #[test]
+    fn unsupported_ocsp_responses_are_rejected() {
+        with_ssl_trust(&[SERVER], |status, trust| {
+            assert_eq!(status, SUCCESS);
+            let response = data(b"response");
+            // SAFETY: the helper owns the trust and the test owns the data.
+            unsafe {
+                assert_eq!(SecTrustSetOCSPResponse(trust, response), UNIMPLEMENTED);
+                assert_eq!(SecTrustSetOCSPResponse(trust, std::ptr::null()), SUCCESS);
+                corefoundation::api::CFRelease(response);
+            }
+        });
+    }
+
+    #[test]
+    fn ssl_evaluation_uses_the_selected_date() {
+        with_ssl_trust(&[SERVER], |status, trust| {
+            assert_eq!(status, SUCCESS);
+            let mut error = std::ptr::dangling();
+            // SAFETY: live objects and a writable error output.
+            unsafe {
+                assert_eq!(SecTrustEvaluateWithError(trust, &mut error), 1);
+                assert!(error.is_null());
+                let ancient = foundation::timer::date_since_1970(86_400.0) as CFTypeRef;
+                assert_eq!(SecTrustSetVerifyDate(trust, ancient), SUCCESS);
+                assert_eq!(SecTrustEvaluateWithError(trust, &mut error), 0);
+                assert!(!error.is_null());
+                corefoundation::api::CFRelease(error);
+                assert_eq!(SecTrustSetVerifyDate(trust, std::ptr::null()), SUCCESS);
+                assert!(
+                    matches!(payload(trust), Some(Payload::Trust(t)) if t.verify_time.is_none())
+                );
+            }
+        });
     }
 
     /// A self-signed P-256 certificate, `CN=rosemary test`, valid for a century
