@@ -1070,6 +1070,24 @@ unsafe extern "C" fn insert_string_at_index(receiver: Id, _sel: Sel, other: Id, 
     };
 }
 
+unsafe extern "C" fn replacing_characters(
+    receiver: Id,
+    _sel: Sel,
+    range: NSRange,
+    other: Id,
+) -> Id {
+    // SAFETY: both arguments are strings.
+    let (mut text, insertion) = unsafe { (units(receiver), units(other)) };
+    let end = range.location.saturating_add(range.length);
+    if end > text.len() {
+        objc::fail!(
+            "-[NSString stringByReplacingCharactersInRange:withString:]: invalid range {range:?}"
+        );
+    }
+    text.splice(range.location..end, insertion);
+    unit_slice(&text, 0, text.len())
+}
+
 unsafe extern "C" fn replace_characters_in_range(
     receiver: Id,
     _sel: Sel,
@@ -2168,6 +2186,7 @@ pub(crate) fn install() {
         "stringByAddingPercentEncodingWithAllowedCharacters:" => adding_percent_encoding, c"@24@0:8@16";
         "stringByTrimmingCharactersInSet:" => trimming_characters, c"@24@0:8@16";
         "stringByAppendingString:" => append_string, c"@24@0:8@16";
+        "stringByReplacingCharactersInRange:withString:" => replacing_characters, c"@40@0:8{_NSRange=QQ}16@32";
         "stringByReplacingOccurrencesOfString:withString:"
             => replacing_occurrences, c"@32@0:8@16@24";
     });

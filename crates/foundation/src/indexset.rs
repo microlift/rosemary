@@ -176,6 +176,37 @@ unsafe extern "C" fn count(receiver: Id, _sel: Sel) -> usize {
     get(receiver).iter().map(|(s, e)| e - s).sum()
 }
 
+unsafe extern "C" fn get_indexes(
+    receiver: Id,
+    _sel: Sel,
+    buffer: *mut usize,
+    max: usize,
+    range: *mut NSRange,
+) -> usize {
+    // SAFETY: the optional in/out range is writable for the call.
+    let range = unsafe { range.as_mut() };
+    let (start, end) = range.as_ref().map_or((0, NOT_FOUND), |r| {
+        (r.location, r.location.saturating_add(r.length))
+    });
+    let mut count = 0;
+    let mut next = start;
+    for index in get(receiver)
+        .into_iter()
+        .flat_map(|(a, b)| a.max(start)..b.min(end))
+        .take(max)
+    {
+        // SAFETY: the caller supplied room for max indexes.
+        unsafe { buffer.add(count).write(index) };
+        count += 1;
+        next = index + 1;
+    }
+    if let Some(r) = range {
+        r.location = next;
+        r.length = end - next;
+    }
+    count
+}
+
 unsafe extern "C" fn first_index(receiver: Id, _sel: Sel) -> usize {
     get(receiver).first().map_or(NOT_FOUND, |r| r.0)
 }
@@ -368,6 +399,7 @@ pub(crate) fn install() {
         "copyWithZone:" => copy_with_zone, c"@24@0:8^v16";
         "mutableCopyWithZone:" => mutable_copy_with_zone, c"@24@0:8^v16";
         "count" => count, c"Q16@0:8";
+        "getIndexes:maxCount:inIndexRange:" => get_indexes, c"Q40@0:8^Q16Q24^{_NSRange=QQ}32";
         "firstIndex" => first_index, c"Q16@0:8";
         "lastIndex" => last_index, c"Q16@0:8";
         "indexGreaterThanIndex:" => index_greater_than, c"Q24@0:8Q16";
@@ -427,6 +459,32 @@ mod tests {
         let mut r = vec![(0, 10)];
         remove_range(&mut r, 3, 5);
         assert_eq!(r, vec![(0, 3), (5, 10)]);
+    }
+
+    #[test]
+    fn bounded_index_reads_resume_after_the_last_copied_index() {
+        crate::bootstrap();
+        let set = from_indexes(&[1, 4, 5, 10, 12]);
+        let sel = objc::sel::get("getIndexes:maxCount:inIndexRange:");
+        let mut range = NSRange {
+            location: 2,
+            length: 10,
+        };
+        let mut out = [0; 2];
+        // SAFETY: each call supplies a writable two-index buffer and range.
+        unsafe {
+            assert_eq!(
+                get_indexes(set, sel, out.as_mut_ptr(), out.len(), &mut range),
+                2
+            );
+            assert_eq!(out, [4, 5]);
+            assert_eq!((range.location, range.length), (6, 6));
+            assert_eq!(
+                get_indexes(set, sel, out.as_mut_ptr(), out.len(), &mut range),
+                1
+            );
+            assert_eq!(out[0], 10);
+        }
     }
 
     #[test]

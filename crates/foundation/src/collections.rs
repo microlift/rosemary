@@ -1522,6 +1522,33 @@ fn class_of_placeholder(receiver: Id) -> Id {
         .map_or(std::ptr::null_mut(), |c| objc::class::ptr(c) as Id)
 }
 
+unsafe extern "C" fn array_init_with_array(receiver: Id, sel: Sel, other: Id) -> Id {
+    let class = class_of_placeholder(receiver);
+    objc::arc::release(receiver);
+    // SAFETY: a live array or nil. An initializer returns an owned object.
+    objc::arc::retain(unsafe { array_with_array(class, sel, other) })
+}
+
+unsafe extern "C" fn array_init_copy_items(receiver: Id, sel: Sel, other: Id, copy: u8) -> Id {
+    if copy == 0 || other.is_null() {
+        return unsafe { array_init_with_array(receiver, sel, other) };
+    }
+    // SAFETY: the caller supplies an array of NSCopying objects.
+    let Some(values) = (unsafe { elements_of(other) }) else {
+        objc::fail!("-[NSArray initWithArray:copyItems:]: expected an array");
+    };
+    let copies: Vec<Id> = values.into_iter().map(|value| unsafe {
+        objc::msg_send!(value as Id, objc::sel::get("copyWithZone:"), std::ptr::null_mut() => Id; Id)
+    }).collect();
+    // SAFETY: copies holds one owned reference per item until the array retains them.
+    let result =
+        unsafe { array_init_with_objects_count(receiver, sel, copies.as_ptr(), copies.len()) };
+    for item in copies {
+        objc::arc::release(item);
+    }
+    result
+}
+
 /// `-initWithObjects:count:`, the counted method `-initWithObjects:` reaches.
 unsafe extern "C" fn array_init_with_objects_count(
     receiver: Id,
@@ -3280,6 +3307,8 @@ pub(crate) fn install() {
         "arrayWithContentsOfURL:error:" => array_with_contents_of_url_error, c"@32@0:8@16^@24";
     });
     methods!(array, {
+        "initWithArray:" => array_init_with_array, c"@24@0:8@16";
+        "initWithArray:copyItems:" => array_init_copy_items, c"@28@0:8@16c24";
         "initWithObjects:count:" => array_init_with_objects_count, c"@32@0:8^@16Q24";
         "initWithContentsOfFile:" => array_init_with_contents_of_file, c"@24@0:8@16";
         "initWithContentsOfURL:" => array_init_with_contents_of_url, c"@24@0:8@16";

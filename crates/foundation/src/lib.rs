@@ -442,6 +442,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_NSFileHandleNotificationFileHandleItem",
         "NSFileHandleNotificationFileHandleItem",
     ),
+    ("_NSGregorianCalendar", "gregorian"),
     ("_NSCalendarIdentifierGregorian", "gregorian"),
     ("_NSCalendarIdentifierISO8601", "iso8601"),
     ("_NSURLIsWritableKey", "NSURLIsWritableKey"),

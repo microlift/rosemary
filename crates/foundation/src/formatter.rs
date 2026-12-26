@@ -1227,6 +1227,52 @@ mod calendar_api {
         (days, wall - (days * SECONDS_PER_DAY) as f64)
     }
 
+    unsafe extern "C" fn ordinality(
+        receiver: Id,
+        _sel: Sel,
+        small: u64,
+        large: u64,
+        date: Id,
+    ) -> i64 {
+        // SAFETY: a calendar and a date.
+        let Some(time) = (unsafe { calendar(receiver).and_then(|c| wall(c, date)) }) else {
+            return UNDEFINED;
+        };
+        let (days, _) = split(time);
+        let (year, month, day) = super::civil_from_days(days);
+        match (small, large) {
+            (unit::DAY, unit::YEAR) => days - super::days_from_civil(year, 1, 1) + 1,
+            (unit::DAY, unit::MONTH) => day,
+            (unit::MONTH, unit::YEAR) => month,
+            _ => objc::fail!(
+                "NSCalendar ordinality of unit {small:#x} in {large:#x} is not implemented"
+            ),
+        }
+    }
+
+    #[test]
+    fn day_of_year_includes_leap_day_in_the_calendar_zone() {
+        crate::bootstrap();
+        let id = crate::string::from_str("gregorian");
+        let date = crate::timer::date_since_1970(
+            (super::days_from_civil(2024, 3, 1) * SECONDS_PER_DAY) as f64,
+        );
+        // SAFETY: a live identifier, calendar and fixed-offset time zone.
+        unsafe {
+            let cal = super::cf::create_calendar(id as CFTypeRef) as Id;
+            let zone = corefoundation::timezone::create_with_time_interval_from_gmt(
+                std::ptr::null(),
+                -3600.0,
+            ) as Id;
+            set_time_zone(cal, objc::sel::get("setTimeZone:"), zone);
+            let sel = objc::sel::get("ordinalityOfUnit:inUnit:forDate:");
+            assert_eq!(ordinality(cal, sel, unit::DAY, unit::YEAR, date), 60);
+            objc::arc::release(zone);
+            objc::arc::release(cal);
+        }
+        objc::arc::release(id);
+    }
+
     /// `-components:fromDate:toDate:options:`: the difference between two
     /// dates in the units asked for, largest first, each in the calendar's
     /// zone. Only years, months, days, hours, minutes and seconds are asked
@@ -1331,6 +1377,7 @@ mod calendar_api {
             "setTimeZone:" => set_time_zone, c"v24@0:8@16";
             "timeZone" => time_zone, c"@16@0:8";
             "firstWeekday" => first_weekday, c"Q16@0:8";
+            "ordinalityOfUnit:inUnit:forDate:" => ordinality, c"Q40@0:8Q16Q24@32";
             "components:fromDate:toDate:options:" => components_between, c"@48@0:8Q16@24@32Q40";
         });
     }

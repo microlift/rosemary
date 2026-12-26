@@ -279,6 +279,10 @@ unsafe extern "C" fn decimal_digit_character_set(_class: Id, _sel: Sel) -> Id {
     standard(DECIMAL_DIGITS)
 }
 
+unsafe extern "C" fn uppercase_letter_character_set(_class: Id, _sel: Sel) -> Id {
+    standard(UPPERCASE)
+}
+
 unsafe extern "C" fn letter_character_set(_class: Id, _sel: Sel) -> Id {
     standard(LETTERS)
 }
@@ -306,6 +310,7 @@ pub(crate) fn install() {
         "newlineCharacterSet" => newline_character_set, c"@16@0:8";
         "whitespaceAndNewlineCharacterSet" => whitespace_and_newline_character_set, c"@16@0:8";
         "decimalDigitCharacterSet" => decimal_digit_character_set, c"@16@0:8";
+        "uppercaseLetterCharacterSet" => uppercase_letter_character_set, c"@16@0:8";
         "letterCharacterSet" => letter_character_set, c"@16@0:8";
         "alphanumericCharacterSet" => alphanumeric_character_set, c"@16@0:8";
         "punctuationCharacterSet" => punctuation_character_set, c"@16@0:8";
