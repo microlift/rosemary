@@ -1460,6 +1460,27 @@ pub unsafe extern "C" fn getfsstat(buffer: *mut Statfs, size: c_int, _flags: c_i
     1
 }
 
+/// `int quotactl(const char *, int, int, caddr_t)`.
+///
+/// The guest's volume has no quotas, as APFS has none. XNU looks the path up
+/// before the volume refuses the command, so a bad path's error comes first.
+///
+/// # Safety
+///
+/// `path` is null or NUL-terminated.
+pub unsafe extern "C" fn quotactl(
+    path: *const c_char,
+    _cmd: c_int,
+    _id: c_int,
+    _arg: *mut c_char,
+) -> c_int {
+    // SAFETY: the caller's path.
+    if unsafe { access(path, libc::F_OK) } == 0 {
+        crate::errno::set(libc::ENOTSUP);
+    }
+    -1
+}
+
 /// `char *devname(dev_t, mode_t)`.
 ///
 /// There is no host-wide device database to translate Darwin's device number
@@ -1484,6 +1505,7 @@ exports::exports! {
         "statfs" | "statfs$INODE64" | "statfs64" => statfs,
         "fstatfs" | "fstatfs$INODE64" | "fstatfs64" => fstatfs,
         "getfsstat" | "getfsstat$INODE64" => getfsstat,
+        "quotactl" => quotactl,
         "access" => access,
         "faccessat" => faccessat,
         "readlink" => readlink,
@@ -1604,6 +1626,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(rc, 0, "the lowercased path was not found");
         assert_eq!(out.size, 3);
+    }
+
+    #[test]
+    fn quotactl_looks_the_path_up_before_refusing_the_command() {
+        const Q_GETQUOTA: c_int = 0x0300;
+        let errno_for = |path: *const c_char| {
+            // SAFETY: null or a NUL-terminated path; the argument is unused.
+            let rc = unsafe { quotactl(path, Q_GETQUOTA, 0, std::ptr::null_mut()) };
+            assert_eq!(rc, -1);
+            crate::errno::get()
+        };
+        assert_eq!(errno_for(c"/".as_ptr()), libc::ENOTSUP);
+        assert_eq!(errno_for(c"/rosemary-no-such".as_ptr()), libc::ENOENT);
+        assert_eq!(errno_for(std::ptr::null()), libc::EFAULT);
     }
 
     #[test]

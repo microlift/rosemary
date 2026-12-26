@@ -2593,6 +2593,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("_NSGetMachExecuteHeader", P),
     sig!("_dyld_get_image_vmaddr_slide", U64, U32),
     sig!("_dyld_image_containing_address", P, P),
+    sig!("_dyld_bind_fully_image_containing_address", BOOL, P),
     sig!("dyld_image_path_containing_address", P, P),
     sig!("dyld_image_header_containing_address", P, P),
     // The block is thunked by `crate::shims::block` before this is reached.
@@ -4214,6 +4215,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("puts", I32, P),
     sig!("putwchar", I32, I32),
     sig!("pwrite", I64, I32, P, U64, I64),
+    sig!("quotactl", I32, P, I32, I32, P),
     cbsig!([3], "qsort", V, P, U64, U64, P),
     cbsig!([4], "qsort_r", V, P, U64, U64, P, P),
     // `raise` and `kill` deliver to this process, so a guest handler installed

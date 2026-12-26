@@ -3190,6 +3190,14 @@ pub(crate) mod entry {
         dyld_image_containing_address(va)
     }
 
+    /// `bool _dyld_bind_fully_image_containing_address(const void *)`
+    ///
+    /// Every slot is bound when its image loads. As in Apple's dyld, the answer
+    /// is true for any address, even one in no image.
+    pub extern "C" fn dyld_bind_fully_image_containing_address(_va: u64) -> bool {
+        true
+    }
+
     /// `const char *dyld_image_path_containing_address(const void *)`
     pub extern "C" fn dyld_image_path_containing_address(va: u64) -> u64 {
         super::with_guest_image_at(va, |_, _, path| super::path_cstr(path)).unwrap_or(0)
@@ -3854,7 +3862,7 @@ pub(crate) mod entry {
 
 /// Every name [`provider`] defines, the library that really exports it, and
 /// the function it binds to.
-fn entries() -> [(&'static str, &'static str, *const ()); 34] {
+fn entries() -> [(&'static str, &'static str, *const ()); 35] {
     [
         (
             "_NSAddImage",
@@ -3920,6 +3928,11 @@ fn entries() -> [(&'static str, &'static str, *const ()); 34] {
             "__dyld_image_containing_address",
             library::DYLD,
             entry::dyld_image_containing_address as *const (),
+        ),
+        (
+            "__dyld_bind_fully_image_containing_address",
+            library::DYLD,
+            entry::dyld_bind_fully_image_containing_address as *const (),
         ),
         (
             "_dyld_image_path_containing_address",

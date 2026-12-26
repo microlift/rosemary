@@ -36,7 +36,6 @@ pub const REFUSED: &[&str] = &[
     "nftw",
     "openat_dprotected_np",
     "pthread_chdir_np",
-    "quotactl",
     "removefile",
     "removefileat",
     "revoke",
