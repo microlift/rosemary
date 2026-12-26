@@ -930,6 +930,22 @@ fn source_msl_expands_variadic_macros() {
 }
 
 #[test]
+fn source_msl_accepts_only_an_empty_asm_statement() {
+    let source = |asm: &str| {
+        format!(
+            "#include <metal_stdlib>\n\
+             using namespace metal;\n\
+             fragment float4 count(float4 at [[position]])\n\
+             {{ float n = 0.0f; while (n < at.x) {{ __asm__({asm}); n += 1.0f; }} return n; }}\0"
+        )
+    };
+    let target = TargetProfile::vulkan_1_3();
+    let library = translate_msl(&source("\"\""), &target).unwrap();
+    assert_eq!(library.entries.len(), 1);
+    assert!(translate_msl(&source("\"nop\""), &target).is_err());
+}
+
+#[test]
 fn source_msl_compiles_a_compound_literal_and_half_values() {
     let source = "#include <metal_stdlib>\n\
         using namespace metal;\n\

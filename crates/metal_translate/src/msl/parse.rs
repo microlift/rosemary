@@ -1,7 +1,7 @@
 //! A recursive-descent parser for the C++ subset Metal source is written in.
 
 use super::ast::*;
-use super::lex::{Kind, Token};
+use super::lex::{EMPTY_STRING, Kind, Token};
 use super::syntax_error;
 use crate::TranslateError;
 use crate::ir::{Access, Stage, TextureDimension, TextureType, Type};
@@ -1390,6 +1390,14 @@ impl Parser<'_> {
         if self.is_punct("{") {
             out.push(Stmt::Block(self.block()?));
             return Ok(());
+        }
+        // An empty instruction, which ANGLE puts in a loop so that the compiler
+        // may not assume the loop ends. Nothing here assumes so.
+        if self.eat_word("__asm__") {
+            self.expect("(")?;
+            self.expect(EMPTY_STRING)?;
+            self.expect(")")?;
+            return self.expect(";");
         }
         if self.eat_word("using") {
             let name = self.ident()?;
