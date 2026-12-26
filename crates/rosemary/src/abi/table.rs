@@ -4596,6 +4596,19 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("AudioHardwareGetProperty", I32, U32, P, P),
     sig!("AudioHardwareAddPropertyListener", I32, U32, P, P),
     sig!("AudioHardwareRemovePropertyListener", I32, U32, P),
+    sig!(
+        "AudioServicesAddSystemSoundCompletion",
+        I32,
+        U32,
+        P,
+        P,
+        P,
+        P
+    ),
+    sig!("AudioServicesCreateSystemSoundID", I32, P, P),
+    sig!("AudioServicesDisposeSystemSoundID", I32, U32),
+    sig!("AudioServicesPlaySystemSound", V, U32),
+    sig!("AudioServicesRemoveSystemSoundCompletion", V, U32),
     sig!("AudioDeviceGetPropertyInfo", I32, U32, U32, BOOL, U32, P, P),
     sig!("AudioDeviceGetProperty", I32, U32, U32, BOOL, U32, P, P),
     sig!(

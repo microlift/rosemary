@@ -2,8 +2,10 @@
 
 pub mod augraph;
 pub mod queue;
+pub mod sound;
 
 exports::group! {
     augraph,
     queue,
+    sound,
 }
