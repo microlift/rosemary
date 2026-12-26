@@ -491,6 +491,12 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         .map(|(symbol, name, _)| (*symbol, *name))
         .collect();
     out.extend(corefoundation::base::string_globals(&gravities));
+    for (symbol, place) in launchservices::LIST_PLACES {
+        out.push((
+            symbol.to_string(),
+            corefoundation::base::global_cell(symbol, *place),
+        ));
+    }
     // `const CGFloat`, read as a double.
     out.push((
         "_NSViewNoIntrinsicMetric".to_string(),
