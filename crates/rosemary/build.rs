@@ -6,6 +6,7 @@ fn main() {
         .args(["rev-parse", "--short", "HEAD"])
         .output()
         .ok()
+        .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=GIT_HASH={}", hash.trim());
@@ -17,8 +18,6 @@ fn main() {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=BUILD_DATE={}", date.trim());
-
-    println!("cargo:rerun-if-changed=.git/HEAD");
 
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo:rustc-env=ROSEMARY_BUILD_ID={}", build_id());
@@ -44,10 +43,7 @@ fn build_id() -> String {
     let lock = std::fs::read_to_string(workspace.join("Cargo.lock")).unwrap_or_default();
     let patches = std::fs::read_to_string(workspace.join(".cargo/config.toml")).unwrap_or_default();
     for watched in ["Cargo.lock", ".cargo/config.toml", "crates"] {
-        println!(
-            "cargo::rerun-if-changed={}",
-            workspace.join(watched).display()
-        );
+        watch(&workspace.join(watched));
     }
 
     let mut parts = vec![format!("rosemary {}", tree(&workspace))];
@@ -55,7 +51,7 @@ fn build_id() -> String {
         let revision = locked_revision(&lock, package)
             .or_else(|| {
                 let path = workspace.join(patched_path(&patches, package)?);
-                println!("cargo::rerun-if-changed={}", path.join("src").display());
+                watch(&path.join("src"));
                 Some(tree(&path))
             })
             .unwrap_or_else(|| "unknown".into());
@@ -87,6 +83,13 @@ fn patched_path(config: &str, package: &str) -> Option<PathBuf> {
     Some(PathBuf::from(rest.split_once('"')?.0))
 }
 
+// Cargo treats a missing input as changed on every build.
+fn watch(path: &Path) {
+    if path.exists() {
+        println!("cargo::rerun-if-changed={}", path.display());
+    }
+}
+
 /// `HEAD`, plus a hash of the tracked changes and untracked files when the tree is dirty.
 fn tree(dir: &Path) -> String {
     let git = |args: &[&str]| {
@@ -99,6 +102,28 @@ fn tree(dir: &Path) -> String {
             .filter(|o| o.status.success())
             .map(|o| o.stdout)
     };
+    // Git resolves worktree paths. On a branch only the ref moves on commit.
+    let git_path = |name: &str| {
+        let path = git(&["rev-parse", "--git-path", name])?;
+        Some(dir.join(String::from_utf8_lossy(&path).trim()))
+    };
+    if let Some(path) = git_path("HEAD") {
+        watch(&path);
+    }
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"])
+        && let Some(path) = git_path(String::from_utf8_lossy(&branch).trim())
+    {
+        if path.exists() {
+            watch(&path);
+        } else {
+            // The next commit creates a loose ref for a packed branch.
+            for name in ["packed-refs", "refs/heads"] {
+                if let Some(path) = git_path(name) {
+                    watch(&path);
+                }
+            }
+        }
+    }
     let head = git(&["rev-parse", "HEAD"])
         .map(|out| String::from_utf8_lossy(&out).trim().to_string())
         .unwrap_or_else(|| "unknown".into());
