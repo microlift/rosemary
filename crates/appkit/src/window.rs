@@ -3299,6 +3299,97 @@ unsafe extern "C" fn is_movable(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).immovable == 0) as u8
 }
 
+/// What `-_resizeDirectionForMouseLocation:` answers.
+mod resize_direction {
+    pub const NONE: i64 = -1;
+    pub const RIGHT: i64 = 0;
+    pub const TOP_RIGHT: i64 = 1;
+    pub const TOP: i64 = 2;
+    pub const TOP_LEFT: i64 = 3;
+    pub const LEFT: i64 = 4;
+    pub const BOTTOM_LEFT: i64 = 5;
+    pub const BOTTOM: i64 = 6;
+    pub const BOTTOM_RIGHT: i64 = 7;
+}
+
+/// The edge or corner of a resizable window of `size` that a press at `point`
+/// of it, from its bottom left, drags. The distances are AppKit's, in points.
+fn resize_direction(point: NSPoint, size: NSSize, titled: bool) -> i64 {
+    use resize_direction::*;
+    /// How far in from an edge a press takes hold of it.
+    const EDGE: f64 = 3.0;
+    /// How far out of a titled window, whose shadow a press can land on.
+    const OUTSIDE: f64 = 4.0;
+    /// A titled window's corners follow its rounded outline: what is between
+    /// these distances of the center its arc is drawn around.
+    const ROUNDED_CORNER: f64 = 16.0;
+    const ARC: std::ops::RangeInclusive<f64> = 8.2..=24.1;
+    const SQUARE_CORNER: f64 = 12.0;
+
+    let (outside, corner) = match titled {
+        true => (OUTSIDE, ROUNDED_CORNER),
+        false => (0.0, SQUARE_CORNER),
+    };
+    let from_left = point.x < size.width / 2.0;
+    let from_bottom = point.y < size.height / 2.0;
+    // How far inside the nearer edge of each axis the point is.
+    let x = point.x.min(size.width - point.x);
+    let y = point.y.min(size.height - point.y);
+    if x < -outside || y < -outside {
+        return NONE;
+    }
+    if x < corner && y < corner {
+        return match (from_bottom, from_left) {
+            _ if titled && !ARC.contains(&(corner - x).hypot(corner - y)) => NONE,
+            (true, true) => BOTTOM_LEFT,
+            (true, false) => BOTTOM_RIGHT,
+            (false, true) => TOP_LEFT,
+            (false, false) => TOP_RIGHT,
+        };
+    }
+    match (x < EDGE, y < EDGE) {
+        (true, _) if from_left => LEFT,
+        (true, _) => RIGHT,
+        (_, true) if from_bottom => BOTTOM,
+        (_, true) => TOP,
+        _ => NONE,
+    }
+}
+
+/// `-_resizeDirectionForMouseLocation:`, which Chromium asks before it takes a
+/// press in its own title bar for a drag of the window.
+unsafe extern "C" fn resize_direction_for_mouse_location(
+    receiver: Id,
+    sel: Sel,
+    point: NSPoint,
+) -> i64 {
+    use resize_direction::*;
+    let window = window_of(receiver);
+    if window.style_mask & style::RESIZABLE == 0 || is_fullscreen(window.sdl) {
+        return NONE;
+    }
+    // SAFETY: the receiver is a window.
+    let size = unsafe { frame(receiver, sel) }.size;
+    let titled = window.style_mask & style::TITLED != 0;
+    let direction = resize_direction(point, size, titled);
+    direction_within(direction, window.minimum, window.maximum)
+}
+
+/// `direction`, unless a window of these size limits cannot resize that way:
+/// an axis whose limits are equal does not.
+fn direction_within(direction: i64, minimum: NSSize, maximum: NSSize) -> i64 {
+    use resize_direction::*;
+    let fixed = |least: f64, most: f64| most > 0.0 && least == most;
+    let width = fixed(minimum.width, maximum.width);
+    let height = fixed(minimum.height, maximum.height);
+    match direction {
+        _ if width && height => NONE,
+        LEFT | RIGHT if width => NONE,
+        TOP | BOTTOM if height => NONE,
+        direction => direction,
+    }
+}
+
 /// `-performWindowDragWithEvent:`: drag the window with the pointer until the
 /// button comes up.
 ///
@@ -5056,6 +5147,8 @@ pub(crate) fn install() {
         "showsToolbarButton" => shows_toolbar_button, c"c16@0:8";
         "setMovable:" => set_movable, c"v20@0:8c16";
         "isMovable" => is_movable, c"c16@0:8";
+        "_resizeDirectionForMouseLocation:" => resize_direction_for_mouse_location,
+            c"q32@0:8{CGPoint=dd}16";
         "performWindowDragWithEvent:" => perform_window_drag_with_event, c"v24@0:8@16";
         "setIgnoresMouseEvents:" => ignored_flag, c"v20@0:8c16";
         "collectionBehavior" => collection_behavior, c"Q16@0:8";
@@ -5631,6 +5724,77 @@ mod tests {
             set_shows_toolbar_button(window, set, 1);
             assert_eq!(shows_toolbar_button(window, get), 1);
         }
+        objc::arc::release(window);
+    }
+
+    /// Answers a Mac gives for a 400 by 332 titled window and a 400 by 300
+    /// borderless one, both resizable.
+    #[test]
+    fn a_press_near_an_edge_names_the_direction_it_resizes() {
+        use resize_direction::*;
+        let titled = NSSize {
+            width: 400.0,
+            height: 332.0,
+        };
+        let borderless = NSSize {
+            height: 300.0,
+            ..titled
+        };
+        for (size, x, y, expected) in [
+            (titled, 200.0, 150.0, NONE),
+            (titled, -3.5, 166.0, LEFT),
+            (titled, 2.5, 166.0, LEFT),
+            (titled, 3.0, 166.0, NONE),
+            (titled, -5.0, 166.0, NONE),
+            (titled, 398.0, 166.0, RIGHT),
+            (titled, 403.5, 166.0, RIGHT),
+            (titled, 200.0, 331.0, TOP),
+            (titled, 200.0, 328.0, NONE),
+            (titled, 200.0, 1.0, BOTTOM),
+            (titled, 6.0, 6.0, BOTTOM_LEFT),
+            (titled, 394.0, 6.0, BOTTOM_RIGHT),
+            (titled, 6.0, 326.0, TOP_LEFT),
+            (titled, 394.0, 326.0, TOP_RIGHT),
+            // Inside the corner's arc, and outside it.
+            (titled, 14.0, 14.0, NONE),
+            (titled, -2.0, -2.0, NONE),
+            (borderless, 0.0, 150.0, LEFT),
+            (borderless, -0.5, 150.0, NONE),
+            (borderless, 10.0, 10.0, BOTTOM_LEFT),
+            (borderless, 13.0, 1.0, BOTTOM),
+        ] {
+            let is_titled = size.height == titled.height;
+            assert_eq!(
+                resize_direction(NSPoint { x, y }, size, is_titled),
+                expected,
+                "titled {is_titled} at ({x}, {y})"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_axis_that_can_resize_has_a_direction() {
+        use resize_direction::*;
+        let size = |width, height| NSSize { width, height };
+        let unset = size(0.0, 0.0);
+        assert_eq!(direction_within(LEFT, unset, unset), LEFT);
+        let (least, most) = (size(1.0, 300.0), size(4000.0, 300.0));
+        assert_eq!(direction_within(LEFT, least, most), LEFT);
+        assert_eq!(direction_within(BOTTOM, least, most), NONE);
+        assert_eq!(direction_within(TOP_LEFT, least, most), TOP_LEFT);
+        assert_eq!(direction_within(TOP_LEFT, most, most), NONE);
+    }
+
+    #[test]
+    fn a_window_that_does_not_resize_has_no_direction() {
+        crate::bootstrap();
+        let window =
+            objc::object::create_instance(objc::class::lookup(c"NSWindow").expect("NSWindow"), 0);
+        window_of(window).style_mask = style::TITLED;
+        let sel = objc::sel::get("_resizeDirectionForMouseLocation:");
+        // SAFETY: `NSInteger (id, SEL, NSPoint)`, sent as a program sends it.
+        let direction = unsafe { objc::msg_send!(window, sel, NSPoint::default() => NSPoint; i64) };
+        assert_eq!(direction, resize_direction::NONE);
         objc::arc::release(window);
     }
 
