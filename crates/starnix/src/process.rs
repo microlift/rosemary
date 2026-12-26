@@ -230,7 +230,13 @@ pub fn command_line(pid: i32) -> Option<Vec<u8>> {
 
 /// This process's open descriptors, in fd order.
 pub fn descriptors() -> io::Result<Vec<Descriptor>> {
-    let mut fds = sys::descriptors()?;
+    descriptors_of(me())
+}
+
+/// `pid`'s open descriptors, in fd order. A host that shows only this
+/// process's refuses any other with `Unsupported`.
+pub fn descriptors_of(pid: i32) -> io::Result<Vec<Descriptor>> {
+    let mut fds = sys::descriptors(pid)?;
     fds.sort_by_key(|entry| entry.fd);
     Ok(fds)
 }

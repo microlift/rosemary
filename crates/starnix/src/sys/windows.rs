@@ -423,7 +423,14 @@ unsafe fn split(line: *const u16) -> Option<Vec<u8>> {
     }
 }
 
-pub fn descriptors() -> io::Result<Vec<Descriptor>> {
+pub fn internet_socket(_pid: i32, _fd: i32) -> Option<crate::socket::InternetSocket> {
+    None
+}
+
+pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
+    if pid != crate::process::me() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     let kind = |fd| {
         // SAFETY: a zeroed structure, filled in by a call that checks `fd`.
         let mode = unsafe {

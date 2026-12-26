@@ -73,8 +73,12 @@ pub fn command_line(_pid: i32) -> Option<Vec<u8>> {
     None
 }
 
-pub fn descriptors() -> io::Result<Vec<Descriptor>> {
+pub fn descriptors(_pid: i32) -> io::Result<Vec<Descriptor>> {
     Err(unsupported())
+}
+
+pub fn internet_socket(_pid: i32, _fd: i32) -> Option<crate::socket::InternetSocket> {
+    None
 }
 
 pub fn region_count(pid: i32) -> Option<u32> {

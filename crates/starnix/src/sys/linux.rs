@@ -5,7 +5,9 @@ pub mod signal;
 
 use libc::os::fd::{BorrowedFd, RawFd};
 use libc::os::fs::MetadataExt;
+use std::ffi::c_int;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -13,7 +15,7 @@ use crate::process::{
     Audit, Descriptor, DescriptorKind, FileId, Footprint, Identity, InUse, Process, Region, State,
     Thread, Usage,
 };
-use crate::socket::Peer;
+use crate::socket::{InternetSocket, Peer, TcpState};
 use crate::system::{CpuTicks, Memory, Swap, page_size};
 
 /// `/proc/<pid>/stat` from the state onwards, split on whitespace.
@@ -252,10 +254,79 @@ pub fn command_line(pid: i32) -> Option<Vec<u8>> {
     std::fs::read(format!("/proc/{pid}/cmdline")).ok()
 }
 
-pub fn descriptors() -> io::Result<Vec<Descriptor>> {
-    Ok(descriptors_in("/proc/self/fd")?
+pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
+    Ok(descriptors_in(&format!("/proc/{pid}/fd"))?
         .map(|(descriptor, _)| descriptor)
         .collect())
+}
+
+pub fn internet_socket(pid: i32, fd: c_int) -> Option<InternetSocket> {
+    let target = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?;
+    let inode = target
+        .to_str()?
+        .strip_prefix("socket:[")?
+        .strip_suffix(']')?
+        .to_owned();
+    // The process's own tables, since it may have another network namespace.
+    ["tcp", "tcp6", "udp", "udp6"]
+        .into_iter()
+        .find_map(|table| {
+            let text = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")).ok()?;
+            text.lines()
+                .skip(1)
+                .find_map(|line| socket_entry(line, &inode, table))
+        })
+}
+
+/// A `/proc/net/{tcp,tcp6,udp,udp6}` line, if it is `inode`'s.
+fn socket_entry(line: &str, inode: &str, table: &str) -> Option<InternetSocket> {
+    const LOCAL: usize = 1;
+    const REMOTE: usize = 2;
+    const STATE: usize = 3;
+    const INODE: usize = 9;
+    let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+    if *fields.get(INODE)? != inode {
+        return None;
+    }
+    let tcp = match table.starts_with("tcp") {
+        false => None,
+        // The kernel's `TCP_*`.
+        true => Some(match u8::from_str_radix(fields[STATE], 16).ok()? {
+            1 => TcpState::Established,
+            2 => TcpState::SynSent,
+            3 | 12 => TcpState::SynReceived,
+            4 => TcpState::FinWait1,
+            5 => TcpState::FinWait2,
+            6 => TcpState::TimeWait,
+            8 => TcpState::CloseWait,
+            9 => TcpState::LastAck,
+            10 => TcpState::Listen,
+            11 => TcpState::Closing,
+            _ => TcpState::Closed,
+        }),
+    };
+    Some(InternetSocket {
+        v6: table.ends_with('6'),
+        local: socket_address(fields[LOCAL])?,
+        remote: socket_address(fields[REMOTE])?,
+        tcp,
+    })
+}
+
+/// `address:port` as `/proc/net` prints it: the address as host-order words of
+/// network-order bytes, the port as a number.
+fn socket_address(text: &str) -> Option<SocketAddr> {
+    let (address, port) = text.split_once(':')?;
+    let mut bytes = Vec::with_capacity(16);
+    for at in (0..address.len()).step_by(8) {
+        let word = u32::from_str_radix(address.get(at..at + 8)?, 16).ok()?;
+        bytes.extend_from_slice(&word.to_ne_bytes());
+    }
+    let ip = match <[u8; 4]>::try_from(bytes.as_slice()) {
+        Ok(v4) => IpAddr::from(v4),
+        Err(_) => IpAddr::from(<[u8; 16]>::try_from(bytes.as_slice()).ok()?).to_canonical(),
+    };
+    Some(SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?))
 }
 
 /// The descriptors a `/proc/<pid>/fd` directory lists, each with its entry

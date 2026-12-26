@@ -252,9 +252,14 @@ pub fn command_line(pid: i32) -> Option<Vec<u8>> {
     sysctl::bytes(&proc_mib(libc::KERN_PROC_ARGS, pid)).ok()
 }
 
-pub fn descriptors() -> io::Result<Vec<Descriptor>> {
-    let bytes = sysctl::bytes(&proc_mib(libc::KERN_PROC_FILEDESC, crate::process::me()))?;
+pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
+    let bytes = sysctl::bytes(&proc_mib(libc::KERN_PROC_FILEDESC, pid))?;
     kinfo::descriptors(&bytes)
+}
+
+/// FIXME (ACCURACY): `KERN_PROC_FILEDESC` holds the endpoints, unread here.
+pub fn internet_socket(_pid: i32, _fd: i32) -> Option<crate::socket::InternetSocket> {
+    None
 }
 
 /// The files `KERN_PROC_VMMAP` shows mapped.
