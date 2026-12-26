@@ -2136,6 +2136,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     cbsig!([2], "AERemoveEventHandler", I16, U32, U32, P, U8),
     sig!("AECreateDesc", I16, U32, P, I64, P),
     sig!("AEDisposeDesc", I16, P),
+    sig!("AESendMessage", I32, P, P, I32, I64),
     sig!("AEGetDescDataSize", I64, P),
     sig!("AEGetDescData", I16, P, P, I64),
     // `OSStatus FSPathMakeRef(const UInt8 *, FSRef *, Boolean *)`, and the

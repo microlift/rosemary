@@ -1063,6 +1063,28 @@ pub unsafe extern "C" fn AECreateDesc(
     0
 }
 
+/// `errAEEventNotPermitted`, what macOS answers for a program the user has not
+/// let send events to the one addressed.
+const EVENT_NOT_PERMITTED: i32 = -1743;
+
+/// `OSStatus AESendMessage(const AppleEvent *, AppleEvent *reply, AESendMode,
+/// long timeout)`
+///
+/// FIXME (ACCURACY): events a program addresses to itself, or to another in its
+/// prefix, are refused too. The host's would reach the user's own programs.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AESendMessage(
+    event: *const AeDesc,
+    _reply: *mut AeDesc,
+    _mode: i32,
+    _timeout: isize,
+) -> i32 {
+    match event.is_null() {
+        true => i32::from(PARAM_ERR),
+        false => EVENT_NOT_PERMITTED,
+    }
+}
+
 /// `OSErr AEDisposeDesc(AEDesc *)`, which leaves the null descriptor behind.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn AEDisposeDesc(desc: *mut AeDesc) -> i16 {
@@ -1113,6 +1135,7 @@ exports::exports! {
         "AERemoveEventHandler" => AERemoveEventHandler,
         "AECreateDesc" => AECreateDesc,
         "AEDisposeDesc" => AEDisposeDesc,
+        "AESendMessage" => AESendMessage,
         "AEGetDescDataSize" => AEGetDescDataSize,
         "AEGetDescData" => AEGetDescData,
     }
