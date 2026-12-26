@@ -296,7 +296,7 @@ pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
     for language in language_list {
         release(language);
     }
-    let pairs = [
+    let mut pairs = vec![
         (key("CTFontFamilyNameAttribute"), own(string(&info.family))),
         (key("CTFontStyleNameAttribute"), own(string(&info.style))),
         (key("CTFontNameAttribute"), own(string(&postscript))),
@@ -306,10 +306,6 @@ pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
         ),
         (key("CTFontTraitsAttribute"), traits),
         (key("CTFontLanguagesAttribute"), languages),
-        (
-            key("CTFontURLAttribute"),
-            own(corefoundation::url::new_file_url(&info.path, false)),
-        ),
         (key(PATH_KEY), own(string(&info.path))),
         (
             key(INDEX_KEY),
@@ -318,6 +314,10 @@ pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
             )))),
         ),
     ];
+    if let Some(file) = info.file() {
+        let url = own(corefoundation::url::new_file_url(file, false));
+        pairs.push((key("CTFontURLAttribute"), url));
+    }
     let font = new_dictionary(&pairs);
     for object in owned {
         release(object);
@@ -1435,22 +1435,6 @@ pub unsafe extern "C" fn CTFontManagerRegisterFontURLs(
     release(errors);
 }
 
-/// Write a font held in memory where the face database can read it, named by
-/// its contents so the same font is written once. The path, or `None` when it
-/// cannot be written.
-pub fn spill_font(bytes: &[u8]) -> Option<String> {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    let directory = std::env::temp_dir().join("rosemary-fonts");
-    let _ = std::fs::create_dir_all(&directory);
-    let path = directory.join(format!("{:016x}.ttf", hasher.finish()));
-    if !path.exists() && std::fs::write(&path, bytes).is_err() {
-        return None;
-    }
-    Some(path.to_string_lossy().into_owned())
-}
-
 /// The file and face index a font draws with.
 pub fn face_location(font: CFTypeRef) -> Option<(String, u32)> {
     let path = get_string(font, PATH_KEY)?;
@@ -1458,17 +1442,13 @@ pub fn face_location(font: CFTypeRef) -> Option<(String, u32)> {
     Some((path, index))
 }
 
-/// As [`CTFontManagerCreateFontDescriptorsFromURL`], for font bytes in memory,
-/// which are written to a file so that they load like every other face.
+/// As [`CTFontManagerCreateFontDescriptorsFromURL`], for font bytes in memory.
 pub unsafe extern "C" fn CTFontManagerCreateFontDescriptorFromData(data: CFTypeRef) -> CFTypeRef {
     // SAFETY: null or an object this runtime allocated.
     let Some(bytes) = (unsafe { collections::data(data) }) else {
         return std::ptr::null();
     };
-    let Some(path) = spill_font(bytes) else {
-        return std::ptr::null();
-    };
-    let faces = fonts::register_file(&path);
+    let faces = fonts::register_bytes(bytes);
     let Some(first) = faces.first() else {
         return std::ptr::null();
     };

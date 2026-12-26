@@ -275,10 +275,7 @@ pub unsafe extern "C" fn ATSFontActivateFromMemory(
     }
     // SAFETY: the caller supplies `length` readable bytes.
     let bytes = unsafe { std::slice::from_raw_parts(data, length) };
-    let Some(path) = coretext::spill_font(bytes) else {
-        return PARAM_ERR;
-    };
-    let faces = fonts::register_file(&path);
+    let faces = fonts::register_bytes(bytes);
     if faces.is_empty() {
         return PARAM_ERR;
     }
@@ -414,10 +411,7 @@ pub unsafe extern "C" fn CGFontCreateWithDataProvider(provider: CFTypeRef) -> CF
     let Some(bytes) = crate::graphics::provider_bytes(provider) else {
         return std::ptr::null();
     };
-    let Some(path) = coretext::spill_font(bytes) else {
-        return std::ptr::null();
-    };
-    match fonts::register_file(&path).first() {
+    match fonts::register_bytes(bytes).first() {
         Some(face) => {
             GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             coretext::face_attributes(face, 0.0)

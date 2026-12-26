@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use owned_ttf_parser::{Face, GlyphId, Tag};
@@ -20,10 +20,24 @@ pub struct FaceInfo {
     pub monospace: bool,
 }
 
+impl FaceInfo {
+    /// The file the face is in, unless it is only in memory.
+    pub fn file(&self) -> Option<&str> {
+        (!self.path.starts_with(IN_MEMORY_PREFIX)).then_some(self.path.as_str())
+    }
+}
+
 /// The `usWidthClass` of a face that is neither condensed nor expanded.
 pub const NORMAL_WIDTH: u16 = 5;
 
 static REGISTERED: Mutex<Vec<FaceInfo>> = Mutex::new(Vec::new());
+
+/// Fonts a program supplied as bytes, by the path that stands for each. They
+/// have no file because a sandboxed program may have nowhere to write one.
+static IN_MEMORY: Mutex<BTreeMap<String, Arc<[u8]>>> = Mutex::new(BTreeMap::new());
+
+/// Before the hash of an in-memory font's bytes. No file has such a path.
+const IN_MEMORY_PREFIX: &str = "/dev/null/rosemary-font-";
 
 /// The host's font cache, scanned once.
 fn system_cache() -> &'static FcFontCache {
@@ -208,14 +222,33 @@ pub fn all_faces() -> Vec<FaceInfo> {
 
 /// Read the faces in a font file and make them available by family.
 pub fn register_file(path: &str) -> Vec<FaceInfo> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let count = owned_ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
+    match std::fs::read(path) {
+        Ok(bytes) => register(&bytes, path),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// [`register_file`], for a font that is only in memory. The same bytes are
+/// kept once.
+pub fn register_bytes(bytes: &[u8]) -> Vec<FaceInfo> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let path = format!("{IN_MEMORY_PREFIX}{:016x}", hasher.finish());
+    let faces = register(bytes, &path);
+    if !faces.is_empty() {
+        let mut fonts = IN_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        fonts.entry(path).or_insert_with(|| Arc::from(bytes));
+    }
+    faces
+}
+
+fn register(bytes: &[u8], path: &str) -> Vec<FaceInfo> {
+    let count = owned_ttf_parser::fonts_in_collection(bytes).unwrap_or(1);
     let faces: Vec<FaceInfo> = (0..count)
-        .filter_map(|index| describe(&bytes, index, path))
+        .filter_map(|index| describe(bytes, index, path))
         .flat_map(|face| {
-            let instances = named_instances(&bytes, &face);
+            let instances = named_instances(bytes, &face);
             std::iter::once(face).chain(instances)
         })
         .collect();
@@ -447,20 +480,47 @@ pub fn default_family(monospace: bool) -> Option<String> {
     })
 }
 
+/// What a face is read from.
+enum Source {
+    Mapped(memmap2::Mmap),
+    InMemory(Arc<[u8]>),
+}
+
+impl Source {
+    fn open(path: &str) -> Option<Source> {
+        if path.starts_with(IN_MEMORY_PREFIX) {
+            let fonts = IN_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+            return fonts.get(path).cloned().map(Source::InMemory);
+        }
+        let file = std::fs::File::open(path).ok()?;
+        // SAFETY: installed fonts are replaced rather than rewritten in place.
+        unsafe { memmap2::Mmap::map(&file) }
+            .ok()
+            .map(Source::Mapped)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Source::Mapped(map) => map,
+            Source::InMemory(bytes) => bytes,
+        }
+    }
+}
+
 pub struct LoadedFace {
-    /// Borrows from `_map`, so it is only lent out for as long as `self` lives.
+    /// Borrows from `_source`, so it is only lent out for as long as `self` lives.
     face: Face<'static>,
     apple_emoji: bool,
-    _map: memmap2::Mmap,
+    _source: Source,
 }
 
 impl LoadedFace {
     fn map(path: &str, index: u32) -> Option<LoadedFace> {
-        let file = std::fs::File::open(path).ok()?;
-        // SAFETY: installed fonts are replaced rather than rewritten in place.
-        let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-        // SAFETY: the mapping does not move, and outlives the face beside it.
-        let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
+        let source = Source::open(path)?;
+        let bytes = source.bytes();
+        // SAFETY: the bytes do not move, and outlive the face beside them.
+        let bytes: &'static [u8] =
+            unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
         let face = Face::parse(bytes, index).ok()?;
         let apple_emoji = face.names().into_iter().any(|name| {
             name.name_id == owned_ttf_parser::name_id::POST_SCRIPT_NAME
@@ -470,7 +530,7 @@ impl LoadedFace {
         Some(LoadedFace {
             face,
             apple_emoji,
-            _map: map,
+            _source: source,
         })
     }
 
@@ -830,6 +890,16 @@ mod tests {
             index,
             variations: Vec::new(),
         }
+    }
+
+    #[test]
+    fn loads_a_font_from_memory() {
+        let installed = system_faces().first().expect("a host font");
+        let bytes = std::fs::read(&installed.path).expect("its file");
+        let registered = register_bytes(&bytes);
+        let face = registered.first().expect("a face");
+        assert_eq!(face.file(), None);
+        assert!(load(&face.path, face.index).is_some());
     }
 
     #[test]
