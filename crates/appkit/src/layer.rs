@@ -562,18 +562,30 @@ unsafe extern "C" fn layout_if_needed(receiver: Id, _sel: Sel) {
     }
 }
 
-/// `-actionForKey:`. The delegate is asked first, and its `NSNull` means "no
-/// action" without falling through. Nothing animates here, so there is no
-/// default action to fall through to either.
-unsafe extern "C" fn action_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
+/// The delegate's action for `key`, or null for one it leaves to the layer.
+fn delegate_action(receiver: Id, key: Id) -> Id {
     let Some((delegate, sel)) = delegate_responding(receiver, "actionForLayer:forKey:") else {
         return std::ptr::null_mut();
     };
     // SAFETY: `-actionForLayer:forKey:` is `id (id, SEL, CALayer *, NSString *)`.
-    let action = unsafe {
+    unsafe {
         let f: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id =
             std::mem::transmute(objc::msg::entry());
         f(delegate, sel, receiver, key)
+    }
+}
+
+/// `-actionForKey:`. The delegate is asked first and the `actions` dictionary
+/// next, and an `NSNull` from either means "no action" without falling
+/// through. Nothing animates here, so there is no default action.
+unsafe extern "C" fn action_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
+    let action = match delegate_action(receiver, key) {
+        // SAFETY: a copied property's getter, and a dictionary or nil.
+        action if action.is_null() => unsafe {
+            let actions = crate::props::get_object(receiver, objc::sel::get("actions"));
+            objc::msg_send!(actions, objc::sel::get("objectForKey:"), key => Id; Id)
+        },
+        action => action,
     };
     let null = objc::class::lookup(c"NSNull");
     // SAFETY: null or an object the delegate returned.
@@ -786,6 +798,7 @@ pub(crate) fn install() {
     });
     properties!(class, {
         copied "name", "setName:";
+        copied "actions", "setActions:";
     });
     let metal = objc::class::lookup(c"CAMetalLayer").expect("declared before its methods");
     methods!(metal, {
@@ -801,9 +814,11 @@ pub(crate) fn install() {
         "displaySyncEnabled" => display_sync_enabled, c"c16@0:8";
         "setAllowsNextDrawableTimeout:" => set_allows_next_drawable_timeout, c"v20@0:8c16";
         "allowsNextDrawableTimeout" => allows_next_drawable_timeout, c"c16@0:8";
-        // Presentation here never joins a Core Animation transaction, and
-        // every drawable is presented in the colour space it was drawn in.
-        "setPresentsWithTransaction:" => ignore_flag, c"v20@0:8c16";
+        // FIXME (ACCURACY): presentation never joins a Core Animation
+        // transaction; the flag only reads back.
+        "presentsWithTransaction" => crate::props::get_bool, c"c16@0:8";
+        "setPresentsWithTransaction:" => crate::props::set_bool, c"v20@0:8c16";
+        // Every drawable is presented in the colour space it was drawn in.
         "setColorspace:" => ignore_object, c"v24@0:8^{CGColorSpace=}16";
         // FIXME (ACCURACY): presentation is SDR only. SDL sets this on every
         // swapchain, and to YES only for an HDR composition it asked for.
