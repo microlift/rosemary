@@ -43,13 +43,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The store, WebKitGTK's closure included, needs more than a stock
-      # runner leaves free.
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-          df -h /
-
       - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |
