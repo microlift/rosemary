@@ -23,7 +23,6 @@
 use std::ffi::CString;
 
 pub mod accounts;
-#[cfg(not(target_os = "macos"))]
 pub mod acl;
 pub mod appmailbox;
 #[cfg(not(target_os = "macos"))]
@@ -429,6 +428,8 @@ static SHARED_MODULES: &[exports::Module] = &[
     mach::MODULE,
     mach::fileport::MODULE,
     fs::MODULE,
+    filesec::MODULE,
+    acl::MODULE,
     libgen::MODULE,
     libmacho::MODULE,
     xattr::MODULE,
@@ -485,8 +486,6 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
     asl::MODULE,
     #[cfg(target_arch = "x86_64")]
     fenv::MODULE,
-    acl::MODULE,
-    filesec::MODULE,
     fmtcheck::MODULE,
     langinfo::MODULE,
     #[cfg(target_os = "linux")]

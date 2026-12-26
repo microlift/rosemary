@@ -1,7 +1,6 @@
 //! `filesec_t`, a file's owner, group, mode, owner and group UUIDs and ACL in
 //! one object, and the `statx_np` and `chmodx_np` calls that read and apply
 //! one. `libcopyfile` moves a file's security through these.
-#![cfg(not(target_os = "macos"))]
 
 use std::ffi::{c_char, c_int, c_void};
 
