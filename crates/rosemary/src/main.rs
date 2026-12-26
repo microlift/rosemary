@@ -47,6 +47,14 @@ fn run(
     policy: ImportPolicy,
     backend: Backend,
 ) -> ExitCode {
+    // Asked again of a runtime already in a sandbox: whoever started it need
+    // not have, and the kernel saw only the runtime start.
+    let confined = std::ffi::CString::new(path)
+        .is_ok_and(|path| darwin::sandbox::may_execute(c"process-exec*", &path).is_err());
+    if confined {
+        eprintln!("rosemary: {path}: not allowed by this process's sandbox");
+        return ExitCode::FAILURE;
+    }
     let mut argv = vec![OsString::from(guest)];
     argv.extend(args);
     rosemary::stats::start();

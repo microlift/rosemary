@@ -198,21 +198,25 @@ fn fault(address: usize, offset: usize) -> Fault {
     Fault { offset, kind }
 }
 
+/// How the name of an [`object`] starts, for a sandbox that has to allow them.
+pub const OBJECT_PREFIX: &str = "/rosemary.a.";
+
 /// [`object`] where the host has no anonymous one: a POSIX object under a name
-/// no other process uses, unlinked as soon as it is open.
+/// no other process can guess, unlinked as soon as it is open.
 #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
 pub(crate) mod named {
     use libc::os::error::ErrorExt;
     use libc::os::fd::{FromRawFd, OwnedFd};
+    use std::hash::{BuildHasher, Hasher, RandomState};
     use std::io;
-    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::OBJECT_PREFIX;
 
     pub fn object() -> io::Result<OwnedFd> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
         loop {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: `getpid` has no preconditions.
-            let name = format!("/rosemary.{}.{n}\0", unsafe { libc::getpid() });
+            // Keyed by the host's random numbers.
+            let n = RandomState::new().build_hasher().finish();
+            let name = format!("{OBJECT_PREFIX}{n:016x}\0");
             let mode: libc::mode_t = 0o600;
             // Variadic on macOS, where the mode arrives promoted.
             #[cfg(target_os = "macos")]

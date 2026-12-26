@@ -3,6 +3,8 @@
 pub mod memory;
 pub mod signal;
 
+pub(crate) use crate::sandbox::none as sandbox;
+
 use libc::os::fd::{BorrowedFd, RawFd};
 use libc::os::fs::MetadataExt;
 use std::ffi::c_int;

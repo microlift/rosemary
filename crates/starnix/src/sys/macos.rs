@@ -1,5 +1,6 @@
 //! macOS: `libproc`, `sysctl` and the Mach host statistics.
 
+pub mod sandbox;
 pub mod signal;
 
 /// Reads are `mach_vm_read_overwrite` on this task: one call, where the pipe

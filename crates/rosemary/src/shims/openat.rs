@@ -273,7 +273,14 @@ darwin::stack_args! {
 /// Claim `_open`, `_openat`, `_sem_open` and, on macOS or natively on an
 /// AAPCS64 host, `_shm_open` for this module's wrappers.
 pub(crate) fn provide(lib: &mut SyntheticDylib) {
-    for name in ["open", "openat", "sem_open", "shm_open", "fcntl"] {
+    for name in [
+        "open",
+        "openat",
+        "sem_open",
+        "shm_open",
+        "fcntl",
+        "sandbox_check",
+    ] {
         // The fcntl wrapper only exists for Apple arm64's variadic ABI.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let skip = name == "fcntl" && !crate::trampoline::running_natively();
@@ -302,6 +309,7 @@ pub(crate) fn host_substitute(name: &str) -> Option<u64> {
             "openat" => Some(native_openat as *const () as u64),
             "sem_open" => Some(native_sem_open as *const () as u64),
             "shm_open" => Some(native_shm_open as *const () as u64),
+            "sandbox_check" => Some(darwin::sandbox::native_sandbox_check as *const () as u64),
             "fcntl" if !darwin::libc_backend::using_builtin() => {
                 Some(libc::fcntl as *const () as u64)
             }

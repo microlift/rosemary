@@ -2,6 +2,8 @@
 
 pub mod signal;
 
+pub(crate) use crate::sandbox::none as sandbox;
+
 use std::ffi::{CStr, OsString, c_int};
 use std::io;
 use std::os::windows::ffi::OsStringExt;

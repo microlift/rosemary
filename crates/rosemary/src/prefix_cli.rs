@@ -189,7 +189,10 @@ pub fn settle_prefix() {
             }
         }
         Ok(false) => {
-            if let Err(e) = prefix::layout::fill_in(&directory) {
+            // A sandbox may hide directories that are there, and whoever
+            // started this process has been through here.
+            let confined = starnix::sandbox::confined(starnix::process::me());
+            if !confined && let Err(e) = prefix::layout::fill_in(&directory) {
                 eprintln!("rosemary: {}: {e}", directory.display());
             }
             let prefix = Prefix::at(&directory);

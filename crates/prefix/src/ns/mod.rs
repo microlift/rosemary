@@ -5,6 +5,7 @@ pub mod mount;
 
 pub use guard::{may_write, may_write_at};
 pub use listing::{Listing, Shown, listing, listing_of};
+pub use mount::Mapping;
 use static_init::dynamic;
 
 use std::borrow::Cow;

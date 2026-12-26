@@ -299,6 +299,28 @@ impl Table {
         })
     }
 
+    /// Every mount once, by its own guest path, for a caller that translates
+    /// what it cannot ask about one path at a time. Without a prefix that is
+    /// the host's root by its own name.
+    pub fn mappings(&self) -> Vec<Mapping> {
+        if self.is_identity() {
+            return vec![Mapping {
+                guest: "/".to_string(),
+                host: PathBuf::from("/"),
+                directory: true,
+            }];
+        }
+        self.by_guest
+            .iter()
+            .map(|mount| Mapping {
+                guest: mount.guest.clone(),
+                host: libc::os::fs::canonicalize(&mount.host)
+                    .unwrap_or_else(|_| mount.host.clone()),
+                directory: mount.directory,
+            })
+            .collect()
+    }
+
     /// The guest path that names `host`, or `None` if no mount reaches it.
     ///
     /// `None` is a refusal, not a fallback: a host path no mount reaches is one
@@ -315,6 +337,16 @@ impl Table {
         let rest = &normalised[trimmed(root).len()..];
         Some(join(Path::new(&mount.guest), rest))
     }
+}
+
+/// A guest path and what is there: the host path the kernel knows it by, with
+/// no symlink left in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapping {
+    pub guest: String,
+    pub host: PathBuf,
+    /// Whether `host` is a directory rather than a single file.
+    pub directory: bool,
 }
 
 /// One mount point, split the way a listing of its parent needs it.
@@ -656,6 +688,19 @@ mod tests {
             "the canonical spelling names the host file"
         );
         std::fs::remove_dir_all(at).unwrap();
+    }
+
+    #[test]
+    fn a_mapping_names_each_mount_once() {
+        let mappings = table().mappings();
+        let mut guests: Vec<_> = mappings.iter().map(|m| m.guest.as_str()).collect();
+        guests.sort();
+        assert_eq!(guests.len(), {
+            guests.dedup();
+            guests.len()
+        });
+        assert!(guests.contains(&"/") && guests.contains(&"/dev"));
+        assert_eq!(Table::identity().mappings()[0].host, Path::new("/"));
     }
 
     fn point<'a>(table: &'a Table, guest: &str) -> Option<MountPoint<'a>> {

@@ -2,6 +2,8 @@
 
 pub mod signal;
 
+pub(crate) use crate::sandbox::none as sandbox;
+
 /// No call reaches this process's memory through the kernel more directly
 /// than a pipe does.
 pub mod memory {

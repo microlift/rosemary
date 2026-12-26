@@ -15,6 +15,12 @@ const PRIVATE_MODE: u32 = 0o700;
 /// Group and other permission bits, none of which a trusted directory has.
 const SHARED_BITS: u32 = 0o077;
 
+/// The runtime directory's own directories: the sockets of Mach ports, those of
+/// the ports tasks are controlled through, and the services registered by name.
+pub const PORTS: &str = "mach";
+pub const CONTROL_PORTS: &str = "control";
+pub const SERVICES: &str = "bootstrap";
+
 /// Where this user's runtime directory for Rosemary is.
 ///
 /// Only a path: nothing found there is trusted until [`prepare`] has checked
@@ -117,15 +123,11 @@ pub fn prepare(directory: &Path) -> io::Result<()> {
 /// Create `directory` private, or check that the one already there is: a real
 /// directory, not a link, owned by this user, and closed to everyone else.
 fn ensure_private(directory: &Path) -> io::Result<()> {
-    match std::fs::DirBuilder::new()
+    let made = std::fs::DirBuilder::new()
         .mode(PRIVATE_MODE)
-        .create(directory)
-    {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    let meta = libc::os::fs::symlink_metadata(directory)?;
+        .create(directory);
+    // A process in a sandbox may look at the directory and not make it.
+    let meta = libc::os::fs::symlink_metadata(directory).map_err(|e| made.err().unwrap_or(e))?;
     // SAFETY: `getuid` has no preconditions.
     let me = unsafe { libc::getuid() };
     let problem = if !meta.file_type().is_dir() {

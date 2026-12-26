@@ -516,21 +516,25 @@ pub fn interpreter(on_disk: &CStr) -> Option<(CString, Option<CString>)> {
 
 /// Plan the exec of `path` with `argv`: this runtime for a Mach-O, the
 /// translated interpreter for a script, the translated file otherwise.
-fn launch(path: &CStr, argv: &[CString]) -> Launch {
+///
+/// The kernel sees this runtime start and not the guest's program, so whether
+/// a sandbox lets the program run is asked here. The errno when it does not.
+fn launch(path: &CStr, argv: &[CString]) -> Result<Launch, c_int> {
     let on_disk = exec_path(path);
+    crate::sandbox::may_execute(c"process-exec*", &on_disk)?;
     if let Some((runtime, rewritten)) = rewrite(path, &on_disk, argv) {
-        return Launch {
+        return Ok(Launch {
             program: runtime,
             argv: Some(rewritten),
             runtime: true,
-        };
+        });
     }
     let Some((program, argument)) = interpreter(&on_disk) else {
-        return Launch {
+        return Ok(Launch {
             program: on_disk,
             argv: None,
             runtime: false,
-        };
+        });
     };
     // `interpreter [argument] script args...`, with the script named the way
     // the guest named it, so an interpreter that is a guest translates it itself.
@@ -540,20 +544,21 @@ fn launch(path: &CStr, argv: &[CString]) -> Launch {
     script_argv.push(path.to_owned());
     script_argv.extend(argv.iter().skip(1).cloned());
     let program_on_disk = exec_path(&program);
+    crate::sandbox::may_execute(c"process-exec-interpreter", &program_on_disk)?;
     if let Some((runtime, rewritten)) = rewrite(&program, &program_on_disk, &script_argv) {
-        return Launch {
+        return Ok(Launch {
             program: runtime,
             argv: Some(rewritten),
             runtime: true,
-        };
+        });
     }
     // A host interpreter reads the script from this host's filesystem.
     script_argv[script_at] = on_disk;
-    Launch {
+    Ok(Launch {
         program: program_on_disk,
         argv: Some(script_argv),
         runtime: false,
-    }
+    })
 }
 
 /// What `execvp` retries a file the kernel will not execute with:
@@ -586,7 +591,13 @@ pub unsafe extern "C" fn execve(
         return -1;
     }
     let (given, arguments) = unsafe { (CStr::from_ptr(path), argv_of(argv)) };
-    let plan = launch(given, &arguments);
+    let plan = match launch(given, &arguments) {
+        Ok(plan) => plan,
+        Err(errno) => {
+            crate::errno::set(errno);
+            return -1;
+        }
+    };
     let raw = plan.argv.as_deref().map(as_argv);
     let argv = raw.as_ref().map_or(argv, |raw| raw.as_ptr());
     let environment = match plan.runtime {
@@ -1030,7 +1041,10 @@ unsafe fn spawn_host(
     actions: Option<&HostActions>,
     attributes: Option<&HostAttr>,
 ) -> c_int {
-    let plan = launch(path, arguments);
+    let plan = match launch(path, arguments) {
+        Ok(plan) => plan,
+        Err(errno) => return errno,
+    };
     let argv = as_argv(plan.argv.as_deref().unwrap_or(arguments));
     let environment = match plan.runtime {
         // SAFETY: the caller's obligation for `envp`.
@@ -1761,7 +1775,7 @@ mod tests {
         std::fs::write(&script, format!("#!{} -e\ntrue\n", host_shell.display())).unwrap();
         let argv = [c"script".to_owned(), c"one".to_owned()];
 
-        let plan = launch(&c_path(&script), &argv);
+        let plan = launch(&c_path(&script), &argv).unwrap();
         assert!(!plan.runtime);
         assert_eq!(plan.program, c_path(&host_shell));
         assert_eq!(
@@ -1778,7 +1792,7 @@ mod tests {
         std::fs::write(&shell, 0xfeed_facfu32.to_le_bytes()).unwrap();
         let guest_script = dir.join("guest-script");
         std::fs::write(&guest_script, format!("#!{}\n", shell.display())).unwrap();
-        let plan = launch(&c_path(&guest_script), &argv);
+        let plan = launch(&c_path(&guest_script), &argv).unwrap();
         assert!(
             plan.runtime,
             "a Mach-O interpreter runs through this runtime"

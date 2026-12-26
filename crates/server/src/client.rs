@@ -240,7 +240,8 @@ fn open(config: &Config, launch: bool) -> io::Result<Client> {
     let socket = location::socket_in(&config.directory);
     match Client::connect(&socket) {
         Ok(client) => return Ok(client),
-        Err(e) if !launch => return Err(e),
+        // One started from inside a sandbox would be in it, for every guest.
+        Err(e) if !launch || starnix::sandbox::confined(starnix::process::me()) => return Err(e),
         Err(_) => {}
     }
     let Some(start) = config.launch else {

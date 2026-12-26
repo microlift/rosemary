@@ -48,13 +48,20 @@ impl Datagram {
 /// own inline limit is of the same order.
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
+/// Set in the address of a task's control port and in no other.
+///
+/// Such an address can be worked out rather than having to be handed over, so
+/// the sockets live apart: a sandbox can close them without closing the ports
+/// a process was given.
+pub const CONTROL: Address = 1 << 63;
+
 /// A fresh, unused port address.
 pub fn fresh_address() -> Address {
     let mut bytes = [0u8; 8];
     if getrandom::fill(&mut bytes).is_ok() {
         // Never zero: zero is `MACH_PORT_NULL`'s address and a null send right
         // must not be indistinguishable from a real one.
-        let id = u64::from_ne_bytes(bytes);
+        let id = u64::from_ne_bytes(bytes) & !CONTROL;
         if id != 0 {
             return id;
         }
@@ -103,23 +110,29 @@ fn named(address: Address, suffix: &str) -> std::io::Result<(libc::sockaddr_un, 
 /// Other hosts bind a filesystem socket in Rosemary's private runtime directory.
 #[cfg(not(target_os = "linux"))]
 fn socket_path(address: Address) -> std::io::Result<std::path::PathBuf> {
-    Ok(directory()?.join(format!("{address:016x}")))
+    Ok(directory(address)?.join(format!("{address:016x}")))
 }
 
 #[cfg(not(target_os = "linux"))]
 fn senders_path(address: Address) -> std::io::Result<std::path::PathBuf> {
-    Ok(directory()?.join(format!("{address:016x}.senders")))
+    Ok(directory(address)?.join(format!("{address:016x}.senders")))
 }
 
 /// Checked once: a directory that is this user's alone stays so, and every send asks.
 #[cfg(not(target_os = "linux"))]
-fn directory() -> std::io::Result<&'static std::path::Path> {
-    static DIRECTORY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    match DIRECTORY.get() {
+fn directory(address: Address) -> std::io::Result<&'static std::path::Path> {
+    use std::{path::PathBuf, sync::OnceLock};
+    static PORTS: OnceLock<PathBuf> = OnceLock::new();
+    static CONTROLS: OnceLock<PathBuf> = OnceLock::new();
+    let (directory, name) = match address & CONTROL {
+        0 => (&PORTS, server::location::PORTS),
+        _ => (&CONTROLS, server::location::CONTROL_PORTS),
+    };
+    match directory.get() {
         Some(directory) => Ok(directory),
         None => {
-            let made = server::location::private_runtime_directory("mach")?;
-            Ok(DIRECTORY.get_or_init(|| made))
+            let made = server::location::private_runtime_directory(name)?;
+            Ok(directory.get_or_init(|| made))
         }
     }
 }
@@ -284,7 +297,7 @@ impl Receiver {
     fn bind_address(address: Address) -> std::io::Result<Option<Self>> {
         // Something may have cleaned it away since it was last seen.
         #[cfg(not(target_os = "linux"))]
-        server::location::prepare(directory()?)?;
+        server::location::prepare(directory(address)?)?;
         let (addr, len) = sockaddr(address)?;
         let fd = socket()?;
         #[cfg(target_os = "linux")]
