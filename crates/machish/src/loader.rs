@@ -61,6 +61,8 @@ pub struct Loader<S: MachSpec> {
     /// `LC_RPATH` entries the root inherits from the images that loaded it,
     /// searched after its own - for a `dlopen`ed image, the executable's.
     inherited_rpaths: Vec<String>,
+    /// Where the file an image names by absolute path is.
+    locate: fn(&str) -> String,
 }
 
 /// An image's bytes plus where they came from, owned for the link's duration.
@@ -103,6 +105,7 @@ impl<S: MachSpec + 'static> Loader<S> {
             inserted: Vec::new(),
             executable: None,
             inherited_rpaths: Vec::new(),
+            locate: str::to_string,
         }
     }
 
@@ -114,6 +117,7 @@ impl<S: MachSpec + 'static> Loader<S> {
             inserted: Vec::new(),
             executable: None,
             inherited_rpaths: Vec::new(),
+            locate: str::to_string,
         }
     }
 
@@ -126,6 +130,7 @@ impl<S: MachSpec + 'static> Loader<S> {
             inserted: Vec::new(),
             executable: None,
             inherited_rpaths: Vec::new(),
+            locate: str::to_string,
         }
     }
 
@@ -148,6 +153,22 @@ impl<S: MachSpec + 'static> Loader<S> {
     pub fn inherit_rpaths(&mut self, rpaths: Vec<String>) -> &mut Self {
         self.inherited_rpaths = rpaths;
         self
+    }
+
+    /// Find the absolute paths images record - install names and `LC_RPATH`
+    /// entries - through `locate`, for an embedder whose guests see another
+    /// filesystem than its own. Paths relative to an image follow that image.
+    pub fn locate_with(&mut self, locate: fn(&str) -> String) -> &mut Self {
+        self.locate = locate;
+        self
+    }
+
+    /// `recorded` as an image spells it, with an absolute path located.
+    fn located(&self, recorded: &str) -> String {
+        match recorded.starts_with('/') {
+            true => (self.locate)(recorded),
+            false => recorded.to_string(),
+        }
     }
 
     pub fn insert_libraries(&mut self, libraries: Vec<String>) -> &mut Self {
@@ -217,7 +238,7 @@ impl<S: MachSpec + 'static> Loader<S> {
             requested_as: Vec::new(),
             rpaths: root_obj
                 .rpaths()
-                .map(|r| r.to_string())
+                .map(|r| self.located(r))
                 .chain(self.inherited_rpaths.iter().cloned())
                 .collect(),
             implied: self.inserted.clone(),
@@ -275,7 +296,7 @@ impl<S: MachSpec + 'static> Loader<S> {
                     loader: Some(&loader_path),
                     rpaths: &rpaths,
                 };
-                let candidates = expand(&install_name, &ctx);
+                let candidates = expand(&self.located(&install_name), &ctx);
 
                 if visited.iter().any(|v| v == &install_name) {
                     if let Some(image) = images.iter().position(|i| {
@@ -324,7 +345,7 @@ impl<S: MachSpec + 'static> Loader<S> {
                 obj.check_not_encrypted()?;
                 // The dependency's own rpaths come first, then those inherited
                 // from the image loading it - dyld's search order.
-                let mut inherited: Vec<String> = obj.rpaths().map(|r| r.to_string()).collect();
+                let mut inherited: Vec<String> = obj.rpaths().map(|r| self.located(r)).collect();
                 inherited.extend(rpaths.iter().cloned());
 
                 let image = images.len();
