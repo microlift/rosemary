@@ -1105,6 +1105,44 @@ unsafe extern "C" fn write_plist_to_url(receiver: Id, sel: Sel, url: Id, atomica
     unsafe { write_plist_to_file(receiver, sel, path, atomically) }
 }
 
+/// `-writeToURL:error:`, atomically.
+unsafe extern "C" fn write_plist_to_url_error(
+    receiver: Id,
+    _sel: Sel,
+    url: Id,
+    error: *mut Id,
+) -> u8 {
+    /// `NSFileWriteUnsupportedSchemeError`.
+    const UNSUPPORTED_SCHEME: i64 = 518;
+    /// `NSPropertyListWriteStreamError`, which is what contents that are not
+    /// property list types get.
+    const NOT_WRITTEN: i64 = 3851;
+    let refuse = |code, why: &str| {
+        if !error.is_null() {
+            // SAFETY: writable, per the caller.
+            unsafe { *error = crate::error::make("NSCocoaErrorDomain", code, why) };
+        }
+        0
+    };
+    // SAFETY: `BOOL (id, SEL)` on an `NSURL`.
+    if unsafe { objc::msg_send!(url, objc::sel::get("isFileURL"); u8) } == 0 {
+        return refuse(UNSUPPORTED_SCHEME, "The URL is not a file's.");
+    }
+    // SAFETY: a file URL's path, and a collection of this runtime's.
+    let (path, value) = unsafe {
+        (
+            String::from_utf8_lossy(&crate::string::bytes(path_of_url(url))).into_owned(),
+            corefoundation::propertylist::value_of(receiver as CFTypeRef),
+        )
+    };
+    let Some(value) = value else {
+        return refuse(NOT_WRITTEN, "The contents are not a property list.");
+    };
+    let written = write_bytes_to_file(&path, &corefoundation::plist::write_xml(&value), true);
+    // SAFETY: null or writable, per the caller.
+    unsafe { crate::filemanager::report(error, &prefix::ns::host_path(&path), written) }
+}
+
 pub(crate) fn write_bytes_to_file(
     guest_path: &str,
     bytes: &[u8],
@@ -3202,6 +3240,7 @@ pub(crate) fn install() {
     methods!(array, {
         "writeToFile:atomically:" => write_plist_to_file, c"B28@0:8@16c24";
         "writeToURL:atomically:" => write_plist_to_url, c"B28@0:8@16c24";
+        "writeToURL:error:" => write_plist_to_url_error, c"B32@0:8@16^@24";
         "count" => count, c"Q16@0:8";
         "arrayByAddingObject:" => array_by_adding_object, c"@24@0:8@16";
         "arrayByAddingObjectsFromArray:" => array_by_adding_objects, c"@24@0:8@16";
@@ -3279,6 +3318,7 @@ pub(crate) fn install() {
     methods!(dictionary_class, {
         "writeToFile:atomically:" => write_plist_to_file, c"B28@0:8@16c24";
         "writeToURL:atomically:" => write_plist_to_url, c"B28@0:8@16c24";
+        "writeToURL:error:" => write_plist_to_url_error, c"B32@0:8@16^@24";
         "count" => dictionary_count, c"Q16@0:8";
         "objectForKey:" => object_for_key, c"@24@0:8@16";
         "objectForKeyedSubscript:" => object_for_key, c"@24@0:8@16";
