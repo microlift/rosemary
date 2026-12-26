@@ -381,6 +381,21 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
         &["CGContextDrawRadialGradient"],
         vec![S(V), S(P), S(P), point(), S(F64), point(), S(F64), S(U32)],
     );
+    add(&["CTLineGetBoundsWithOptions"], vec![rect(), S(P), S(U64)]);
+    add(&["CTRunGetStringRange"], vec![range(), S(P)]);
+    add(
+        &[
+            "CTRunGetGlyphs",
+            "CTRunGetPositions",
+            "CTRunGetAdvances",
+            "CTRunGetStringIndices",
+        ],
+        vec![S(V), S(P), range(), S(P)],
+    );
+    add(
+        &["CTRunGetTypographicBounds"],
+        vec![S(F64), S(P), range(), S(P), S(P), S(P)],
+    );
     add(
         &["CFStringFind"],
         vec![structure(&[I64; 2]), S(P), S(P), S(U64)],
@@ -1452,6 +1467,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGGradientCreateWithColors", P, P, P, P),
     sig!("CGGradientRelease", V, P),
     sig!("CGGradientRetain", P, P),
+    sig!("CTLineGetGlyphRuns", P, P),
+    sig!("CTRunGetGlyphCount", I64, P),
     sig!("sandbox_init", I32, P, U64, P),
     sig!("sandbox_init_with_parameters", I32, P, U64, P, P),
     sig!("sandbox_free_error", V, P),
