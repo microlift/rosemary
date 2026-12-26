@@ -102,6 +102,34 @@ unsafe extern "C" fn alert(class: Id, _sel: Sel) -> Id {
     objc::arc::autorelease(objc::object::create_instance(class, 0))
 }
 
+/// The legacy factory uses panel response codes, even when a button is omitted.
+pub unsafe fn with_message(class: Id, message: Id, titles: [Id; 3], informative: Id) -> Id {
+    // SAFETY: the native bridge supplies an NSAlert class and NSString arguments.
+    unsafe {
+        let result = alert(class, objc::sel::get("alert"));
+        set(&mut alert_of(result).message, message);
+        set(&mut alert_of(result).informative, informative);
+        let tags = [
+            ALERT_DEFAULT_RETURN,
+            ALERT_ALTERNATE_RETURN,
+            ALERT_OTHER_RETURN,
+        ];
+        for (title, tag) in titles.into_iter().zip(tags) {
+            let title = if !title.is_null() {
+                title
+            } else if tag == ALERT_DEFAULT_RETURN {
+                objc::arc::autorelease(foundation::string::from_str("OK"))
+            } else {
+                continue;
+            };
+            let button =
+                add_button_with_title(result, objc::sel::get("addButtonWithTitle:"), title);
+            send_word(button, "setTag:", tag as usize);
+        }
+        result
+    }
+}
+
 /// `+alertWithError:`: the error's description as the message and its
 /// recovery suggestion as the informative text.
 unsafe extern "C" fn alert_with_error(class: Id, sel: Sel, error: Id) -> Id {
@@ -564,6 +592,19 @@ mod tests {
     fn new_alert() -> Id {
         crate::bootstrap();
         objc::object::create_instance(objc::class::lookup(c"NSAlert").unwrap(), 0)
+    }
+
+    #[test]
+    fn legacy_alert_keeps_the_other_response_when_alternate_is_absent() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSAlert").unwrap() as *const _ as Id;
+        let other = foundation::string::from_str("Other");
+        let nil = std::ptr::null_mut();
+        // SAFETY: the alert class and live strings or nil.
+        let alert = unsafe { with_message(class, other, [nil, nil, other], nil) };
+        assert_eq!(answer(alert, &[], 0, &[]), ALERT_DEFAULT_RETURN);
+        assert_eq!(answer(alert, &[], 1, &[]), ALERT_OTHER_RETURN);
+        objc::arc::release(other);
     }
 
     #[test]
