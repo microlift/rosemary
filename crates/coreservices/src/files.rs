@@ -466,6 +466,57 @@ pub unsafe extern "C" fn FSCreateFileUnicode(
     NO_ERR
 }
 
+/// The kind Finder shows for the item at `path`.
+///
+/// FIXME (ACCURACY): a type without a description here, or only an application
+/// declares, is a "Document".
+fn kind_of(path: &std::path::Path, metadata: &std::fs::Metadata) -> String {
+    use libc::os::fs::MetadataExt;
+    let extension = path.extension().and_then(|e| e.to_str());
+    if metadata.is_dir() {
+        return match extension {
+            Some("app") => "Application",
+            _ => "Folder",
+        }
+        .to_string();
+    }
+    let described = extension
+        .and_then(|e| crate::uti::identifier_for(crate::uti::FILENAME_EXTENSION, e))
+        .and_then(|id| crate::uti::description_of(&id));
+    match described {
+        Some(text) => text.to_string(),
+        None if extension.is_none() && metadata.mode() & 0o111 != 0 => {
+            "Unix Executable File".to_string()
+        }
+        None => "Document".to_string(),
+    }
+}
+
+/// `OSStatus LSCopyKindStringForRef(const FSRef *, CFStringRef *kind)`
+///
+/// # Safety
+///
+/// `reference` is null or a whole `FSRef`, and `kind` null or writable.
+pub unsafe extern "C" fn LSCopyKindStringForRef(
+    reference: *const c_void,
+    kind: *mut *const c_void,
+) -> OSStatus {
+    if kind.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: as the caller states.
+    let Some(path) = (unsafe { load(reference) }) else {
+        return FNF_ERR;
+    };
+    let Ok(metadata) = libc::os::fs::metadata(&path) else {
+        return FNF_ERR;
+    };
+    let text = kind_of(&path, &metadata);
+    // SAFETY: the caller states it is writable.
+    unsafe { *kind = corefoundation::string::from_bytes(text.as_bytes(), false) };
+    NO_ERR
+}
+
 exports::exports! {
     functions {
         "FSCreateFileUnicode" => FSCreateFileUnicode,
@@ -478,6 +529,7 @@ exports::exports! {
         "FSResolveAliasFile" => FSResolveAliasFile,
         "FSGetCatalogInfo" => FSGetCatalogInfo,
         "FSGetVolumeInfo" => FSGetVolumeInfo,
+        "LSCopyKindStringForRef" => LSCopyKindStringForRef,
     }
 }
 

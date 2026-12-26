@@ -112,14 +112,22 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ("public.zip-archive", "Zip archive"),
 ];
 
+/// The description of a declared type.
+pub(crate) fn description_of(identifier: &str) -> Option<&'static str> {
+    DESCRIPTIONS
+        .iter()
+        .find(|(id, _)| *id == identifier)
+        .map(|(_, text)| *text)
+}
+
 /// `CFStringRef UTTypeCopyDescription(CFStringRef inUTI)`, null for a type
 /// with no declaration here, as for one Launch Services has none for.
 pub unsafe extern "C" fn UTTypeCopyDescription(identifier: *const c_void) -> *const c_void {
     let Some(identifier) = read(identifier) else {
         return std::ptr::null();
     };
-    match DESCRIPTIONS.iter().find(|(id, _)| *id == identifier) {
-        Some((_, text)) => make(text),
+    match description_of(&identifier) {
+        Some(text) => make(text),
         None => std::ptr::null(),
     }
 }

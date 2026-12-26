@@ -2168,6 +2168,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("GetNextProcess", I32, P),
     sig!("GetProcessInformation", I32, P, P),
     sig!("GetProcessPID", I32, P, P),
+    sig!("LSCopyKindStringForRef", I32, P, P),
     sig!("SameProcess", I32, P, P, P),
     sig!("SetFrontProcess", I32, P),
     sig!("TransformProcessType", I32, P, U32),
