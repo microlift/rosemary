@@ -99,6 +99,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ("_NSURLTagNamesKey", TAG_NAMES),
     ("_kCFURLVolumeIsInternalKey", VOLUME_IS_INTERNAL),
     ("_NSURLVolumeIsInternalKey", VOLUME_IS_INTERNAL),
+    ("_kCFURLVolumeIsRemovableKey", VOLUME_IS_REMOVABLE),
+    ("_NSURLVolumeIsRemovableKey", VOLUME_IS_REMOVABLE),
     ("_kCFURLVolumeIsLocalKey", VOLUME_IS_LOCAL),
     ("_NSURLVolumeIsLocalKey", VOLUME_IS_LOCAL),
     (
@@ -176,6 +178,7 @@ const PARENT_DIRECTORY_URL: &str = "NSURLParentDirectoryURLKey";
 const TAG_NAMES: &str = "NSURLTagNamesKey";
 const IS_EXCLUDED_FROM_BACKUP: &str = "NSURLIsExcludedFromBackupKey";
 const VOLUME_IS_INTERNAL: &str = "NSURLVolumeIsInternalKey";
+const VOLUME_IS_REMOVABLE: &str = "NSURLVolumeIsRemovableKey";
 const VOLUME_IS_LOCAL: &str = "NSURLVolumeIsLocalKey";
 const VOLUME_SUPPORTS_CASE_SENSITIVE_NAMES: &str = "NSURLVolumeSupportsCaseSensitiveNamesKey";
 pub const EFFECTIVE_ICON: &str = "NSURLEffectiveIconKey";
@@ -479,6 +482,7 @@ pub fn property(guest: &str, key: &str) -> Option<CFTypeRef> {
             false,
         ),
         VOLUME_IS_INTERNAL | VOLUME_IS_LOCAL => crate::collections::boolean(true),
+        VOLUME_IS_REMOVABLE => crate::collections::boolean(false),
         // Every guest path falls back to a case-folded lookup (`prefix::ns::fold`),
         // so a volume reads as case-insensitive, as a Mac's default one is.
         VOLUME_SUPPORTS_CASE_SENSITIVE_NAMES => crate::collections::boolean(false),
