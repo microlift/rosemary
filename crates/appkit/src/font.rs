@@ -247,6 +247,31 @@ unsafe extern "C" fn font_with_name(_class: Id, _sel: Sel, name: Id, size: f64) 
     unsafe { autorelease(font) }
 }
 
+/// `+[NSFont fontWithName:matrix:]`: the size is the matrix's scale, and no
+/// matrix is the identity's 1 point.
+///
+/// FIXME (ACCURACY): a font here has a size and no matrix, so one that is
+/// skewed, flipped or stretched is refused.
+unsafe extern "C" fn font_with_name_matrix(
+    class: Id,
+    sel: Sel,
+    name: Id,
+    matrix: *const [f64; 6],
+) -> Id {
+    // SAFETY: null or six numbers, as the selector requires.
+    let size = match unsafe { matrix.as_ref() } {
+        None => 1.0,
+        // The translation is dropped, as AppKit drops it.
+        Some(&[a, 0.0, 0.0, d, _, _]) if a == d && a > 0.0 => a,
+        Some(matrix) => {
+            eprintln!("rosemary: appkit: no font can have the matrix {matrix:?}");
+            return std::ptr::null_mut();
+        }
+    };
+    // SAFETY: the caller's name.
+    unsafe { font_with_name(class, sel, name, size) }
+}
+
 /// `+systemFontOfSize:`.
 ///
 /// FIXME (ACCURACY): Bold and title bar fonts use the regular system face.
@@ -512,6 +537,30 @@ unsafe extern "C" fn descender(receiver: Id, _sel: Sel) -> f64 {
     -unsafe { coretext::CTFontGetDescent(receiver as *const _) }
 }
 
+/// `-maximumAdvancement`: the widest advance the font's `hhea` table names.
+unsafe extern "C" fn maximum_advancement(receiver: Id, _sel: Sel) -> foundation::geometry::NSSize {
+    const HHEA: u32 = u32::from_be_bytes(*b"hhea");
+    const ADVANCE_WIDTH_MAX: usize = 10;
+    let font = receiver as *const _;
+    // SAFETY: a font this runtime made, and the table it copies out.
+    let (units, size, em) = unsafe {
+        let table = coretext::CTFontCopyTable(font, HHEA, 0);
+        let units = corefoundation::collections::data(table.cast())
+            .and_then(|bytes| bytes.get(ADVANCE_WIDTH_MAX..ADVANCE_WIDTH_MAX + 2))
+            .map_or(0, |at| u16::from_be_bytes([at[0], at[1]]));
+        objc::arc::release(table as Id);
+        (
+            units,
+            coretext::CTFontGetSize(font),
+            coretext::CTFontGetUnitsPerEm(font),
+        )
+    };
+    foundation::geometry::NSSize {
+        width: f64::from(units) * size / f64::from(em.max(1)),
+        height: 0.0,
+    }
+}
+
 unsafe extern "C" fn leading(receiver: Id, _sel: Sel) -> f64 {
     // SAFETY: as above.
     unsafe { coretext::CTFontGetLeading(receiver as *const _) }
@@ -563,6 +612,30 @@ unsafe extern "C" fn font_with_descriptor(_class: Id, _sel: Sel, descriptor: Id,
     objc::arc::autorelease(made as Id)
 }
 
+/// `+[NSFontDescriptor fontDescriptorWithName:size:]`.
+unsafe extern "C" fn descriptor_with_name(_class: Id, _sel: Sel, name: Id, size: f64) -> Id {
+    // SAFETY: a string, or nil.
+    let made = unsafe { coretext::CTFontDescriptorCreateWithNameAndSize(name as *const _, size) };
+    objc::arc::autorelease(made as Id)
+}
+
+/// `-[NSFontDescriptor fontDescriptorWithSymbolicTraits:]`: the member of the
+/// family with those traits, or nil when it has none.
+unsafe extern "C" fn descriptor_with_traits(receiver: Id, _sel: Sel, traits: u32) -> Id {
+    const ITALIC: u32 = 1;
+    const BOLD: u32 = 2;
+    let none = std::ptr::null();
+    // SAFETY: a descriptor, and the font made of it; no matrices.
+    let made = unsafe {
+        let font = coretext::CTFontCreateWithFontDescriptor(receiver as *const _, 0.0, none);
+        let made =
+            coretext::CTFontCreateCopyWithSymbolicTraits(font, 0.0, none, traits, ITALIC | BOLD);
+        objc::arc::release(font as Id);
+        made
+    };
+    objc::arc::autorelease(made as Id)
+}
+
 /// `+[NSFontDescriptor fontDescriptorWithFontAttributes:]`.
 unsafe extern "C" fn descriptor_with_attributes(_class: Id, _sel: Sel, attributes: Id) -> Id {
     // SAFETY: an attribute dictionary.
@@ -579,6 +652,7 @@ pub(crate) fn install() {
         "displayName" => font_family_name, c"@16@0:8";
         "pointSize" => font_point_size, c"d16@0:8";
         "ascender" => ascender, c"d16@0:8";
+        "maximumAdvancement" => maximum_advancement, c"{CGSize=dd}16@0:8";
         "descender" => descender, c"d16@0:8";
         "leading" => leading, c"d16@0:8";
         "capHeight" => cap_height, c"d16@0:8";
@@ -587,6 +661,7 @@ pub(crate) fn install() {
         "underlineThickness" => underline_thickness, c"d16@0:8";
         "italicAngle" => italic_angle, c"d16@0:8";
         "fontDescriptorByAddingAttributes:" => descriptor_adding, c"@24@0:8@16";
+        "fontDescriptorWithSymbolicTraits:" => descriptor_with_traits, c"@20@0:8I16";
         "fontDescriptor" => font_descriptor, c"@16@0:8";
         "symbolicTraits" => symbolic_traits, c"I16@0:8";
     });
@@ -594,6 +669,7 @@ pub(crate) fn install() {
     let class = objc::class::lookup(c"NSFont").expect("declared before its methods");
     class_methods!(class, {
         "fontWithName:size:" => font_with_name, c"@32@0:8@16d24";
+        "fontWithName:matrix:" => font_with_name_matrix, c"@32@0:8@16r^d24";
         "fontWithDescriptor:size:" => font_with_descriptor, c"@32@0:8@16d24";
         "systemFontOfSize:" => system_font_of_size, c"@24@0:8d16";
         "systemFontOfSize:weight:" => system_font_of_size_weight, c"@32@0:8d16d24";
@@ -617,6 +693,7 @@ pub(crate) fn install() {
     let descriptor = objc::class::lookup(c"NSFontDescriptor").expect("declared before its methods");
     class_methods!(descriptor, {
         "fontDescriptorWithFontAttributes:" => descriptor_with_attributes, c"@24@0:8@16";
+        "fontDescriptorWithName:size:" => descriptor_with_name, c"@32@0:8@16d24";
     });
 
     let class = objc::class::lookup(c"NSFontManager").expect("declared before its methods");

@@ -497,6 +497,15 @@ pub fn data_symbols() -> Vec<(String, u64)> {
             corefoundation::base::global_cell(symbol, *place),
         ));
     }
+    // `const CGFloat *`: a pointer to the matrix, not the matrix.
+    static IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    out.push((
+        "_NSFontIdentityMatrix".to_string(),
+        corefoundation::base::global_cell(
+            "_NSFontIdentityMatrix",
+            IDENTITY.as_ptr() as usize as u64,
+        ),
+    ));
     // `const CGFloat`, read as a double.
     out.push((
         "_NSViewNoIntrinsicMetric".to_string(),
