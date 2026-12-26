@@ -1110,9 +1110,12 @@ fn open_reexports(library: &synthetic::Library) {
 /// no Objective-C realization, `+load`, add-image callback or initializer.
 ///
 /// For `rosemary aot`, which compiles the images a run `dlopen`ed and must see them
-/// placed and bound as a run would.
+/// placed and bound as a run would. `path` is an [`Image::path`] a run recorded,
+/// which is the host's.
 pub fn link_without_running(path: &str) -> std::result::Result<&'static Image, String> {
-    let resolved = resolve_path(path).ok_or_else(|| format!("no such file: {path}"))?;
+    let resolved = libc::os::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|_| format!("no such file: {path}"))?;
     if let Some(image) = find(|i| (i.path == resolved).then_some(i)) {
         return Ok(image);
     }
@@ -1259,6 +1262,7 @@ fn link<S: MachSpec + 'static>(
     extra.push(&program as &dyn machish::resolve::SymbolProvider);
     extra.push(&loaded as &dyn machish::resolve::SymbolProvider);
     let mut loader = Loader::new(spec);
+    loader.locate_with(library_file);
     // `@executable_path` is the program's directory, not the plugin's, and the
     // program's rpaths are searched after the plugin's own: a Qt plugin whose
     // one rpath names nothing finds its framework through the executable's.
@@ -1644,8 +1648,46 @@ fn search_path(var: &str, name: &str) -> Vec<String> {
     value
         .split(':')
         .filter(|dir| !dir.is_empty())
-        .map(|dir| format!("{}/{name}", dir.trim_end_matches('/')))
+        .map(|dir| library_file(&format!("{}/{name}", dir.trim_end_matches('/'))))
         .collect()
+}
+
+/// The directory of the program this process runs, in the host spellings a
+/// library beside it may be named by.
+static PROGRAM_DIRECTORY: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// Name the program about to be linked, whose own libraries [`library_file`]
+/// then finds.
+pub fn set_program(path: &str) {
+    let given = std::path::PathBuf::from(path);
+    let directories = [libc::os::fs::canonicalize(&given).ok(), Some(given)];
+    let parents = directories
+        .into_iter()
+        .flatten()
+        .filter_map(|file| Some(file.parent()?.to_path_buf()))
+        .filter(|directory| directory.is_absolute());
+    // The first program is the only one: a guest's `execve` is a new process.
+    let _ = PROGRAM_DIRECTORY.set(parents.collect());
+}
+
+/// Whether the host path `path` is of a file beside the program.
+fn beside_program(path: &str) -> bool {
+    PROGRAM_DIRECTORY.get().is_some_and(|all| {
+        all.iter()
+            .any(|dir| std::path::Path::new(path).starts_with(dir))
+    })
+}
+
+/// The host file a guest means by `path`.
+///
+/// Under a prefix the path as given is another file, the host user's own. Two
+/// kinds keep it: the OS's libraries, which the providers know by name, and
+/// those beside a program run from outside the prefix, which were linked there.
+pub fn library_file(path: &str) -> String {
+    match machish::install_name::is_system_path(path) || beside_program(path) {
+        true => path.to_string(),
+        false => prefix::ns::host_path(path).to_string_lossy().into_owned(),
+    }
 }
 
 pub fn inserted_libraries<S: machish::spec::MachSpec + 'static>(
@@ -1661,13 +1703,19 @@ pub fn inserted_libraries<S: machish::spec::MachSpec + 'static>(
     let guest = darwin::libc_backend::using_builtin()
         .then(|| darwin::guest_env_var("DYLD_INSERT_LIBRARIES"))
         .flatten();
-    let requested: Vec<String> = host
+    // dyld separates entries with colons only: a path may contain spaces.
+    let entries = |list: Option<String>| -> Vec<String> {
+        list.iter()
+            .flat_map(|list| list.split(':'))
+            .filter(|lib| !lib.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    // The loader locates both as the guest's paths.
+    let requested: Vec<String> = entries(host)
         .iter()
-        .chain(guest.iter())
-        // dyld separates entries with colons only: a path may contain spaces.
-        .flat_map(|list| list.split(':'))
-        .filter(|lib| !lib.is_empty())
-        .map(str::to_string)
+        .map(|lib| guest_spelling(lib))
+        .chain(entries(guest))
         .collect();
     if requested.is_empty() {
         return requested;
@@ -1735,7 +1783,7 @@ fn resolve_path(path: &str) -> Option<String> {
         // ordinary candidates - the order the host's own loader uses.
         let name = path.rsplit('/').next().unwrap_or(path);
         candidates.extend(search_path("DYLD_LIBRARY_PATH", name));
-        candidates.push(path.to_string());
+        candidates.push(library_file(path));
         if !path.starts_with('/')
             && let Some(dir) = loader_dir
         {
@@ -1759,20 +1807,27 @@ fn resolve_path(path: &str) -> Option<String> {
         candidates.extend(search_path("DYLD_FALLBACK_LIBRARY_PATH", name));
     }
 
-    // Each candidate is a path the *guest* named, so the prefix's spelling of it
-    // is tried before the path as given. Both, and in that order: a prefix holds
-    // the Darwin userland a guest asks for, and the runtime's own libraries -
-    // the Steam bridge, a dylib beside the executable - are on the host beside
-    // it. See `docs/prefixes.md`.
     candidates
         .into_iter()
-        .flat_map(|c| [prefix::ns::host_path(&c), std::path::PathBuf::from(c)])
+        .map(|c| match machish::install_name::is_system_path(&c) {
+            // No provider has it, so it is the prefix's copy that is wanted.
+            true => prefix::ns::host_path(&c),
+            false => std::path::PathBuf::from(c),
+        })
         .filter_map(|c| libc::os::fs::canonicalize(&c).ok())
         .map(|p| p.to_string_lossy().into_owned())
         .next()
 }
 
-/// The `LC_RPATH` entries of the image at `path`, for `@rpath` expansion.
+fn rpath_directory(entry: &str) -> String {
+    match entry.starts_with('/') {
+        true => library_file(entry),
+        false => entry.to_string(),
+    }
+}
+
+/// The `LC_RPATH` entries of the image at `path`, for `@rpath` expansion, with
+/// the absolute ones located.
 fn rpaths_of(path: &str) -> Vec<String> {
     let Ok(bytes) = machish::Bytes::map(path) else {
         return Vec::new();
@@ -1782,13 +1837,13 @@ fn rpaths_of(path: &str) -> Vec<String> {
             let Ok(object) = MachObject::parse_any(&bytes, crate::exec::native::HOST_SPEC) else {
                 return Vec::new();
             };
-            object.rpaths().map(str::to_string).collect()
+            object.rpaths().map(rpath_directory).collect()
         }
         _ => {
             let Ok(object) = MachObject::parse_any(&bytes, X86_64) else {
                 return Vec::new();
             };
-            object.rpaths().map(str::to_string).collect()
+            object.rpaths().map(rpath_directory).collect()
         }
     }
 }
@@ -2402,8 +2457,16 @@ pub(crate) fn load_host_frameworks(report: &LinkReport) {
 /// Whether the guest may reach the host's own library at `path`. Every symbol
 /// behind a host handle is the host's, which is exactly what `darwin::strict`
 /// withdraws; a guest `dlopen("libstdc++.so.6")` must not undo it at run time.
+///
+/// Nor may a path only the prefix gives a meaning to: the host has another file
+/// there, or none.
 fn host_may_serve(path: &str) -> bool {
+    let named_in_prefix = prefix::ns::current().is_some()
+        && path.starts_with('/')
+        && !machish::install_name::is_system_path(path)
+        && !beside_program(path);
     !darwin::strict::enabled()
+        && !named_in_prefix
         && !(crate::frameworks::no_host_frameworks()
             && crate::frameworks::is_host_framework_path(path))
 }

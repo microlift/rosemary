@@ -876,6 +876,8 @@ impl<M: Regions> Program<M> {
         darwin::sysctl::set_is_translated(darwin::sysctl::translation_reported());
 
         let mut loader = Loader::new(X86_64);
+        crate::dyld::set_program(path);
+        loader.locate_with(crate::dyld::library_file);
         loader.insert_libraries(crate::dyld::inserted_libraries(bytes, X86_64));
         let mut report = loader.link_with(bytes, path, &mut memory, &mut source, &providers)?;
 

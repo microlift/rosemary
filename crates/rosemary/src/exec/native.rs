@@ -218,6 +218,8 @@ impl Native {
         }
 
         let mut loader = Loader::new(HOST_SPEC);
+        crate::dyld::set_program(path);
+        loader.locate_with(crate::dyld::library_file);
         loader.insert_libraries(crate::dyld::inserted_libraries(&bytes, HOST_SPEC));
         let mut report = loader
             .link_with(
