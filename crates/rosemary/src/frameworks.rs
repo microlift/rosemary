@@ -1246,7 +1246,41 @@ pub fn deny_host_frameworks(provider: &mut NativeDylibProvider) {
         provider.deny_prefix(prefix);
     }
     deny_window_server_spaces(provider);
+    for name in HOST_STATE.iter().chain(&HOST_DESCRIPTORS) {
+        provider.deny(name);
+    }
 }
+
+/// Calls that fill or read an `AEDesc`. The host's would put its own handle in
+/// one that `foundation::appleevent` later reads and releases as an object.
+const HOST_DESCRIPTORS: [&str; 3] = ["_AECreateAppleEvent", "_AEGetParamDesc", "_AEPutParamDesc"];
+
+/// Calls that change the user's own Mac: its files, disks, launchd jobs or
+/// input. The host's would do it to what a guest path or name means there.
+const HOST_STATE: [&str; 22] = [
+    "_AuthorizationExecuteWithPrivileges",
+    "_DADiskClaim",
+    "_DADiskEject",
+    "_DADiskMount",
+    "_DADiskMountWithArguments",
+    "_DADiskRename",
+    "_DADiskSetOptions",
+    "_DADiskUnclaim",
+    "_DADiskUnmount",
+    "_FSMoveObjectToTrashAsync",
+    "_FSMoveObjectToTrashSync",
+    "_FSPathMoveObjectToTrashAsync",
+    "_FSPathMoveObjectToTrashSync",
+    "_RegisterEventHotKey",
+    "_SMJobBless",
+    "_SMJobRemove",
+    "_SMJobSubmit",
+    "_SMLoginItemSetEnabled",
+    "_bootstrap_create_server",
+    "_bootstrap_create_service",
+    "_bootstrap_subset",
+    "_bootstrap_unprivileged",
+];
 
 /// The window server's private Spaces calls, which a program finds with
 /// `dlsym` and does without when it cannot. They take this runtime's window
