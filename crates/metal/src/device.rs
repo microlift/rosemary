@@ -411,6 +411,16 @@ pub(super) unsafe extern "C" fn supports_sample_count(receiver: Id, _sel: Sel, c
     gpu.limits.framebuffer_color_sample_counts.contains(samples)
 }
 
+/// Drawing each vertex once is all there is: no encoder here takes the calls
+/// that set up more.
+pub(super) unsafe extern "C" fn supports_vertex_amplification(
+    _receiver: Id,
+    _sel: Sel,
+    count: u64,
+) -> bool {
+    count == 1
+}
+
 pub(super) unsafe extern "C" fn new_event(receiver: Id, _sel: Sel) -> Id {
     let Some(gpu) = gpu_of(receiver) else {
         return std::ptr::null_mut();

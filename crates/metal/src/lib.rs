@@ -272,6 +272,7 @@ pub fn bootstrap() {
             "peerGroupID" => zero, c"Q16@0:8";
             "peerIndex" => zero, c"I16@0:8";
             "supportsTextureSampleCount:" => supports_sample_count, c"B24@0:8Q16";
+            "supportsVertexAmplificationCount:" => supports_vertex_amplification, c"B24@0:8Q16";
             "newCommandQueue" => new_command_queue, c"@16@0:8";
             "newCommandQueueWithMaxCommandBufferCount:" => new_command_queue_with_count,
                 c"@24@0:8Q16";
