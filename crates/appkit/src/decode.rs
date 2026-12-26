@@ -1581,6 +1581,12 @@ fn view(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Option<Id> {
         return None;
     }
 
+    if let Some(cell) = builder.archive().field_object(uid, "NSCell")
+        && let Some(name) = builder.archive().class_name(cell)
+    {
+        crate::cell::install_custom_cell(view, &made_as(builder, cell, name));
+    }
+
     if builder
         .archive()
         .field(uid, "NSViewWantsBestResolutionOpenGLSurface")

@@ -48,6 +48,10 @@ const FORWARDED: &[&str] = &[
     "setTag:",
     "stringValue",
     "setStringValue:",
+    "placeholderString",
+    "setPlaceholderString:",
+    "showsBorderOnlyWhileMouseInside",
+    "setShowsBorderOnlyWhileMouseInside:",
     "objectValue",
     "setObjectValue:",
     "intValue",
@@ -207,6 +211,31 @@ fn kind_of(control: Id) -> &'static objc::class::Class {
         })
         .map_or(c"NSActionCell", |(_, cell)| *cell);
     objc::class::lookup(class_name).expect("declared in crate::classes")
+}
+
+/// A nib may provide a subclass with its own drawing and tracking methods.
+pub(crate) fn install_custom_cell(control: Id, name: &str) {
+    if !is_a(control, c"NSControl") {
+        return;
+    }
+    let Some(class) = std::ffi::CString::new(name)
+        .ok()
+        .and_then(|n| objc::class::lookup(&n))
+    else {
+        return;
+    };
+    let base = kind_of(control);
+    if std::ptr::eq(class, base) || !class.chain().any(|c| std::ptr::eq(c, base)) {
+        return;
+    }
+    let cell = objc::object::create_instance(class, 0);
+    // SAFETY: the archived subclass inherits the control's cell layout.
+    unsafe { (*(cell as *mut Cell)).control = control };
+    forget(control);
+    cells()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(control as usize, cell as usize);
 }
 
 /// The control's cell, made on first use and owned by the control.
@@ -1071,6 +1100,11 @@ pub(crate) fn install() {
         "focusRingMaskBoundsForFrame:inView:" => focus_ring_mask_bounds,
             c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
     });
+    let slider = objc::class::lookup(c"NSSliderCell").unwrap();
+    methods!(slider, {
+        "defaultValue" => crate::props::get_double, c"d16@0:8";
+        "setDefaultValue:" => crate::props::set_double, c"v24@0:8d16";
+    });
     let combo_cell = objc::class::lookup(c"NSComboBoxCell").expect("declared before its methods");
     methods!(combo_cell, {
         "_buttonCell" => combo_button_cell, c"@16@0:8";
@@ -1286,6 +1320,20 @@ mod tests {
             );
         }
         objc::arc::release(made);
+    }
+
+    #[test]
+    fn a_custom_slider_cell_keeps_its_control_and_class() {
+        crate::bootstrap();
+        let base = objc::class::lookup(c"NSSliderCell").unwrap();
+        let class = objc::class::allocate_pair(Some(base), c"TestNibSliderCell", 0).unwrap();
+        objc::class::register_pair(class);
+        let slider = objc::object::create_instance(objc::class::lookup(c"NSSlider").unwrap(), 0);
+        super::install_custom_cell(slider, "TestNibSliderCell");
+        let cell = super::cell_of(slider);
+        assert!(super::is_a(cell, c"TestNibSliderCell"));
+        assert_eq!(super::control_of(cell), slider);
+        objc::arc::release(slider);
     }
 
     #[test]
