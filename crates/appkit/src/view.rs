@@ -1045,6 +1045,7 @@ fn visit_metal_scene(
                 && crate::coreanimation::has_renderable_sublayers(layer));
     let has_layer_group = !layer.is_null()
         && own_layer_opacity < 1.0
+        && crate::coreanimation::composites_as_group(layer)
         && (backed_descendants
             || crate::layer::is_metal(layer)
                 && crate::coreanimation::has_renderable_sublayers(layer));
@@ -1654,8 +1655,24 @@ unsafe extern "C" fn resize_with_old_superview_size(receiver: Id, _sel: Sel, old
         return;
     }
     let new = view_of(superview).frame.size;
-    let mask = view.autoresizing_mask;
     let before = view.frame;
+    let frame = autoresized(view.autoresizing_mask, before, old, new);
+    if frame == before {
+        return;
+    }
+    // Sent rather than written, for the reason `-[NSWindow setContentView:]`
+    // sends it: a view that tracks its own size overrides `-setFrame:`, and
+    // this path also has to reach the subviews and observers of *this* view.
+    // SAFETY: `-setFrame:` is `void (id, SEL, NSRect)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc::msg::entry());
+        f(receiver, objc::sel::get("setFrame:"), frame);
+    }
+}
+
+/// Where `mask` puts a frame whose parent went from `old` to `new`, for a view
+/// or, `CAAutoresizingMask` being the same bits, a layer.
+pub(crate) fn autoresized(mask: usize, before: NSRect, old: NSSize, new: NSSize) -> NSRect {
     let (x, width) = distribute(
         mask & autoresizing::MIN_X_MARGIN != 0,
         mask & autoresizing::WIDTH_SIZABLE != 0,
@@ -1674,20 +1691,9 @@ unsafe extern "C" fn resize_with_old_superview_size(receiver: Id, _sel: Sel, old
         old.height,
         new.height,
     );
-    let frame = NSRect {
+    NSRect {
         origin: NSPoint { x, y },
         size: NSSize { width, height },
-    };
-    if frame == before {
-        return;
-    }
-    // Sent rather than written, for the reason `-[NSWindow setContentView:]`
-    // sends it: a view that tracks its own size overrides `-setFrame:`, and
-    // this path also has to reach the subviews and observers of *this* view.
-    // SAFETY: `-setFrame:` is `void (id, SEL, NSRect)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("setFrame:"), frame);
     }
 }
 
@@ -2179,6 +2185,9 @@ pub unsafe fn describe(view: Id, depth: usize, out: &mut String) {
         },
         indent = depth * 2,
     );
+    if !v.layer.is_null() {
+        crate::coreanimation::describe(v.layer, depth + 1, out);
+    }
     // SAFETY: the subview list is an array of this runtime's, holding views.
     let children = unsafe { corefoundation::collections::array(v.subviews as *const c_void) };
     for child in children.map(|a| a.values.clone()).unwrap_or_default() {
@@ -3194,6 +3203,44 @@ unsafe extern "C" fn next_key_view(receiver: Id, _sel: Sel) -> Id {
 /// The first view after `receiver` in the key view loop that can become key,
 /// or nil when the loop returns to `receiver` or ends first.
 unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
+    valid_key_view(receiver, "nextKeyView")
+}
+
+/// The same the other way.
+unsafe extern "C" fn previous_valid_key_view(receiver: Id, _sel: Sel) -> Id {
+    valid_key_view(receiver, "previousKeyView")
+}
+
+/// The view whose `-nextKeyView` is `receiver`.
+unsafe extern "C" fn previous_key_view(receiver: Id, _sel: Sel) -> Id {
+    let views = key_views().lock().unwrap_or_else(|e| e.into_inner());
+    views
+        .iter()
+        .find(|(_, next)| *next == receiver as usize)
+        .map_or(std::ptr::null_mut(), |(view, _)| *view as Id)
+}
+
+/// `-backingAlignedRect:options:`: `rect` with each edge the options name on a
+/// pixel boundary.
+unsafe extern "C" fn backing_aligned_rect(
+    receiver: Id,
+    sel: Sel,
+    rect: NSRect,
+    options: u64,
+) -> NSRect {
+    // SAFETY: a view of this crate's.
+    unsafe {
+        let pixels = convert_rect_to_backing(receiver, sel, rect);
+        let aligned = crate::geometry::NSIntegralRectWithOptions(pixels, options);
+        convert_rect_from_backing(receiver, sel, aligned)
+    }
+}
+
+/// `-showDefinitionForAttributedString:atPoint:`. There is no dictionary to
+/// look the words up in, which on a Mac shows nothing for a word it lacks.
+unsafe extern "C" fn show_definition(_receiver: Id, _sel: Sel, _string: Id, _at: NSPoint) {}
+
+fn valid_key_view(receiver: Id, step: &str) -> Id {
     // SAFETY: `-nextKeyView` is `id (id, SEL)`, `-canBecomeKeyView` is `BOOL (id, SEL)`.
     let (next, can_become_key): (
         unsafe extern "C" fn(Id, Sel) -> Id,
@@ -3204,10 +3251,7 @@ unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
             std::mem::transmute(objc::msg::entry()),
         )
     };
-    let (next_sel, can_become_key_sel) = (
-        objc::sel::get("nextKeyView"),
-        objc::sel::get("canBecomeKeyView"),
-    );
+    let (next_sel, can_become_key_sel) = (objc::sel::get(step), objc::sel::get("canBecomeKeyView"));
     // A loop that never comes back to `receiver` still ends: stop at a view
     // already visited.
     let mut visited = Vec::new();
@@ -3221,30 +3265,6 @@ unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
         candidate = unsafe { next(candidate, next_sel) };
     }
     std::ptr::null_mut()
-}
-
-/// `(view, retained tool tip)`. Kept for `-toolTip`; nothing here shows one.
-fn tool_tips() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
-    static TIPS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-    &TIPS
-}
-
-unsafe extern "C" fn set_tool_tip(receiver: Id, _sel: Sel, tip: Id) {
-    let mut tips = tool_tips().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(at) = tips.iter().position(|(view, _)| *view == receiver as usize) {
-        let (_, old) = tips.remove(at);
-        objc::arc::release(old as Id);
-    }
-    if !tip.is_null() {
-        tips.push((receiver as usize, objc::arc::retain(tip) as usize));
-    }
-}
-
-unsafe extern "C" fn tool_tip(receiver: Id, _sel: Sel) -> Id {
-    let tips = tool_tips().lock().unwrap_or_else(|e| e.into_inner());
-    tips.iter()
-        .find(|(view, _)| *view == receiver as usize)
-        .map_or(std::ptr::null_mut(), |(_, tip)| *tip as Id)
 }
 
 /// `-tag`: a plain view has none, which Apple spells -1. `NSControl`
@@ -3332,6 +3352,26 @@ unsafe extern "C" fn set_subviews(receiver: Id, _sel: Sel, views: Id) {
         }
         for view in wanted {
             add_subview(receiver, objc::sel::get("addSubview:"), view as Id);
+        }
+    }
+}
+
+/// `-sortSubviewsUsingFunction:context:`, stably.
+unsafe extern "C" fn sort_subviews(
+    receiver: Id,
+    _sel: Sel,
+    compare: unsafe extern "C" fn(Id, Id, *mut c_void) -> isize,
+    context: *mut c_void,
+) {
+    let mut views = subviews_of(receiver);
+    // SAFETY: the caller's comparator, given two subviews and its own context.
+    views.sort_by(|a, b| unsafe { compare(*a, *b, context) }.cmp(&0));
+    // SAFETY: this view's own list, of which `views` is a permutation.
+    let list =
+        unsafe { corefoundation::collections::array(view_of(receiver).subviews as *const c_void) };
+    if let Some(list) = list {
+        for (slot, view) in list.values.iter_mut().zip(views) {
+            *slot = view as _;
         }
     }
 }
@@ -3989,9 +4029,13 @@ pub(crate) fn install() {
         "convertSize:fromView:" => convert_size_from_view, c"{CGSize=dd}40@0:8{CGSize=dd}16@32";
         "tag" => tag, c"q16@0:8";
         "setNextKeyView:" => set_next_key_view, c"v24@0:8@16";
-        "setToolTip:" => set_tool_tip, c"v24@0:8@16";
-        "toolTip" => tool_tip, c"@16@0:8";
         "nextKeyView" => next_key_view, c"@16@0:8";
+        "previousKeyView" => previous_key_view, c"@16@0:8";
+        "previousValidKeyView" => previous_valid_key_view, c"@16@0:8";
+        "backingAlignedRect:options:" => backing_aligned_rect,
+            c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16Q48";
+        "showDefinitionForAttributedString:atPoint:" => show_definition,
+            c"v40@0:8@16{CGPoint=dd}24";
         "nextValidKeyView" => next_valid_key_view, c"@16@0:8";
         "viewWithTag:" => view_with_tag, c"@24@0:8q16";
         "window" => window, c"@16@0:8";
@@ -4001,6 +4045,7 @@ pub(crate) fn install() {
         "setNextResponder:" => set_next_responder, c"v24@0:8@16";
         "setSubviews:" => set_subviews, c"v24@0:8@16";
         "subviews" => subviews, c"@16@0:8";
+        "sortSubviewsUsingFunction:context:" => sort_subviews, c"v32@0:8^?16^v24";
         "hitTest:" => hit_test_method, c"@32@0:8{CGPoint=dd}16";
         "addSubview:" => add_subview, c"v24@0:8@16";
         "addSubview:positioned:relativeTo:" => add_subview_positioned, c"v40@0:8@16q24@32";

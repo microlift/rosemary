@@ -60,6 +60,7 @@ fn processes(client: &mut Client) -> Vec<server::protocol::Process> {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "no fork")]
 fn a_forked_child_is_listed_under_its_parent_and_dropped_once_collected() {
     let _serial = serial();
     let directory = scratch("fork");
@@ -207,6 +208,7 @@ fn serve_reads(socket: &Path, fill: u8, reads: u64, ready: i32, go: i32) -> bool
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "no fork")]
 fn a_task_answers_through_the_server_until_it_is_gone() {
     let _serial = serial();
     let directory = scratch("task");
@@ -379,6 +381,7 @@ fn start_with(directory: &Path, init: daemon::Init) -> std::thread::JoinHandle<O
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "no fork")]
 fn shutdown_kills_a_process_outside_launchd_that_ignores_sigterm() {
     let _serial = serial();
     let directory = scratch("stubborn");
@@ -426,6 +429,7 @@ fn shutdown_kills_a_process_outside_launchd_that_ignores_sigterm() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "no shell")]
 fn launchd_is_started_first_and_asked_to_stop_last() {
     let _serial = serial();
     let directory = scratch("launchd");
@@ -466,6 +470,7 @@ fn launchd_is_started_first_and_asked_to_stop_last() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "no shell")]
 fn a_guest_that_meets_an_idle_server_leaving_is_told_to_wait_for_the_next() {
     let _serial = serial();
     let directory = scratch("leaving");
@@ -496,7 +501,7 @@ fn a_guest_that_meets_an_idle_server_leaving_is_told_to_wait_for_the_next() {
 
 #[test]
 fn a_server_started_while_the_last_one_leaves_takes_its_place() {
-    use std::os::fd::AsRawFd;
+    use libc::os::fd::AsRawFd;
     let _serial = serial();
     let directory = scratch("handover");
     location::prepare(&directory).unwrap();

@@ -255,6 +255,9 @@ fn queries() {
     assert!(unsafe { flag1(d, "isEqualToDictionary:", same) });
     assert!(!unsafe { flag1(d, "isEqualToDictionary:", different) });
 
+    assert!(unsafe { flag1(d, "isEqual:", same) });
+    assert!(!unsafe { flag1(d, "isEqual:", different) });
+
     let enumerator = unsafe { send0(d, "keyEnumerator") };
     let mut seen = 0;
     while !unsafe { send0(enumerator, "nextObject") }.is_null() {

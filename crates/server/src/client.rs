@@ -15,10 +15,10 @@
 //! another process ([`perform`]) go over a connection of the asking thread's
 //! own, so they neither hold the shared one nor hit its timeout.
 
+use libc::os::fd::IntoRawFd;
+use libc::os::net::UnixStream;
 use std::cell::{RefCell, UnsafeCell};
 use std::io;
-use std::os::fd::IntoRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -240,7 +240,8 @@ fn open(config: &Config, launch: bool) -> io::Result<Client> {
     let socket = location::socket_in(&config.directory);
     match Client::connect(&socket) {
         Ok(client) => return Ok(client),
-        Err(e) if !launch => return Err(e),
+        // One started from inside a sandbox would be in it, for every guest.
+        Err(e) if !launch || starnix::sandbox::confined(starnix::process::me()) => return Err(e),
         Err(_) => {}
     }
     let Some(start) = config.launch else {

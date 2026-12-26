@@ -24,6 +24,7 @@ impl Lowerer<'_, '_> {
             packed: false,
         };
         let mut next = 0;
+        let mut members = Vec::new();
         for field in &fields {
             let line = field.line;
             let id = match field.attributes.as_slice() {
@@ -67,6 +68,18 @@ impl Lowerer<'_, '_> {
                 .checked_add(size.checked_mul(count).ok_or_else(overflow)?)
                 .ok_or_else(overflow)?;
             offsets.push((offset, size));
+            members.push(ir::ArgumentMember {
+                id,
+                count,
+                resource: match element {
+                    Ty::Pointer(..) => Some(ResourceKind::Buffer),
+                    Ty::Texture(_) => Some(ResourceKind::Texture),
+                    Ty::Sampler => Some(ResourceKind::Sampler),
+                    _ => None,
+                },
+                offset,
+                stride: size,
+            });
             if !self.context.has_handles(element) {
                 data.fields.push(StructField {
                     name: Some(field.name.clone()),
@@ -75,20 +88,27 @@ impl Lowerer<'_, '_> {
                 });
             }
         }
+        data.size = data
+            .size
+            .checked_next_multiple_of(data.alignment)
+            .ok_or_else(|| syntax_error(param.line, "argument buffer stride overflow"))?;
+        entry.argument_buffers.push(ir::ArgumentBuffer {
+            index: slot,
+            size: data.size,
+            alignment: data.alignment,
+            members,
+        });
         let mut data_index = 0;
         let root = if data.fields.is_empty() {
             None
         } else {
-            data.size = data
-                .size
-                .checked_next_multiple_of(data.alignment)
-                .ok_or_else(|| syntax_error(param.line, "argument buffer stride overflow"))?;
             let ty = Type::Pointer {
                 space,
                 pointee: Box::new(Type::Struct(data)),
             };
             let (argument, root) = self.add_parameter(parameters, &param.name, ty.clone());
             entry.resources.push(Resource {
+                gate: None,
                 argument,
                 kind: ResourceKind::Buffer,
                 index: slot,
@@ -155,6 +175,7 @@ impl Lowerer<'_, '_> {
                 let name = format!("{}.{}[{i}]", param.name, field.name);
                 let (argument, op) = self.add_parameter(parameters, &name, ty.clone());
                 entry.resources.push(Resource {
+                    gate: None,
                     argument,
                     kind,
                     index: slot,

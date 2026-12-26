@@ -5,9 +5,9 @@
 //! event into SDL's queue when one is ready, so the host sleeps until either
 //! has something rather than waking to look.
 
+use libc::os::fd::AsRawFd;
+use libc::os::net::UnixStream;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 

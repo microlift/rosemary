@@ -249,7 +249,20 @@ struct Node {
     masked_corners: u64,
     /// The contents' alpha is ignored and the layer is drawn opaque.
     contents_opaque: bool,
+    /// The part of the contents shown, in units of their size.
+    contents_rect: NSRect,
+    /// A `CATransformLayer`: opacity applies to each sublayer, not to a group.
+    transform_only: bool,
 }
+
+/// All of a layer's contents, as `-contentsRect` names it.
+const WHOLE_CONTENTS: NSRect = NSRect {
+    origin: NSPoint { x: 0.0, y: 0.0 },
+    size: NSSize {
+        width: 1.0,
+        height: 1.0,
+    },
+};
 
 impl Default for Node {
     fn default() -> Node {
@@ -286,6 +299,8 @@ impl Default for Node {
             geometry_flipped: false,
             masked_corners: ALL_CORNERS,
             contents_opaque: false,
+            contents_rect: WHOLE_CONTENTS,
+            transform_only: false,
         }
     }
 }
@@ -476,6 +491,11 @@ pub(crate) fn scene_has_rounded_masks_below(layer: Id, ancestor: Id) -> bool {
 /// scene snapshots the boolean on its mutator thread, not on the GPU worker.
 pub(crate) fn scene_masks_to_bounds(layer: Id) -> bool {
     read_node(layer, |node| node.is_some_and(|node| node.masks_to_bounds))
+}
+
+/// Whether `layer`'s sublayers are blended together before its opacity applies.
+pub(crate) fn composites_as_group(layer: Id) -> bool {
+    read_node(layer, |node| node.is_none_or(|node| !node.transform_only))
 }
 
 pub(crate) fn scene_corner_radius(layer: Id) -> f64 {
@@ -835,9 +855,13 @@ fn read_all_nodes<T>(f: impl FnOnce(&HashMap<usize, Node>) -> T) -> T {
     }
 }
 
+unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
+    frame_of(receiver)
+}
+
 /// `-frame`: the bounds as the transform, about the anchor point, leaves
 /// them in the superlayer.
-unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
+fn frame_of(receiver: Id) -> NSRect {
     let bounds = crate::layer::bounds_of(receiver);
     let (position, anchor, transform) = read_node(receiver, |node| {
         node.map_or(
@@ -1021,6 +1045,40 @@ pub(crate) fn retained_sublayers(layer: Id) -> Vec<Id> {
     })
 }
 
+/// `-resizeSublayersWithOldSize:`.
+pub(crate) unsafe extern "C" fn resize_sublayers(receiver: Id, _sel: Sel, old: NSSize) {
+    let resize = objc::sel::get("resizeWithOldSuperlayerSize:");
+    for sublayer in retained_sublayers(receiver) {
+        // SAFETY: `-resizeWithOldSuperlayerSize:` is `void (id, SEL, CGSize)`
+        // on a layer held across the call.
+        unsafe {
+            objc::msg_send!(sublayer, resize, old => NSSize; ());
+            objc::arc::release(sublayer);
+        }
+    }
+}
+
+/// `-resizeWithOldSuperlayerSize:`: put this layer where its autoresizing mask
+/// says, its superlayer having been `old`.
+pub(crate) unsafe extern "C" fn resize_with_old_superlayer_size(
+    receiver: Id,
+    _sel: Sel,
+    old: NSSize,
+) {
+    let superlayer = read_node(receiver, |node| node.map_or(0, |node| node.superlayer)) as Id;
+    if superlayer.is_null() {
+        return;
+    }
+    let before = frame_of(receiver);
+    let new = crate::layer::bounds_of(superlayer).size;
+    let mask = crate::layer::autoresizing_mask_of(receiver);
+    let after = crate::view::autoresized(mask as usize, before, old, new);
+    if after != before {
+        // SAFETY: `-setFrame:` is `void (id, SEL, CGRect)`.
+        unsafe { objc::msg_send!(receiver, objc::sel::get("setFrame:"), after => NSRect; ()) };
+    }
+}
+
 fn insert(receiver: Id, layer: Id, index: Option<usize>) {
     if layer.is_null() || layer == receiver {
         return;
@@ -1046,8 +1104,44 @@ unsafe extern "C" fn insert_sublayer_at_index(receiver: Id, _sel: Sel, layer: Id
     insert(receiver, layer, Some(index as usize));
 }
 
+/// Insert `layer` `past` places after `sibling`, or on top of everything when
+/// that is not one of the receiver's.
+fn insert_beside(receiver: Id, layer: Id, sibling: Id, past: usize) {
+    if layer == sibling {
+        return;
+    }
+    // Out of the list first, since leaving it can move the sibling.
+    objc::arc::retain(layer);
+    detach(layer);
+    let at = read_node(receiver, |node| {
+        node.and_then(|node| node.sublayers.iter().position(|l| *l == sibling as usize))
+    });
+    insert(receiver, layer, at.map(|at| at + past));
+    objc::arc::release(layer);
+}
+
+unsafe extern "C" fn insert_sublayer_above(receiver: Id, _sel: Sel, layer: Id, sibling: Id) {
+    insert_beside(receiver, layer, sibling, 1);
+}
+
+unsafe extern "C" fn insert_sublayer_below(receiver: Id, _sel: Sel, layer: Id, sibling: Id) {
+    insert_beside(receiver, layer, sibling, 0);
+}
+
+/// `-setContentsChanged`: the contents object is the same one with new pixels.
+unsafe extern "C" fn set_contents_changed(receiver: Id, _sel: Sel) {
+    changed(receiver);
+}
+
 unsafe extern "C" fn remove_from_superlayer(receiver: Id, _sel: Sel) {
     detach(receiver);
+}
+
+unsafe extern "C" fn transform_layer_init(receiver: Id, sel: Sel) -> Id {
+    // SAFETY: `-init` on an object `+alloc` made.
+    let receiver = unsafe { crate::layer::init(receiver, sel) };
+    with_node(receiver, |node| node.transform_only = true);
+    receiver
 }
 
 /// `-setSublayers:`: the old sublayers leave, and `layers` (or none, for
@@ -1143,6 +1237,24 @@ unsafe extern "C" fn masked_corners(receiver: Id, _sel: Sel) -> u64 {
 unsafe extern "C" fn set_masked_corners(receiver: Id, _sel: Sel, value: u64) {
     with_node(receiver, |node| node.masked_corners = value & ALL_CORNERS);
     changed_metadata(receiver);
+}
+
+unsafe extern "C" fn contents_unit_rect(receiver: Id, _sel: Sel) -> NSRect {
+    read_node(receiver, |node| {
+        node.map_or(WHOLE_CONTENTS, |node| node.contents_rect)
+    })
+}
+
+unsafe extern "C" fn set_contents_unit_rect(receiver: Id, _sel: Sel, rect: NSRect) {
+    if rect != WHOLE_CONTENTS {
+        eprintln!("rosemary: appkit: layer contentsRect {rect:?} is not drawn");
+    }
+    if with_node(receiver, |node| {
+        std::mem::replace(&mut node.contents_rect, rect)
+    }) != rect
+    {
+        changed(receiver);
+    }
 }
 
 unsafe extern "C" fn contents_opaque(receiver: Id, _sel: Sel) -> u8 {
@@ -3901,6 +4013,7 @@ fn draw_layer_filtered(
         && group_alpha < 1.0
         && group_alpha > 0.0
         && !presented.sublayers.is_empty()
+        && composites_as_group(layer)
         && owns_complete_opacity_group(layer, selected, excluded);
     // The native CA compositor applies a container opacity after its children
     // are composed. Remember the destination and temporarily draw at unit
@@ -4094,8 +4207,10 @@ pub(crate) fn metal_paint_steps(root: Id, view_layers: &[usize], now: f64) -> Ve
             }
             // A fully CPU-owned ordinary group is handled by the existing
             // CA rasterizer. Cross-source groups need a separate GPU target.
-            let isolate =
-                alpha > 0.0 && alpha < 1.0 && contains_backed_view(nodes, at, view_layers, depth);
+            let isolate = alpha > 0.0
+                && alpha < 1.0
+                && !node.transform_only
+                && contains_backed_view(nodes, at, view_layers, depth);
             if isolate {
                 groups.push(crate::view::OpacityGroup {
                     id: at,
@@ -4312,6 +4427,40 @@ pub(crate) fn render_metal_sublayers_selected(
 }
 
 /// Whether `layer`'s tree has anything to draw beyond the view's own pixels.
+/// The layer tree under `layer`, for [`crate::view::describe`].
+pub(crate) fn describe(layer: Id, depth: usize, out: &mut String) {
+    use std::fmt::Write;
+
+    // SAFETY: the layer a view or a parent layer holds.
+    let class = unsafe { objc::object::class_of(layer) }.map_or("?", objc::class::Class::name_str);
+    let rect = frame_of(layer);
+    let children = read_node(layer, |node| {
+        let node = node?;
+        let contents = match iosurface::pixels(node.contents as CFTypeRef) {
+            _ if node.contents == 0 => "none".to_string(),
+            Some(pixels) => format!("surface {}x{}", pixels.width, pixels.height),
+            None => format!("{:#x}", node.contents),
+        };
+        let _ = writeln!(
+            out,
+            "rosemary: appkit: {:indent$}[{class}] {layer:p} frame {}x{} at ({},{}) contents \
+             {contents} opacity {}{}",
+            "",
+            rect.size.width,
+            rect.size.height,
+            rect.origin.x,
+            rect.origin.y,
+            node.opacity,
+            if node.hidden { " hidden" } else { "" },
+            indent = depth * 2,
+        );
+        Some(node.sublayers.clone())
+    });
+    for child in children.unwrap_or_default() {
+        describe(child as Id, depth + 1, out);
+    }
+}
+
 pub(crate) fn has_tree(layer: Id) -> bool {
     read_node(layer, |node| {
         node.is_some_and(|node| {
@@ -4345,9 +4494,15 @@ pub(crate) fn install() {
         "setGeometryFlipped:" => set_geometry_flipped, c"v20@0:8c16";
         "maskedCorners" => masked_corners, c"Q16@0:8";
         "setMaskedCorners:" => set_masked_corners, c"v24@0:8Q16";
+        "contentsRect" => contents_unit_rect, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
+        "setContentsRect:" => set_contents_unit_rect,
+            c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "contentsOpaque" => contents_opaque, c"c16@0:8";
         "setContentsOpaque:" => set_contents_opaque, c"v20@0:8c16";
         "insertSublayer:atIndex:" => insert_sublayer_at_index, c"v28@0:8@16I24";
+        "insertSublayer:above:" => insert_sublayer_above, c"v32@0:8@16@24";
+        "insertSublayer:below:" => insert_sublayer_below, c"v32@0:8@16@24";
+        "setContentsChanged" => set_contents_changed, c"v16@0:8";
         "removeFromSuperlayer" => remove_from_superlayer, c"v16@0:8";
         "masksToBounds" => masks_to_bounds, c"c16@0:8";
         "setMasksToBounds:" => set_masks_to_bounds, c"v20@0:8c16";
@@ -4368,6 +4523,21 @@ pub(crate) fn install() {
         "removeAnimationForKey:" => remove_animation_for_key, c"v24@0:8@16";
         "removeAllAnimations" => remove_all_animations, c"v16@0:8";
         "animationKeys" => animation_keys, c"@16@0:8";
+    });
+
+    // Core Animation ignores what a transform layer would itself draw or clip.
+    // The values read back, but stay out of the `Node` that drawing consults.
+    let transform = objc::class::lookup(c"CATransformLayer").expect("declared before its methods");
+    methods!(transform, {
+        "init" => transform_layer_init, c"@16@0:8";
+        "backgroundColor" => crate::props::get_object, c"^{CGColor=}16@0:8";
+        "setBackgroundColor:" => crate::props::set_retained, c"v24@0:8^{CGColor=}16";
+        "contents" => crate::props::get_object, c"@16@0:8";
+        "setContents:" => crate::props::set_retained, c"v24@0:8@16";
+        "masksToBounds" => crate::props::get_bool, c"c16@0:8";
+        "setMasksToBounds:" => crate::props::set_bool, c"v20@0:8c16";
+        "cornerRadius" => crate::props::get_double, c"d16@0:8";
+        "setCornerRadius:" => crate::props::set_double, c"v24@0:8d16";
     });
 
     let base = objc::class::lookup(c"CAAnimation").expect("declared before its methods");
@@ -4583,7 +4753,8 @@ pub(crate) mod tests {
     fn send<A, R>(receiver: Id, selector: &str, argument: A) -> R {
         // SAFETY: each test sends a selector whose prototype is `(id, SEL, A)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, A) -> R = std::mem::transmute(objc::msg::entry());
+            let f: unsafe extern "C" fn(Id, Sel, A) -> R =
+                std::mem::transmute(objc::msg::entry_returning::<R>());
             f(receiver, objc::sel::get(selector), argument)
         }
     }
@@ -5807,6 +5978,54 @@ pub(crate) mod tests {
             !metal_paint_steps(metal, &[], darwin::mach::media_time()).is_empty(),
             "a visible opacity transition must rediscover previously hidden descendants"
         );
+        objc::arc::pool_pop(pool);
+    }
+
+    /// Expected pixels are an Apple silicon `CARenderer`'s over white.
+    #[test]
+    fn transform_layer_draws_only_its_sublayers() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let object = objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0);
+        let view: Id = send(object, "initWithFrame:", rect(0., 0., 8., 8.));
+        let class = |name| objc::class::ptr(objc::class::lookup(name).unwrap()) as Id;
+        let metal: Id = send(class(c"CAMetalLayer"), "layer", ());
+        let group: Id = send(class(c"CATransformLayer"), "layer", ());
+        let bottom: Id = send(class(c"CALayer"), "layer", ());
+        let top: Id = send(class(c"CALayer"), "layer", ());
+        send::<Id, ()>(view, "setLayer:", metal);
+        send::<NSRect, ()>(group, "setFrame:", rect(0., 0., 2., 2.));
+        for child in [bottom, top] {
+            send::<NSRect, ()>(child, "setFrame:", rect(0., 0., 8., 8.));
+        }
+        let red = unsafe { crate::cgcontext::CGColorCreateGenericRGB(1., 0., 0., 1.) };
+        let blue = unsafe { crate::cgcontext::CGColorCreateGenericRGB(0., 0., 1., 1.) };
+        send::<CFTypeRef, ()>(group, "setBackgroundColor:", red);
+        send::<u8, ()>(group, "setMasksToBounds:", 1);
+        assert_eq!(send::<(), CFTypeRef>(group, "backgroundColor", ()), red);
+        assert_eq!(send::<(), u8>(group, "masksToBounds", ()), 1);
+        send::<f32, ()>(group, "setOpacity:", 0.5);
+        send::<Id, ()>(metal, "addSublayer:", group);
+        let middle = || {
+            let whole = Rect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            };
+            let mut image = Store::for_tests(8, 8);
+            image.pixels.fill(255);
+            render_metal_sublayers_selected(view, &mut image, whole, whole, &[], &[]);
+            <[u8; 4]>::try_from(&image.pixels[(4 * 8 + 4) * 4..(4 * 8 + 5) * 4]).unwrap()
+        };
+        assert_eq!(middle(), [255; 4], "its own background is not drawn");
+        send::<CFTypeRef, ()>(bottom, "setBackgroundColor:", red);
+        send::<CFTypeRef, ()>(top, "setBackgroundColor:", blue);
+        send::<Id, ()>(group, "addSublayer:", bottom);
+        send::<Id, ()>(group, "addSublayer:", top);
+        for (channel, expected) in middle().into_iter().zip([191u8, 63, 127, 255]) {
+            assert!(channel.abs_diff(expected) <= 1, "{channel} for {expected}");
+        }
         objc::arc::pool_pop(pool);
     }
 

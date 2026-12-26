@@ -129,7 +129,9 @@ fn serve(path: &str, service: &str) -> Server {
     Server(child)
 }
 
+// Ports cross as descriptors, which Windows gives no socket a way to carry.
 #[test]
+#[cfg_attr(windows, ignore = "no Mach messages between processes")]
 fn two_guests_talk_over_a_mach_service() {
     let Some(path) = fixture() else {
         skip!("cannot build x86_64 fixtures")

@@ -23,6 +23,11 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo:rustc-env=ROSEMARY_BUILD_ID={}", build_id());
 
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Folded together, two methods with the same body are one address, and an
+        // override cannot be told from the default it replaces.
+        println!("cargo::rustc-link-arg=/OPT:NOICF");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("freebsd") {
         return;
     }

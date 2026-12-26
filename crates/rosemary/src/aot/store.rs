@@ -1,8 +1,9 @@
 //! Cache files on disk: written whole and renamed into place, read by mapping.
 
+use libc::os::error::ErrorExt;
+use libc::os::fd::AsRawFd;
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -58,7 +59,7 @@ impl AtomicFile {
         self.committed = true;
         // The rename itself is durable only once the directory is.
         let directory = self.path.parent().expect("created with a directory");
-        File::open(directory)?.sync_all()
+        libc::os::fs::sync_directory(directory)
     }
 }
 
@@ -207,7 +208,7 @@ pub fn try_lock(path: &Path) -> std::io::Result<Option<BuildLock>> {
         return Ok(Some(BuildLock { file }));
     }
     let error = std::io::Error::last_os_error();
-    match error.raw_os_error() {
+    match error.errno() {
         Some(libc::EWOULDBLOCK) => Ok(None),
         _ => Err(error),
     }
@@ -271,6 +272,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows does not replace a mapped file")]
     fn a_mapping_survives_a_rename_over_it() {
         let dir = scratch("rename");
         let path = dir.join("c.rmc");

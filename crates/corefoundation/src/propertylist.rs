@@ -404,6 +404,20 @@ pub unsafe extern "C" fn CFPropertyListCreateData(
     collections::new_data(bytes)
 }
 
+/// `CFDataRef CFPropertyListCreateXMLData(CFAllocatorRef, CFPropertyListRef)`
+///
+/// # Safety
+///
+/// As [`CFPropertyListCreateData`].
+pub unsafe extern "C" fn CFPropertyListCreateXMLData(
+    allocator: CFAllocatorRef,
+    list: CFTypeRef,
+) -> CFTypeRef {
+    let format = format::XML_V1_0 as CFIndex;
+    // SAFETY: the caller's list, and no error wanted.
+    unsafe { CFPropertyListCreateData(allocator, list, format, 0, std::ptr::null_mut()) }
+}
+
 /// `CFPropertyListRef CFPropertyListCreateDeepCopy(CFAllocatorRef,
 /// CFPropertyListRef, CFOptionFlags mutabilityOption)`
 ///
@@ -430,6 +444,7 @@ exports::exports! {
         "CFPropertyListCreateWithData" => CFPropertyListCreateWithData,
         "CFPropertyListCreateDeepCopy" => CFPropertyListCreateDeepCopy,
         "CFPropertyListCreateFromXMLData" => CFPropertyListCreateFromXMLData,
+        "CFPropertyListCreateXMLData" => CFPropertyListCreateXMLData,
     }
 }
 

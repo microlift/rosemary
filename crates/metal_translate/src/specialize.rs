@@ -210,7 +210,59 @@ pub fn specialize(
     for initializer in std::mem::take(&mut module.static_initializers) {
         run_initializer(&initializer, &mut module.globals)?;
     }
+    settle_gates(module);
     Ok(())
+}
+
+/// Drop each argument and output whose function constant is false. One whose
+/// constant has no value keeps its gate, for its entry point to be rejected
+/// by. An absent argument is undefined wherever code still names it.
+fn settle_gates(module: &mut Module) {
+    let globals = &module.globals;
+    let exists = |gate: &mut Option<u32>| {
+        let Some(index) = *gate else { return true };
+        let holds = match globals[index as usize].initializer {
+            Some(Operand::Bool(holds)) => holds,
+            Some(Operand::Integer { value, .. }) => value != 0,
+            _ => return true,
+        };
+        *gate = None;
+        holds
+    };
+    for entry in &mut module.entries {
+        let mut absent = Vec::new();
+        entry.resources.retain_mut(|resource| {
+            let kept = exists(&mut resource.gate);
+            if !kept {
+                absent.push(resource.argument);
+            }
+            kept
+        });
+        entry.inputs.retain_mut(|input| {
+            let kept = exists(&mut input.gate);
+            if !kept {
+                absent.push(input.argument);
+            }
+            kept
+        });
+        entry.outputs.retain_mut(|output| exists(&mut output.gate));
+        let resources = &entry.resources;
+        entry.argument_buffers.retain(|buffer| {
+            resources
+                .iter()
+                .any(|r| r.kind == crate::ir::ResourceKind::Buffer && r.index == buffer.index)
+        });
+        let Some(function) = module.functions.get_mut(entry.function) else {
+            continue;
+        };
+        let mut substitution = Substitution::default();
+        for argument in absent {
+            if let Some(parameter) = function.parameters.get(argument as usize) {
+                substitution.insert(parameter.value, Operand::Undef(parameter.ty.clone()));
+            }
+        }
+        substitution.apply(function);
+    }
 }
 
 /// Read a value of `ty` from the little-endian bytes Metal was handed.

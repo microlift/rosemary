@@ -131,6 +131,7 @@ pub(super) fn parse_text(text: &str) -> Result<Module, TranslateError> {
         functions: vec![function],
         globals: Vec::new(),
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,
@@ -551,6 +552,7 @@ impl MetadataResource {
             .get(self.argument as usize)
             .ok_or_else(|| semantic("resource metadata refers to a missing parameter"))?;
         Ok(Resource {
+            gate: None,
             argument: self.argument,
             kind: ResourceKind::Buffer,
             index: self.index,

@@ -2123,7 +2123,7 @@ static NATIVE_HARD_BUDGET_REFUSALS: std::sync::atomic::AtomicUsize =
 /// qualify. Never replace an unreadable DMA-BUF with transparent pixels.
 #[cfg(target_os = "linux")]
 fn linear_dmabuf_cpu_fallback(layer: &ScenePlacement) -> Option<ScenePlacement> {
-    use std::os::fd::AsRawFd;
+    use libc::os::fd::AsRawFd;
     #[cfg(test)]
     if TEST_BLOCK_LINEAR_DMA_FALLBACK.load(Ordering::Acquire) {
         return None;

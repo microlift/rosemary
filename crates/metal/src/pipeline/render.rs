@@ -535,6 +535,14 @@ impl RenderPipeline {
             .color_attachment_formats(&color_formats)
             .depth_attachment_format(depth_format)
             .stencil_attachment_format(stencil_format);
+        // `get_num_samples()`, in a fragment function that calls it.
+        let sample_count = self.samples.as_raw().to_ne_bytes();
+        let entries = [vk::SpecializationMapEntry::default()
+            .constant_id(metal_translate::SAMPLE_COUNT_SPEC_ID)
+            .size(sample_count.len())];
+        let specialization = vk::SpecializationInfo::default()
+            .map_entries(&entries)
+            .data(&sample_count);
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
@@ -543,7 +551,8 @@ impl RenderPipeline {
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(self.fragment_module)
-                .name(&self.fragment_name),
+                .name(&self.fragment_name)
+                .specialization_info(&specialization),
         ];
         let mut divisor_state = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
             .vertex_binding_divisors(&self.divisors);

@@ -13,7 +13,9 @@ mod handle;
 mod inline;
 mod library;
 mod matrix;
+mod object;
 mod pointer;
+mod template;
 
 use std::collections::HashMap;
 
@@ -124,7 +126,15 @@ impl<'p> Context<'p> {
             },
             // Only a template's own body names one, and every use there is
             // resolved first; an unresolved one has no IR form.
-            Ty::Param(_) | Ty::ArrayParam(..) => Type::Void,
+            Ty::Param(_)
+            | Ty::ArrayParam(..)
+            | Ty::VectorOf(..)
+            | Ty::MatrixOf(..)
+            | Ty::TextureOf(..)
+            | Ty::MakeUnsigned(_)
+            | Ty::Conditional(..)
+            | Ty::Class(..)
+            | Ty::Auto => Type::Void,
             Ty::ByteBool => scalar_ir(Scalar::UCHAR),
             // Packed lanes are an array of them in memory.
             Ty::Packed(scalar, lanes) => Type::Array {
@@ -254,6 +264,16 @@ impl<'p> Context<'p> {
     fn constant(&self, expr: &Expr, ty: &Ty, line: usize) -> Result<Operand> {
         match (ty, &expr.kind) {
             (_, ExprKind::InitList(items)) if items.is_empty() => self.zero(ty, line),
+            // `T{ a, b }` for a `T` lists what `{ a, b }` does.
+            (_, ExprKind::CompoundLiteral(named, items))
+                if named == ty && items.iter().all(|(name, _)| name.is_none()) =>
+            {
+                let list = Expr {
+                    kind: ExprKind::InitList(items.iter().map(|(_, item)| item.clone()).collect()),
+                    line,
+                };
+                self.constant(&list, ty, line)
+            }
             (Ty::Array(element, count), ExprKind::InitList(items)) => {
                 if items.len() != *count as usize {
                     return Err(syntax_error(
@@ -504,7 +524,11 @@ pub(super) enum LValue {
     /// A texture, sampler or pointer member of a structure, and its type:
     /// the resource it was initialized with. See `handle`.
     Handle(Box<Binding>, Ty),
+    /// Several handles, or structures of them, in an array.
     Handles(Vec<LValue>, Ty),
+    /// A handle of a structure declared with no initializer, by its number
+    /// among them: whatever it was last assigned. See `handle`.
+    Slot(usize, Ty),
 }
 
 impl LValue {
@@ -516,7 +540,7 @@ impl LValue {
             LValue::Lanes(_, _, ty) | LValue::Dynamic(_, _, ty) => ty.clone(),
             LValue::Fields(index, _) => Ty::Struct(*index),
             LValue::Bytes(bytes) => bytes.ty.unpacked(),
-            LValue::Handle(_, ty) | LValue::Handles(_, ty) => ty.clone(),
+            LValue::Handle(_, ty) | LValue::Handles(_, ty) | LValue::Slot(_, ty) => ty.clone(),
         }
     }
 
@@ -526,10 +550,10 @@ impl LValue {
         match self {
             LValue::Memory(place) => Some(place.space),
             LValue::Bytes(bytes) => Some(bytes.space),
-            LValue::Fields(..) => Some(AddressSpace::Thread),
-            LValue::Lanes(..) | LValue::Dynamic(..) | LValue::Handle(..) | LValue::Handles(..) => {
-                None
+            LValue::Fields(..) | LValue::Handle(..) | LValue::Handles(..) | LValue::Slot(..) => {
+                Some(AddressSpace::Thread)
             }
+            LValue::Lanes(..) | LValue::Dynamic(..) => None,
         }
     }
 }
@@ -576,7 +600,13 @@ pub(super) struct Lowerer<'c, 'p> {
     globals: Vec<GlobalVariable>,
     globals_base: u32,
     /// The functions being inlined, innermost last.
-    frames: Vec<inline::Frame>,
+    frames: Vec<inline::Frame<'p>>,
+    /// The objects the full expression being lowered has still to destroy.
+    temporaries: Vec<object::Temporary<'p>>,
+    /// What each [`LValue::Slot`] holds.
+    slots: Vec<handle::Slot>,
+    /// How many conditional statements and operands enclose this point.
+    depth: usize,
 }
 
 /// How a `return` builds the entry point's result.
@@ -616,6 +646,9 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             globals: Vec::new(),
             globals_base: 0,
             frames: Vec::new(),
+            temporaries: Vec::new(),
+            slots: Vec::new(),
+            depth: 0,
         }
     }
 
@@ -862,6 +895,17 @@ impl<'c, 'p> Lowerer<'c, 'p> {
 
     fn statement(&mut self, statement: &Stmt) -> Result<()> {
         match statement {
+            Stmt::Decl { .. }
+            | Stmt::Auto { .. }
+            | Stmt::Pointer { .. }
+            | Stmt::Reference { .. }
+            | Stmt::Expr(_) => self.full(|this| this.lower_statement(statement)),
+            _ => self.lower_statement(statement),
+        }
+    }
+
+    fn lower_statement(&mut self, statement: &Stmt) -> Result<()> {
+        match statement {
             Stmt::Threadgroup { ty, name, line } => {
                 let ty = &self.resolve(ty, *line)?;
                 if self.stage != Stage::Kernel {
@@ -917,15 +961,10 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     ));
                 }
                 let lvalue = match ty {
-                    Ty::Struct(index) if self.context.has_handles(ty) => {
-                        let init = init.as_ref().ok_or_else(|| {
-                            syntax_error(
-                                *line,
-                                "a structure with a texture, sampler or pointer member must be initialized",
-                            )
-                        })?;
-                        self.handle_struct(*index, init)?
-                    }
+                    Ty::Struct(index) if self.context.has_handles(ty) => match init {
+                        Some(init) => self.handle_struct(*index, init)?,
+                        None => self.unset_handles(ty),
+                    },
                     _ if self.context.has_handles(ty) => {
                         return Err(syntax_error(
                             *line,
@@ -950,6 +989,11 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 let lvalue = self.local_lvalue(&value.ty);
                 self.store(&lvalue, value, *line)?;
                 self.bind(name, Binding::LValue(lvalue));
+            }
+            Stmt::Pointer { ty, name, init } => {
+                let ty = self.resolve(ty, init.line)?;
+                let pointer = self.typed_pointer(init, &ty)?;
+                self.bind(name, Binding::Pointer(pointer));
             }
             Stmt::Reference {
                 space,
@@ -977,7 +1021,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 }
                 if let Some(ty) = ty {
                     let ty = self.resolve(ty, *line)?;
-                    if ty.unpacked() != lvalue.ty() {
+                    if ty != Ty::Auto && ty.unpacked() != lvalue.ty() {
                         return Err(syntax_error(
                             *line,
                             format!(
@@ -1004,7 +1048,8 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 then,
                 otherwise,
             } => {
-                let condition = self.condition(condition)?;
+                let line = condition.line;
+                let condition = self.full(|this| this.condition(condition))?;
                 let then_block = self.new_block("then");
                 let merge = self.new_block("endif");
                 let else_block = match otherwise {
@@ -1017,11 +1062,11 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     false_block: else_block,
                 });
                 self.switch_to(then_block);
-                self.statements(then)?;
+                self.conditional(line, |this| this.statements(then))?;
                 self.terminate(Terminator::Branch(merge));
                 if let Some(otherwise) = otherwise {
                     self.switch_to(else_block);
-                    self.statements(otherwise)?;
+                    self.conditional(line, |this| this.statements(otherwise))?;
                     self.terminate(Terminator::Branch(merge));
                 }
                 self.switch_to(merge);
@@ -1033,7 +1078,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 let flag = self.loop_flag();
                 self.terminate(Terminator::Branch(header));
                 self.switch_to(header);
-                let condition = self.condition(condition)?;
+                let condition = self.full(|this| this.condition(condition))?;
                 self.terminate(Terminator::CondBranch {
                     condition,
                     true_block: body_block,
@@ -1052,7 +1097,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 self.switch_to(body_block);
                 self.loop_body(body, flag, latch, exit)?;
                 self.switch_to(latch);
-                let condition = self.condition(condition)?;
+                let condition = self.full(|this| this.condition(condition))?;
                 self.terminate(Terminator::CondBranch {
                     condition,
                     true_block: body_block,
@@ -1079,7 +1124,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 self.switch_to(header);
                 match condition {
                     Some(condition) => {
-                        let condition = self.condition(condition)?;
+                        let condition = self.full(|this| this.condition(condition))?;
                         self.terminate(Terminator::CondBranch {
                             condition,
                             true_block: body_block,
@@ -1092,7 +1137,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 self.loop_body(body, flag, latch, exit)?;
                 self.switch_to(latch);
                 if let Some(step) = step {
-                    self.effect(step)?;
+                    self.conditional(step.line, |this| this.full(|this| this.effect(step)))?;
                 }
                 self.terminate(Terminator::Branch(header));
                 self.switch_to(exit);
@@ -1130,7 +1175,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 if self.inline_return(value.as_ref(), *line)?.is_some() {
                     return Ok(());
                 }
-                let result = self.return_value(value.as_ref(), *line)?;
+                let result = self.full(|this| this.return_value(value.as_ref(), *line))?;
                 self.terminate(Terminator::Return(result));
                 self.after_jump();
             }
@@ -1163,7 +1208,8 @@ impl<'c, 'p> Lowerer<'c, 'p> {
     ) -> Result<()> {
         let check = self.new_block("loopcheck");
         self.loops.push(BreakTarget::Loop(check, flag.clone()));
-        self.statements(body)?;
+        // Every statement of a body is lowered once however often it runs.
+        self.conditional(0, |this| this.statements(body))?;
         self.loops.pop();
         self.terminate(Terminator::Branch(check));
         self.switch_to(check);
@@ -1179,7 +1225,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
     /// A `switch`: each label tested in turn, then the cases in order, each
     /// falling through to the next.
     fn switch(&mut self, selector: &Expr, cases: &[Case], line: usize) -> Result<()> {
-        let selector = self.rvalue(selector)?;
+        let selector = self.full(|this| this.rvalue(selector))?;
         if !matches!(selector.ty, Ty::Scalar(Scalar::Int { .. })) {
             return Err(syntax_error(line, "a switch on something not an integer"));
         }
@@ -1208,10 +1254,11 @@ impl<'c, 'p> Lowerer<'c, 'p> {
         let mut lowered = Ok(());
         for (index, case) in cases.iter().enumerate() {
             self.switch_to(bodies[index]);
-            lowered = case
-                .body
-                .iter()
-                .try_for_each(|statement| self.statement(statement));
+            lowered = self.conditional(line, |this| {
+                case.body
+                    .iter()
+                    .try_for_each(|statement| this.statement(statement))
+            });
             if lowered.is_err() {
                 break;
             }
@@ -1313,6 +1360,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
         lowerer.globals_base = globals.len() as u32;
         let mut parameters = Vec::new();
         let mut entry = EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: function.early_fragment_tests,
             function: index,
             stage,
@@ -1324,7 +1372,17 @@ impl<'c, 'p> Lowerer<'c, 'p> {
         // links a vertex function's to a fragment function's by name.
         let mut next_location = 0u32;
         for param in &function.params {
-            lowerer.parameter(param, &mut parameters, &mut entry, &mut next_location)?;
+            let gate = lowerer.gate(&param.attributes)?;
+            let mut param = param.clone();
+            param.attributes.retain(|a| a.name != "function_constant");
+            let (resources, inputs) = (entry.resources.len(), entry.inputs.len());
+            lowerer.parameter(&param, &mut parameters, &mut entry, &mut next_location)?;
+            for resource in &mut entry.resources[resources..] {
+                resource.gate = gate;
+            }
+            for input in &mut entry.inputs[inputs..] {
+                input.gate = gate;
+            }
         }
         lowerer.returns(function, &mut entry)?;
         lowerer.statements(&function.body)?;
@@ -1406,6 +1464,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 };
                 let (argument, root) = self.add_parameter(parameters, &param.name, ty.clone());
                 entry.resources.push(Resource {
+                    gate: None,
                     argument,
                     kind: ResourceKind::Buffer,
                     index,
@@ -1450,6 +1509,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 let ty = self.context.ir(&param.ty);
                 let (argument, op) = self.add_parameter(parameters, &param.name, ty.clone());
                 entry.resources.push(Resource {
+                    gate: None,
                     argument,
                     kind: ResourceKind::Sampler,
                     index,
@@ -1470,7 +1530,11 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             }
             "texture" | "sampler" => {
                 let index = self.context.const_index(single(attribute)?)?;
-                let (kind, access) = match (&param.ty, attribute.name.as_str()) {
+                let (element, count) = match &param.ty {
+                    Ty::Array(element, count) => (&**element, Some(*count)),
+                    ty => (ty, None),
+                };
+                let (kind, access) = match (element, attribute.name.as_str()) {
                     (Ty::Texture(texture), "texture") => (ResourceKind::Texture, texture.access),
                     (Ty::Sampler, "sampler") => (ResourceKind::Sampler, Access::Read),
                     _ => return Err(syntax_error(line, "a resource attribute on the wrong type")),
@@ -1481,26 +1545,46 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                         "a texture or sampler passed by reference",
                     ));
                 }
-                let ty = self.context.ir(&param.ty);
-                let (argument, op) = self.add_parameter(parameters, &param.name, ty.clone());
-                entry.resources.push(Resource {
-                    argument,
-                    kind,
-                    index,
-                    count: 1,
-                    access,
-                    ty,
-                    name: Some(param.name.clone()),
-                    inline_sampler: None,
-                    argument_offset: None,
-                });
-                self.bind(
-                    &param.name,
-                    Binding::Value(Value {
+                let ty = self.context.ir(element);
+                let mut values = Vec::new();
+                // An array takes consecutive indices, one for each element.
+                for position in 0..count.unwrap_or(1) {
+                    let name = match count {
+                        Some(_) => format!("{}[{position}]", param.name),
+                        None => param.name.clone(),
+                    };
+                    let index = index
+                        .checked_add(position)
+                        .ok_or_else(|| syntax_error(line, "a resource index out of range"))?;
+                    let (argument, op) = self.add_parameter(parameters, &name, ty.clone());
+                    entry.resources.push(Resource {
+                        gate: None,
+                        argument,
+                        kind,
+                        index,
+                        count: 1,
+                        access,
+                        ty: ty.clone(),
+                        name: Some(name),
+                        inline_sampler: None,
+                        argument_offset: None,
+                    });
+                    values.push(Binding::Value(Value {
                         op,
-                        ty: param.ty.clone(),
-                    }),
-                );
+                        ty: element.clone(),
+                    }));
+                }
+                let binding = match count {
+                    Some(_) => Binding::LValue(LValue::Handles(
+                        values
+                            .into_iter()
+                            .map(|value| LValue::Handle(Box::new(value), element.clone()))
+                            .collect(),
+                        param.ty.clone(),
+                    )),
+                    None => values.pop().expect("one resource"),
+                };
+                self.bind(&param.name, binding);
             }
             "stage_in" => {
                 let Ty::Struct(index) = param.ty else {
@@ -1517,6 +1601,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     let (argument, op) =
                         self.add_parameter(parameters, &field.name, self.context.ir(&interface));
                     entry.inputs.push(StageInput {
+                        gate: None,
                         argument,
                         binding: input.0,
                         name: Some(input.1),
@@ -1539,6 +1624,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 let (argument, op) =
                     self.add_parameter(parameters, &param.name, self.context.ir(&natural));
                 entry.inputs.push(StageInput {
+                    gate: None,
                     argument,
                     binding: StageBinding::Builtin(builtin),
                     name: Some(param.name.clone()),
@@ -1678,6 +1764,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                             .attributes
                             .iter()
                             .any(|attribute| attribute.name == "invariant"),
+                        gate: self.gate(&field.attributes)?,
                     });
                     let ty = interface_ty(&field.ty, field.line)?;
                     layout.push(StructField {
@@ -1702,13 +1789,17 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             (ty @ (Ty::Scalar(_) | Ty::Vector(..)), Stage::Vertex | Stage::Fragment) => {
                 let binding = match self.stage {
                     Stage::Vertex => StageBinding::Builtin(Builtin::Position),
-                    _ => StageBinding::RenderTarget { index: 0 },
+                    _ => StageBinding::RenderTarget {
+                        index: 0,
+                        source: 0,
+                    },
                 };
                 entry.outputs.push(StageOutput {
                     field: None,
                     binding,
                     name: None,
                     invariant: false,
+                    gate: None,
                 });
                 let interface = interface_ty(ty, line)?;
                 self.result = self.context.ir(&interface);
@@ -1720,6 +1811,42 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             _ => return Err(syntax_error(line, "unsupported entry point return type")),
         }
         Ok(())
+    }
+
+    /// `[[function_constant(name)]]`: the constant an argument or output
+    /// exists under.
+    fn gate(&self, attributes: &[Attribute]) -> Result<Option<u32>> {
+        let Some(attribute) = attributes.iter().find(|a| a.name == "function_constant") else {
+            return Ok(None);
+        };
+        let gate = match &single(attribute)?.kind {
+            ExprKind::Ident(name) => self.context.globals.get(name),
+            _ => None,
+        };
+        match gate {
+            Some((index, Ty::Scalar(Scalar::Bool))) => Ok(Some(*index)),
+            _ => Err(syntax_error(
+                attribute.line,
+                "function_constant() on an argument or output needs the name of a bool constant",
+            )),
+        }
+    }
+
+    /// `[[index(n)]]`: which source of its attachment's blending an output is.
+    fn blend_source(&self, field: &Field) -> Result<u32> {
+        let Some(attribute) = field.attributes.iter().find(|a| a.name == "index") else {
+            return Ok(0);
+        };
+        match attribute.args.as_slice() {
+            [index] => match self.context.const_index(index)? {
+                source @ (0 | 1) => Ok(source),
+                _ => Err(syntax_error(
+                    attribute.line,
+                    "a blend source other than 0 and 1",
+                )),
+            },
+            _ => Err(syntax_error(attribute.line, "index() needs an index")),
+        }
     }
 
     fn stage_output(
@@ -1738,9 +1865,14 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                         index: self.context.const_index(attribute.args.first().ok_or_else(
                             || syntax_error(attribute.line, "color() needs an index"),
                         )?)?,
+                        source: self.blend_source(field)?,
                     },
                     field.name.clone(),
                 ),
+                // Read with the `color` it qualifies.
+                ("index", Stage::Fragment) => continue,
+                // Read as the output's gate.
+                ("function_constant", _) => continue,
                 // Fragment interpolation qualifiers matter on the input side.
                 (
                     "flat"
@@ -1831,6 +1963,7 @@ fn builtin_named(name: &str, stage: Stage) -> Option<Builtin> {
         ("base_instance", Stage::Vertex) => Builtin::BaseInstance,
         ("render_target_array_index", _) => Builtin::RenderTargetArrayIndex,
         ("viewport_array_index", _) => Builtin::ViewportArrayIndex,
+        ("stencil", Stage::Fragment) => Builtin::Stencil,
         ("front_facing", Stage::Fragment) => Builtin::FrontFacing,
         ("point_coord", Stage::Fragment) => Builtin::PointCoord,
         ("sample_id", Stage::Fragment) => Builtin::SampleId,

@@ -1,6 +1,24 @@
 use super::*;
 
 impl Emitter {
+    /// The address `chain` selects within `base`. SPIRV-Cross loses track of
+    /// the stage outputs of a module with an access chain of no indices, which
+    /// is a copy of the pointer.
+    fn address_within(
+        &mut self,
+        ty: u32,
+        result_id: Option<u32>,
+        base: u32,
+        chain: Vec<u32>,
+    ) -> Result<u32, TranslateError> {
+        if chain.is_empty() {
+            self.builder.copy_object(ty, result_id, base)
+        } else {
+            self.builder.access_chain(ty, result_id, base, chain)
+        }
+        .map_err(build_error)
+    }
+
     /// Emit one such instruction.
     pub(super) fn emit_memory(
         &mut self,
@@ -97,9 +115,7 @@ impl Emitter {
                 for index in indices {
                     chain.push(self.operand(index, values)?);
                 }
-                self.builder
-                    .access_chain(ty, result_id, variable, chain)
-                    .map_err(build_error)?;
+                self.address_within(ty, result_id, variable, chain)?;
                 self.pointer_storage.insert(result, storage);
             }
             InstructionKind::FieldAddress { pointer, indices } => {
@@ -126,9 +142,7 @@ impl Emitter {
                 for index in indices {
                     chain.push(self.constant(&Type::u32(), u64::from(*index))?);
                 }
-                self.builder
-                    .access_chain(pointer_type, result_id, variable, chain)
-                    .map_err(build_error)?;
+                self.address_within(pointer_type, result_id, variable, chain)?;
                 self.pointer_storage.insert(result, storage);
             }
             _ => unreachable!("not a memory instruction"),

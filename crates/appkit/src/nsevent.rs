@@ -51,6 +51,8 @@ struct Event {
     /// answer without this module knowing what a string is. Owned: a key event
     /// can sit in the application's queue past the pool it was made in.
     characters: Id,
+    /// `-charactersIgnoringModifiers`, owned; null where it is `characters`.
+    unmodified: Id,
     key_code: u16,
     button: i64,
     clicks: i64,
@@ -110,6 +112,9 @@ reader! {
     magnification -> CGFloat { |e| e.magnification },
     phase -> u64 { |e| e.phase },
     characters -> Id { |e| e.characters },
+    characters_ignoring_modifiers -> Id {
+        |e| if e.unmodified.is_null() { e.characters } else { e.unmodified }
+    },
     window -> Id { |e| e.window },
     is_a_repeat -> u8 { |e| e.repeat as u8 },
     subtype -> i16 { |e| e.subtype },
@@ -137,6 +142,28 @@ unsafe extern "C" fn zero(_receiver: Id, _sel: Sel) -> isize {
 /// never yields one), so callers get the NULL they already have to handle.
 unsafe extern "C" fn event_ref(_receiver: Id, _sel: Sel) -> *mut c_void {
     std::ptr::null_mut()
+}
+
+unsafe extern "C" fn no_tilt(_receiver: Id, _sel: Sel) -> NSPoint {
+    NSPoint::default()
+}
+
+unsafe extern "C" fn no_pressure(_receiver: Id, _sel: Sel) -> f32 {
+    0.0
+}
+
+unsafe extern "C" fn no_touch_set(_receiver: Id, _sel: Sel) -> Id {
+    let set = objc::class::lookup(c"NSSet").expect("CoreFoundation's");
+    // SAFETY: `+set` is `id (Class, SEL)`.
+    unsafe {
+        let class = set as *const objc::class::Class as Id;
+        objc::msg_send!(class, objc::sel::get("set"); Id)
+    }
+}
+
+unsafe extern "C" fn no_touches(receiver: Id, sel: Sel, _phase: usize, _view: Id) -> Id {
+    // SAFETY: as declared; neither argument is read.
+    unsafe { no_touch_set(receiver, sel) }
 }
 
 unsafe extern "C" fn zero_double(_receiver: Id, _sel: Sel) -> CGFloat {
@@ -242,6 +269,7 @@ pub struct Fields {
     pub phase: u64,
     pub window: Id,
     pub characters: Id,
+    pub unmodified: Id,
     pub key_code: u16,
     pub button: i64,
     pub clicks: i64,
@@ -271,6 +299,7 @@ pub fn make(fields: Fields) -> Id {
         (*event).phase = fields.phase;
         (*event).window = fields.window;
         (*event).characters = objc::arc::retain(fields.characters);
+        (*event).unmodified = objc::arc::retain(fields.unmodified);
         (*event).key_code = fields.key_code;
         (*event).button = fields.button;
         (*event).clicks = fields.clicks;
@@ -291,6 +320,7 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     // with the last reference gone.
     unsafe {
         objc::arc::release((*event).characters);
+        objc::arc::release((*event).unmodified);
         objc::arc::release((*event).text);
     }
     objc::arc::finalize(receiver);
@@ -350,6 +380,7 @@ pub fn fields_of(event: Id) -> Option<Fields> {
         phase: e.phase,
         window: e.window,
         characters: e.characters,
+        unmodified: e.unmodified,
         key_code: e.key_code,
         button: e.button,
         clicks: e.clicks,
@@ -523,6 +554,36 @@ unsafe extern "C" fn mouse_event(
     })
 }
 
+/// `+[NSEvent keyEventWithType:location:modifierFlags:timestamp:windowNumber:
+/// context:characters:charactersIgnoringModifiers:isARepeat:keyCode:]`.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn key_event(
+    _class: Id,
+    _sel: Sel,
+    kind: u64,
+    location: NSPoint,
+    modifiers: u64,
+    _timestamp: CGFloat,
+    window_number: isize,
+    _context: Id,
+    characters: Id,
+    unmodified: Id,
+    repeat: u8,
+    key_code: u16,
+) -> Id {
+    make(Fields {
+        kind,
+        modifiers,
+        location,
+        window: window_numbered(window_number),
+        characters,
+        unmodified,
+        repeat: repeat != 0,
+        key_code,
+        ..Fields::default()
+    })
+}
+
 /// `-buttonNumber` for a mouse event built from its type alone.
 fn button_of_kind(event_kind: u64) -> i64 {
     use sdl3::mouse;
@@ -689,6 +750,8 @@ pub(crate) fn install() {
             => enter_exit_event, c"@96@0:8Q16{CGPoint=dd}24Q40d48q56@64q72q80^v88";
         "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"
             => other_event, c"@96@0:8Q16{CGPoint=dd}24Q40d48q56@64s72q80q88";
+        "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"
+            => key_event, c"@92@0:8Q16{CGPoint=dd}24Q40d48q56@64@72@80c88S90";
         "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"
             => mouse_event, c"@92@0:8Q16{CGPoint=dd}24Q40d48q56@64q72q80f88";
     });
@@ -705,7 +768,7 @@ pub(crate) fn install() {
         "scrollingDeltaX" => delta_x, c"d16@0:8";
         "scrollingDeltaY" => delta_y, c"d16@0:8";
         "characters" => characters, c"@16@0:8";
-        "charactersIgnoringModifiers" => characters, c"@16@0:8";
+        "charactersIgnoringModifiers" => characters_ignoring_modifiers, c"@16@0:8";
         "charactersByApplyingModifiers:" => characters_by_applying_modifiers, c"@24@0:8Q16";
         "window" => window, c"@16@0:8";
         "isARepeat" => is_a_repeat, c"c16@0:8";
@@ -730,6 +793,15 @@ pub(crate) fn install() {
         "_eventRef" => event_ref, c"^v16@0:8";
         "magnification" => magnification, c"d16@0:8";
         "deltaZ" => zero_double, c"d16@0:8";
+        "eventRef" => event_ref, c"^v16@0:8";
+        // A tablet's, a pressure trackpad's and a touch bar's: no such event is
+        // delivered here.
+        "tilt" => no_tilt, c"{CGPoint=dd}16@0:8";
+        "tangentialPressure" => no_pressure, c"f16@0:8";
+        "pointingDeviceType" => zero, c"Q16@0:8";
+        "stage" => zero, c"q16@0:8";
+        "touchesMatchingPhase:inView:" => no_touches, c"@32@0:8Q16@24";
+        "allTouches" => no_touch_set, c"@16@0:8";
         "timestamp" => timestamp, c"d16@0:8";
         "copyWithZone:" => copy_with_zone, c"@24@0:8^v16";
         "dealloc" => dealloc, c"v16@0:8";

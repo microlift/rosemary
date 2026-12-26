@@ -1,15 +1,16 @@
-//! Keeping a moved receive right's descriptors open until its receiver has them.
+//! Keeping the sockets a message carries open until its receiver has them.
 //!
 //! XNU's unix-domain garbage collector only marks from descriptors that are
 //! themselves in flight, so it never looks inside the queue of a socket a
 //! process simply holds. A descriptor whose only reference is a queued
 //! `SCM_RIGHTS` message is taken for an unreachable cycle and its socket is
 //! flushed (`SS_CANTRCVMORE`) the next time any unix socket is freed. A port
-//! that arrives that way can never receive again.
+//! that arrives that way can never receive again, and nor can a guest's own
+//! socket sent as a file port.
 //!
-//! So on such a host the sender keeps its own copies of a moved receive right
-//! until the message carrying it is gone from the queue. The message also
-//! carries one end of a token pair that nothing claims: the receiver closes it
+//! So on such a host the sender keeps its own copies of both until the message
+//! carrying them is gone from the queue. The message also carries one end of a
+//! token pair that nothing claims: the receiver closes it
 //! with the rest of the datagram once the right is adopted, and the kernel
 //! closes it if the message is discarded unread. Either way the end kept here
 //! sees the peer go, and the copies are released.
@@ -17,9 +18,10 @@
 //! FIXME (ACCURACY): a sender that exits before the message is received takes
 //! its copies with it, which reopens the window.
 
+use libc::os::error::ErrorExt;
+use libc::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ffi::c_int;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use super::wire::Moved;
 
@@ -54,9 +56,33 @@ impl Token {
     }
 }
 
+/// Something a message carries that must outlive its time in the queue.
+pub enum Kept {
+    Right(Moved),
+    Socket(Arc<OwnedFd>),
+}
+
+impl Kept {
+    /// `file`, if it is a socket: the collector looks at nothing else.
+    pub fn socket(file: &Arc<OwnedFd>) -> Option<Kept> {
+        // SAFETY: a zeroed `stat` is a valid value for `fstat` to overwrite.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a live descriptor and a local.
+        let known = unsafe { libc::fstat(file.as_raw_fd(), &mut stat) } == 0;
+        (known && stat.st_mode & libc::S_IFMT == libc::S_IFSOCK).then(|| Kept::Socket(file.clone()))
+    }
+
+    fn release(self) {
+        match self {
+            Kept::Right(moved) => moved.close(),
+            Kept::Socket(file) => drop(file),
+        }
+    }
+}
+
 struct Held {
     token: OwnedFd,
-    moved: Vec<Moved>,
+    kept: Vec<Kept>,
 }
 
 struct Registry {
@@ -75,20 +101,20 @@ fn lock() -> std::sync::MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Keep `moved` open until the far end of `token` has been closed by whoever
+/// Keep `kept` open until the far end of `token` has been closed by whoever
 /// ends up with the message it was sent in.
-pub fn hold(token: Token, moved: Vec<Moved>) {
-    if moved.is_empty() {
+pub fn hold(token: Token, kept: Vec<Kept>) {
+    if kept.is_empty() {
         return;
     }
     let Token { near, far } = token;
     drop(far);
     let mut registry = lock();
     if !prepare(&mut registry) {
-        moved.into_iter().for_each(Moved::close);
+        kept.into_iter().for_each(Kept::release);
         return;
     }
-    registry.held.push(Held { token: near, moved });
+    registry.held.push(Held { token: near, kept });
     wake(&registry);
 }
 
@@ -108,7 +134,7 @@ pub fn forked() {
 
 fn release_all(registry: &mut Registry) {
     for held in registry.held.drain(..) {
-        held.moved.into_iter().for_each(Moved::close);
+        held.kept.into_iter().for_each(Kept::release);
     }
 }
 
@@ -175,7 +201,7 @@ fn run(wake_read: c_int, owner: u32) {
         }
         // SAFETY: `polled` is exactly the live `pollfd`s the count names.
         let rc = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, -1) };
-        if rc < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+        if rc < 0 && std::io::Error::last_os_error().errno() != Some(libc::EINTR) {
             return;
         }
         if polled[0].revents != 0 {
@@ -204,7 +230,7 @@ fn run(wake_read: c_int, owner: u32) {
         registry.held = kept;
         drop(registry);
         for held in released {
-            held.moved.into_iter().for_each(Moved::close);
+            held.kept.into_iter().for_each(Kept::release);
         }
     }
 }
@@ -234,7 +260,7 @@ mod tests {
         let moved = port.into_parts();
         let token = Token::new().expect("token");
         send(destination.address(), b"right", &[moved.fd, token.far()]).expect("send");
-        hold(token, vec![moved]);
+        hold(token, vec![Kept::Right(moved)]);
 
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(
@@ -258,7 +284,7 @@ mod tests {
         let moved = port.into_parts();
         let token = Token::new().expect("token");
         send(destination.address(), b"right", &[moved.fd, token.far()]).expect("send");
-        hold(token, vec![moved]);
+        hold(token, vec![Kept::Right(moved)]);
 
         drop(destination);
         assert!(
@@ -287,7 +313,7 @@ mod tests {
         let token = Token::new().expect("token");
         send(destination.address(), b"right", &[moved.fd, token.far()]).expect("send");
         match NEEDED {
-            true => hold(token, vec![moved]),
+            true => hold(token, vec![Kept::Right(moved)]),
             false => moved.close(),
         }
         run_the_collector();
@@ -303,5 +329,34 @@ mod tests {
         send(address, b"after", &[]).expect("send");
         let arrived = adopted.receive(1000).expect("receive").expect("a message");
         assert_eq!(arrived.bytes, b"after");
+    }
+
+    /// A guest that sends one end of a socket pair and closes its own copy.
+    #[test]
+    fn a_sent_socket_still_receives_after_the_host_collects() {
+        let destination = Receiver::bind().expect("bind");
+        let Token { near, far } = Token::new().expect("a socket pair");
+        let far = Arc::new(far);
+        let token = Token::new().expect("token");
+        let fds = [far.as_raw_fd(), token.far()];
+        send(destination.address(), b"file", &fds).expect("send");
+        if NEEDED {
+            hold(token, Kept::socket(&far).into_iter().collect());
+        }
+        drop(far);
+        run_the_collector();
+
+        let mut message = destination
+            .receive(1000)
+            .expect("receive")
+            .expect("a message");
+        let fd = message.take_fd(0).expect("the socket");
+        drop(message);
+        // SAFETY: the descriptor just taken.
+        let mut arrived = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        std::io::Write::write_all(&mut std::fs::File::from(near), b"after").expect("write");
+        let mut read = [0u8; 5];
+        std::io::Read::read_exact(&mut arrived, &mut read).expect("read");
+        assert_eq!(&read, b"after");
     }
 }

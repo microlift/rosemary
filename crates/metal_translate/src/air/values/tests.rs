@@ -885,7 +885,7 @@ fn integer_constants_preserve_signed_bits() {
 
 #[test]
 fn argument_buffer_load_uses_a_descriptor_instead_of_a_pointer_in_memory() {
-    use crate::air::metadata::{IndirectResource, MetadataResource};
+    use crate::air::metadata::{ArgumentField, IndirectResource, MetadataResource};
     let types = [
         DecodedType::Integer(32),
         DecodedType::Pointer {
@@ -906,6 +906,7 @@ fn argument_buffer_load_uses_a_descriptor_instead_of_a_pointer_in_memory() {
         },
     ];
     let parent = MetadataResource {
+        gate: None,
         argument: 0,
         index: 3,
         kind: ResourceKind::ArgumentBuffer,
@@ -914,18 +915,28 @@ fn argument_buffer_load_uses_a_descriptor_instead_of_a_pointer_in_memory() {
         name: None,
         ty: None,
         fields: vec![
-            Some(IndirectResource {
-                kind: ResourceKind::Buffer,
+            ArgumentField {
+                id: 0,
                 count: 1,
-                access: Access::ReadWrite,
-                name: None,
-                ty: None,
-            }),
-            None,
+                resource: Some(IndirectResource {
+                    kind: ResourceKind::Buffer,
+                    access: Access::ReadWrite,
+                    name: None,
+                    ty: None,
+                }),
+            },
+            ArgumentField {
+                id: 4,
+                count: 1,
+                resource: None,
+            },
         ],
     };
     let args = Arguments::new(&[parent], &[3], &types, 1).unwrap();
     assert_eq!(args.resources[0].argument_offset, Some(0));
+    let members = &args.buffers[0].members;
+    assert_eq!(members[0].resource, Some(ResourceKind::Buffer));
+    assert_eq!((members[1].id, members[1].offset), (4, 16));
     let table = ValueTable {
         relative: false,
         globals: Vec::new(),

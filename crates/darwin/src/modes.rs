@@ -1,4 +1,5 @@
-use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
+use libc::c_ulong;
+use std::ffi::{CStr, c_char, c_int, c_void};
 
 const S_IFMT: u32 = 0o170000;
 const S_IFIFO: u32 = 0o010000;

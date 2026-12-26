@@ -112,7 +112,7 @@ unsafe impl Sync for Mapping {}
 #[cfg(feature = "std")]
 impl Mapping {
     fn open(path: &std::path::Path) -> std::io::Result<Mapping> {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
 
         let file = std::fs::File::open(path)?;
         let len = usize::try_from(file.metadata()?.len())

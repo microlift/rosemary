@@ -136,6 +136,41 @@ pub(crate) fn new_buffer(gpu: &'static Gpu, length: usize, options: u64, fill: g
 }
 
 /// The `MTLBuffer` over a Vulkan buffer this crate made.
+/// A buffer over the guest's own `length` bytes at `bytes`; null where they
+/// are not whole pages or the device cannot use the guest's memory.
+///
+/// # Safety
+///
+/// As [`Gpu::borrow_host_pages`].
+pub(crate) unsafe fn new_borrowed_buffer(
+    gpu: &'static Gpu,
+    bytes: *mut u8,
+    length: usize,
+    options: u64,
+    deallocator: Id,
+) -> Id {
+    if bytes.is_null() || length == 0 || storage_mode(options) == MTL_STORAGE_MODE_PRIVATE {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the caller's contract.
+    let Some(pages) = (unsafe { gpu.borrow_host_pages(bytes, length as u64, deallocator) }) else {
+        gpu::trace("newBufferWithBytesNoCopy: the device cannot use the memory");
+        return std::ptr::null_mut();
+    };
+    if tracing_buffers() {
+        eprintln!(
+            "rosemary: Metal: newBuffer {length} options {options:#x} live {}",
+            crate::live_buffers(1)
+        );
+    }
+    let inner = GpuBuffer {
+        contents: pages.contents(),
+        length: length as u64,
+        ..GpuBuffer::none()
+    };
+    wrap_buffer(gpu, inner, options, Some(pages))
+}
+
 pub(crate) fn wrap_buffer(
     gpu: &'static Gpu,
     inner: GpuBuffer,

@@ -125,6 +125,7 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         "MTLStageInputOutputDescriptor",
         "MTLSharedEventListener",
         "MTLCommandBufferDescriptor",
+        "MTLCommandQueueDescriptor",
     ]
     .into_iter()
     .filter_map(|name| {
@@ -135,21 +136,65 @@ pub fn data_symbols() -> Vec<(String, u64)> {
             objc::class::ptr(class) as usize as u64,
         ))
     })
+    .chain(corefoundation::base::string_globals(CONSTANTS))
     .collect()
 }
+
+/// Metal's string constants, with the values macOS has.
+const CONSTANTS: &[(&str, &str)] = &[
+    ("_MTLCommonCounterTimestamp", "GPUTimestamp"),
+    ("_MTLCommonCounterSetTimestamp", "timestamp"),
+    ("_MTLCommonCounterSetStageUtilization", "stageutilization"),
+    ("_MTLCommonCounterSetStatistic", "statistic"),
+    ("_MTLCounterErrorDomain", "MTLCounterErrorDomain"),
+    ("_MTLDeviceWasAddedNotification", "MTLDeviceWasAdded"),
+    ("_MTLDeviceWasRemovedNotification", "MTLDeviceWasRemoved"),
+    (
+        "_MTLDeviceRemovalRequestedNotification",
+        "MTLDeviceRemovalRequested",
+    ),
+];
+
+/// `NSArray *MTLCopyAllDevicesWithObserver(id *observer,
+/// void (^)(id<MTLDevice>, NSString *))`: the observer is a token to give back,
+/// as no device comes or goes while the guest runs.
+///
+/// # Safety
+///
+/// Called through the Metal framework ABI.
+pub unsafe extern "C" fn MTLCopyAllDevicesWithObserver(observer: *mut Id, _handler: Id) -> Id {
+    bootstrap();
+    if !observer.is_null() {
+        let class = objc::class::lookup(c"NSObject").expect("the runtime's own NSObject");
+        // SAFETY: the caller's out-parameter.
+        unsafe {
+            observer.write(objc::arc::autorelease(objc::object::create_instance(
+                class, 0,
+            )))
+        };
+    }
+    // SAFETY: the same framework ABI.
+    unsafe { MTLCopyAllDevices() }
+}
+
+/// `void MTLRemoveDeviceObserver(id)`.
+pub extern "C" fn MTLRemoveDeviceObserver(_observer: Id) {}
 
 /// Metal's entry points.
 ///
 /// The crate has a module of this name too, so the macro is spelled absolutely.
 mod entries {
     use super::{
-        CGDirectDisplayCopyCurrentMetalDevice, MTLCopyAllDevices, MTLCreateSystemDefaultDevice,
+        CGDirectDisplayCopyCurrentMetalDevice, MTLCopyAllDevices, MTLCopyAllDevicesWithObserver,
+        MTLCreateSystemDefaultDevice, MTLRemoveDeviceObserver,
     };
 
     ::exports::exports! {
         functions {
             "MTLCreateSystemDefaultDevice" => MTLCreateSystemDefaultDevice,
             "MTLCopyAllDevices" => MTLCopyAllDevices,
+            "MTLCopyAllDevicesWithObserver" => MTLCopyAllDevicesWithObserver,
+            "MTLRemoveDeviceObserver" => MTLRemoveDeviceObserver,
             "CGDirectDisplayCopyCurrentMetalDevice" => CGDirectDisplayCopyCurrentMetalDevice,
         }
     }

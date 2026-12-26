@@ -42,6 +42,15 @@ fn thread_get_state(
 ) -> Result<()> {
     let (port, flavor, out, count_at) = (ctx.rdi as u32, ctx.rsi as u32, ctx.rdx, ctx.rcx);
 
+    // Off macOS the runtime's own answers for what is not described here. On it, a
+    // name of the runtime's means nothing to the host.
+    let elsewhere = |ctx: &mut RegisterContext| {
+        if cfg!(target_os = "macos") && darwin::libc_backend::using_builtin() {
+            set_int_return(ctx, KERN_INVALID_ARGUMENT);
+            return Ok(());
+        }
+        passthrough(symbol, ctx)
+    };
     let thread = if darwin::libc_backend::using_builtin() {
         darwin::mach::space::thread_of(port)
             .filter(|(pid, _)| *pid == std::process::id() as i32)
@@ -50,18 +59,10 @@ fn thread_get_state(
         crate::thread::by_key(port)
     };
     let Some(thread) = thread else {
-        if darwin::libc_backend::using_builtin() {
-            set_int_return(ctx, KERN_INVALID_ARGUMENT);
-            return Ok(());
-        }
-        return passthrough(symbol, ctx);
+        return elsewhere(ctx);
     };
     if flavor != X86_THREAD_STATE64 && flavor != X86_FLOAT_STATE64 {
-        if darwin::libc_backend::using_builtin() {
-            set_int_return(ctx, KERN_INVALID_ARGUMENT);
-            return Ok(());
-        }
-        return passthrough(symbol, ctx);
+        return elsewhere(ctx);
     }
 
     // The count is in-out: the caller states its buffer's capacity in 32-bit
@@ -125,6 +126,7 @@ fn float_state64(guest: Option<&RegisterContext>) -> Vec<u8> {
     buf
 }
 
+#[cfg(target_os = "macos")]
 /// `void *pthread_get_stackaddr_np(pthread_t)` - the *highest* address of the
 /// stack, which is where a stack that grows down begins.
 fn pthread_get_stackaddr_np(
@@ -139,6 +141,7 @@ fn pthread_get_stackaddr_np(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 /// `size_t pthread_get_stacksize_np(pthread_t)`
 fn pthread_get_stacksize_np(
     symbol: &str,
@@ -155,6 +158,7 @@ fn pthread_get_stacksize_np(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 /// The guest thread a `pthread_t` names, if it is one.
 fn guest_thread_of(pthread: u64) -> Option<&'static crate::thread::GuestThread> {
     if pthread == 0 {
@@ -168,10 +172,12 @@ fn guest_thread_of(pthread: u64) -> Option<&'static crate::thread::GuestThread> 
     crate::thread::by_key(port)
 }
 
+#[cfg(target_os = "macos")]
 /// The host's own implementation of each name this module claims, resolved **before**
 /// any of them can be called.
 static HOST: std::sync::OnceLock<[Option<u64>; 3]> = std::sync::OnceLock::new();
 
+#[cfg(target_os = "macos")]
 /// Resolve this module's host entry points. Called once, before the guest runs.
 pub fn warm() {
     HOST.get_or_init(|| {
@@ -188,6 +194,7 @@ pub fn warm() {
 /// Reached for every thread this runtime has not run guest code on, and for
 /// every flavour but the two above - a guest crash reporter asking for
 /// `THREAD_IDENTIFIER_INFO` is asking something the kernel can answer.
+#[cfg(target_os = "macos")]
 fn passthrough(symbol: &str, ctx: &mut RegisterContext) -> Result<()> {
     let index = match symbol {
         "thread_get_state" => 0,
@@ -210,15 +217,33 @@ fn passthrough(symbol: &str, ctx: &mut RegisterContext) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
+fn passthrough(_symbol: &str, ctx: &mut RegisterContext) -> Result<()> {
+    // SAFETY: the guest's own arguments, whose addresses are the host's.
+    let rc = unsafe {
+        darwin::mach::thread::thread_get_state(
+            ctx.rdi as u32,
+            ctx.rsi as i32,
+            ctx.rdx as usize as *mut u32,
+            ctx.rcx as usize as *mut u32,
+        )
+    };
+    set_int_return(ctx, rc);
+    Ok(())
+}
+
 pub type Shim = crate::shims::Shim;
 
 /// Whether `name` (underscore already stripped) is one of this module's.
 pub fn shim_for(name: &str) -> Option<Shim> {
     match name {
         "thread_get_state" => Some(bind!("thread_get_state" => thread_get_state)),
+        // Elsewhere the runtime's libpthread is told of every guest stack.
+        #[cfg(target_os = "macos")]
         "pthread_get_stackaddr_np" => {
             Some(bind!("pthread_get_stackaddr_np" => pthread_get_stackaddr_np))
         }
+        #[cfg(target_os = "macos")]
         "pthread_get_stacksize_np" => {
             Some(bind!("pthread_get_stacksize_np" => pthread_get_stacksize_np))
         }

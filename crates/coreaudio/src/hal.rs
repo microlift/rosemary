@@ -2,6 +2,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use corefoundation::base::CFTypeRef;
+
 use crate::render::{AudioBuffer, AudioBufferList, MAX_BUFFERS, TimeStamp};
 use crate::status::SUCCESS;
 
@@ -9,6 +11,8 @@ use crate::status::SUCCESS;
 /// compares them and passes them back and does nothing else with them.
 pub type ObjectId = u32;
 
+/// `kAudioObjectUnknown`.
+const UNKNOWN_OBJECT: ObjectId = 0;
 /// `kAudioObjectSystemObject`.
 const SYSTEM_OBJECT: ObjectId = 1;
 /// The playback device. Not 0: `kAudioObjectUnknown` is 0, and a caller checks
@@ -22,6 +26,8 @@ pub(crate) const INPUT_DEVICE: ObjectId = 3;
 const UNKNOWN_PROPERTY: i32 = i32::from_be_bytes(*b"who?");
 /// `kAudioHardwareBadObjectError`, `'!obj'`.
 const BAD_OBJECT: i32 = i32::from_be_bytes(*b"!obj");
+/// `kAudioHardwareBadPropertySizeError`, `'!siz'`.
+const BAD_PROPERTY_SIZE: i32 = i32::from_be_bytes(*b"!siz");
 /// `kAudioHardwareUnsupportedOperationError`, `'unop'`.
 const UNSUPPORTED: i32 = i32::from_be_bytes(*b"unop");
 /// `kAudioHardwareIllegalOperationError`, `'nope'`.
@@ -41,6 +47,10 @@ pub(crate) mod selector {
     pub const DEFAULT_OUTPUT_DEVICE: u32 = fourcc(b"dOut");
     pub const DEFAULT_SYSTEM_OUTPUT_DEVICE: u32 = fourcc(b"sOut");
     pub const DEFAULT_INPUT_DEVICE: u32 = fourcc(b"dIn ");
+    /// `kAudioHardwarePropertyDeviceForUID`: an `AudioValueTranslation`.
+    pub const DEVICE_FOR_UID: u32 = fourcc(b"duid");
+    /// `kAudioHardwarePropertyTranslateUIDToDevice`: the UID is the qualifier.
+    pub const TRANSLATE_UID_TO_DEVICE: u32 = fourcc(b"uidd");
 
     // On a device.
     pub const NAME: u32 = fourcc(b"lnam");
@@ -99,6 +109,16 @@ const _: () = assert!(size_of::<Address>() == 12);
 struct ValueRange {
     minimum: f64,
     maximum: f64,
+}
+
+/// `AudioValueTranslation`: a value to look up and where its answer goes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ValueTranslation {
+    input: *const c_void,
+    input_size: u32,
+    output: *mut c_void,
+    output_size: u32,
 }
 
 /// What a device is, as SDL reports it.
@@ -441,7 +461,7 @@ fn channel_labels(channels: u32) -> &'static [u32] {
 ///
 /// Programs size their speaker setup from this rather than from the stream
 /// configuration, and one refused falls back to whatever was on its stack.
-fn preferred_channel_layout(device: &Device) -> Vec<u8> {
+pub(crate) fn preferred_channel_layout(device: &Device) -> Vec<u8> {
     let channels = device.channels;
     let labels = channel_labels(channels);
     let count = (channels as usize).min(labels.len());
@@ -499,6 +519,9 @@ fn system_property(selector: u32) -> Option<Vec<u8>> {
         // `kAudioObjectUnknown` when there is nothing to record from: a caller
         // checks for it before opening an input.
         selector::DEFAULT_INPUT_DEVICE => as_bytes(&input().map_or(0, |d| d.id)).to_vec(),
+        // Only the sizes: [`device_with_uid`] has the caller's string.
+        selector::DEVICE_FOR_UID => vec![0; size_of::<ValueTranslation>()],
+        selector::TRANSLATE_UID_TO_DEVICE => as_bytes(&UNKNOWN_OBJECT).to_vec(),
         _ => return None,
     })
 }
@@ -579,6 +602,35 @@ fn device_property(device: &'static Device, address: &Address) -> Option<Vec<u8>
     })
 }
 
+/// The device whose UID is the `CFString` at `uid`, or `kAudioObjectUnknown`.
+///
+/// # Safety
+///
+/// `uid` is null or points at a string of `size` bytes' worth of reference.
+unsafe fn device_with_uid(uid: *const c_void, size: u32) -> ObjectId {
+    if uid.is_null() || (size as usize) < size_of::<CFTypeRef>() {
+        return UNKNOWN_OBJECT;
+    }
+    // SAFETY: the caller's obligation.
+    let wanted = unsafe { uid.cast::<CFTypeRef>().read_unaligned() };
+    if wanted.is_null() {
+        return UNKNOWN_OBJECT;
+    }
+    [Some(output()), input()]
+        .into_iter()
+        .flatten()
+        .find(|device| {
+            let uid = corefoundation::string::from_bytes(device.uid.as_bytes(), false);
+            // SAFETY: two live strings, the second made just above.
+            unsafe {
+                let same = corefoundation::api::CFEqual(wanted, uid) != 0;
+                corefoundation::api::CFRelease(uid);
+                same
+            }
+        })
+        .map_or(UNKNOWN_OBJECT, |device| device.id)
+}
+
 /// `OSStatus AudioObjectGetPropertyData(AudioObjectID, const
 /// AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *)`
 ///
@@ -589,8 +641,8 @@ fn device_property(device: &'static Device, address: &Address) -> Option<Vec<u8>
 pub unsafe extern "C" fn AudioObjectGetPropertyData(
     object: ObjectId,
     address: *const Address,
-    _qualifier_size: u32,
-    _qualifier: *const c_void,
+    qualifier_size: u32,
+    qualifier: *const c_void,
     size: *mut u32,
     data: *mut c_void,
 ) -> i32 {
@@ -600,6 +652,27 @@ pub unsafe extern "C" fn AudioObjectGetPropertyData(
     let address = unsafe { *address };
     if !known(object) {
         return BAD_OBJECT;
+    }
+    if object == SYSTEM_OBJECT && !data.is_null() && !size.is_null() {
+        // SAFETY: each property's documented qualifier and data.
+        unsafe {
+            match address.selector {
+                selector::TRANSLATE_UID_TO_DEVICE => {
+                    let id = device_with_uid(qualifier, qualifier_size);
+                    return answer(as_bytes(&id), data, size);
+                }
+                selector::DEVICE_FOR_UID => {
+                    if (*size as usize) < size_of::<ValueTranslation>() {
+                        return BAD_PROPERTY_SIZE;
+                    }
+                    let translation = data.cast::<ValueTranslation>().read_unaligned();
+                    let id = device_with_uid(translation.input, translation.input_size);
+                    let mut room = translation.output_size;
+                    return answer(as_bytes(&id), translation.output, &mut room);
+                }
+                _ => {}
+            }
+        }
     }
     match property(object, &address) {
         Some(bytes) => unsafe { answer(&bytes, data, size) },
@@ -972,6 +1045,19 @@ pub unsafe extern "C" fn AudioHardwareAddPropertyListener(
     }
 }
 
+/// `OSStatus AudioHardwareRemovePropertyListener(AudioHardwarePropertyID,
+/// AudioHardwarePropertyListenerProc)`, for what
+/// [`AudioHardwareAddPropertyListener`] accepted.
+pub unsafe extern "C" fn AudioHardwareRemovePropertyListener(
+    _selector: u32,
+    listener: *const c_void,
+) -> i32 {
+    match listener.is_null() {
+        true => crate::status::PARAM_ERROR,
+        false => SUCCESS,
+    }
+}
+
 /// `OSStatus AudioDeviceGetPropertyInfo(AudioDeviceID, UInt32 inChannel,
 /// Boolean isInput, AudioDevicePropertyID, UInt32 *, Boolean *)`
 ///
@@ -1193,14 +1279,7 @@ fn list_over(channels: u32, bytes: &mut [u8]) -> AudioBufferList {
 
 /// The time an `IOProc` is told it is, `frames` into its stream.
 fn timestamp(frames: u64) -> TimeStamp {
-    TimeStamp {
-        sample_time: frames as f64,
-        host_time: crate::host_time(),
-        rate_scalar: 1.0,
-        // `kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid`.
-        flags: 1 | 2,
-        ..TimeStamp::default()
-    }
+    TimeStamp::now(frames as f64)
 }
 
 /// SDL wants more bytes: call the guest's `IOProc` for them.
@@ -1325,6 +1404,60 @@ unsafe extern "C" fn capture(
         };
         registration.rendered += frames as u64;
     }
+}
+
+/// `OSStatus AudioHardwareCreateAggregateDevice(CFDictionaryRef, AudioObjectID *)`
+///
+/// Refused, as each of these is: SDL has no device made of others and no way to
+/// listen to another program.
+///
+/// # Safety
+///
+/// `out` is null or writable.
+pub unsafe extern "C" fn AudioHardwareCreateAggregateDevice(
+    _description: *const c_void,
+    out: *mut u32,
+) -> i32 {
+    if !out.is_null() {
+        // SAFETY: writable, per the caller; zero is `kAudioObjectUnknown`.
+        unsafe { out.write(0) };
+    }
+    UNSUPPORTED
+}
+
+/// `OSStatus AudioHardwareDestroyAggregateDevice(AudioObjectID)`
+pub extern "C" fn AudioHardwareDestroyAggregateDevice(_device: u32) -> i32 {
+    UNSUPPORTED
+}
+
+/// `OSStatus AudioHardwareCreateProcessTap(CATapDescription *, AudioObjectID *)`
+///
+/// # Safety
+///
+/// As [`AudioHardwareCreateAggregateDevice`].
+pub unsafe extern "C" fn AudioHardwareCreateProcessTap(
+    description: *const c_void,
+    out: *mut u32,
+) -> i32 {
+    // SAFETY: the caller's obligation, unchanged.
+    unsafe { AudioHardwareCreateAggregateDevice(description, out) }
+}
+
+/// `OSStatus AudioHardwareDestroyProcessTap(AudioObjectID)`
+pub extern "C" fn AudioHardwareDestroyProcessTap(_tap: u32) -> i32 {
+    UNSUPPORTED
+}
+
+/// `OSStatus AudioDeviceDuck(AudioDeviceID, Float32 level, const AudioTimeStamp *,
+/// Float32 ramp)`: how loud the other programs may be. Nothing here turns them
+/// down, so there is nothing to turn back up.
+pub extern "C" fn AudioDeviceDuck(
+    _device: u32,
+    _level: f32,
+    _start: *const c_void,
+    _ramp: f32,
+) -> i32 {
+    0
 }
 
 #[cfg(test)]
@@ -1646,5 +1779,55 @@ mod tests {
                 (&default as *const u32).cast(),
             )
         };
+    }
+
+    #[test]
+    fn a_device_is_found_by_its_uid_and_an_unknown_uid_is_no_device() {
+        for (uid, expected) in [(output().uid, OUTPUT_DEVICE), ("nope", UNKNOWN_OBJECT)] {
+            let uid = corefoundation::string::from_bytes(uid.as_bytes(), false);
+            let mut found = u32::MAX;
+            let mut translation = ValueTranslation {
+                input: (&raw const uid).cast(),
+                input_size: size_of::<CFTypeRef>() as u32,
+                output: (&raw mut found).cast(),
+                output_size: size_of::<ObjectId>() as u32,
+            };
+            let mut size = size_of::<ValueTranslation>() as u32;
+            let mut address = Address {
+                selector: selector::DEVICE_FOR_UID,
+                scope: scope::GLOBAL,
+                element: 0,
+            };
+            // SAFETY: a live translation of the size given.
+            let status = unsafe {
+                AudioObjectGetPropertyData(
+                    SYSTEM_OBJECT,
+                    &address,
+                    0,
+                    std::ptr::null(),
+                    &mut size,
+                    (&raw mut translation).cast(),
+                )
+            };
+            assert_eq!((status, found), (SUCCESS, expected));
+
+            address.selector = selector::TRANSLATE_UID_TO_DEVICE;
+            let mut size = size_of::<ObjectId>() as u32;
+            found = u32::MAX;
+            // SAFETY: the UID as the qualifier, and a writable identifier.
+            let status = unsafe {
+                AudioObjectGetPropertyData(
+                    SYSTEM_OBJECT,
+                    &address,
+                    size_of::<CFTypeRef>() as u32,
+                    (&raw const uid).cast(),
+                    &mut size,
+                    (&raw mut found).cast(),
+                )
+            };
+            assert_eq!((status, found), (SUCCESS, expected));
+            // SAFETY: made above.
+            unsafe { corefoundation::api::CFRelease(uid) };
+        }
     }
 }

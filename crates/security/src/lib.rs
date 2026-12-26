@@ -1,5 +1,8 @@
+pub mod authorization;
 pub mod codesign;
+pub mod file_keychain;
 pub mod keychain;
+pub mod keys;
 mod requirement;
 pub mod status;
 pub mod task;
@@ -7,8 +10,11 @@ pub mod transport;
 pub mod trust;
 
 exports::group! {
+    authorization,
     codesign,
+    file_keychain,
     keychain,
+    keys,
     status,
     task,
     transport,

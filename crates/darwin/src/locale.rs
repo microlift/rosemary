@@ -63,12 +63,12 @@ pub(crate) fn all_mask() -> libc::c_int {
     {
         libc::LC_ALL_MASK
     }
-    #[cfg(all(not(target_os = "macos"), target_env = "gnu"))]
+    #[cfg(all(not(target_os = "macos"), any(target_env = "gnu", windows)))]
     {
         libc::LC_ALL_MASK
     }
     // FIXME (ACCURACY): musl doesn't export this..?
-    #[cfg(all(not(target_os = "macos"), not(target_env = "gnu")))]
+    #[cfg(all(not(target_os = "macos"), not(any(target_env = "gnu", windows))))]
     {
         0x7fff_ffff
     }

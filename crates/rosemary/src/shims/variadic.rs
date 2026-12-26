@@ -358,7 +358,9 @@ fn install_object_lists() {
 /// object. Darwin's AArch64 ABI puts every variadic argument on the stack.
 #[cfg(target_arch = "aarch64")]
 const TAIL_REGISTERS: usize = 0;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(windows)]
+const TAIL_REGISTERS: usize = 1;
+#[cfg(not(any(target_arch = "aarch64", windows)))]
 const TAIL_REGISTERS: usize = 3;
 
 /// Collect the list up to its nil and send the counted method.
@@ -439,7 +441,25 @@ unsafe extern "C" fn list_trampoline() {
     )
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(windows)]
+#[unsafe(naked)]
+unsafe extern "C" fn list_trampoline() {
+    core::arch::naked_asm!(
+        // r9's place in the caller's home area is next to the stack's arguments.
+        "mov  [rsp + 32], r9",
+        "lea  r9, [rsp + 32]",
+        "lea  rax, [rsp + 40]",
+        // The service's fifth argument, above a home area of its own.
+        "sub  rsp, 40",
+        "mov  [rsp + 32], rax",
+        "call {service}",
+        "add  rsp, 40",
+        "ret",
+        service = sym list_service,
+    )
+}
+
+#[cfg(not(any(target_arch = "aarch64", windows)))]
 #[unsafe(naked)]
 unsafe extern "C" fn list_trampoline() {
     core::arch::naked_asm!(

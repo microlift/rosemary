@@ -5,8 +5,6 @@
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU32;
 
-use rustix::time::ClockId;
-
 use crate::wait_word::{self, Scope, WakeCount};
 
 /// The operation, in the low byte of the first argument. From `<sys/ulock.h>`.
@@ -229,9 +227,20 @@ pub unsafe extern "C" fn wake(operation: u32, addr: *mut c_void, _wake_value: u6
 
 #[inline]
 fn monotonic_nanoseconds() -> u64 {
+    #[cfg(unix)]
     let now = {
         let _host = crate::syscall::ScopedHostSyscallContext::new();
-        rustix::time::clock_gettime(ClockId::Monotonic)
+        rustix::time::clock_gettime(rustix::time::ClockId::Monotonic)
+    };
+    #[cfg(windows)]
+    let now = {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a structure of this function's own.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        now
     };
     (now.tv_sec as u64)
         .saturating_mul(1_000_000_000)
@@ -320,13 +329,13 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "must not block forever"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             assert_eq!(rc, -1);
             assert_eq!(crate::errno::get(), libc::ETIMEDOUT);
             crate::errno::set(0);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = rc;
     }
 
@@ -344,7 +353,7 @@ mod tests {
 
     /// Darwin's callers read `ENOENT` as "nobody was waiting" and skip work on it.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn waking_nobody_says_so() {
         let word = AtomicU32::new(0);
         // SAFETY: a live local.
@@ -376,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn an_absolute_deadline_is_not_treated_as_a_relative_timeout() {
         let word = AtomicU32::new(3);
         let past = monotonic_nanoseconds().saturating_sub(1);

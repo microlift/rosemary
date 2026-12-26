@@ -202,6 +202,7 @@ fn parse_kernel(
         });
         if let Some((kind, index, access)) = parse_resource_attribute(attribute, declaration, &ty) {
             resources.push(Resource {
+                gate: None,
                 argument,
                 kind,
                 index,
@@ -293,6 +294,7 @@ fn parse_kernel(
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,

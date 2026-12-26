@@ -536,6 +536,33 @@ impl PathData {
         self.close();
     }
 
+    /// An arc from `start` to `end` degrees, joined to the current point by a
+    /// line when there is one.
+    fn append_arc(&mut self, center: NSPoint, radius: f64, start: f64, end: f64, clockwise: bool) {
+        /// How far apart the points along the arc are.
+        const STEP: f64 = 5.0;
+        // The way round the arc goes, less than a turn unless it is a whole one.
+        let mut sweep = (end - start) % 360.0;
+        match clockwise {
+            false if sweep < 0.0 => sweep += 360.0,
+            true if sweep > 0.0 => sweep -= 360.0,
+            _ if sweep == 0.0 && end != start => sweep = if clockwise { -360.0 } else { 360.0 },
+            _ => {}
+        }
+        let steps = (sweep.abs() / STEP).ceil().max(1.0) as usize;
+        for step in 0..=steps {
+            let angle = (start + sweep * step as f64 / steps as f64).to_radians();
+            let point = [
+                center.x + radius * angle.cos(),
+                center.y + radius * angle.sin(),
+            ];
+            match step == 0 && self.subpaths.last().is_none_or(|subpath| subpath.closed) {
+                true => self.move_to(point),
+                false => self.line_to(point),
+            }
+        }
+    }
+
     fn append_oval(&mut self, rect: NSRect) {
         let (cx, cy) = (
             rect.origin.x + rect.size.width / 2.0,
@@ -768,6 +795,29 @@ unsafe extern "C" fn append_oval(receiver: Id, _sel: Sel, rect: NSRect) {
     data(receiver).append_oval(rect);
 }
 
+unsafe extern "C" fn append_arc(
+    receiver: Id,
+    _sel: Sel,
+    center: NSPoint,
+    radius: f64,
+    start: f64,
+    end: f64,
+    clockwise: u8,
+) {
+    data(receiver).append_arc(center, radius, start, end, clockwise != 0);
+}
+
+unsafe extern "C" fn append_arc_counterclockwise(
+    receiver: Id,
+    _sel: Sel,
+    center: NSPoint,
+    radius: f64,
+    start: f64,
+    end: f64,
+) {
+    data(receiver).append_arc(center, radius, start, end, false);
+}
+
 unsafe extern "C" fn append_path(receiver: Id, _sel: Sel, other: Id) {
     if other.is_null() {
         return;
@@ -868,6 +918,8 @@ pub(crate) fn install() {
         "appendBezierPathWithRect:" => append_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "appendBezierPathWithRoundedRect:xRadius:yRadius:" => append_rounded_rect, c"v64@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16d48d56";
         "appendBezierPathWithOvalInRect:" => append_oval, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+        "appendBezierPathWithArcWithCenter:radius:startAngle:endAngle:clockwise:" => append_arc, c"v60@0:8{CGPoint=dd}16d32d40d48c56";
+        "appendBezierPathWithArcWithCenter:radius:startAngle:endAngle:" => append_arc_counterclockwise, c"v56@0:8{CGPoint=dd}16d32d40d48";
         "appendBezierPath:" => append_path, c"v24@0:8@16";
         "removeAllPoints" => remove_all_points, c"v16@0:8";
         "isEmpty" => is_empty, c"c16@0:8";

@@ -51,7 +51,7 @@ pub fn bytes(mib: &[libc::c_int]) -> io::Result<Vec<u8>> {
         }
         needed = length.max(bytes.len().saturating_mul(2));
     }
-    Err(io::Error::from_raw_os_error(libc::ENOMEM))
+    Err(libc::os::error::from_errno(libc::ENOMEM))
 }
 
 /// A named key's answer as a plain value.

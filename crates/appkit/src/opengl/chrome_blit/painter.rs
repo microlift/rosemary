@@ -6,7 +6,7 @@
 //! NVIDIA's driver finishes all of its work before it deletes a texture in
 //! memory of another API's, which would make every frame wait for the GPU.
 
-use std::os::fd::OwnedFd;
+use libc::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use super::*;

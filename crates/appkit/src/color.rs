@@ -145,7 +145,7 @@ static NAMED: &[(&str, f64, f64, f64, f64)] = &[
     ("unemphasizedSelectedTextColor", 0.0, 0.0, 0.0, 1.0),
     // The focus ring is drawn over what it surrounds, so its alpha is part of
     // the colour rather than something the caller applies.
-    ("keyboardFocusIndicatorColor", 0.0, 0.37, 0.89, 0.25),
+    ("keyboardFocusIndicatorColor", 0.0, 0.40, 0.96, 0.5),
     ("linkColor", 0.0, 0.41, 0.85, 1.0),
     ("shadowColor", 0.0, 0.0, 0.0, 1.0),
     ("highlightColor", 1.0, 1.0, 1.0, 1.0),
@@ -180,7 +180,7 @@ static NAMED: &[(&str, f64, f64, f64, f64)] = &[
     ("systemIndigoColor", 0.35, 0.34, 0.84, 1.0),
     ("systemBrownColor", 0.64, 0.52, 0.37, 1.0),
     ("systemGrayColor", 0.56, 0.56, 0.58, 1.0),
-    ("controlAccentColor", 0.0, 0.39, 0.88, 1.0),
+    ("controlAccentColor", 0.0, 0.48, 1.0, 1.0),
     ("blackColor", 0.0, 0.0, 0.0, 1.0),
     ("whiteColor", 1.0, 1.0, 1.0, 1.0),
     ("clearColor", 0.0, 0.0, 0.0, 0.0),
@@ -218,9 +218,23 @@ unsafe extern "C" fn named(_class: Id, sel: Sel) -> Id {
     }
 }
 
-/// The gray and alpha a semantic colour has in the dark appearance, or `None`
+/// The straight RGBA a semantic colour has in the dark appearance, or `None`
 /// for one that looks the same in both.
-fn dark_variant(name: &str) -> Option<(f64, f64)> {
+fn dark_variant(name: &str) -> Option<(f64, f64, f64, f64)> {
+    match name {
+        // The blue accent's, as the light values are.
+        "selectedTextBackgroundColor" | "selectedControlColor" => Some((0.25, 0.39, 0.55, 1.0)),
+        "selectedContentBackgroundColor" | "alternateSelectedControlColor" => {
+            Some((0.0, 0.35, 0.82, 1.0))
+        }
+        "keyboardFocusIndicatorColor" => Some((0.10, 0.66, 1.0, 0.5)),
+        "linkColor" => Some((0.25, 0.61, 1.0, 1.0)),
+        _ => dark_gray(name).map(|(gray, alpha)| (gray, gray, gray, alpha)),
+    }
+}
+
+/// The gray and alpha of a dark variant that has no hue.
+fn dark_gray(name: &str) -> Option<(f64, f64)> {
     match name {
         "textColor"
         | "labelColor"
@@ -258,8 +272,8 @@ pub(crate) fn named_components(name: &str) -> Option<(f64, f64, f64, f64)> {
 }
 
 fn components_in(name: &str, dark: bool) -> Option<(f64, f64, f64, f64)> {
-    if let Some((gray, alpha)) = dark_variant(name).filter(|_| dark) {
-        return Some((gray, gray, gray, alpha));
+    if let Some(components) = dark_variant(name).filter(|_| dark) {
+        return Some(components);
     }
     NAMED
         .iter()
@@ -305,6 +319,23 @@ unsafe extern "C" fn color_named_bundle(_class: Id, _sel: Sel, name: Id, bundle:
         Some([r, g, b, a]) => make(r, g, b, a),
         None => std::ptr::null_mut(),
     }
+}
+
+/// `+colorWithCatalogName:colorName:`: a system colour by name, or nil for a
+/// catalog other than the system's or a colour it does not have.
+unsafe extern "C" fn color_with_catalog_name(_class: Id, _sel: Sel, catalog: Id, name: Id) -> Id {
+    const SYSTEM: &[u8] = b"System";
+    // SAFETY: NSStrings or nil.
+    let (catalog, name) = unsafe {
+        (
+            foundation::string::bytes(catalog),
+            foundation::string::bytes(name),
+        )
+    };
+    if catalog != SYSTEM {
+        return std::ptr::null_mut();
+    }
+    named_color(&String::from_utf8_lossy(&name)).unwrap_or(std::ptr::null_mut())
 }
 
 unsafe extern "C" fn color_named(class: Id, sel: Sel, name: Id) -> Id {
@@ -657,6 +688,7 @@ pub(crate) fn install() {
     }
     class_methods!(class, {
         "currentControlTint" => current_control_tint, c"Q16@0:8";
+        "colorWithCatalogName:colorName:" => color_with_catalog_name, c"@32@0:8@16@24";
         "colorNamed:" => color_named, c"@24@0:8@16";
         "colorNamed:bundle:" => color_named_bundle, c"@32@0:8@16@24";
         "controlAlternatingRowBackgroundColors" => alternating_row_colors, c"@16@0:8";

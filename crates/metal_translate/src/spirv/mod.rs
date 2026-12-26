@@ -61,6 +61,8 @@ pub struct TargetProfile {
     pub multi_viewport: bool,
     pub shader_output_viewport_index: bool,
     pub demote_to_helper_invocation: bool,
+    /// `VK_EXT_shader_stencil_export`.
+    pub shader_stencil_export: bool,
     /// Vulkan 1.1 subgroup operations support `GroupNonUniform` when the
     /// physical device reports the basic operation for the shader stage.
     pub group_non_uniform: bool,
@@ -108,6 +110,7 @@ impl TargetProfile {
             multi_viewport: false,
             shader_output_viewport_index: false,
             demote_to_helper_invocation: false,
+            shader_stencil_export: false,
             group_non_uniform: false,
             image_1d: true,
             image_query: true,
@@ -146,6 +149,7 @@ impl TargetProfile {
                 self.shader_output_viewport_index && self.vulkan_version < (1, 2)
             }
             "DemoteToHelperInvocation" => self.demote_to_helper_invocation,
+            "StencilExportEXT" => self.shader_stencil_export,
             "GroupNonUniform" => self.group_non_uniform,
             "Image1D" => self.image_1d,
             // Every Vulkan implementation supports texel buffers.
@@ -165,6 +169,7 @@ impl TargetProfile {
                 self.variable_pointers_storage_buffer || self.variable_pointers
             }
             "SPV_EXT_demote_to_helper_invocation" => self.demote_to_helper_invocation,
+            "SPV_EXT_shader_stencil_export" => self.shader_stencil_export,
             "SPV_EXT_shader_viewport_index_layer" => {
                 self.shader_output_viewport_index && self.vulkan_version < (1, 2)
             }
@@ -205,6 +210,10 @@ impl Default for TargetProfile {
 /// dispatch, because Metal names the threadgroup size at dispatch time.
 pub const WORKGROUP_SIZE_SPEC_IDS: [u32; 3] = [0, 1, 2];
 
+/// The specialization constant of a fragment entry point that asks for the
+/// render pass's sample count, which the runtime sets to the pipeline's.
+pub const SAMPLE_COUNT_SPEC_ID: u32 = 3;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequiredFeatures {
     pub capabilities: Vec<String>,
@@ -227,6 +236,9 @@ pub struct ResourceBinding {
     /// For a texture, whether it is a `texture_buffer`: a Vulkan texel
     /// buffer, uniform where `sampled` and storage otherwise.
     pub texel_buffer: bool,
+    /// For a sampled cube texture whose texels are read: the binding takes a
+    /// two-dimensional array view of its faces, which Vulkan can fetch from.
+    pub cube_faces: bool,
     /// Set for a sampler the shader describes itself, which the runtime binds.
     pub inline_sampler: Option<crate::ir::InlineSampler>,
     /// Byte offset of an indirect resource in the Metal buffer at this index.
@@ -239,6 +251,8 @@ pub struct EntryArtifact {
     pub stage: Stage,
     pub words: Vec<u32>,
     pub resources: Vec<ResourceBinding>,
+    /// The argument buffers the function takes.
+    pub argument_buffers: Vec<crate::ir::ArgumentBuffer>,
     pub required: RequiredFeatures,
     /// A vertex function's attributes, for `-[MTLFunction vertexAttributes]`.
     pub vertex_inputs: Vec<StageVariable>,
@@ -483,6 +497,11 @@ fn emit_entry(
             .builder
             .execution_mode(function_id, ExecutionMode::DepthReplacing, []);
     }
+    if emitter.writes_stencil {
+        emitter
+            .builder
+            .execution_mode(function_id, ExecutionMode::StencilRefReplacingEXT, []);
+    }
     // Reflection is read from the completed module, so every declaration made
     // by any emitter path is reported without a second feature list to update.
     let module = emitter.builder.module();
@@ -507,6 +526,7 @@ fn emit_entry(
         .map_err(|error| emission(format!("emitted SPIR-V could not be parsed: {error}")))?;
     let (vertex_inputs, varyings) = interface_reflection(entry, function);
     Ok(EntryArtifact {
+        argument_buffers: entry.argument_buffers.clone(),
         name: function.name.clone(),
         stage: entry.stage,
         words,

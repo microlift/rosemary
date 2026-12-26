@@ -1,8 +1,9 @@
+use libc::os::error::ErrorExt;
+use libc::os::fs::Metadata;
+use libc::os::fs::{MetadataExt, OpenOptionsExt};
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::Metadata;
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::format::manifest::{Entry, Kind, Manifest};
@@ -125,14 +126,14 @@ pub fn compare(
             continue;
         }
         let at = host(root, path);
-        let meta = match std::fs::symlink_metadata(&at) {
+        let meta = match libc::os::fs::symlink_metadata(&at) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 problems.push(problem(Difference::Missing, path, ""));
                 continue;
             }
             // A parent that is a file, not a directory: the path cannot exist.
-            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+            Err(e) if e.errno() == Some(libc::ENOTDIR) => {
                 problems.push(problem(Difference::Missing, path, ""));
                 continue;
             }
@@ -166,7 +167,7 @@ fn check(
                 problems.push(problem(Difference::WrongType, path, "expected a directory"));
                 return Ok(false);
             }
-            if mode != *expected {
+            if mode != libc::os::fs::kept_mode(*expected, file_type.is_dir()) {
                 problems.push(problem(
                     Difference::Mode,
                     path,
@@ -196,7 +197,7 @@ fn check(
             } else if hash_nofollow(at)?.as_deref() != Some(sha256.as_str()) {
                 problems.push(problem(Difference::Modified, path, "content differs"));
             }
-            if mode != *expected {
+            if mode != libc::os::fs::kept_mode(*expected, file_type.is_dir()) {
                 problems.push(problem(
                     Difference::Mode,
                     path,
@@ -209,7 +210,7 @@ fn check(
                 problems.push(problem(Difference::WrongType, path, "expected a symlink"));
                 return Ok(false);
             }
-            let actual = std::fs::read_link(at)?;
+            let actual = libc::os::fs::read_link(at)?;
             if actual.as_os_str().as_encoded_bytes() != target.as_bytes() {
                 problems.push(problem(
                     Difference::Modified,
@@ -232,7 +233,7 @@ fn hash_nofollow(at: &Path) -> io::Result<Option<String>> {
         .open(at)
     {
         Ok(file) => file,
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(e) if e.errno() == Some(libc::ELOOP) => return Ok(None),
         Err(e) => return Err(e),
     };
     if !file.metadata()?.file_type().is_file() {
@@ -292,7 +293,6 @@ pub fn counts(problems: &[Problem]) -> [usize; 5] {
 pub(crate) mod tests {
     use super::*;
     use crate::format::manifest::tests::sample;
-    use std::os::unix::fs::PermissionsExt;
 
     pub(crate) fn scratch(name: &str) -> PathBuf {
         let at =
@@ -314,14 +314,14 @@ pub(crate) mod tests {
             match &entry.kind {
                 Kind::Directory { mode, .. } => {
                     std::fs::create_dir(&at).unwrap();
-                    std::fs::set_permissions(&at, std::fs::Permissions::from_mode(*mode)).unwrap();
+                    libc::os::fs::set_mode(&at, *mode).unwrap();
                 }
                 Kind::File { mode, .. } => {
                     let content = files.iter().find(|(p, _)| *p == entry.path).unwrap().1;
                     std::fs::write(&at, content).unwrap();
-                    std::fs::set_permissions(&at, std::fs::Permissions::from_mode(*mode)).unwrap();
+                    libc::os::fs::set_mode(&at, *mode).unwrap();
                 }
-                Kind::Symlink { target } => std::os::unix::fs::symlink(target, &at).unwrap(),
+                Kind::Symlink { target } => libc::os::fs::symlink(target, &at).unwrap(),
             }
         }
         manifest
@@ -357,28 +357,26 @@ pub(crate) mod tests {
         std::fs::remove_file(root.join("usr/share/doc/readme")).unwrap();
         // Retargeted.
         std::fs::remove_file(root.join("usr/lib/libB.dylib")).unwrap();
-        std::os::unix::fs::symlink("data.txt", root.join("usr/lib/libB.dylib")).unwrap();
+        libc::os::fs::symlink("data.txt", root.join("usr/lib/libB.dylib")).unwrap();
         // chmod.
-        std::fs::set_permissions(
-            root.join("usr/share"),
-            std::fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
+        libc::os::fs::set_mode(root.join("usr/share"), 0o700).unwrap();
         // Unexpected.
         std::fs::write(root.join("usr/lib/mine.dylib"), b"mine").unwrap();
 
         let found = compare(&root, &manifest, false, &Scope::All).unwrap();
-        assert_eq!(
-            kinds(&found),
-            [
-                (Difference::Modified, "/usr/lib/data.txt"),
-                (Difference::Modified, "/usr/lib/libA.dylib"),
-                (Difference::Modified, "/usr/lib/libB.dylib"),
-                (Difference::Mode, "/usr/share"),
-                (Difference::Missing, "/usr/share/doc/readme"),
-                (Difference::Unexpected, "/usr/lib/mine.dylib"),
-            ]
-        );
+        let mut expected = vec![
+            (Difference::Modified, "/usr/lib/data.txt"),
+            (Difference::Modified, "/usr/lib/libA.dylib"),
+            (Difference::Modified, "/usr/lib/libB.dylib"),
+            (Difference::Mode, "/usr/share"),
+            (Difference::Missing, "/usr/share/doc/readme"),
+            (Difference::Unexpected, "/usr/lib/mine.dylib"),
+        ];
+        // A host that keeps no such mode has none to damage.
+        expected.retain(|(kind, _)| {
+            *kind != Difference::Mode || libc::os::fs::kept_mode(0o700, true) == 0o700
+        });
+        assert_eq!(kinds(&found), expected);
         // A prefix full of user files does not report the last one.
         let found = compare(&root, &manifest, true, &Scope::All).unwrap();
         assert!(found.iter().all(|p| p.kind != Difference::Unexpected));
@@ -394,7 +392,7 @@ pub(crate) mod tests {
         let copy = scratch("verify-follow-copy");
         materialise_sample(&copy);
         std::fs::remove_dir_all(root.join("usr/lib")).unwrap();
-        std::os::unix::fs::symlink(copy.join("usr/lib"), root.join("usr/lib")).unwrap();
+        libc::os::fs::symlink(copy.join("usr/lib"), root.join("usr/lib")).unwrap();
 
         let found = compare(&root, &manifest, true, &Scope::All).unwrap();
         assert_eq!(
@@ -408,7 +406,7 @@ pub(crate) mod tests {
         );
         // A file swapped for a symlink to its own pristine content likewise.
         std::fs::remove_file(root.join("usr/share/doc/readme")).unwrap();
-        std::os::unix::fs::symlink(
+        libc::os::fs::symlink(
             copy.join("usr/share/doc/readme"),
             root.join("usr/share/doc/readme"),
         )

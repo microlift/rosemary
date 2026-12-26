@@ -52,6 +52,7 @@ pub const MACH_MSG_VM_KERNEL: i32 = 0x400;
 /// `bootstrap_*`, a third numbering again, and the one `bootstrap_strerror`
 /// names.
 pub const BOOTSTRAP_SUCCESS: i32 = 0;
+pub const BOOTSTRAP_NOT_PRIVILEGED: i32 = 1100;
 pub const BOOTSTRAP_NAME_IN_USE: i32 = 1101;
 pub const BOOTSTRAP_UNKNOWN_SERVICE: i32 = 1102;
 pub const BOOTSTRAP_NO_MEMORY: i32 = 1105;
@@ -130,6 +131,7 @@ pub extern "C" fn mach_error_string(code: i32) -> *const c_char {
 pub extern "C" fn bootstrap_strerror(code: i32) -> *const c_char {
     let text = match code {
         BOOTSTRAP_SUCCESS => c"Success",
+        BOOTSTRAP_NOT_PRIVILEGED => c"Permission denied",
         BOOTSTRAP_NAME_IN_USE => c"Service name already exists",
         BOOTSTRAP_UNKNOWN_SERVICE => c"Unknown service name",
         BOOTSTRAP_NO_MEMORY => c"Out of memory",

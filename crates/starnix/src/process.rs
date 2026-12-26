@@ -172,7 +172,7 @@ pub struct Audit {
 #[inline]
 #[must_use]
 pub fn me() -> i32 {
-    rustix::process::getpid().as_raw_pid()
+    std::process::id() as i32
 }
 
 pub fn identity(pid: i32) -> Option<Identity> {
@@ -230,7 +230,13 @@ pub fn command_line(pid: i32) -> Option<Vec<u8>> {
 
 /// This process's open descriptors, in fd order.
 pub fn descriptors() -> io::Result<Vec<Descriptor>> {
-    let mut fds = sys::descriptors()?;
+    descriptors_of(me())
+}
+
+/// `pid`'s open descriptors, in fd order. A host that shows only this
+/// process's refuses any other with `Unsupported`.
+pub fn descriptors_of(pid: i32) -> io::Result<Vec<Descriptor>> {
+    let mut fds = sys::descriptors(pid)?;
     fds.sort_by_key(|entry| entry.fd);
     Ok(fds)
 }
@@ -283,6 +289,26 @@ pub struct InUse {
     pub mapped: Vec<FileId>,
 }
 
+/// Whether a process here can `fork`.
+pub const CAN_FORK: bool = sys::CAN_FORK;
+
+/// Runs `command`, a program that calls [`detach`], and returns once it has
+/// left this process's session.
+///
+/// Its first half has exited by then, so no zombie is left behind in a guest
+/// that never reaps children it did not make.
+pub fn start_detached(command: &mut std::process::Command) -> io::Result<()> {
+    sys::start_detached(command)
+}
+
+/// Leaves the caller's session and process group, as a daemon does: one started
+/// from a terminal must not die with it or take its signals.
+///
+/// Returns in the daemon only. Call it before this process starts a thread.
+pub fn detach() -> io::Result<()> {
+    sys::detach()
+}
+
 /// The files `pid` is using, or `None` for a process the host does not show
 /// this one. Where the host shows only this process's own, its mappings are
 /// left out.
@@ -293,11 +319,11 @@ pub fn in_use(pid: i32) -> Option<InUse> {
 /// What a host that does not show other processes' files can still tell about
 /// this one's.
 fn own_in_use() -> InUse {
-    use std::os::unix::fs::MetadataExt;
-    let id = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
+    use libc::os::fs::MetadataExt;
+    let id = |meta: libc::os::fs::Metadata| (meta.dev(), meta.ino());
     let directories = [".", "/"]
         .iter()
-        .filter_map(|path| std::fs::metadata(path).ok().map(id))
+        .filter_map(|path| libc::os::fs::metadata(path).ok().map(id))
         .collect();
     let open = descriptors()
         .unwrap_or_default()
@@ -331,14 +357,16 @@ mod tests {
     /// file, and on Linux the executable this test runs from.
     #[test]
     fn a_process_shows_the_files_it_is_using() {
-        use std::os::unix::fs::MetadataExt;
+        use libc::os::fs::MetadataExt;
         let id = |path: &std::path::Path| {
-            let meta = std::fs::metadata(path).unwrap();
+            let meta = libc::os::fs::metadata(path).unwrap();
             (meta.dev(), meta.ino())
         };
         let path = std::env::temp_dir().join(format!("starnix-in-use-{}", std::process::id()));
         let file = std::fs::File::create(&path).unwrap();
         let _cleanup = Cleanup(path.clone());
+        // On Windows a file has a descriptor once it is asked for one.
+        assert!(libc::os::fd::AsRawFd::as_raw_fd(&file) >= 0);
         let used = in_use(me()).unwrap();
         assert!(
             used.directories
@@ -354,8 +382,8 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn another_process_shows_the_files_it_has_open() {
+        use libc::os::fs::MetadataExt;
         use std::io::Write;
-        use std::os::unix::fs::MetadataExt;
         use std::process::{Command, Stdio};
         use std::time::Duration;
 
@@ -366,7 +394,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("starnix-in-use-ext-{}", std::process::id()));
         std::fs::File::create(&path).unwrap();
         let _cleanup = Cleanup(path.clone());
-        let meta = std::fs::metadata(&path).unwrap();
+        let meta = libc::os::fs::metadata(&path).unwrap();
         let expected = (meta.dev(), meta.ino());
 
         let mut child = Command::new("sh")

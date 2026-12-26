@@ -88,7 +88,7 @@ const FD_SETSIZE: c_int = 1024;
 /// a write past a fixed-size set, and a stack set is where that write does
 /// damage.
 fn on_this_stack(fd_set: *const c_void) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", windows, target_os = "freebsd"))]
     {
         // SAFETY: the calling thread's own attributes, read into a local and
         // destroyed afterwards.
@@ -101,7 +101,7 @@ fn on_this_stack(fd_set: *const c_void) -> bool {
                 0 => libc::pthread_attr_get_np(libc::pthread_self(), &mut attr),
                 rc => rc,
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let rc = libc::pthread_getattr_np(libc::pthread_self(), &mut attr);
             if rc != 0 {
                 return true;
@@ -118,7 +118,7 @@ fn on_this_stack(fd_set: *const c_void) -> bool {
             start >= lo && end <= hi
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "freebsd")))]
     {
         let _ = fd_set;
         true
@@ -164,7 +164,7 @@ mod tests {
         assert_eq!(check_fd_set_overflow(3, set.as_ptr().cast(), 0), 1);
         assert_eq!(check_fd_set_overflow(2000, set.as_ptr().cast(), 0), 0);
         assert_eq!(check_fd_set_overflow(2000, set.as_ptr().cast(), 1), 1);
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(target_os = "linux", windows, target_os = "freebsd"))]
         assert_eq!(check_fd_set_overflow(2000, heap.as_ptr().cast(), 0), 1);
         let _ = heap;
     }

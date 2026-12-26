@@ -14,9 +14,9 @@
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+use libc::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::any::Any;
 use std::ffi::c_void;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 

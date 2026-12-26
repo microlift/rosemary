@@ -16,6 +16,12 @@ pub(in crate::msl) enum Pointer {
     /// or, with no index, the first.
     Elements(Place),
     Bytes(Bytes),
+    /// To one object, such as a local passed as an out parameter, which `*`
+    /// names again and nothing steps from.
+    Object(Box<LValue>),
+    /// Into an array that is part of something else, such as a local, at an
+    /// element of it.
+    Into(Box<LValue>, Operand),
 }
 
 impl Pointer {
@@ -23,14 +29,22 @@ impl Pointer {
         match self {
             Pointer::Elements(place) => place.space,
             Pointer::Bytes(bytes) => bytes.space,
+            Pointer::Object(object) | Pointer::Into(object, _) => {
+                object.space().expect("an object in memory")
+            }
         }
     }
 
     /// The type pointed to, as memory holds it.
-    pub fn element(&self) -> &Ty {
+    pub fn element(&self) -> Ty {
         match self {
-            Pointer::Elements(place) => &place.ty,
-            Pointer::Bytes(bytes) => &bytes.ty,
+            Pointer::Elements(place) => place.ty.clone(),
+            Pointer::Bytes(bytes) => bytes.ty.clone(),
+            Pointer::Object(object) => object.ty().in_memory(),
+            Pointer::Into(array, _) => match array.ty() {
+                Ty::Array(element, _) => element.in_memory(),
+                _ => unreachable!("only an array decays"),
+            },
         }
     }
 }
@@ -113,11 +127,13 @@ impl Lowerer<'_, '_> {
                 {
                     Pointer::Elements(place)
                 }
+                Some(LValue::Slot(slot, ty)) => Pointer::Object(Box::new(LValue::Handle(
+                    Box::new(self.slot(slot, line)?),
+                    ty,
+                ))),
+                Some(object) if object.space().is_some() => Pointer::Object(Box::new(object)),
                 _ => {
-                    return Err(syntax_error(
-                        line,
-                        "the address of something other than a buffer's element",
-                    ));
+                    return Err(syntax_error(line, "the address of something not in memory"));
                 }
             },
             ExprKind::PointerCast(space, ty, operand) => {
@@ -135,13 +151,72 @@ impl Lowerer<'_, '_> {
                 let ty = self.resolve(ty, line)?.in_memory();
                 self.cast(pointer, ty, line)?
             }
+            ExprKind::Call {
+                name,
+                template,
+                args,
+            } if self.all_return(name, |ty| matches!(ty, Ty::Pointer(..))) => {
+                let template = self.resolve_args(template, line)?;
+                match self.call_helper(name, &template, args, line)? {
+                    Some(Binding::Pointer(pointer)) => pointer,
+                    _ => return Err(syntax_error(line, format!("{name} gave no pointer"))),
+                }
+            }
             _ => return Ok(None),
         }))
     }
 
+    /// Whether every function a call could mean has such a result.
+    pub(super) fn all_return(&self, name: &str, wanted: impl Fn(&Ty) -> bool) -> bool {
+        let mut helpers = self.helpers(name).peekable();
+        helpers.peek().is_some() && helpers.all(|function| wanted(&function.ret))
+    }
+
+    /// The pointer an expression is where one is needed: an array becomes a
+    /// pointer to its first element.
+    pub(super) fn decayed_pointer(&mut self, expr: &Expr) -> Result<Option<Pointer>> {
+        if let Some(pointer) = self.pointer(expr)? {
+            return Ok(Some(pointer));
+        }
+        Ok(match self.lvalue(expr)? {
+            Some(array)
+                if matches!(array.ty(), Ty::Array(..))
+                    && !self.context.has_handles(&array.ty()) =>
+            {
+                Some(Pointer::Into(Box::new(array), Operand::u32(0)))
+            }
+            _ => None,
+        })
+    }
+
+    /// The pointer `init` gives something of the pointer type `ty`.
+    pub(super) fn typed_pointer(&mut self, init: &Expr, ty: &Ty) -> Result<Pointer> {
+        let line = init.line;
+        let Ty::Pointer(space, pointee) = ty else {
+            unreachable!("a pointer type");
+        };
+        let pointer = self.decayed_pointer(init)?.ok_or_else(|| {
+            syntax_error(
+                line,
+                format!("a {} is given no pointer", expr::describe(ty)),
+            )
+        })?;
+        if pointer.space() != address_space(*space) || pointer.element() != pointee.in_memory() {
+            return Err(syntax_error(
+                line,
+                format!(
+                    "a {} is given a pointer to {}, or to another address space",
+                    expr::describe(ty),
+                    expr::describe(&pointer.element())
+                ),
+            ));
+        }
+        Ok(pointer)
+    }
+
     /// `pointer` viewed as a pointer to `ty`.
     fn cast(&mut self, pointer: Pointer, ty: Ty, line: usize) -> Result<Pointer> {
-        if *pointer.element() == ty {
+        if pointer.element() == ty {
             return Ok(pointer);
         }
         match pointer {
@@ -152,11 +227,11 @@ impl Lowerer<'_, '_> {
                 space: place.space,
                 ty,
             })),
-            Pointer::Elements(place) => Err(syntax_error(
+            pointer => Err(syntax_error(
                 line,
                 format!(
                     "a cast of a pointer to {} to one to {}, which only a buffer of bytes allows",
-                    expr::describe(&place.ty),
+                    expr::describe(&pointer.element()),
                     expr::describe(&ty)
                 ),
             )),
@@ -183,6 +258,11 @@ impl Lowerer<'_, '_> {
                 let offset = self.byte_offset(&bytes, steps, line)?;
                 Pointer::Bytes(bytes.at(offset, bytes.ty.clone()))
             }
+            Pointer::Into(array, at) => Pointer::Into(array, self.add(at, steps)),
+            Pointer::Object(_) if matches!(steps, Operand::Integer { value: 0, .. }) => pointer,
+            Pointer::Object(_) => {
+                return Err(syntax_error(line, "arithmetic on a pointer to one object"));
+            }
         })
     }
 
@@ -201,7 +281,7 @@ impl Lowerer<'_, '_> {
     }
 
     fn element_at(&mut self, pointer: Pointer, index: Operand, line: usize) -> Result<LValue> {
-        if *pointer.element() == Ty::Void {
+        if pointer.element() == Ty::Void {
             return Err(syntax_error(line, "a void pointer dereferenced"));
         }
         Ok(match self.step(pointer, index, line)? {
@@ -214,6 +294,8 @@ impl Lowerer<'_, '_> {
                 ..place
             }),
             Pointer::Bytes(bytes) => LValue::Bytes(bytes),
+            Pointer::Object(object) => *object,
+            Pointer::Into(array, at) => self.array_element(*array, at, line)?,
         })
     }
 
@@ -520,7 +602,7 @@ impl Lowerer<'_, '_> {
     }
 
     /// The sum of two 32-bit integers.
-    fn add(&mut self, lhs: Operand, rhs: Operand) -> Operand {
+    pub(super) fn add(&mut self, lhs: Operand, rhs: Operand) -> Operand {
         match (&lhs, &rhs) {
             (_, Operand::Integer { value: 0, .. }) => lhs,
             (Operand::Integer { value: 0, .. }, _) => rhs,

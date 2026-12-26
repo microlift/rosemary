@@ -490,7 +490,7 @@ unsafe extern "C" fn cell_size_for_bounds(
     // SAFETY: `-intrinsicContentSize` is `NSSize (id, SEL)` on every view.
     let size = unsafe {
         let f: unsafe extern "C" fn(Id, Sel) -> foundation::geometry::NSSize =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<foundation::geometry::NSSize>());
         f(control, objc::sel::get("intrinsicContentSize"))
     };
     foundation::geometry::NSSize {
@@ -1172,7 +1172,9 @@ mod tests {
             send_word(copy, "setStringValue:", long as usize);
             let measure = |cell: Id| {
                 let f: unsafe extern "C" fn(Id, Sel) -> foundation::geometry::NSSize =
-                    std::mem::transmute(objc::msg::entry());
+                    std::mem::transmute(
+                        objc::msg::entry_returning::<foundation::geometry::NSSize>(),
+                    );
                 f(cell, objc::sel::get("cellSize"))
             };
             assert!(measure(copy).width > measure(cell).width);

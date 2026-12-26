@@ -2,6 +2,8 @@
 
 pub mod signal;
 
+pub(crate) use crate::sandbox::none as sandbox;
+
 /// No call reaches this process's memory through the kernel more directly
 /// than a pipe does.
 pub mod memory {
@@ -15,13 +17,13 @@ pub mod memory {
 
     pub(crate) use crate::memory::no_dma_buf as dma_buf;
 
-    pub fn object() -> std::io::Result<std::os::fd::OwnedFd> {
-        use std::os::fd::FromRawFd;
+    pub fn object() -> std::io::Result<libc::os::fd::OwnedFd> {
+        use libc::os::fd::FromRawFd;
         // SAFETY: a NUL-terminated name, which only labels the object.
         match unsafe { libc::memfd_create(c"rosemary-memory-object".as_ptr(), libc::MFD_CLOEXEC) } {
             -1 => Err(std::io::Error::last_os_error()),
             // SAFETY: a descriptor the call just opened.
-            fd => Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }),
+            fd => Ok(unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) }),
         }
     }
 
@@ -252,9 +254,14 @@ pub fn command_line(pid: i32) -> Option<Vec<u8>> {
     sysctl::bytes(&proc_mib(libc::KERN_PROC_ARGS, pid)).ok()
 }
 
-pub fn descriptors() -> io::Result<Vec<Descriptor>> {
-    let bytes = sysctl::bytes(&proc_mib(libc::KERN_PROC_FILEDESC, crate::process::me()))?;
+pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
+    let bytes = sysctl::bytes(&proc_mib(libc::KERN_PROC_FILEDESC, pid))?;
     kinfo::descriptors(&bytes)
+}
+
+/// FIXME (ACCURACY): `KERN_PROC_FILEDESC` holds the endpoints, unread here.
+pub fn internet_socket(_pid: i32, _fd: i32) -> Option<crate::socket::InternetSocket> {
+    None
 }
 
 /// The files `KERN_PROC_VMMAP` shows mapped.
@@ -390,6 +397,11 @@ pub fn cpu_ticks() -> CpuTicks {
     }
 }
 
+/// FIXME (ACCURACY): `kern.cp_times` has them, but is not read.
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    None
+}
+
 pub fn physical_cores() -> Option<u32> {
     sysctl::by_name::<libc::c_int>(c"kern.smp.cores")
         .filter(|&cores| cores > 0)
@@ -512,6 +524,10 @@ pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+pub fn reflink(_: &std::path::Path, _: &std::path::Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub fn errno_location() -> *mut libc::c_int {
     // SAFETY: takes no argument and returns this thread's own slot.
     unsafe { libc::__error() }
@@ -536,7 +552,7 @@ fn xattr_name(name: &CStr) -> io::Result<&CStr> {
         Some(rest) if rest.len() > 1 => {
             Ok(CStr::from_bytes_with_nul(rest).map_err(|_| io::ErrorKind::InvalidInput)?)
         }
-        _ => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+        _ => Err(libc::os::error::from_errno(libc::EOPNOTSUPP)),
     }
 }
 
@@ -576,7 +592,7 @@ fn xattr_get(file: XattrFile<'_>, name: &CStr, buf: &mut [u8]) -> io::Result<usi
         return Ok(length);
     }
     if length > buf.len() {
-        return Err(io::Error::from_raw_os_error(libc::ERANGE));
+        return Err(libc::os::error::from_errno(libc::ERANGE));
     }
     // SAFETY: a buffer of its own length.
     xattr_result(unsafe { xattr_read(file, name, buf.as_mut_ptr().cast(), buf.len()) })

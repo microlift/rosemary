@@ -1,6 +1,6 @@
+use libc::os::fs::{DirBuilderExt, OpenOptionsExt};
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use crate::format::manifest::{Kind, Manifest};
@@ -93,7 +93,7 @@ pub fn extract(artifact: impl Read, dest: &Path, manifest: &Manifest) -> Result<
             if written != size {
                 return Err(Invalid::new(format!("tarball: '{path}' is truncated")));
             }
-            out.set_permissions(std::fs::Permissions::from_mode(mode))
+            libc::os::fs::set_file_mode(&out, mode)
                 .and_then(|()| out.flush())
                 .map_err(|e| Invalid::new(format!("{}: {e}", at.display())))?;
         } else if kind.is_symlink() {
@@ -106,7 +106,7 @@ pub fn extract(artifact: impl Read, dest: &Path, manifest: &Manifest) -> Result<
             let target = std::str::from_utf8(&target)
                 .map_err(|_| Invalid::new(format!("tarball: '{path}' has a non-UTF-8 target")))?;
             check_symlink_target(&path, target, "tarball")?;
-            std::os::unix::fs::symlink(target, &at)
+            libc::os::fs::symlink(target, &at)
                 .map_err(|e| Invalid::new(format!("{}: {e}", at.display())))?;
         } else {
             return Err(Invalid::new(format!(
@@ -116,7 +116,7 @@ pub fn extract(artifact: impl Read, dest: &Path, manifest: &Manifest) -> Result<
         count += 1;
     }
     for (at, mode) in modes.iter().rev() {
-        std::fs::set_permissions(at, std::fs::Permissions::from_mode(*mode))
+        libc::os::fs::set_mode(at, *mode)
             .map_err(|e| Invalid::new(format!("{}: {e}", at.display())))?;
     }
     Ok(count)

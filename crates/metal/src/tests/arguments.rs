@@ -265,6 +265,60 @@ fn argument_buffer_pointers_follow_reencoding_and_offsets() {
 }
 
 #[test]
+fn a_function_encoder_writes_the_layout_the_function_reads() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else { return };
+    let source = "
+        struct Block { float4 pad; uint value; };
+        struct Args { constant Block* blocks[2] [[id(2)]]; uint3 bias [[id(5)]]; device uint* dst [[id(9)]]; };
+        kernel void indirect(constant Args& args [[buffer(3)]]) {
+            args.dst[0] = args.blocks[1]->value + args.bias.z;
+        }";
+    unsafe {
+        let library = source_library(device, source);
+        let name = foundation::string::from_str("indirect");
+        let function = new_function_with_name(library, std::ptr::null(), name);
+        assert!(!function.is_null());
+        assert!(argument::new_function_encoder(function, std::ptr::null(), 0).is_null());
+        let writer = argument::new_function_encoder(function, std::ptr::null(), 3);
+        assert_eq!(send(writer, "device"), device);
+        let length = send_number_result(writer, "encodedLength") as usize;
+        let args = new_buffer(device, std::ptr::null(), length, 0);
+        let (bind, sel) =
+            method::<unsafe extern "C" fn(Id, Sel, Id, u64)>(writer, "setArgumentBuffer:offset:");
+        bind(writer, sel, args, 0);
+        let block = new_buffer(device, std::ptr::null(), 32, 0);
+        let output = new_buffer(device, std::ptr::null(), 16, 0);
+        let word = |buffer: Id, index: usize| {
+            object::body_ref::<resource::Buffer>(buffer)
+                .inner
+                .contents
+                .cast::<u32>()
+                .add(index)
+        };
+        word(block, 4).write(30);
+        set_buffer_at(writer, block, 0, 3);
+        set_buffer_at(writer, output, 0, 9);
+        let (constant, sel) = method::<unsafe extern "C" fn(Id, Sel, u64) -> *mut u32>(
+            writer,
+            "constantDataAtIndex:",
+        );
+        constant(writer, sel, 5).add(2).write(12);
+        let kernel = kernel_from_source(device, source, "indirect");
+        let queue = new_command_queue(device, std::ptr::null());
+        let command = send(queue, "commandBuffer");
+        let encoder = send(command, "computeCommandEncoder");
+        send_with_object(encoder, "setComputePipelineState:", kernel);
+        set_buffer_at(encoder, args, 0, 3);
+        dispatch(encoder, 1);
+        send_void(encoder, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(word(output, 0).read(), 42);
+    }
+}
+
+#[test]
 fn argument_buffer_texture_array_samples_with_indirect_sampler() {
     isolate_metal_fixture!();
     let Some(device) = gpu_device() else { return };

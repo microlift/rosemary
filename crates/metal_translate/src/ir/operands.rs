@@ -5,6 +5,7 @@ use super::*;
 pub(crate) fn instruction_name(kind: &InstructionKind) -> &'static str {
     match kind {
         InstructionKind::GlobalInvocationId => "global invocation ID",
+        InstructionKind::SampleCount => "sample count",
         InstructionKind::LocalVariable { .. } => "local variable",
         InstructionKind::Load { .. } => "load",
         InstructionKind::Store { .. } => "store",
@@ -37,6 +38,7 @@ pub(crate) fn instruction_name(kind: &InstructionKind) -> &'static str {
         InstructionKind::TextureRead { .. } => "texture read",
         InstructionKind::TextureWrite { .. } => "texture write",
         InstructionKind::TextureQuerySize { .. } => "texture size query",
+        InstructionKind::TextureQuerySamples { .. } => "texture sample count query",
         InstructionKind::DiscardFragment => "fragment discard",
         InstructionKind::Barrier { .. } => "barrier",
         InstructionKind::Atomic { .. } => "atomic",
@@ -126,7 +128,7 @@ pub(crate) fn instruction_operands(kind: &InstructionKind) -> Vec<&Operand> {
             vec![vector]
         }
         InstructionKind::VectorSplat { value, .. } => vec![value],
-        InstructionKind::GlobalInvocationId => vec![],
+        InstructionKind::GlobalInvocationId | InstructionKind::SampleCount => vec![],
         InstructionKind::TextureWrite {
             texture,
             coordinate,
@@ -169,6 +171,7 @@ pub(crate) fn instruction_operands(kind: &InstructionKind) -> Vec<&Operand> {
             .chain(lod)
             .chain(sample)
             .collect(),
+        InstructionKind::TextureQuerySamples { texture } => vec![texture],
         InstructionKind::TextureQuerySize { texture, lod, .. } => {
             [texture].into_iter().chain(lod).collect()
         }
@@ -183,6 +186,7 @@ pub(crate) fn instruction_operands_mut(kind: &mut InstructionKind) -> Vec<&mut O
     match kind {
         InstructionKind::LocalVariable { .. }
         | InstructionKind::GlobalInvocationId
+        | InstructionKind::SampleCount
         | InstructionKind::DiscardFragment
         | InstructionKind::Barrier { .. } => Vec::new(),
         InstructionKind::Load { pointer } => vec![pointer],
@@ -286,6 +290,7 @@ pub(crate) fn instruction_operands_mut(kind: &mut InstructionKind) -> Vec<&mut O
             operands.extend(sample);
             operands
         }
+        InstructionKind::TextureQuerySamples { texture } => vec![texture],
         InstructionKind::TextureQuerySize { texture, lod, .. } => {
             let mut operands = vec![texture];
             operands.extend(lod);

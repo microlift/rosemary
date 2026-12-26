@@ -142,7 +142,8 @@ fn thickness(receiver: Id) -> f64 {
 fn frame_of(view: Id) -> NSRect {
     // SAFETY: `NSRect (id, SEL)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSRect = std::mem::transmute(objc::msg::entry());
+        let f: unsafe extern "C" fn(Id, Sel) -> NSRect =
+            std::mem::transmute(objc::msg::entry_returning::<NSRect>());
         f(view, objc::sel::get("frame"))
     }
 }

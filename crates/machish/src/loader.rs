@@ -9,7 +9,7 @@ use crate::image::{DependencyKind, MachObject, map_segments_from, protect_segmen
 use crate::install_name::{PathContext, dirname, expand};
 use crate::memory::{AddressSpace, FileBacking, ProtectionPolicy};
 use crate::namespace::{DylibRequest, DylibSource, Namespace, NamespaceImage, NoDylibSource};
-use crate::report::{ImageReport, LinkReport, SegmentReport};
+use crate::report::{ImageLink, ImageReport, LinkReport, SegmentReport};
 use crate::resolve::SymbolProvider;
 use crate::spec::MachSpec;
 
@@ -61,6 +61,8 @@ pub struct Loader<S: MachSpec> {
     /// `LC_RPATH` entries the root inherits from the images that loaded it,
     /// searched after its own - for a `dlopen`ed image, the executable's.
     inherited_rpaths: Vec<String>,
+    /// Where the file an image names by absolute path is.
+    locate: fn(&str) -> String,
 }
 
 /// An image's bytes plus where they came from, owned for the link's duration.
@@ -77,6 +79,8 @@ struct Collected {
     rpaths: Vec<String>,
     /// Dependencies the source added, which are not in the load commands.
     implied: Vec<String>,
+    /// The collected images its dependencies turned out to be, in order.
+    links: Vec<ImageLink>,
 }
 
 /// What phase 2 produced for one image.
@@ -101,6 +105,7 @@ impl<S: MachSpec + 'static> Loader<S> {
             inserted: Vec::new(),
             executable: None,
             inherited_rpaths: Vec::new(),
+            locate: str::to_string,
         }
     }
 
@@ -112,6 +117,7 @@ impl<S: MachSpec + 'static> Loader<S> {
             inserted: Vec::new(),
             executable: None,
             inherited_rpaths: Vec::new(),
+            locate: str::to_string,
         }
     }
 
@@ -124,6 +130,7 @@ impl<S: MachSpec + 'static> Loader<S> {
             inserted: Vec::new(),
             executable: None,
             inherited_rpaths: Vec::new(),
+            locate: str::to_string,
         }
     }
 
@@ -146,6 +153,22 @@ impl<S: MachSpec + 'static> Loader<S> {
     pub fn inherit_rpaths(&mut self, rpaths: Vec<String>) -> &mut Self {
         self.inherited_rpaths = rpaths;
         self
+    }
+
+    /// Find the absolute paths images record - install names and `LC_RPATH`
+    /// entries - through `locate`, for an embedder whose guests see another
+    /// filesystem than its own. Paths relative to an image follow that image.
+    pub fn locate_with(&mut self, locate: fn(&str) -> String) -> &mut Self {
+        self.locate = locate;
+        self
+    }
+
+    /// `recorded` as an image spells it, with an absolute path located.
+    fn located(&self, recorded: &str) -> String {
+        match recorded.starts_with('/') {
+            true => (self.locate)(recorded),
+            false => recorded.to_string(),
+        }
     }
 
     pub fn insert_libraries(&mut self, libraries: Vec<String>) -> &mut Self {
@@ -193,10 +216,9 @@ impl<S: MachSpec + 'static> Loader<S> {
 
     /// Walk the dependency graph breadth-first, fetching bytes.
     ///
-    /// Breadth-first with a visited set, rather than dyld's two-phase handling
-    /// of `LC_LOAD_UPWARD_DYLIB`. The difference is observable only in
-    /// initializer ordering around a deliberate cycle, which this crate does
-    /// not run anyway; see the crate scope notes.
+    /// The order images are searched in. The one they are initialized in is
+    /// another, which [`LinkReport::initialization_order`] works out from the
+    /// links recorded here.
     fn collect<D: DylibSource>(
         &self,
         root: crate::Bytes,
@@ -216,10 +238,11 @@ impl<S: MachSpec + 'static> Loader<S> {
             requested_as: Vec::new(),
             rpaths: root_obj
                 .rpaths()
-                .map(|r| r.to_string())
+                .map(|r| self.located(r))
                 .chain(self.inherited_rpaths.iter().cloned())
                 .collect(),
             implied: self.inserted.clone(),
+            links: Vec::new(),
         }];
         if !self.policy.load_dependencies {
             return Ok(images);
@@ -235,7 +258,7 @@ impl<S: MachSpec + 'static> Loader<S> {
             // Re-parse rather than hold a borrow: `images` is still growing, so
             // any `MachObject` borrowed from it would be invalidated by the
             // next push.
-            let (deps, loader_path, rpaths) = {
+            let (deps, own_deps, loader_path, rpaths) = {
                 let img = &images[next];
                 let obj = MachObject::parse(&img.bytes, self.spec)?;
                 let mut deps: Vec<(String, DependencyKind)> = obj
@@ -243,6 +266,7 @@ impl<S: MachSpec + 'static> Loader<S> {
                     .iter()
                     .map(|d| (d.install_name.to_string(), d.kind))
                     .collect();
+                let own_deps = deps.len();
                 deps.extend(
                     img.implied
                         .iter()
@@ -256,19 +280,30 @@ impl<S: MachSpec + 'static> Loader<S> {
                     .flat_map(|(name, _)| providers.iter().flat_map(|p| p.reexports(name)))
                     .collect();
                 deps.extend(reexported.into_iter().map(|n| (n, DependencyKind::Weak)));
-                (deps, img.path.clone(), img.rpaths.clone())
+                (deps, own_deps, img.path.clone(), img.rpaths.clone())
             };
+            let dependent = next;
             next += 1;
 
-            for (install_name, kind) in deps {
+            let mut own_links = 0;
+            for (position, (install_name, kind)) in deps.into_iter().enumerate() {
+                if position == own_deps {
+                    own_links = images[dependent].links.len();
+                }
+                let upward = kind == DependencyKind::Upward;
                 let ctx = PathContext {
                     executable: Some(self.executable.as_deref().unwrap_or(root_path)),
                     loader: Some(&loader_path),
                     rpaths: &rpaths,
                 };
-                let candidates = expand(&install_name, &ctx);
+                let candidates = expand(&self.located(&install_name), &ctx);
 
                 if visited.iter().any(|v| v == &install_name) {
+                    if let Some(image) = images.iter().position(|i| {
+                        i.path == install_name || i.requested_as.contains(&install_name)
+                    }) {
+                        images[dependent].links.push(ImageLink { image, upward });
+                    }
                     continue;
                 }
                 // A library a provider stands in for is already loaded, as far
@@ -292,10 +327,11 @@ impl<S: MachSpec + 'static> Loader<S> {
                     // fallback.
                     continue;
                 };
-                if let Some(loaded) = images.iter_mut().find(|i| i.path == fetched.path) {
+                if let Some(image) = images.iter().position(|i| i.path == fetched.path) {
                     // Another name for an image already loaded, which binds
                     // against that name have to find.
-                    loaded.requested_as.push(install_name.clone());
+                    images[image].requested_as.push(install_name.clone());
+                    images[dependent].links.push(ImageLink { image, upward });
                     visited.push(install_name);
                     continue;
                 }
@@ -309,9 +345,11 @@ impl<S: MachSpec + 'static> Loader<S> {
                 obj.check_not_encrypted()?;
                 // The dependency's own rpaths come first, then those inherited
                 // from the image loading it - dyld's search order.
-                let mut inherited: Vec<String> = obj.rpaths().map(|r| r.to_string()).collect();
+                let mut inherited: Vec<String> = obj.rpaths().map(|r| self.located(r)).collect();
                 inherited.extend(rpaths.iter().cloned());
 
+                let image = images.len();
+                images[dependent].links.push(ImageLink { image, upward });
                 images.push(Collected {
                     path: fetched.path,
                     bytes: fetched.bytes.narrow(obj.bytes()),
@@ -319,8 +357,12 @@ impl<S: MachSpec + 'static> Loader<S> {
                     requested_as: alloc::vec![install_name],
                     rpaths: inherited,
                     implied: fetched.implied,
+                    links: Vec::new(),
                 });
             }
+            // What the image did not ask for itself - inserted libraries, the
+            // system's own images - is there before anything it did ask for.
+            images[dependent].links.rotate_left(own_links);
         }
         Ok(images)
     }
@@ -401,7 +443,7 @@ impl<S: MachSpec + 'static> Loader<S> {
         let main = mapped.first().map(|m| (&m.exports, m.slide));
 
         let mut report = LinkReport::default();
-        for m in mapped {
+        for (c, m) in collected.iter().zip(mapped) {
             let (encoding, mut fixups) = decode_image(&m.obj)?;
             // Extensions see the decoded stream before anything is resolved,
             // which is the only point at which rewriting an import is still
@@ -439,6 +481,7 @@ impl<S: MachSpec + 'static> Loader<S> {
                     .iter()
                     .map(|d| d.install_name.to_string())
                     .collect(),
+                links: c.links.clone(),
                 base: m.base,
                 slide: m.slide,
                 encoding,

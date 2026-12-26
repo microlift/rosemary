@@ -136,6 +136,7 @@ pub(super) fn install() {
         // about.
         "setMaxTotalThreadsPerThreadgroup:" => crate::no_op, c"v24@0:8Q16";
         "setThreadGroupSizeIsMultipleOfThreadExecutionWidth:" => crate::no_op, c"v20@0:8c16";
+        "setSupportIndirectCommandBuffers:" => crate::no_op, c"v20@0:8B16";
         "label" => crate::nil, c"@16@0:8";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
     });

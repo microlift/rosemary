@@ -39,3 +39,12 @@ pub unsafe extern "C" fn VTSessionCopySupportedPropertyDictionary(
 ) -> OSStatus {
     kVTParameterErr
 }
+
+exports::exports! {
+    functions {
+        "VTSessionSetProperty" => VTSessionSetProperty,
+        "VTSessionCopyProperty" => VTSessionCopyProperty,
+        "VTSessionSetProperties" => VTSessionSetProperties,
+        "VTSessionCopySupportedPropertyDictionary" => VTSessionCopySupportedPropertyDictionary,
+    }
+}

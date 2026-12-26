@@ -1,4 +1,5 @@
 use std::ffi::{CStr, c_char, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 type OSStatus = i32;
 const NO_ERR: OSStatus = 0;
@@ -18,6 +19,8 @@ pub struct ProcessSerialNumber {
 
 /// `kCurrentProcess`, which is `{ 0, 2 }` - and the only process here.
 const CURRENT: ProcessSerialNumber = ProcessSerialNumber { high: 0, low: 2 };
+/// `kSystemProcess`, `{ 0, 1 }`, which no program is.
+const SYSTEM_PROCESS: ProcessSerialNumber = ProcessSerialNumber { high: 0, low: 1 };
 /// `kNoProcess`, `{ 0, 0 }`.
 const NO_PROCESS: ProcessSerialNumber = ProcessSerialNumber { high: 0, low: 0 };
 
@@ -51,15 +54,53 @@ pub unsafe extern "C" fn GetCurrentProcess(psn: *mut ProcessSerialNumber) -> i16
     NO_ERR as i16
 }
 
+/// Whether this process is in front. A program is as it launches, and one that
+/// never shows a window has nothing to say otherwise.
+static IN_FRONT: AtomicBool = AtomicBool::new(true);
+
+/// Says whether one of this process's windows has the host's keyboard focus,
+/// once it has shown a window.
+pub fn set_in_front(in_front: bool) {
+    IN_FRONT.store(in_front, Ordering::Relaxed);
+}
+
 /// `OSErr GetFrontProcess(ProcessSerialNumber *psn)`
 ///
-/// The one in front is this one: nothing else here has a window.
+/// FIXME (ACCURACY): another process in front is not told apart, whether it is
+/// a guest or the host's. It is `kSystemProcess`, which is never the caller.
 ///
 /// # Safety
 ///
 /// As [`GetCurrentProcess`].
 pub unsafe extern "C" fn GetFrontProcess(psn: *mut ProcessSerialNumber) -> i16 {
-    unsafe { GetCurrentProcess(psn) }
+    if psn.is_null() {
+        return PARAM_ERR as i16;
+    }
+    let front = match IN_FRONT.load(Ordering::Relaxed) {
+        true => CURRENT,
+        false => SYSTEM_PROCESS,
+    };
+    // SAFETY: the caller states it is writable.
+    unsafe { psn.write(front) };
+    NO_ERR as i16
+}
+
+/// `OSStatus GetProcessPID(const ProcessSerialNumber *psn, pid_t *pid)`
+///
+/// # Safety
+///
+/// `psn` is null or readable, and `pid` null or writable.
+pub unsafe extern "C" fn GetProcessPID(psn: *const ProcessSerialNumber, pid: *mut i32) -> OSStatus {
+    if pid.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: as the caller states.
+    if !unsafe { is_this_process(psn) } {
+        return PROC_NOT_FOUND;
+    }
+    // SAFETY: the caller states it is writable.
+    unsafe { *pid = libc::getpid() };
+    NO_ERR
 }
 
 /// `OSErr SameProcess(const ProcessSerialNumber *, const ProcessSerialNumber *,
@@ -360,6 +401,7 @@ exports::exports! {
         "TransformProcessType" => TransformProcessType,
         "GetProcessBundleLocation" => GetProcessBundleLocation,
         "GetNextProcess" => GetNextProcess,
+        "GetProcessPID" => GetProcessPID,
         "GetProcessInformation" => GetProcessInformation,
         "GetMacOSStatusCommentString" => GetMacOSStatusCommentString,
         "GetMacOSStatusErrorString" => GetMacOSStatusErrorString,
@@ -389,6 +431,22 @@ mod tests {
         // SAFETY: a readable serial number.
         assert_eq!(unsafe { SetFrontProcess(&psn) }, NO_ERR as i16);
         assert_eq!(unsafe { TransformProcessType(&psn, 1) }, NO_ERR);
+    }
+
+    /// Steam raises its window for as long as it believes it is in front.
+    #[test]
+    fn a_process_without_focus_is_not_in_front() {
+        let mut front = NO_PROCESS;
+        let mut is_front = || {
+            // SAFETY: writable storage for a serial number.
+            assert_eq!(unsafe { GetFrontProcess(&mut front) }, NO_ERR as i16);
+            front == CURRENT
+        };
+        assert!(is_front(), "a program launches in front");
+        set_in_front(false);
+        assert!(!is_front());
+        set_in_front(true);
+        assert!(is_front());
     }
 
     /// Another process is not found rather than silently treated as this one.

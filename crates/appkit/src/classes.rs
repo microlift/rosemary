@@ -60,6 +60,7 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
         Some("CALayer"),
         crate::layer::METAL_INSTANCE_SIZE,
     ),
+    ("CATransformLayer", Some("CALayer"), 0),
     // Basic animations; their state is `crate::coreanimation`'s side tables.
     ("CAAnimation", None, 0),
     ("CAPropertyAnimation", Some("CAAnimation"), 0),
@@ -82,6 +83,8 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSVisualEffectView", Some("NSView"), 0),
     // The window's root view, above the content view.
     ("NSThemeFrame", Some("NSView"), 0),
+    // The frame view of a borderless window.
+    ("NSNextStepFrame", Some("NSView"), 0),
     ("NSTableColumn", None, 0),
     ("NSCollectionView", Some("NSView"), 0),
     ("NSCollectionViewItem", Some("NSViewController"), 0),
@@ -190,6 +193,10 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     // What `-draggingEntered:` is passed; Apple's private class for it.
     ("NSDragDestination", None, 0),
     ("NSDraggingSession", None, 0),
+    ("NSDraggingItem", None, 0),
+    // One tooltip rectangle and its text; see `crate::tooltip`.
+    ("NSToolTip", None, crate::tooltip::INSTANCE_SIZE),
+    ("NSAccessibilityElement", None, 0),
     ("NSWorkspace", None, 0),
     ("NSRunningApplication", None, 0),
     ("NSWorkspaceOpenConfiguration", None, 0),

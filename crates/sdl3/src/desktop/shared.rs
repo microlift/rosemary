@@ -4,10 +4,10 @@
 //! it to the host, and unlinks it once the host has it open: from then on the
 //! memory lives exactly as long as the two mappings.
 
+use libc::os::fd::AsRawFd;
+use libc::os::fs::OpenOptionsExt;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -180,6 +180,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows does not remove a mapped file")]
     fn what_one_mapping_writes_the_other_reads_after_the_file_is_gone() {
         let directory = scratch("both");
         let (mut ours, name) = Shared::create(&directory, 3, 2).unwrap();
@@ -192,6 +193,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows does not remove a mapped file")]
     fn a_buffer_opened_as_larger_than_its_file_is_refused() {
         let directory = scratch("short");
         let (_ours, name) = Shared::create(&directory, 2, 2).unwrap();
@@ -201,6 +203,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows does not remove a mapped file")]
     fn a_resized_buffer_keeps_its_top_left() {
         let directory = scratch("keep");
         let (mut old, _) = Shared::create(&directory, 2, 2).unwrap();

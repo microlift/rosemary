@@ -234,15 +234,7 @@ unsafe extern "C" fn environment(_receiver: Id, _sel: Sel) -> Id {
 /// it. Time asleep is not counted by either, and a clock that did count it would
 /// put the stamp ahead of every event from the first suspend on.
 unsafe extern "C" fn system_uptime(_receiver: Id, _sel: Sel) -> f64 {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: a writable `timespec` and a clock every platform here has.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
-        return 0.0;
-    }
-    now.tv_sec as f64 + now.tv_nsec as f64 / 1e9
+    std::time::Duration::from_nanos(darwin::mach::absolute_time_nanos()).as_secs_f64()
 }
 
 unsafe extern "C" fn thermal_state(_receiver: Id, _sel: Sel) -> i64 {

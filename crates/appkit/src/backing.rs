@@ -1142,7 +1142,7 @@ pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 pub struct DmabufPlane {
-    pub fd: std::os::fd::OwnedFd,
+    pub fd: libc::os::fd::OwnedFd,
     pub offset: u32,
     pub stride: u32,
 }
@@ -1207,13 +1207,13 @@ pub type Share = fn(u32, u32) -> Result<(std::sync::Arc<Dmabuf>, Canvas), String
 /// An R, G, B, A image in optimal tiling with memory of its own, by opaque
 /// handles of the driver [`Importer::driver`] names.
 pub struct Canvas {
-    pub memory: std::os::fd::OwnedFd,
+    pub memory: libc::os::fd::OwnedFd,
     pub size: u64,
     /// A semaphore to wait for before drawing, which finds no contents.
-    pub ready: std::os::fd::OwnedFd,
+    pub ready: libc::os::fd::OwnedFd,
     /// A semaphore to signal once drawn, with the image left for a shader to
     /// read. Every wait for `ready` has to be followed by it.
-    pub drawn: std::os::fd::OwnedFd,
+    pub drawn: libc::os::fd::OwnedFd,
     /// Gives what is drawn to the presenter. Finished on return: a guest that
     /// drew faster than its window is composited would keep the compositor on
     /// new frames, and none would be presented.
@@ -5654,6 +5654,17 @@ unsafe extern "C" fn cg_context(receiver: Id, _sel: Sel) -> *const c_void {
     crate::cgcontext::focus_context()
 }
 
+/// `-setImageInterpolation:`: `NSImageInterpolation` counts as
+/// `CGInterpolationQuality` does.
+unsafe extern "C" fn set_image_interpolation(receiver: Id, sel: Sel, quality: usize) {
+    // SAFETY: the property's own setter, and this object's context.
+    unsafe {
+        crate::props::set_integer(receiver, sel, quality);
+        let context = cg_context(receiver, objc::sel::get("CGContext"));
+        crate::cgcontext::CGContextSetInterpolationQuality(context, quality as i32);
+    }
+}
+
 unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
 
 unsafe extern "C" fn ignored_integer(_receiver: Id, _sel: Sel, _value: isize) {}
@@ -5717,6 +5728,8 @@ pub(crate) fn install() {
         "CGContext" => cg_context, c"^v16@0:8";
         "graphicsPort" => cg_context, c"^v16@0:8";
         "flushGraphics" => ignored, c"v16@0:8";
+        "imageInterpolation" => crate::props::get_integer, c"Q16@0:8";
+        "setImageInterpolation:" => set_image_interpolation, c"v24@0:8Q16";
         "compositingOperation" => zero, c"q16@0:8";
         "setCompositingOperation:" => ignored_integer, c"v24@0:8q16";
     });
@@ -7050,7 +7063,7 @@ mod tests {
 
     #[test]
     fn failed_dma_producer_only_disables_that_live_view_image() {
-        use std::os::fd::OwnedFd;
+        use libc::os::fd::OwnedFd;
         let window = 0x7d48usize as sdl3::Window;
         let bad_view = 0x7d49usize;
         let good_view = 0x7d50usize;

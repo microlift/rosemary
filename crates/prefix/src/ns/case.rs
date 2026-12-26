@@ -1,5 +1,5 @@
+use libc::os::ffi::OsStringExt;
 use std::ffi::{CStr, CString};
-use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 /// `path`, spelled the way the filesystem spells it, or `None` if no
@@ -22,7 +22,8 @@ pub(crate) fn insensitive(path: &CStr) -> Option<CString> {
         return None;
     }
     let wanted = Path::new(text);
-    if wanted.symlink_metadata().is_ok() {
+    // Rooted and yet not absolute is on no drive: `/dev`, which only `libc` knows.
+    if wanted.has_root() && !wanted.is_absolute() || wanted.symlink_metadata().is_ok() {
         return None;
     }
     let mut at = match wanted.is_absolute() {

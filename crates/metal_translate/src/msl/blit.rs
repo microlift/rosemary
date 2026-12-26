@@ -626,6 +626,7 @@ fn emit_blit(
             ],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,

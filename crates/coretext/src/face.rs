@@ -222,7 +222,7 @@ fn owned_dictionary(pairs: Vec<(CFTypeRef, CFTypeRef)>) -> CFTypeRef {
 }
 
 /// The values a font's variation attribute sets, by axis tag.
-fn variation_by_tag(font: CFTypeRef) -> Vec<(u32, f64)> {
+pub(crate) fn variation_by_tag(font: CFTypeRef) -> Vec<(u32, f64)> {
     // SAFETY: null or an object this runtime allocated.
     let Some(variation) =
         (unsafe { collections::dictionary(get(font, "NSCTFontVariationAttribute")) })

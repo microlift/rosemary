@@ -121,6 +121,9 @@ int main(void) {
 
 #[test]
 fn a_texture_bound_to_a_surface_follows_it_both_ways() {
+    if cfg!(windows) && !sdl3::available() {
+        skip!("no SDL3.dll")
+    }
     let Some(path) = common::build_x86_64(
         "gl_iosurface",
         SOURCE,

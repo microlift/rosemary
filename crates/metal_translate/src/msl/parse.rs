@@ -1,7 +1,7 @@
 //! A recursive-descent parser for the C++ subset Metal source is written in.
 
 use super::ast::*;
-use super::lex::{Kind, Token};
+use super::lex::{EMPTY_STRING, Kind, Token};
 use super::syntax_error;
 use crate::TranslateError;
 use crate::ir::{Access, Stage, TextureDimension, TextureType, Type};
@@ -15,8 +15,12 @@ pub(super) fn parse(tokens: &[Token]) -> Result<Program> {
         local_samplers: Vec::new(),
         aliases: std::collections::HashMap::new(),
         array_templates: std::collections::HashSet::new(),
+        class_templates: std::collections::HashMap::new(),
         type_params: Vec::new(),
         value_params: Vec::new(),
+        local_aliases: Vec::new(),
+        bound_values: Vec::new(),
+        half_shift: false,
     };
     parser.program()?;
     Ok(parser.program)
@@ -36,9 +40,26 @@ struct Parser<'a> {
     /// Class templates which are an array of `N` `T`s and nothing more, as
     /// SPIRV-Cross's `spvUnsafeArray` is: an array with value semantics.
     array_templates: std::collections::HashSet<String>,
-    /// The type parameters of the function template being parsed.
+    class_templates: std::collections::HashMap<String, ClassTemplate>,
+    /// The type parameters of the template being parsed.
     type_params: Vec<String>,
     value_params: Vec<(String, Scalar)>,
+    /// Types named by a `using` in an enclosing block, or by the arguments of
+    /// the class template being instantiated; the last of a name is meant.
+    local_aliases: Vec<(String, Ty)>,
+    /// Values the arguments of that class template give its parameters.
+    bound_values: Vec<(String, u32)>,
+    /// Whether the first `>` of the `>>` at the cursor closed a template.
+    half_shift: bool,
+}
+
+/// What the parser keeps of a class template.
+struct ClassTemplate {
+    params: Vec<TemplateParam>,
+    /// Where the `{` of a plain aggregate is, which every use with concrete
+    /// arguments parses again as a structure of its own. `None` for a class
+    /// with a constructor: see [`ClassDef`].
+    body: Option<usize>,
 }
 
 type Result<T> = std::result::Result<T, TranslateError>;
@@ -207,59 +228,312 @@ impl Parser<'_> {
         let name = self.ident()?;
         let fields = self.struct_body()?;
         self.expect(";")?;
-        self.program.structs.push(StructDef { name, fields });
+        self.push_struct(name, fields);
         Ok(())
+    }
+
+    fn push_struct(&mut self, name: String, fields: Vec<Field>) {
+        self.program.structs.push(StructDef {
+            name,
+            fields,
+            instance: None,
+        });
     }
 
     /// `template <typename T, size_t N> struct Name { T member[...]; ... };`
     /// whose other members are only subscript operators returning
     /// `member[index]`: an array of `N` `T`s, at least one. Any other
     /// template is refused.
-    /// `template <...>` and what it declares: a function template whose
-    /// parameters are types or deduced array bounds, or an array wrapper.
+    /// `template <...>` and what it declares: a function template, an array
+    /// wrapper or another class template.
     fn template(&mut self) -> Result<()> {
-        let line = self.line();
         self.expect("<")?;
-        let mut types = Vec::new();
-        let mut values = Vec::new();
+        let mut params = Vec::new();
+        self.type_params.clear();
+        self.value_params.clear();
         loop {
-            if self.eat_word("typename") || self.eat_word("class") {
-                types.push(self.ident()?);
+            let kind = if self.eat_word("typename") || self.eat_word("class") {
+                TemplateParamKind::Type(None)
             } else if self.eat_word("size_t") {
-                values.push((
-                    self.ident()?,
-                    Scalar::Int {
-                        signed: false,
-                        bits: 64,
-                    },
-                ));
+                TemplateParamKind::Value(SIZE)
             } else if self.eat_word("uint") {
-                values.push((self.ident()?, Scalar::UINT));
+                TemplateParamKind::Value(Scalar::UINT)
             } else if self.eat_word("int") {
-                values.push((self.ident()?, Scalar::INT));
+                TemplateParamKind::Value(Scalar::INT)
             } else {
                 return Err(self.error("unsupported template parameter"));
-            }
+            };
+            let name = match self.peek() {
+                Some(Kind::Ident(_)) => self.ident()?,
+                _ => String::new(),
+            };
+            let kind = match kind {
+                TemplateParamKind::Type(_) => {
+                    let default = match self.eat("=") {
+                        true => Some(self.ty()?),
+                        false => None,
+                    };
+                    self.type_params.push(name.clone());
+                    TemplateParamKind::Type(default)
+                }
+                TemplateParamKind::Value(scalar) => {
+                    self.value_params.push((name.clone(), scalar));
+                    kind
+                }
+            };
+            params.push(TemplateParam { name, kind });
             if !self.eat(",") {
                 break;
             }
         }
-        self.expect(">")?;
-        if self.eat_word("struct") {
-            return match (types.as_slice(), values.as_slice()) {
-                ([element], [_]) => self.array_template(element.clone()),
-                _ => Err(syntax_error(
-                    line,
-                    "a class template other than an array wrapper is not supported",
-                )),
-            };
-        }
-        self.type_params = types;
-        self.value_params = values;
-        let parsed = self.top_level();
+        self.close_angle()?;
+        let parsed = if self.eat_word("struct") {
+            self.class_template(params)
+        } else {
+            self.function(params)
+        };
         self.type_params.clear();
         self.value_params.clear();
         parsed
+    }
+
+    /// The `>` closing a template's arguments, which may be half a `>>`.
+    fn close_angle(&mut self) -> Result<()> {
+        if !self.is_punct(">>") {
+            return self.expect(">");
+        }
+        if self.half_shift {
+            self.at += 1;
+        }
+        self.half_shift = !self.half_shift;
+        Ok(())
+    }
+
+    /// `<args>` after a template's name.
+    fn template_args(&mut self) -> Result<Vec<TemplateArg>> {
+        self.expect("<")?;
+        let mut args = Vec::new();
+        loop {
+            self.skip_qualifiers();
+            args.push(match self.dim()? {
+                Some(dim) => TemplateArg::Value(dim),
+                None => TemplateArg::Type(self.ty()?),
+            });
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.close_angle()?;
+        Ok(args)
+    }
+
+    /// The number at the cursor: a literal, or a template's value parameter.
+    /// `None`, having moved past nothing, for anything else.
+    fn dim(&mut self) -> Result<Option<Dim>> {
+        let dim = match self.peek() {
+            Some(Kind::Int { value, .. }) => Dim::Fixed(
+                u32::try_from(*value).map_err(|_| self.error("a dimension out of range"))?,
+            ),
+            Some(Kind::Ident(name)) => {
+                if let Some((_, value)) = self.bound_values.iter().find(|(bound, _)| bound == name)
+                {
+                    Dim::Fixed(*value)
+                } else if self.value_params.iter().any(|(param, _)| param == name) {
+                    Dim::Param(name.clone())
+                } else {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        };
+        self.at += 1;
+        Ok(Some(dim))
+    }
+
+    fn class_template(&mut self, params: Vec<TemplateParam>) -> Result<()> {
+        let start = self.at;
+        if let ([element], [_]) = (self.type_params.as_slice(), self.value_params.as_slice()) {
+            let element = element.clone();
+            if self.array_template(element).is_ok() {
+                return Ok(());
+            }
+            self.at = start;
+        }
+        let name = self.ident()?;
+        if self.is_punct("<") {
+            return self.specialization(name, params);
+        }
+        let body = self.at;
+        self.expect("{")?;
+        let mut class = ClassDef {
+            name: name.clone(),
+            params: params.clone(),
+            members: Vec::new(),
+            constructor: None,
+            destructor: Vec::new(),
+            conversion: None,
+        };
+        let mut aggregate = true;
+        while !self.eat("}") {
+            let line = self.line();
+            if self.eat("~") {
+                aggregate = false;
+                self.ident()?;
+                self.expect("(")?;
+                self.expect(")")?;
+                class.destructor = self.block()?;
+            } else if self.is_word(&name) && matches!(self.peek_at(1), Some(Kind::Punct("("))) {
+                if class.constructor.is_some() {
+                    return Err(syntax_error(line, "a class with several constructors"));
+                }
+                aggregate = false;
+                self.at += 1;
+                class.constructor = Some(self.constructor()?);
+            } else if self.eat_word("operator") {
+                aggregate = false;
+                class.conversion = Some(self.conversion()?);
+            } else {
+                self.skip_qualifiers();
+                let ty = self.ty()?;
+                self.skip_qualifiers();
+                let reference = self.eat("&");
+                let pointer = self.eat("*");
+                let name = self.ident()?;
+                if self.is_punct("(") || (pointer && reference) {
+                    return Err(syntax_error(line, "a member function of a class template"));
+                }
+                let ty = self.array_suffix(ty)?;
+                class.members.push(ClassMember {
+                    name,
+                    ty,
+                    reference,
+                    line,
+                });
+                self.expect(";")?;
+            }
+        }
+        self.expect(";")?;
+        if !aggregate {
+            self.program.classes.push(class);
+        }
+        let body = aggregate.then_some(body);
+        self.class_templates
+            .insert(name, ClassTemplate { params, body });
+        Ok(())
+    }
+
+    /// `struct name<pattern> { static T member(...) {...} ... };`: each
+    /// member is a function `name::member` that only such arguments fit.
+    fn specialization(&mut self, name: String, params: Vec<TemplateParam>) -> Result<()> {
+        let owner = self.template_args()?;
+        self.expect("{")?;
+        while !self.eat("}") {
+            let line = self.line();
+            if !self.eat_word("static") {
+                return Err(syntax_error(
+                    line,
+                    "a specialization with members that are not static functions",
+                ));
+            }
+            let before = self.program.functions.len();
+            self.function(params.clone())?;
+            let Some(function) = self.program.functions.get_mut(before) else {
+                return Err(syntax_error(line, "a static member that is not a function"));
+            };
+            function.name = format!("{name}::{}", function.name);
+            function.owner = owner.clone();
+        }
+        self.expect(";")
+    }
+
+    /// `(params) : member(value), ... { body }`.
+    fn constructor(&mut self) -> Result<Constructor> {
+        let params = self.parameters()?;
+        let mut initializers = Vec::new();
+        if self.eat(":") {
+            loop {
+                let line = self.line();
+                let member = self.ident()?;
+                let mut args = self.arguments()?;
+                let (Some(value), true) = (args.pop(), args.is_empty()) else {
+                    return Err(syntax_error(
+                        line,
+                        "a member initialized with not one value",
+                    ));
+                };
+                initializers.push((member, value));
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
+        Ok(Constructor {
+            params,
+            initializers,
+            body: self.block()?,
+        })
+    }
+
+    /// `operator SPACE T&() SPACE { return place; }`, after `operator`.
+    fn conversion(&mut self) -> Result<Expr> {
+        let line = self.line();
+        self.skip_qualifiers();
+        self.ty()?;
+        self.expect("&")?;
+        self.expect("(")?;
+        self.expect(")")?;
+        self.skip_qualifiers();
+        match self.block()?.as_slice() {
+            [Stmt::Return(Some(place), _)] => Ok(place.clone()),
+            _ => Err(syntax_error(
+                line,
+                "a conversion operator that does more than name a place",
+            )),
+        }
+    }
+
+    /// The type `name<args>` of a class template.
+    fn class_instance(&mut self, name: String, args: Vec<TemplateArg>, line: usize) -> Result<Ty> {
+        if let Some(index) = self.program.instance(&name, &args) {
+            return Ok(Ty::Struct(index));
+        }
+        let template = &self.class_templates[&name];
+        let class = Ty::Class(name.clone(), args.clone());
+        let Some(body) = template.body.filter(|_| !class.is_dependent()) else {
+            return Ok(class);
+        };
+        if template.params.len() != args.len() {
+            return Err(syntax_error(line, "a class template's default arguments"));
+        }
+        let mut types = Vec::new();
+        let mut values = Vec::new();
+        for (param, arg) in template.params.iter().zip(&args) {
+            match arg {
+                TemplateArg::Type(ty) => types.push((param.name.clone(), ty.clone())),
+                TemplateArg::Value(Dim::Fixed(value)) => values.push((param.name.clone(), *value)),
+                TemplateArg::Value(Dim::Param(_)) => unreachable!("no argument is dependent"),
+            }
+        }
+        let at = std::mem::replace(&mut self.at, body);
+        let half_shift = std::mem::take(&mut self.half_shift);
+        let aliases = std::mem::replace(&mut self.local_aliases, types);
+        let bound = std::mem::replace(&mut self.bound_values, values);
+        let type_params = std::mem::take(&mut self.type_params);
+        let value_params = std::mem::take(&mut self.value_params);
+        let fields = self.struct_body();
+        self.at = at;
+        self.half_shift = half_shift;
+        self.local_aliases = aliases;
+        self.bound_values = bound;
+        self.type_params = type_params;
+        self.value_params = value_params;
+        let fields = fields?;
+        self.program.structs.push(StructDef {
+            name: name.clone(),
+            fields,
+            instance: Some((name, args)),
+        });
+        Ok(Ty::Struct(self.program.structs.len() - 1))
     }
 
     fn array_template(&mut self, element: String) -> Result<()> {
@@ -353,9 +627,9 @@ impl Parser<'_> {
             if let Some(tag) = tag.filter(|tag| *tag != name) {
                 let index = self.program.structs.len();
                 self.aliases.insert(name, Ty::Struct(index));
-                self.program.structs.push(StructDef { name: tag, fields });
+                self.push_struct(tag, fields);
             } else {
-                self.program.structs.push(StructDef { name, fields });
+                self.push_struct(name, fields);
             }
             return Ok(());
         }
@@ -452,6 +726,10 @@ impl Parser<'_> {
 
     /// A global variable or a function definition.
     fn top_level(&mut self) -> Result<()> {
+        self.function(Vec::new())
+    }
+
+    fn function(&mut self, template: Vec<TemplateParam>) -> Result<()> {
         let line = self.line();
         let leading = self.attributes()?;
         let mut early_fragment_tests = false;
@@ -483,8 +761,31 @@ impl Parser<'_> {
         let space = self.skip_qualifiers();
         self.inlining_attributes()?;
         let space = self.skip_qualifiers().or(space);
-        let ty = self.ty()?;
-        let name = self.ident()?;
+        let ty = match self.eat_word("auto") {
+            true => Ty::Auto,
+            false => self.ty()?,
+        };
+        let qualified = self.skip_qualifiers().or(space);
+        let indirect = self.is_punct("*") || self.is_punct("&");
+        let mut ty = if self.eat("*") {
+            let space = qualified
+                .ok_or_else(|| syntax_error(line, "a pointer result with no address space"))?;
+            Ty::Pointer(space, Box::new(ty))
+        } else {
+            // An operator returns the reference it was given, which nothing
+            // here uses as more than the value it names.
+            self.eat("&");
+            ty
+        };
+        let mut name = self.ident()?;
+        if name == "operator"
+            && let Some(Kind::Punct(op)) = self.peek()
+        {
+            name.push_str(op);
+            self.at += 1;
+        } else if self.is_punct("(") && indirect && !matches!(ty, Ty::Pointer(..)) {
+            return Err(syntax_error(line, "a function returning a reference"));
+        }
         if ty == Ty::Sampler && self.is_punct("(") {
             if stage.is_some() {
                 return Err(syntax_error(line, "a stage function returning a sampler"));
@@ -496,6 +797,9 @@ impl Parser<'_> {
         }
         if self.is_punct("(") {
             let mut params = self.parameters()?;
+            if ty == Ty::Auto && self.eat("->") {
+                ty = self.ty()?;
+            }
             if self.eat(";") {
                 // A prototype; the definition follows.
                 return Ok(());
@@ -516,6 +820,7 @@ impl Parser<'_> {
                             default: None,
                             space: None,
                             indirection: Indirection::Value,
+                            constant: true,
                             attributes: vec![Attribute {
                                 name: INLINE_SAMPLER.to_string(),
                                 args: vec![Expr {
@@ -545,7 +850,8 @@ impl Parser<'_> {
             self.program.functions.push(FunctionDef {
                 stage,
                 early_fragment_tests,
-                value_params: self.value_params.clone(),
+                template,
+                owner: Vec::new(),
                 ret: ty,
                 name,
                 params,
@@ -554,11 +860,8 @@ impl Parser<'_> {
             });
             return Ok(());
         }
-        if stage.is_some() {
-            return Err(syntax_error(
-                line,
-                "a stage qualifier on something not a function",
-            ));
+        if stage.is_some() || indirect || !template.is_empty() || ty == Ty::Auto {
+            return Err(syntax_error(line, "an unsupported file-scope variable"));
         }
         if space != Some(Space::Constant) {
             return Err(syntax_error(
@@ -676,32 +979,16 @@ impl Parser<'_> {
     }
 
     fn array_suffix(&mut self, ty: Ty) -> Result<Ty> {
-        enum Bound {
-            Fixed(u32),
-            Parameter(String),
-        }
         let mut dimensions = Vec::new();
         while self.is_punct("[") && !matches!(self.peek_at(1), Some(Kind::Punct("["))) {
             self.at += 1;
             if self.eat("]") {
-                dimensions.push(Bound::Fixed(0));
+                dimensions.push(Dim::Fixed(0));
                 continue;
             }
-            let count = match self.peek() {
-                Some(Kind::Int { value, .. }) => {
-                    Bound::Fixed(u32::try_from(*value).map_err(|_| self.error("array too long"))?)
-                }
-                Some(Kind::Ident(name))
-                    if self
-                        .value_params
-                        .iter()
-                        .any(|(parameter, _)| parameter == name) =>
-                {
-                    Bound::Parameter(name.clone())
-                }
-                _ => return Err(self.error("an array length must be an integer literal")),
-            };
-            self.at += 1;
+            let count = self
+                .dim()?
+                .ok_or_else(|| self.error("an array length must be an integer literal"))?;
             self.expect("]")?;
             dimensions.push(count);
         }
@@ -709,8 +996,8 @@ impl Parser<'_> {
             .into_iter()
             .rev()
             .fold(ty, |ty, count| match count {
-                Bound::Fixed(count) => Ty::Array(Box::new(ty), count),
-                Bound::Parameter(name) => Ty::ArrayParam(Box::new(ty), name),
+                Dim::Fixed(count) => Ty::Array(Box::new(ty), count),
+                Dim::Param(name) => Ty::ArrayParam(Box::new(ty), name),
             }))
     }
 
@@ -751,6 +1038,7 @@ impl Parser<'_> {
         }
         loop {
             let line = self.line();
+            let start = self.at;
             let space = self.skip_qualifiers();
             let ty = self.ty()?;
             // `const` may follow the type, before the indirection.
@@ -766,8 +1054,14 @@ impl Parser<'_> {
                 }
                 Indirection::Value
             };
+            let constant = self.tokens[start..self.at]
+                .iter()
+                .any(|token| matches!(&token.kind, Kind::Ident(word) if word == "const"));
             self.skip_qualifiers();
-            let name = self.ident()?;
+            let name = match self.peek() {
+                Some(Kind::Punct("," | ")")) => String::new(),
+                _ => self.ident()?,
+            };
             if grouped {
                 self.expect(")")?;
             }
@@ -783,6 +1077,7 @@ impl Parser<'_> {
                 default,
                 space,
                 indirection,
+                constant,
                 attributes,
                 line,
             });
@@ -810,8 +1105,11 @@ impl Parser<'_> {
                         word.as_str(),
                         "sampler" | "void" | "unsigned" | "vec" | "matrix"
                     )
+                    || self.local_aliases.iter().any(|(name, _)| name == word)
                     || self.struct_named(word).is_some()
                     || self.aliases.contains_key(word)
+                    || self.class_templates.contains_key(word)
+                    || matches!(word.as_str(), "make_unsigned_t" | "conditional_t")
                     || self.array_templates.contains(word)
                     || (word == "array" && matches!(self.peek_at(1), Some(Kind::Punct("<"))))
                     || self.type_params.contains(word)
@@ -825,14 +1123,49 @@ impl Parser<'_> {
         self.program
             .structs
             .iter()
-            .position(|structure| structure.name == name)
+            .position(|structure| structure.name == name && structure.instance.is_none())
     }
 
     fn ty(&mut self) -> Result<Ty> {
         let line = self.line();
-        let word = self.ident()?;
+        let mut word = self.ident()?;
+        if word == "metal" && self.eat("::") {
+            word = self.ident()?;
+        }
         if word == "void" {
             return Ok(Ty::Void);
+        }
+        if let Some((_, ty)) = self
+            .local_aliases
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == word)
+        {
+            return Ok(ty.clone());
+        }
+        if self.class_templates.contains_key(&word) {
+            let args = self.template_args()?;
+            return self.class_instance(word, args, line);
+        }
+        if word == "make_unsigned_t" {
+            self.expect("<")?;
+            let inner = self.ty()?;
+            self.close_angle()?;
+            return Ok(Ty::MakeUnsigned(Box::new(inner)));
+        }
+        if word == "conditional_t" {
+            self.expect("<")?;
+            let condition = self.unary()?;
+            self.expect(",")?;
+            let yes = self.ty()?;
+            self.expect(",")?;
+            let no = self.ty()?;
+            self.close_angle()?;
+            return Ok(Ty::Conditional(
+                Box::new(condition),
+                Box::new(yes),
+                Box::new(no),
+            ));
         }
         if word == "unsigned" {
             // `unsigned int`, `unsigned short`, `unsigned char`, or `unsigned`.
@@ -863,23 +1196,22 @@ impl Parser<'_> {
             // `matrix<T, C, R>`.
             self.expect("<")?;
             let element = self.ty()?;
-            let mut dimensions = [0u8; 2];
-            for dimension in &mut dimensions {
-                self.expect(",")?;
-                *dimension = match self.peek() {
-                    Some(Kind::Int { value, .. }) if (2..=4).contains(value) => *value as u8,
-                    _ => return Err(self.error("a matrix<T, C, R> dimension must be 2, 3 or 4")),
-                };
-                self.at += 1;
-            }
-            self.expect(">")?;
+            self.expect(",")?;
+            let columns = self.shape("a matrix<T, C, R> dimension must be 2, 3 or 4")?;
+            self.expect(",")?;
+            let rows = self.shape("a matrix<T, C, R> dimension must be 2, 3 or 4")?;
+            self.close_angle()?;
+            let (Dim::Fixed(c), Dim::Fixed(r), false) = (&columns, &rows, element.is_dependent())
+            else {
+                return Ok(Ty::MatrixOf(Box::new(element), columns, rows));
+            };
+            let (columns, rows) = (*c as u8, *r as u8);
             let Ty::Scalar(scalar @ Scalar::Float { .. }) = element else {
                 return Err(syntax_error(
                     line,
                     "a matrix<T, C, R> element must be float or half",
                 ));
             };
-            let [columns, rows] = dimensions;
             return Ok(Ty::Matrix {
                 scalar,
                 columns,
@@ -893,12 +1225,12 @@ impl Parser<'_> {
             self.expect("<")?;
             let element = self.ty()?;
             self.expect(",")?;
-            let lanes = match self.peek() {
-                Some(Kind::Int { value, .. }) if (2..=4).contains(value) => *value as u8,
-                _ => return Err(self.error("a vec<T, N> lane count must be 2, 3 or 4")),
+            let lanes = self.shape("a vec<T, N> lane count must be 2, 3 or 4")?;
+            self.close_angle()?;
+            let lanes = match lanes {
+                Dim::Fixed(lanes) if !element.is_dependent() => lanes as u8,
+                lanes => return Ok(Ty::VectorOf(Box::new(element), lanes)),
             };
-            self.at += 1;
-            self.expect(">")?;
             let Ty::Scalar(scalar) = element else {
                 return Err(syntax_error(line, "a vec<T, N> element must be a scalar"));
             };
@@ -920,27 +1252,44 @@ impl Parser<'_> {
         // array wrapper template is.
         if self.array_templates.contains(&word) || (word == "array" && self.is_punct("<")) {
             self.expect("<")?;
-            let element = self.ty()?;
+            let space = self.skip_qualifiers();
+            let mut element = self.ty()?;
+            let space = self.skip_qualifiers().or(space);
+            if self.eat("*") {
+                let space = space
+                    .ok_or_else(|| syntax_error(line, "a pointer element with no address space"))?;
+                element = Ty::Pointer(space, Box::new(element.in_memory()));
+                self.skip_qualifiers();
+            }
             self.expect(",")?;
-            let count = match self.peek() {
-                Some(Kind::Int { value, .. }) => {
-                    u32::try_from(*value).map_err(|_| self.error("an array length out of range"))?
-                }
-                _ => return Err(self.error("an array template's length must be a literal")),
-            };
-            self.at += 1;
-            self.expect(">")?;
-            return Ok(Ty::Array(Box::new(element), count.max(1)));
+            let count = self
+                .dim()?
+                .ok_or_else(|| self.error("an array template's length must be a literal"))?;
+            self.close_angle()?;
+            return Ok(match count {
+                Dim::Fixed(count) => Ty::Array(Box::new(element), count.max(1)),
+                Dim::Param(name) => Ty::ArrayParam(Box::new(element), name),
+            });
         }
         if let Some((scalar, lanes)) = word.strip_prefix("packed_").and_then(vector_named) {
             return Ok(Ty::Packed(scalar, lanes));
         }
         if let Some(fields) = standard_struct_fields(&word, line) {
             let index = self.program.structs.len();
-            self.program.structs.push(StructDef { name: word, fields });
+            self.push_struct(word, fields);
             return Ok(Ty::Struct(index));
         }
         Err(syntax_error(line, format!("unknown type {word}")))
+    }
+
+    /// A vector's or matrix's dimension.
+    fn shape(&mut self, message: &str) -> Result<Dim> {
+        let error = self.error(message);
+        match self.dim()? {
+            Some(Dim::Fixed(value)) if !(2..=4).contains(&value) => Err(error),
+            Some(dim) => Ok(dim),
+            None => Err(error),
+        }
     }
 
     fn texture(
@@ -974,26 +1323,24 @@ impl Parser<'_> {
                 }
             };
         }
-        self.expect(">")?;
-        // A `half` or `short` texture keeps its width here; the SPIR-V
-        // emitter converts at the image access, since Vulkan's sampled type is
-        // always 32-bit.
-        let (texel, signed) = match element {
-            Ty::Scalar(Scalar::Float {
-                bits: bits @ (16 | 32),
-            }) => (Type::Float { bits }, false),
-            Ty::Scalar(Scalar::Int {
-                signed,
-                bits: bits @ (16 | 32),
-            }) => (
-                Type::Int {
-                    bits,
-                    signed: false,
-                },
-                signed,
-            ),
-            _ => return Err(syntax_error(line, "unsupported texture element type")),
+        self.close_angle()?;
+        if element.is_dependent() {
+            let shape = TextureType {
+                dimension,
+                array,
+                multisampled,
+                depth,
+                texel: Box::new(Type::Void),
+                signed: false,
+                access,
+            };
+            return Ok(Ty::TextureOf(Box::new(shape), Box::new(element)));
+        }
+        let unsupported = || syntax_error(line, "unsupported texture element type");
+        let Ty::Scalar(scalar) = element else {
+            return Err(unsupported());
         };
+        let (texel, signed) = texture_element(scalar).ok_or_else(unsupported)?;
         if depth && element != Ty::Scalar(Scalar::FLOAT) {
             return Err(syntax_error(
                 line,
@@ -1013,6 +1360,7 @@ impl Parser<'_> {
 
     fn block(&mut self) -> Result<Vec<Stmt>> {
         self.expect("{")?;
+        let aliases = self.local_aliases.len();
         let mut statements = Vec::new();
         while !self.eat("}") {
             if self.peek().is_none() {
@@ -1020,6 +1368,7 @@ impl Parser<'_> {
             }
             self.statement(&mut statements)?;
         }
+        self.local_aliases.truncate(aliases);
         Ok(statements)
     }
 
@@ -1040,6 +1389,23 @@ impl Parser<'_> {
         }
         if self.is_punct("{") {
             out.push(Stmt::Block(self.block()?));
+            return Ok(());
+        }
+        // An empty instruction, which ANGLE puts in a loop so that the compiler
+        // may not assume the loop ends. Nothing here assumes so.
+        if self.eat_word("__asm__") {
+            self.expect("(")?;
+            self.expect(EMPTY_STRING)?;
+            self.expect(")")?;
+            return self.expect(";");
+        }
+        if self.eat_word("using") {
+            let name = self.ident()?;
+            self.expect("=")?;
+            self.skip_qualifiers();
+            let ty = self.ty()?;
+            self.expect(";")?;
+            self.local_aliases.push((name, ty));
             return Ok(());
         }
         if self.eat_word("if") {
@@ -1214,6 +1580,21 @@ impl Parser<'_> {
             if self.eat("&") {
                 return self.reference(space, Some(ty), out);
             }
+            if self.is_punct("*")
+                && matches!(self.peek_at(1), Some(Kind::Ident(word)) if word == "const")
+            {
+                self.at += 2;
+                let name = self.ident()?;
+                self.expect("=")?;
+                let space = space
+                    .ok_or_else(|| syntax_error(line, "a pointer local with no address space"))?;
+                out.push(Stmt::Pointer {
+                    ty: Ty::Pointer(space, Box::new(ty)),
+                    name,
+                    init: self.assignment()?,
+                });
+                return Ok(());
+            }
             if matches!(self.peek(), Some(Kind::Ident(_))) {
                 if space == Some(Space::Threadgroup) {
                     loop {
@@ -1260,6 +1641,17 @@ impl Parser<'_> {
                         }
                     } else {
                         None
+                    };
+                    // `T name[] = {...}` takes its length from the initializer.
+                    let ty = match (ty, &init) {
+                        (
+                            Ty::Array(element, 0),
+                            Some(Expr {
+                                kind: ExprKind::InitList(items),
+                                ..
+                            }),
+                        ) => Ty::Array(element, items.len() as u32),
+                        (ty, _) => ty,
                     };
                     out.push(Stmt::Decl {
                         ty,
@@ -1563,16 +1955,19 @@ impl Parser<'_> {
             } else if self.eat("->") {
                 // `p->m` is `(*p).m`.
                 let name = self.ident()?;
-                expr = Expr {
-                    kind: ExprKind::Member(
-                        Box::new(Expr {
-                            kind: ExprKind::Unary("*", Box::new(expr)),
-                            line,
-                        }),
-                        name,
-                    ),
+                let object = Box::new(Expr {
+                    kind: ExprKind::Unary("*", Box::new(expr)),
                     line,
+                });
+                let kind = match self.is_punct("(") {
+                    true => ExprKind::Method {
+                        object,
+                        name,
+                        args: self.arguments()?,
+                    },
+                    false => ExprKind::Member(object, name),
                 };
+                expr = Expr { kind, line };
             } else if self.is_punct("[") && !matches!(self.peek_at(1), Some(Kind::Punct("["))) {
                 self.at += 1;
                 let index = self.expression()?;
@@ -1596,6 +1991,28 @@ impl Parser<'_> {
                 return Ok(expr);
             }
         }
+    }
+
+    /// `Class<args>::member(values)`.
+    fn static_call(&mut self, line: usize) -> Result<Expr> {
+        let class = self.ident()?;
+        let template = self.template_args()?;
+        self.expect("::")?;
+        Ok(Expr {
+            kind: ExprKind::Call {
+                name: format!("{class}::{}", self.ident()?),
+                template,
+                args: self.arguments()?,
+            },
+            line,
+        })
+    }
+
+    fn is_function_template(&self, name: &str) -> bool {
+        self.program
+            .functions
+            .iter()
+            .any(|function| function.name == name && !function.template.is_empty())
     }
 
     fn primary(&mut self) -> Result<Expr> {
@@ -1630,8 +2047,34 @@ impl Parser<'_> {
                     });
                 }
 
-                if self.at_type() && matches!(self.peek_at(1), Some(Kind::Punct("(" | "<"))) {
+                if self.at_type() && matches!(self.peek_at(1), Some(Kind::Punct("(" | "<" | "{"))) {
+                    let start = self.at;
                     let ty = self.ty()?;
+                    // `Class<args>::member(...)`.
+                    if self.is_punct("::") {
+                        self.at = start;
+                        return self.static_call(line);
+                    }
+                    // `T{ .a = x }` is `(T){ .a = x }`.
+                    if self.is_punct("{") {
+                        let literal = self.compound_literal(ty, line)?;
+                        return Ok(match literal.kind {
+                            // `float4{ a, b, c, d }` is a constructor.
+                            ExprKind::CompoundLiteral(ty, items)
+                                if !matches!(ty, Ty::Struct(_) | Ty::Array(..))
+                                    && !items.is_empty() =>
+                            {
+                                Expr {
+                                    kind: ExprKind::Construct(
+                                        ty,
+                                        items.into_iter().map(|(_, item)| item).collect(),
+                                    ),
+                                    line,
+                                }
+                            }
+                            kind => Expr { kind, line },
+                        });
+                    }
                     // `Array({ a, b })`: an array built from an initializer list.
                     if matches!(ty, Ty::Array(..))
                         && self.is_punct("(")
@@ -1706,12 +2149,56 @@ impl Parser<'_> {
                 {
                     self.at += 1;
                     let template = self.ty()?;
-                    self.expect(">")?;
+                    self.close_angle()?;
                     let args = self.arguments()?;
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             name: word,
-                            template: Some(template),
+                            template: vec![TemplateArg::Type(template)],
+                            args,
+                        },
+                        line,
+                    });
+                }
+                if self.is_punct("<") && word == "numeric_limits" {
+                    self.at += 1;
+                    let ty = self.ty()?;
+                    self.close_angle()?;
+                    self.expect("::")?;
+                    let limit = match self.ident()?.as_str() {
+                        "min" => Limit::Min,
+                        "max" => Limit::Max,
+                        "lowest" => Limit::Lowest,
+                        other => {
+                            return Err(syntax_error(
+                                line,
+                                format!("unsupported numeric_limits member {other}"),
+                            ));
+                        }
+                    };
+                    self.expect("(")?;
+                    self.expect(")")?;
+                    return Ok(Expr {
+                        kind: ExprKind::Limit(limit, ty),
+                        line,
+                    });
+                }
+                if self.is_punct("<") && matches!(word.as_str(), "is_scalar_v" | "is_vector_v") {
+                    self.at += 1;
+                    let ty = self.ty()?;
+                    self.close_angle()?;
+                    return Ok(Expr {
+                        kind: ExprKind::Trait(word, Box::new(ty)),
+                        line,
+                    });
+                }
+                if self.is_punct("<") && self.is_function_template(&word) {
+                    let template = self.template_args()?;
+                    let args = self.arguments()?;
+                    return Ok(Expr {
+                        kind: ExprKind::Call {
+                            name: word,
+                            template,
                             args,
                         },
                         line,
@@ -1722,7 +2209,7 @@ impl Parser<'_> {
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             name: word,
-                            template: None,
+                            template: Vec::new(),
                             args,
                         },
                         line,
@@ -1737,6 +2224,12 @@ impl Parser<'_> {
         }
     }
 }
+
+/// `size_t`.
+const SIZE: Scalar = Scalar::Int {
+    signed: false,
+    bits: 64,
+};
 
 fn static_op(op: &str) -> &'static str {
     const OPS: &[&str] = &[
@@ -1769,6 +2262,7 @@ fn scalar_named(word: &str) -> Option<Scalar> {
         },
         "int" | "int32_t" => Scalar::INT,
         "uint" | "uint32_t" => Scalar::UINT,
+        "size_t" => SIZE,
         "half" => Scalar::Float { bits: 16 },
         "float" => Scalar::FLOAT,
         _ => return None,

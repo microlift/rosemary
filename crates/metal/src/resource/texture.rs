@@ -1,6 +1,6 @@
 use super::*;
 use crate::constants::*;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub(crate) struct Texture {
     pub argument: crate::argument::Token,
@@ -10,37 +10,70 @@ pub(crate) struct Texture {
     /// The texture a texture view sees into, retained, or null for a texture
     /// which owns its image.
     pub parent: Id,
-    /// One view per mip level and array slice a render pass has attached,
-    /// made on first use. A texture usually has one and a blur pyramid has one
-    /// per level, so this is a short list rather than a map.
-    attachment_views: Mutex<Vec<((u32, u32), vk::ImageView)>>,
+    /// The views besides the image's own, made on first use. A texture usually
+    /// has one and a blur pyramid has one per level, so this is a short list
+    /// rather than a map.
+    views: Mutex<Vec<(ExtraView, vk::ImageView)>>,
     /// A texture buffer's view of its buffer's memory, and that buffer,
     /// retained; null for a texture with an image.
     pub texel_view: vk::BufferView,
     buffer: Id,
+    /// The image this is a view of, for a texture over an `IOSurface`.
+    pub(super) surface: Option<Arc<surface::SurfaceImage>>,
+}
+
+/// A view of a texture's image other than the one its type asks for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExtraView {
+    /// The framebuffer attachment for one mip level and array slice.
+    Attachment { level: u32, slice: u32 },
+    /// A cube's faces as the layers of a two-dimensional array.
+    CubeFaces,
 }
 
 impl Texture {
     /// The framebuffer attachment for one mip level and array slice.
     pub fn attachment_view(&self, level: u32, slice: u32) -> vk::ImageView {
-        // Independent command buffers may attach the same texture concurrently.
-        let mut views = self
-            .attachment_views
-            .lock()
-            .expect("texture attachment views");
-        if let Some((_, view)) = views.iter().find(|(at, _)| *at == (level, slice)) {
-            return *view;
-        }
-        match self.gpu.create_attachment_view(&self.image, level, slice) {
-            Ok(view) => {
-                views.push(((level, slice), view));
-                view
-            }
-            Err(reason) => {
+        self.extra_view(ExtraView::Attachment { level, slice })
+            .unwrap_or_else(|reason| {
                 gpu::trace(format!("render pass attachment view failed: {reason}"));
                 self.image.view
-            }
+            })
+    }
+
+    /// The view a shader reads a cube's texels through, which Vulkan does not
+    /// fetch from a cube view.
+    pub fn cube_faces_view(&self) -> Result<vk::ImageView, String> {
+        self.extra_view(ExtraView::CubeFaces)
+    }
+
+    fn extra_view(&self, wanted: ExtraView) -> Result<vk::ImageView, String> {
+        // Independent command buffers may use the same texture concurrently.
+        let mut views = self.views.lock().expect("texture views");
+        if let Some((_, view)) = views.iter().find(|(kind, _)| *kind == wanted) {
+            return Ok(*view);
         }
+        let image = &self.image;
+        let view = match wanted {
+            ExtraView::Attachment { level, slice } => {
+                self.gpu.create_attachment_view(image, level, slice)?
+            }
+            ExtraView::CubeFaces => {
+                self.gpu
+                    .create_texture_view(
+                        image,
+                        image.format,
+                        vk::ImageViewType::TYPE_2D_ARRAY,
+                        image.base_level..image.base_level + image.levels,
+                        image.base_layer..image.base_layer + image.layers,
+                        image.components,
+                        gpu::shader_aspect(self.descriptor.pixel_format),
+                    )?
+                    .view
+            }
+        };
+        views.push((wanted, view));
+        Ok(view)
     }
 
     /// Whether this is a view of a buffer's memory, which has no image.
@@ -52,7 +85,7 @@ impl Texture {
     /// Read from the image rather than the descriptor, so that the figure a
     /// deallocation subtracts is the one its creation added.
     pub fn accounted(&self) -> i64 {
-        if !self.parent.is_null() {
+        if !self.parent.is_null() || self.surface.is_some() {
             return 0;
         }
         i64::from(gpu::texel_size(self.image.format))
@@ -140,10 +173,7 @@ pub(super) unsafe extern "C" fn texture_dealloc(receiver: Id, _sel: Sel) {
     let texture = unsafe { object::body::<Texture>(receiver) };
     crate::account(-texture.accounted());
     heap::leave(receiver);
-    let views = texture
-        .attachment_views
-        .get_mut()
-        .expect("texture attachment views");
+    let views = texture.views.get_mut().expect("texture views");
     for (_, view) in std::mem::take(views) {
         // SAFETY: the last reference is gone, so nothing can attach it again,
         // and a command buffer which did holds a reference until it completes.
@@ -169,7 +199,7 @@ pub(super) unsafe extern "C" fn texture_dealloc(receiver: Id, _sel: Sel) {
     }
     let image = std::mem::replace(&mut texture.image, GpuImage::none());
     if !leaking() {
-        if texture.parent.is_null() {
+        if texture.parent.is_null() && texture.surface.is_none() {
             texture.gpu.destroy_image(image);
         } else {
             texture.gpu.destroy_view(image);
@@ -226,9 +256,10 @@ pub(crate) fn new_internal_attachment(
             },
             image,
             parent: std::ptr::null_mut(),
-            attachment_views: Mutex::default(),
+            views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            surface: None,
         },
     );
     // SAFETY: the texture this function just made.
@@ -264,9 +295,10 @@ pub(crate) fn new_texture_in(
             descriptor,
             image,
             parent: std::ptr::null_mut(),
-            attachment_views: Mutex::default(),
+            views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            surface: None,
         },
     );
     // SAFETY: the texture this call just made.
@@ -302,6 +334,29 @@ pub(crate) fn image_description(descriptor: &TextureDescriptor) -> Option<ImageD
     })
 }
 
+/// A texture over an `IOSurface`: a view of the image its textures share.
+pub(super) fn of_surface(
+    gpu: &'static Gpu,
+    descriptor: TextureDescriptor,
+    image: GpuImage,
+    shared: Arc<surface::SurfaceImage>,
+) -> Id {
+    object::make(
+        c"RosemaryMTLTexture",
+        Texture {
+            argument: Default::default(),
+            gpu,
+            descriptor,
+            image,
+            parent: std::ptr::null_mut(),
+            views: Mutex::default(),
+            texel_view: vk::BufferView::null(),
+            buffer: std::ptr::null_mut(),
+            surface: Some(shared),
+        },
+    )
+}
+
 /// Wrap an existing image as a Metal texture, for presentation, whose images
 /// are created and destroyed by the layer rather than by `-newTexture...`.
 pub(crate) fn drawable_texture(gpu: &'static Gpu, image: GpuImage, pixel_format: u64) -> Id {
@@ -325,9 +380,10 @@ pub(crate) fn drawable_texture(gpu: &'static Gpu, image: GpuImage, pixel_format:
             descriptor,
             image,
             parent: std::ptr::null_mut(),
-            attachment_views: Mutex::default(),
+            views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            surface: None,
         },
     )
 }
@@ -586,6 +642,13 @@ pub(super) unsafe extern "C" fn replace_region(
     // SAFETY: the guest promised `total` readable bytes. They are copied
     // into staging before this returns, as Metal copies them.
     let source = unsafe { std::slice::from_raw_parts(bytes, total as usize) };
+    if let Some(shared) = surface::of_texture(receiver) {
+        // The texture's memory is the surface's, which the CPU reaches.
+        let [x, y, _] = checked.origin.map(|axis| axis as usize);
+        let [width, height, _] = checked.size.map(|axis| axis as usize);
+        shared.write([x, y], [width, height], source, row_bytes as usize);
+        return;
+    }
     // A buffer offset of a copy into an image must be a whole number of texel
     // blocks, and of four bytes for a depth/stencil one.
     let alignment = lcm(texel.max(1), 16);
@@ -741,6 +804,15 @@ pub(super) unsafe extern "C" fn get_bytes_slice(
              describe a {}x{}x{images} region",
             checked.size[0], checked.size[1]
         ));
+    }
+    if let Some(shared) = surface::of_texture(receiver) {
+        let [x, y, _] = checked.origin.map(|axis| axis as usize);
+        let [width, height, _] = checked.size.map(|axis| axis as usize);
+        let length = row_stride * (rows - 1) + tight_row;
+        // SAFETY: the guest promised its region at its own stride.
+        let to = unsafe { std::slice::from_raw_parts_mut(bytes, length as usize) };
+        shared.read([x, y], [width, height], to, row_stride as usize);
+        return;
     }
     let staging = match texture.gpu.acquire_staging_buffer(tight_image * images) {
         Ok(staging) => staging,
@@ -1072,9 +1144,10 @@ fn texture_view(
             descriptor,
             image,
             parent: objc::arc::retain(owner),
-            attachment_views: Mutex::default(),
+            views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            surface: None,
         },
     )
 }
@@ -1171,9 +1244,10 @@ pub(super) unsafe extern "C" fn buffer_new_texture(
                 ..GpuImage::none()
             },
             parent: std::ptr::null_mut(),
-            attachment_views: Mutex::default(),
+            views: Mutex::default(),
             texel_view,
             buffer: objc::arc::retain(receiver),
+            surface: None,
         },
     )
 }

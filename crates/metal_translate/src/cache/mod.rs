@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, mpsc};
 
-use crate::ir::{Access, ResourceKind, Stage};
+use crate::ir::{Access, ArgumentBuffer, ArgumentMember, ResourceKind, Stage};
 use crate::sha256::{self, Sha256};
 use crate::{
     AirInput, EntryArtifact, FunctionConstantInfo, FunctionConstantValues, FunctionReflection,
@@ -403,6 +403,7 @@ fn encode_target(target: &TargetProfile) -> Vec<u8> {
         multi_viewport,
         shader_output_viewport_index,
         demote_to_helper_invocation,
+        shader_stencil_export,
         group_non_uniform,
         image_1d,
         image_query,
@@ -440,6 +441,7 @@ fn encode_target(target: &TargetProfile) -> Vec<u8> {
         multi_viewport,
         shader_output_viewport_index,
         demote_to_helper_invocation,
+        shader_stencil_export,
         group_non_uniform,
         image_1d,
         image_query,

@@ -275,10 +275,7 @@ pub unsafe extern "C" fn ATSFontActivateFromMemory(
     }
     // SAFETY: the caller supplies `length` readable bytes.
     let bytes = unsafe { std::slice::from_raw_parts(data, length) };
-    let Some(path) = coretext::spill_font(bytes) else {
-        return PARAM_ERR;
-    };
-    let faces = fonts::register_file(&path);
+    let faces = fonts::register_bytes(bytes);
     if faces.is_empty() {
         return PARAM_ERR;
     }
@@ -414,10 +411,7 @@ pub unsafe extern "C" fn CGFontCreateWithDataProvider(provider: CFTypeRef) -> CF
     let Some(bytes) = crate::graphics::provider_bytes(provider) else {
         return std::ptr::null();
     };
-    let Some(path) = coretext::spill_font(bytes) else {
-        return std::ptr::null();
-    };
-    match fonts::register_file(&path).first() {
+    match fonts::register_bytes(bytes).first() {
         Some(face) => {
             GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             coretext::face_attributes(face, 0.0)
@@ -477,6 +471,26 @@ pub unsafe extern "C" fn CGFontGetGlyphAdvances(
             advances.add(at).write(i32::from(width));
         }
     }
+    true
+}
+
+/// `CGGlyph CGFontGetGlyphWithGlyphName(CGFontRef, CFStringRef)`: 0, the
+/// missing glyph, for a name the face does not list.
+pub unsafe extern "C" fn CGFontGetGlyphWithGlyphName(font: CFTypeRef, name: CFTypeRef) -> u16 {
+    if name.is_null() {
+        return 0;
+    }
+    // SAFETY: a string, as the parameter is declared.
+    let name = unsafe { foundation::string::bytes(name as _) };
+    let name = String::from_utf8_lossy(&name);
+    coretext::loaded(font)
+        .and_then(|face| face.face().glyph_index_by_name(&name))
+        .map_or(0, |glyph| glyph.0)
+}
+
+/// `bool CGFontRenderingGetFontSmoothingDisabled(void)`: text is drawn in
+/// shades of gray here.
+pub extern "C" fn CGFontRenderingGetFontSmoothingDisabled() -> bool {
     true
 }
 
@@ -664,6 +678,8 @@ exports::exports! {
         "CGFontCreateWithDataProvider" => CGFontCreateWithDataProvider,
         "CGFontRetain" => CGFontRetain,
         "CGFontRelease" => CGFontRelease,
+        "CGFontGetGlyphWithGlyphName" => CGFontGetGlyphWithGlyphName,
+        "CGFontRenderingGetFontSmoothingDisabled" => CGFontRenderingGetFontSmoothingDisabled,
         "CGFontGetUnitsPerEm" => CGFontGetUnitsPerEm,
         "CGFontGetXHeight" => CGFontGetXHeight,
         "CGFontGetGlyphAdvances" => CGFontGetGlyphAdvances,

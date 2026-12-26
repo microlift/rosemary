@@ -120,7 +120,7 @@ const SOCKET_OPTIONS: &[(i32, i32)] = &[
     (so::LINGER_SEC, libc::SO_LINGER_SEC),
     #[cfg(not(target_os = "macos"))]
     (so::LINGER_SEC, libc::SO_LINGER),
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     (so::NOSIGPIPE, libc::SO_NOSIGPIPE),
 ];
 
@@ -219,7 +219,12 @@ fn is_dontfrag(level: i32, name: i32) -> bool {
 /// `IPV6_DONTFRAG` is the same everywhere it exists.
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 const HOST_IP_DONTFRAG: i32 = libc::IP_DONTFRAG;
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "freebsd"
+)))]
 const HOST_IP_DONTFRAG: i32 = ip::DONTFRAG;
 
 /// # Safety
@@ -232,7 +237,7 @@ unsafe fn set_dontfrag(fd: i32, level: i32, value: *const c_void, len: u32) -> i
     }
     // SAFETY: caller guarantees `value` points to at least `len` readable bytes.
     let on = unsafe { value.cast::<i32>().read_unaligned() } != 0;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         let (host_level, host_opt, host_val) = if level == IPPROTO_IP {
             (
@@ -266,7 +271,7 @@ unsafe fn set_dontfrag(fd: i32, level: i32, value: *const c_void, len: u32) -> i
             )
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let (host_level, host_opt) = if level == IPPROTO_IP {
             (libc::IPPROTO_IP, HOST_IP_DONTFRAG)
@@ -300,7 +305,7 @@ unsafe fn get_dontfrag(fd: i32, level: i32, value: *mut c_void, len: *mut u32) -
         crate::errno::set(libc::EINVAL);
         return -1;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         let (host_level, host_opt) = if level == IPPROTO_IP {
             (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)
@@ -332,7 +337,7 @@ unsafe fn get_dontfrag(fd: i32, level: i32, value: *mut c_void, len: *mut u32) -
         }
         rc
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let (host_level, host_opt) = if level == IPPROTO_IP {
             (libc::IPPROTO_IP, HOST_IP_DONTFRAG)
@@ -405,7 +410,7 @@ unsafe fn queued_bytes(fd: i32, name: i32, value: *mut c_void, len: *mut u32) ->
 }
 
 // Aliases must share even the first change made after dup.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod aliases {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -493,17 +498,17 @@ mod aliases {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use aliases::{forget, inherit};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn inherit(_: i32, _: i32) {}
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn forget(_: i32) {}
 
 // BSD kernels apply the socket option to write and writev themselves.
 pub(super) fn needs_nosignal(fd: i32) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if aliases::suppressed(fd) {
         let _errno = errno::Held::now();
         if aliases::is_socket(fd) {
@@ -511,7 +516,7 @@ pub(super) fn needs_nosignal(fd: i32) -> bool {
         }
         forget(fd);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = fd;
     false
 }
@@ -540,7 +545,7 @@ pub fn suppresses_sigpipe(fd: i32) -> bool {
 /// destination address. Linux's `IP_PKTINFO` answers all three, so it is on
 /// while any is, and each socket records which the guest asked for so that
 /// [`super::control`] gives it exactly those.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod interface {
     use super::{IPPROTO_IP, aliases, ip};
     use std::ffi::c_void;
@@ -671,7 +676,7 @@ pub mod interface {
 /// # Safety
 ///
 /// `value` is `len` readable bytes, or is null with `len` zero.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 unsafe fn set_nosigpipe(fd: i32, value: *const c_void, len: u32) -> i32 {
     if value.is_null() || (len as usize) < core::mem::size_of::<i32>() {
         crate::errno::set(libc::EINVAL);
@@ -689,7 +694,7 @@ unsafe fn set_nosigpipe(fd: i32, value: *const c_void, len: u32) -> i32 {
 /// # Safety
 ///
 /// `value` is `*len` writable bytes and `len` is a writable `socklen_t`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 unsafe fn get_nosigpipe(fd: i32, value: *mut c_void, len: *mut u32) -> i32 {
     if value.is_null() || len.is_null() {
         crate::errno::set(libc::EFAULT);
@@ -798,7 +803,7 @@ pub(crate) unsafe extern "C" fn setsockopt(
     value: *const c_void,
     len: u32,
 ) -> i32 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if level == SOL_SOCKET && name == so::NOSIGPIPE {
         // SAFETY: the caller's buffer, with the length they gave for it.
         return unsafe { set_nosigpipe(fd, value, len) };
@@ -811,7 +816,7 @@ pub(crate) unsafe extern "C" fn setsockopt(
         crate::errno::set(libc::ENOPROTOOPT);
         return -1;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if interface::is_one(level, name) {
         // SAFETY: the caller's buffer, with the length they gave for it.
         return unsafe { interface::set(fd, name, value, len) };
@@ -976,7 +981,7 @@ unsafe extern "C" fn getsockopt(
     value: *mut c_void,
     len: *mut u32,
 ) -> i32 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if level == SOL_SOCKET && name == so::NOSIGPIPE {
         // SAFETY: the caller's buffer and length slot.
         return unsafe { get_nosigpipe(fd, value, len) };
@@ -993,7 +998,7 @@ unsafe extern "C" fn getsockopt(
         // SAFETY: the caller's buffer and length slot.
         return unsafe { local_option(fd, name, value, len) };
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if interface::is_one(level, name) {
         // SAFETY: the caller's buffer and length slot.
         return unsafe { interface::get(fd, name, value, len) };
@@ -1109,8 +1114,8 @@ mod tests {
     /// IP protocol here, and this host's names one on Darwin.
     #[test]
     fn a_unix_socket_peer_is_named_by_its_credentials() {
-        use std::os::fd::AsRawFd;
-        let (one, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        use libc::os::fd::AsRawFd;
+        let (one, _other) = libc::os::net::UnixStream::pair().unwrap();
         // SAFETY: `getuid` has no preconditions.
         let uid = unsafe { libc::getuid() };
         let mut cred = [0u8; size_of::<Xucred>()];
@@ -1145,7 +1150,7 @@ mod tests {
 
     #[test]
     fn the_level_is_translated_rather_than_passed_through() {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_ne!(SOL_SOCKET, libc::SOL_SOCKET);
         assert_eq!(
             option_to_host(SOL_SOCKET, so::REUSEADDR),
@@ -1156,7 +1161,7 @@ mod tests {
     /// Darwin's `SO_REUSEADDR` is this host's `SO_ERROR` - a real option, so
     /// passing it through succeeds and reads or writes something else.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn a_boolean_option_is_not_the_option_the_guest_named() {
         assert_eq!(so::REUSEADDR, libc::SO_ERROR);
         assert_eq!(so::KEEPALIVE, libc::SO_RCVBUF, "Darwin's SO_KEEPALIVE");
@@ -1181,7 +1186,7 @@ mod tests {
             option_to_host(IPPROTO_IPV6, ipv6::UNICAST_HOPS),
             Some((IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS))
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_ne!(
             ipv6::UNICAST_HOPS,
             libc::IPV6_UNICAST_HOPS,
@@ -1287,7 +1292,7 @@ mod tests {
     /// one, so the same name reaches a different option on each.
     #[test]
     fn level_zero_is_chosen_by_the_sockets_domain() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         // SAFETY: a UDP socket of this host's own making.
         let inet = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
         assert!(inet >= 0);
@@ -1307,7 +1312,7 @@ mod tests {
         // SAFETY: a descriptor this test opened and no longer uses.
         unsafe { libc::close(inet) };
 
-        let (local, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (local, _other) = libc::os::net::UnixStream::pair().unwrap();
         let mut pid = 0i32;
         let mut len = 4u32;
         // SAFETY: four writable bytes and a live length.
@@ -1476,7 +1481,7 @@ mod tests {
 
     #[test]
     fn invalid_descriptors_refuse_nosigpipe() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         let file = std::fs::File::open("/dev/null").unwrap();
         for (fd, error) in [(-1, libc::EBADF), (file.as_raw_fd(), libc::ENOTSOCK)] {
             let mut value = 1i32;
@@ -1503,9 +1508,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "a local socket keeps no linger time")]
     fn linger_ticks_and_seconds_share_a_timeout() {
-        use std::os::fd::AsRawFd;
-        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        use libc::os::fd::AsRawFd;
+        let (socket, _peer) = libc::os::net::UnixStream::pair().unwrap();
         let fd = socket.as_raw_fd();
         for (set, get, from, to) in [
             (so::LINGER_SEC, so::LINGER, 3, 300),
@@ -1530,11 +1536,13 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
+    #[cfg_attr(windows, ignore = "no IP control messages")]
     fn duplicated_sockets_share_packet_options_after_duplication() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = libc::os::fd::OwnedFd::from(socket);
         let fd = socket.as_raw_fd();
         let copy = unsafe { crate::net::descriptor::dup(fd) };
         assert!(copy >= 0);

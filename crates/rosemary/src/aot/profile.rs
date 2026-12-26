@@ -86,7 +86,7 @@ pub fn note_dlopen(path: &str) {
     let Some(executable) = crate::dyld::executable_host_path().and_then(|e| image_id(&e)) else {
         return;
     };
-    let path = std::fs::canonicalize(path)
+    let path = libc::os::fs::canonicalize(path)
         .ok()
         .and_then(|p| p.to_str().map(str::to_owned))
         .unwrap_or_else(|| path.to_string());

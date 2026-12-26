@@ -121,6 +121,27 @@ pub(crate) const KEYS: &[(&str, &str)] = &[
         "SMPTE_240M_1995",
     ),
     ("_kCMFormatDescriptionYCbCrMatrix_ITU_R_2020", "ITU_R_2020"),
+    // Colour descriptions.
+    ("_kCMFormatDescriptionColorPrimaries_DCI_P3", "DCI_P3"),
+    ("_kCMFormatDescriptionColorPrimaries_P3_D65", "P3_D65"),
+    (
+        "_kCMFormatDescriptionExtension_ContentLightLevelInfo",
+        "ContentLightLevelInfo",
+    ),
+    (
+        "_kCMFormatDescriptionExtension_MasteringDisplayColorVolume",
+        "MasteringDisplayColorVolume",
+    ),
+    ("_kCMFormatDescriptionTransferFunction_Linear", "Linear"),
+    (
+        "_kCMFormatDescriptionTransferFunction_SMPTE_ST_428_1",
+        "SMPTE_ST_428_1",
+    ),
+    ("_kCMFormatDescriptionTransferFunction_sRGB", "IEC_sRGB"),
+    (
+        "_kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding",
+        "ResetDecoderBeforeDecoding",
+    ),
 ];
 
 /// `CMVideoDimensions`: eight bytes, returned in one register on both ABIs.

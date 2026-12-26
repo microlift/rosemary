@@ -3,7 +3,7 @@
 //! `key=value` lines, `#` comments. Kept this plain because the launcher has
 //! no dependencies to parse anything richer with.
 
-use crate::glibc::Version;
+use super::glibc::Version;
 use std::path::Path;
 
 #[derive(Debug, Default, PartialEq, Eq)]

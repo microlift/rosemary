@@ -385,6 +385,55 @@ pub unsafe extern "C" fn CFCharacterSetAddCharactersInRange(
     }
 }
 
+/// `void CFCharacterSetAddCharactersInString(CFMutableCharacterSetRef,
+/// CFStringRef)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CFCharacterSetAddCharactersInString(set: Id, string: Id) {
+    if string.is_null() {
+        return;
+    }
+    // SAFETY: a string, as the parameter is declared.
+    let text = unsafe { crate::string::bytes(string) };
+    for c in String::from_utf8_lossy(&text).chars() {
+        // SAFETY: the caller's set.
+        unsafe { CFCharacterSetAddCharactersInRange(set, c as isize, 1) };
+    }
+}
+
+/// `void CFCharacterSetUnion(CFMutableCharacterSetRef, CFCharacterSetRef)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CFCharacterSetUnion(set: Id, other: Id) {
+    if kind_of(set) != Some(CUSTOM) || kind_of(other).is_none() {
+        return;
+    }
+    // The members as runs, so that a predefined set, which is a rule rather
+    // than a list, joins the same way as a custom one.
+    let mut run: Option<(u32, u32)> = None;
+    let add = |run: Option<(u32, u32)>| {
+        if let Some((first, last)) = run {
+            // SAFETY: the caller's set.
+            unsafe {
+                CFCharacterSetAddCharactersInRange(set, first as isize, (last - first + 1) as isize)
+            };
+        }
+    };
+    for c in '\0'..=char::MAX {
+        // SAFETY: a character set, checked above.
+        if !unsafe { contains_char(other, c) } {
+            continue;
+        }
+        let code = c as u32;
+        run = match run {
+            Some((first, last)) if last + 1 == code => Some((first, code)),
+            _ => {
+                add(run);
+                Some((code, code))
+            }
+        };
+    }
+    add(run);
+}
+
 /// Bytes in one plane of a bitmap representation: a bit per code point.
 const PLANE_BYTES: usize = 0x10000 / 8;
 /// Unicode's planes past the Basic Multilingual Plane.

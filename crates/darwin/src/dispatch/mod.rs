@@ -104,6 +104,7 @@ exports::exports! {
         // Its own underscore, in addition to Mach-O's.
         "_dispatch_is_fork_of_multithreaded_parent" => is_fork_of_multithreaded_parent,
         "dispatch_queue_create" => queue::queue_create,
+        "dispatch_queue_attr_make_with_qos_class" => queue::attr_make_with_qos_class,
         "dispatch_queue_create_with_target" => queue::queue_create_with_target,
         "dispatch_queue_get_label" => queue::queue_get_label,
         "dispatch_get_global_queue" => queue::get_global_queue,
@@ -137,6 +138,7 @@ exports::exports! {
         "dispatch_set_finalizer_f" => object::set_finalizer_f,
         "dispatch_suspend" => queue::suspend,
         "dispatch_resume" => queue::resume,
+        "dispatch_activate" => queue::activate,
         "dispatch_source_create" => source::create,
         "dispatch_source_set_event_handler" => source::set_event_handler,
         "dispatch_source_set_event_handler_f" => source::set_event_handler_f,
@@ -162,6 +164,9 @@ exports::exports! {
         "__dispatch_source_type_signal" => source::type_signal(),
         "__dispatch_source_type_vnode" => source::type_vnode(),
         "__dispatch_source_type_timer" => source::type_timer(),
+        "__dispatch_source_type_mach_recv" => source::type_mach_recv(),
+        "__dispatch_source_type_proc" => source::type_proc(),
+        "__dispatch_source_type_memorypressure" => source::type_memorypressure(),
     }
 }
 

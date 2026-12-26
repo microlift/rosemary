@@ -4,7 +4,7 @@
 //! Darwin's `wchar_t` and `wint_t` are both 32-bit `int`, which is also every
 //! host's `wchar_t` width, so the host's converters are used directly.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::c_int;
 
 use super::backend::{mbrtowc, wcrtomb};
 use super::{File, Locked, STDINP, STDOUTP, engine, flag, state};
@@ -26,7 +26,7 @@ unsafe fn wide(fp: *mut File) -> Locked {
 }
 
 /// The stream's conversion state, as the host's converters take it.
-unsafe fn mbstate(fp: *mut File) -> *mut c_void {
+unsafe fn mbstate(fp: *mut File) -> crate::xlocale::Mbstate {
     // SAFETY: the caller's locked stream.
     unsafe { (&raw mut state(fp).mbstate).cast() }
 }

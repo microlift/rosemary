@@ -5,7 +5,6 @@
 //! types, and picks the `_stret` entry from the return type, so neither is
 //! written out by hand at each call site. Use it through [`msg_send!`].
 
-use std::ffi::c_void;
 use std::mem::size_of;
 
 use crate::object::Id;
@@ -14,6 +13,7 @@ use crate::sel::Sel;
 /// The largest value the System V x86-64 ABI returns in registers: two
 /// eightbytes. Anything larger is classified MEMORY and goes through
 /// `objc_msgSend_stret`.
+#[cfg(not(windows))]
 const LARGEST_REGISTER_RETURN: usize = 2 * size_of::<u64>();
 
 /// Whether a method returning `R` is sent through [`crate::msg::entry_stret`].
@@ -21,15 +21,17 @@ const LARGEST_REGISTER_RETURN: usize = 2 * size_of::<u64>();
 /// Size alone decides it for the `#[repr(C)]` structs of integers and floats
 /// sent from Rust; a struct with `long double` or unaligned fields would be
 /// MEMORY at any size, and none is sent from here.
+#[cfg(not(windows))]
 pub const fn returns_through_memory<R>() -> bool {
     size_of::<R>() > LARGEST_REGISTER_RETURN
 }
 
-fn entry_for<R>() -> *const c_void {
-    match returns_through_memory::<R>() {
-        true => crate::msg::entry_stret(),
-        false => crate::msg::entry(),
-    }
+/// Whether a method returning `R` is sent through [`crate::msg::entry_stret`].
+///
+/// Windows returns only what fits a register exactly in one.
+#[cfg(windows)]
+pub const fn returns_through_memory<R>() -> bool {
+    !matches!(size_of::<R>(), 0 | 1 | 2 | 4 | 8)
 }
 
 /// The argument list of a message, as a tuple.
@@ -54,10 +56,10 @@ macro_rules! arguments {
             unsafe fn send<R: Copy>(self, receiver: Id, sel: Sel) -> R {
                 let ($($name,)*) = self;
                 // SAFETY: the caller's obligations make this the method's
-                // prototype, and `entry_for` the entry its return needs.
+                // prototype, and `entry_returning` the entry its return needs.
                 unsafe {
                     let f: unsafe extern "C" fn(Id, Sel $(, $ty)*) -> R =
-                        std::mem::transmute(entry_for::<R>());
+                        std::mem::transmute(crate::msg::entry_returning::<R>());
                     f(receiver, sel $(, $name)*)
                 }
             }
@@ -175,8 +177,8 @@ mod tests {
     }
 
     #[test]
-    fn a_two_word_struct_returns_in_registers() {
-        assert!(!returns_through_memory::<Point>());
+    fn a_two_word_struct_returns_as_the_host_has_it() {
+        assert_eq!(returns_through_memory::<Point>(), cfg!(windows));
         let object = fixture();
         // SAFETY: `Point (id, SEL, double, NSInteger)`.
         let got = unsafe {

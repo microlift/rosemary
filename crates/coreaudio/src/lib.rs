@@ -483,22 +483,10 @@ pub unsafe extern "C" fn AudioOutputUnitStop(handle: *mut c_void) -> i32 {
 /// It must be the *same* clock `mach_absolute_time` is, because a program
 /// compares an `AudioTimeStamp`'s `mHostTime` against one it read from Mach -
 /// scheduling a sound "half a second from now" is exactly that subtraction.
-/// `darwin::mach` answers `CLOCK_MONOTONIC` nanoseconds off Darwin and reports
-/// a 1/1 timebase, so this reads the same clock and
-/// [`AudioConvertHostTimeToNanos`] is the identity.
+/// Its timebase is reported as 1/1, so [`AudioConvertHostTimeToNanos`] is the
+/// identity.
 pub(crate) fn host_time() -> u64 {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `clock_gettime` writes the `timespec` it is given and nothing
-    // else.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
-        return 0;
-    }
-    (now.tv_sec as u64)
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(now.tv_nsec as u64)
+    darwin::mach::absolute_time_nanos()
 }
 
 /// `UInt64 AudioGetCurrentHostTime(void)`
@@ -564,13 +552,7 @@ pub unsafe extern "C" fn AudioUnitRender(
         return UNINITIALIZED;
     };
     let now = match timestamp.is_null() {
-        true => render::TimeStamp {
-            sample_time: unit.rendered as f64,
-            host_time: host_time(),
-            rate_scalar: 1.0,
-            flags: 1 | 2,
-            ..render::TimeStamp::default()
-        },
+        true => render::TimeStamp::now(unit.rendered as f64),
         false => unsafe { *timestamp },
     };
     let mut action = 0u32;
@@ -848,12 +830,18 @@ exports::exports! {
         "AudioHardwareUnload" => hal::AudioHardwareUnload,
         "AudioHardwareGetPropertyInfo" => hal::AudioHardwareGetPropertyInfo,
         "AudioHardwareGetProperty" => hal::AudioHardwareGetProperty,
+        "AudioHardwareRemovePropertyListener" => hal::AudioHardwareRemovePropertyListener,
         "AudioHardwareAddPropertyListener" => hal::AudioHardwareAddPropertyListener,
         "AudioDeviceGetPropertyInfo" => hal::AudioDeviceGetPropertyInfo,
         "AudioDeviceGetProperty" => hal::AudioDeviceGetProperty,
         "AudioDeviceSetProperty" => hal::AudioDeviceSetProperty,
         "AudioDeviceCreateIOProcID" => hal::AudioDeviceCreateIOProcID,
         "AudioDeviceDestroyIOProcID" => hal::AudioDeviceDestroyIOProcID,
+        "AudioDeviceDuck" => hal::AudioDeviceDuck,
+        "AudioHardwareCreateAggregateDevice" => hal::AudioHardwareCreateAggregateDevice,
+        "AudioHardwareDestroyAggregateDevice" => hal::AudioHardwareDestroyAggregateDevice,
+        "AudioHardwareCreateProcessTap" => hal::AudioHardwareCreateProcessTap,
+        "AudioHardwareDestroyProcessTap" => hal::AudioHardwareDestroyProcessTap,
         "AudioDeviceStart" => hal::AudioDeviceStart,
         "AudioDeviceStop" => hal::AudioDeviceStop,
         "AudioConverterNew" => converter::AudioConverterNew,

@@ -191,7 +191,8 @@ pub(crate) fn required_size(v: Id) -> Option<NSSize> {
 fn send_size(receiver: Id, sel: &str) -> NSSize {
     // SAFETY: `NSSize (id, SEL)`, two doubles returned in registers.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSSize = std::mem::transmute(objc::msg::entry());
+        let f: unsafe extern "C" fn(Id, Sel) -> NSSize =
+            std::mem::transmute(objc::msg::entry_returning::<NSSize>());
         f(receiver, objc::sel::get(sel))
     }
 }
@@ -1431,7 +1432,8 @@ unsafe extern "C" fn button_draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
     // SAFETY: `-size` answers an `NSSize`, and the draw call is the prototype
     // `NSImage` declares for it.
     unsafe {
-        let size: unsafe extern "C" fn(Id, Sel) -> NSSize = std::mem::transmute(objc::msg::entry());
+        let size: unsafe extern "C" fn(Id, Sel) -> NSSize =
+            std::mem::transmute(objc::msg::entry_returning::<NSSize>());
         let natural = size(image, objc::sel::get("size"));
         if natural.width <= 0.0 || natural.height <= 0.0 {
             return;
@@ -2079,6 +2081,7 @@ unsafe extern "C" fn button_set_type(receiver: Id, _sel: Sel, value: usize) {
 /// `NSCellImagePosition`.
 mod image_position {
     pub const LEFT: usize = 2;
+    pub const LEADING: usize = 7;
 }
 
 unsafe extern "C" fn button_set_highlights_by(receiver: Id, _sel: Sel, value: usize) {
@@ -2271,7 +2274,8 @@ unsafe extern "C" fn image_view_draw_rect(receiver: Id, _sel: Sel, _dirty: NSRec
     // SAFETY: `-size` answers an `NSSize`, and the draw call is the prototype
     // `NSImage` declares for it.
     unsafe {
-        let size: unsafe extern "C" fn(Id, Sel) -> NSSize = std::mem::transmute(objc::msg::entry());
+        let size: unsafe extern "C" fn(Id, Sel) -> NSSize =
+            std::mem::transmute(objc::msg::entry_returning::<NSSize>());
         let natural = size(image, objc::sel::get("size"));
         if natural.width <= 0.0 || natural.height <= 0.0 {
             return;
@@ -2413,6 +2417,26 @@ unsafe extern "C" fn button_with_title(
     titled_button(class, title, target, action, button_type::MOMENTARY_PUSH_IN)
 }
 
+/// `+buttonWithTitle:image:target:action:`: that button, its image leading.
+unsafe extern "C" fn button_with_title_and_image(
+    class: Id,
+    _sel: Sel,
+    title: Id,
+    image: Id,
+    target: Id,
+    action: Sel,
+) -> Id {
+    let button = titled_button(class, title, target, action, button_type::MOMENTARY_PUSH_IN);
+    if button.is_null() {
+        return button;
+    }
+    send_object(button, "setImage:", image);
+    send_word(button, "setImagePosition:", image_position::LEADING);
+    // SAFETY: `-sizeToFit` is `void (id, SEL)`.
+    unsafe { objc::msg_send!(button, objc::sel::get("sizeToFit"); ()) };
+    button
+}
+
 unsafe extern "C" fn checkbox_with_title(
     class: Id,
     _sel: Sel,
@@ -2484,7 +2508,7 @@ unsafe extern "C" fn button_with_image(
         // SAFETY: `-size` is `NSSize (id, SEL)`, and `-setFrameSize:` its mirror.
         unsafe {
             let size: unsafe extern "C" fn(Id, Sel) -> NSSize =
-                std::mem::transmute(objc::msg::entry());
+                std::mem::transmute(objc::msg::entry_returning::<NSSize>());
             let size = size(image, objc::sel::get("size"));
             let set: unsafe extern "C" fn(Id, Sel, NSSize) =
                 std::mem::transmute(objc::msg::entry());
@@ -2504,7 +2528,7 @@ unsafe extern "C" fn image_view_with_image(class: Id, _sel: Sel, image: Id) -> I
         // SAFETY: `-size` is `NSSize (id, SEL)`, and `-setFrameSize:` its mirror.
         unsafe {
             let size: unsafe extern "C" fn(Id, Sel) -> NSSize =
-                std::mem::transmute(objc::msg::entry());
+                std::mem::transmute(objc::msg::entry_returning::<NSSize>());
             let size = size(image, objc::sel::get("size"));
             let set: unsafe extern "C" fn(Id, Sel, NSSize) =
                 std::mem::transmute(objc::msg::entry());
@@ -2809,7 +2833,8 @@ unsafe extern "C" fn control_size_to_fit(receiver: Id, _sel: Sel) {
     // SAFETY: `-intrinsicContentSize` is `NSSize (id, SEL)` and `-setFrameSize:`
     // `void (id, SEL, NSSize)`, both on every view.
     unsafe {
-        let size: unsafe extern "C" fn(Id, Sel) -> NSSize = std::mem::transmute(objc::msg::entry());
+        let size: unsafe extern "C" fn(Id, Sel) -> NSSize =
+            std::mem::transmute(objc::msg::entry_returning::<NSSize>());
         let size = size(receiver, objc::sel::get("intrinsicContentSize"));
         if size.width <= 0.0 || size.height <= 0.0 {
             return;
@@ -2947,6 +2972,8 @@ pub(crate) fn install() {
     let class = objc::class::lookup(c"NSButton").expect("declared before its methods");
     class_methods!(class, {
         "buttonWithImage:target:action:" => button_with_image, c"@40@0:8@16@24:32";
+        "buttonWithTitle:image:target:action:" => button_with_title_and_image,
+            c"@48@0:8@16@24@32:40";
         "buttonWithTitle:target:action:" => button_with_title, c"@40@0:8@16@24:32";
         "checkboxWithTitle:target:action:" => checkbox_with_title, c"@40@0:8@16@24:32";
     });
@@ -2962,6 +2989,9 @@ pub(crate) fn install() {
         "setShowsStateBy:" => button_set_shows_state_by, c"v24@0:8Q16";
         "showsStateBy" => button_shows_state_by, c"Q16@0:8";
         "setImagePosition:" => button_set_image_position, c"v24@0:8Q16";
+        // An image is drawn beside its title here whichever this says.
+        "imageHugsTitle" => crate::props::get_bool, c"c16@0:8";
+        "setImageHugsTitle:" => crate::props::set_bool, c"v20@0:8c16";
         "imagePosition" => button_image_position, c"Q16@0:8";
         "setImageScaling:" => button_set_image_scaling, c"v24@0:8Q16";
         "imageScaling" => button_image_scaling, c"Q16@0:8";

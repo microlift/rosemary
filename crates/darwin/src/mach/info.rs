@@ -563,6 +563,76 @@ pub unsafe extern "C" fn host_statistics(
     }
 }
 
+/// `PROCESSOR_BASIC_INFO` and `PROCESSOR_CPU_LOAD_INFO`.
+const PROCESSOR_BASIC_INFO: i32 = 1;
+const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
+
+/// `kern_return_t host_processor_info(host_t, processor_flavor_t, natural_t *,
+/// processor_info_array_t *, mach_msg_type_number_t *)`
+///
+/// # Safety
+///
+/// The three out-parameters are writable.
+pub unsafe extern "C" fn host_processor_info(
+    host: Name,
+    flavor: i32,
+    processors: *mut u32,
+    out: *mut u64,
+    count: *mut u32,
+) -> i32 {
+    if processors.is_null() || out.is_null() || count.is_null() || host != HOST_SELF {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let mut words: Vec<u32> = Vec::new();
+    let found = match flavor {
+        PROCESSOR_BASIC_INFO => {
+            let arch = crate::sysctl::guest_arch();
+            let cpus = crate::sysctl::ncpu() as i32;
+            for slot_num in 0..cpus {
+                // `processor_basic_info_data_t`.
+                let (running, is_master) = (1, i32::from(slot_num == 0));
+                words.extend(
+                    [
+                        arch.cpu_type(),
+                        arch.cpu_subtype(),
+                        running,
+                        slot_num,
+                        is_master,
+                    ]
+                    .map(|word| word as u32),
+                );
+            }
+            cpus as u32
+        }
+        PROCESSOR_CPU_LOAD_INFO => {
+            let Some(each) = starnix::system::cpu_ticks_each() else {
+                return KERN_FAILURE;
+            };
+            for ticks in &each {
+                // `CPU_STATE_USER`, `SYSTEM`, `IDLE`, `NICE`.
+                words.extend(
+                    [ticks.user, ticks.system, ticks.idle, ticks.nice].map(|ticks| ticks as u32),
+                );
+            }
+            each.len() as u32
+        }
+        _ => return KERN_INVALID_ARGUMENT,
+    };
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    match super::ool::place(&bytes) {
+        Ok(address) => {
+            // SAFETY: the caller's out-parameters.
+            unsafe {
+                processors.write(found);
+                out.write(address);
+                count.write(words.len() as u32);
+            }
+            KERN_SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
 /// `kern_return_t host_statistics64(host_t, host_flavor_t, host_info64_t,
 /// mach_msg_type_number_t *)`
 ///
@@ -843,6 +913,7 @@ mod tests {
         target_os = "freebsd",
         ignore = "FreeBSD keeps no machine-wide count of file-backed pages"
     )]
+    #[cfg_attr(windows, ignore = "Wine does not say how much is file-backed")]
     fn the_wide_vm_statistics_answer_what_available_memory_is_computed_from() {
         let mut info = [0u8; size_of::<VmStatistics64>()];
         let mut count = (info.len() / 4) as u32;

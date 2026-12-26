@@ -1,5 +1,6 @@
 //! macOS: `libproc`, `sysctl` and the Mach host statistics.
 
+pub mod sandbox;
 pub mod signal;
 
 /// Reads are `mach_vm_read_overwrite` on this task: one call, where the pipe
@@ -90,10 +91,11 @@ pub mod memory {
     }
 }
 
+use libc::os::fd::RawFd;
+use libc::os::fs::MetadataExt;
 use std::ffi::{CStr, c_int, c_void};
 use std::io;
-use std::os::fd::RawFd;
-use std::os::unix::fs::MetadataExt;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -101,7 +103,7 @@ use super::sysctl;
 use crate::process::{
     Audit, Descriptor, DescriptorKind, Footprint, Identity, Process, Region, State, Thread, Usage,
 };
-use crate::socket::Peer;
+use crate::socket::{InternetSocket, Peer, TcpState};
 use crate::system::{CpuTicks, Memory, Swap, page_size};
 
 /// `<sys/proc_info.h>` flavours the `libc` crate does not name.
@@ -488,17 +490,16 @@ pub fn command_line(pid: i32) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn descriptors() -> io::Result<Vec<Descriptor>> {
-    let me = crate::process::me();
+pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
     // SAFETY: a null buffer asks for the size.
     let needed =
-        unsafe { libc::proc_pidinfo(me, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
     if needed <= 0 {
         return Err(io::Error::last_os_error());
     }
     let expected = needed as usize / size_of::<libc::proc_fdinfo>();
     let fds: Vec<libc::proc_fdinfo> =
-        pidinfo_list(me, libc::PROC_PIDLISTFDS, expected).ok_or_else(io::Error::last_os_error)?;
+        pidinfo_list(pid, libc::PROC_PIDLISTFDS, expected).ok_or_else(io::Error::last_os_error)?;
     Ok(fds
         .into_iter()
         .map(|entry| Descriptor {
@@ -511,6 +512,113 @@ pub fn descriptors() -> io::Result<Vec<Descriptor>> {
             },
         })
         .collect())
+}
+
+/// `struct in_sockinfo`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InSockInfo {
+    foreign_port: c_int,
+    local_port: c_int,
+    generation: u64,
+    flags: u32,
+    flow: u32,
+    version: u8,
+    ttl: u8,
+    reserved: u32,
+    foreign: [u8; 16],
+    local: [u8; 16],
+    v4_v6: [u32; 4],
+}
+
+/// `struct tcp_sockinfo`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TcpSockInfo {
+    ini: InSockInfo,
+    state: c_int,
+    rest: [u32; 9],
+}
+
+/// `struct socket_fdinfo`, whose protocol part is a union as large as its
+/// Unix-domain member.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SocketFdInfo {
+    file: [u64; 3],
+    stat: [u64; 17],
+    socket: u64,
+    pcb: u64,
+    kind: c_int,
+    protocol: c_int,
+    family: c_int,
+    options_to_buffers: [u32; 17],
+    info: c_int,
+    reserved: u32,
+    tcp: TcpSockInfo,
+    larger_members: [u64; 51],
+}
+
+const _: () = {
+    assert!(size_of::<InSockInfo>() == 80);
+    assert!(size_of::<TcpSockInfo>() == 120);
+    assert!(std::mem::offset_of!(SocketFdInfo, info) == 24 + 232);
+    assert!(std::mem::offset_of!(SocketFdInfo, tcp) == 24 + 240);
+    assert!(size_of::<SocketFdInfo>() == 792);
+};
+
+/// `PROC_PIDFDSOCKETINFO`, `SOCKINFO_IN`, `SOCKINFO_TCP` and `INI_IPV4`.
+const PROC_PIDFDSOCKETINFO: c_int = 3;
+const SOCKINFO_IN: c_int = 1;
+const SOCKINFO_TCP: c_int = 2;
+const INI_IPV4: u8 = 1;
+
+pub fn internet_socket(pid: i32, fd: c_int) -> Option<InternetSocket> {
+    // SAFETY: plain data, valid when zeroed.
+    let mut info: SocketFdInfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<SocketFdInfo>() as c_int;
+    // SAFETY: `info` is writable for `size` bytes.
+    let got = unsafe {
+        libc::proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, (&raw mut info).cast(), size)
+    };
+    if got != size {
+        return None;
+    }
+    let tcp = match info.info {
+        SOCKINFO_IN => None,
+        // `TSI_S_*`.
+        SOCKINFO_TCP => Some(match info.tcp.state {
+            1 => TcpState::Listen,
+            2 => TcpState::SynSent,
+            3 => TcpState::SynReceived,
+            4 => TcpState::Established,
+            5 => TcpState::CloseWait,
+            6 => TcpState::FinWait1,
+            7 => TcpState::Closing,
+            8 => TcpState::LastAck,
+            9 => TcpState::FinWait2,
+            10 => TcpState::TimeWait,
+            _ => TcpState::Closed,
+        }),
+        _ => return None,
+    };
+    let ini = &info.tcp.ini;
+    let end = |address: [u8; 16], port: c_int| {
+        let ip = if ini.version & INI_IPV4 != 0 {
+            // `in4in6_addr`: the IPv4 address is the last word.
+            let [.., a, b, c, d] = address;
+            IpAddr::from([a, b, c, d])
+        } else {
+            IpAddr::from(address)
+        };
+        SocketAddr::new(ip, u16::from_be(port as u16))
+    };
+    Some(InternetSocket {
+        v6: info.family == libc::AF_INET6,
+        local: end(ini.local, ini.local_port),
+        remote: end(ini.foreign, ini.foreign_port),
+        tcp,
+    })
 }
 
 pub fn regions(pid: i32) -> io::Result<Vec<Region>> {
@@ -587,6 +695,49 @@ pub fn cpu_ticks() -> CpuTicks {
         system,
         idle,
     }
+}
+
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    const STATES: usize = 4;
+    let mut processors = 0;
+    let mut info: *mut c_int = std::ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: three live out-parameters.
+    let rc = unsafe {
+        libc::host_processor_info(
+            host(),
+            libc::PROCESSOR_CPU_LOAD_INFO,
+            &mut processors,
+            &mut info,
+            &mut count,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: the kernel placed `count` words here, now this task's to free.
+    let each = unsafe {
+        let words = std::slice::from_raw_parts(info.cast::<u32>(), count as usize);
+        // `CPU_STATE_USER`, `SYSTEM`, `IDLE`, `NICE`.
+        let each = words
+            .as_chunks::<STATES>()
+            .0
+            .iter()
+            .map(|state| CpuTicks {
+                user: state[0].into(),
+                system: state[1].into(),
+                idle: state[2].into(),
+                nice: state[3].into(),
+            })
+            .collect();
+        libc::vm_deallocate(
+            mach_task_self_,
+            info as libc::vm_address_t,
+            count as usize * size_of::<c_int>(),
+        );
+        each
+    };
+    Some(each)
 }
 
 pub fn physical_cores() -> Option<u32> {
@@ -699,6 +850,16 @@ pub fn folds_case(directory: &CStr) -> bool {
 // `F_PREALLOCATE` counts from the end of the file, not from an offset.
 pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn reflink(source: &std::path::Path, dest: &std::path::Path) -> io::Result<()> {
+    let source = std::ffi::CString::new(source.as_os_str().as_encoded_bytes())?;
+    let dest = std::ffi::CString::new(dest.as_os_str().as_encoded_bytes())?;
+    // SAFETY: two NUL-terminated paths.
+    match unsafe { libc::clonefile(source.as_ptr(), dest.as_ptr(), 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 pub fn errno_location() -> *mut libc::c_int {

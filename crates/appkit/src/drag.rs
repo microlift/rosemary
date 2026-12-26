@@ -379,7 +379,7 @@ impl ImageWindow {
         // SAFETY: `-size` is `NSSize (id, SEL)` on an image.
         let size: NSSize = unsafe {
             let f: unsafe extern "C" fn(Id, Sel) -> NSSize =
-                std::mem::transmute(objc::msg::entry());
+                std::mem::transmute(objc::msg::entry_returning::<NSSize>());
             f(drag.image, objc::sel::get("size"))
         };
         if crate::event::tracing() {
@@ -612,6 +612,160 @@ unsafe extern "C" fn view_drag_image(
     };
 }
 
+/// The key an `NSDraggingItem` keeps its image's frame under.
+static ITEM_FRAME: u8 = 0;
+
+unsafe extern "C" fn item_with_writer(receiver: Id, _sel: Sel, writer: Id) -> Id {
+    // SAFETY: the property's own setter.
+    unsafe { crate::props::set_retained(receiver, objc::sel::get("setItem:"), writer) };
+    receiver
+}
+
+/// `-setDraggingFrame:contents:`: the image, in the coordinates of the view
+/// the session starts in.
+unsafe extern "C" fn set_dragging_frame(receiver: Id, _sel: Sel, frame: NSRect, contents: Id) {
+    let numbers = [
+        frame.origin.x,
+        frame.origin.y,
+        frame.size.width,
+        frame.size.height,
+    ];
+    let bytes = numbers.into_iter().flat_map(f64::to_ne_bytes).collect();
+    let data = corefoundation::collections::new_data(bytes) as Id;
+    let key = &ITEM_FRAME as *const u8 as *const std::ffi::c_void;
+    objc::arc::set_associated(receiver, key, data);
+    objc::arc::release(data);
+    // SAFETY: the property's own setter.
+    unsafe { crate::props::set_retained(receiver, objc::sel::get("setContents:"), contents) };
+}
+
+unsafe extern "C" fn dragging_frame(receiver: Id, _sel: Sel) -> NSRect {
+    let key = &ITEM_FRAME as *const u8 as *const std::ffi::c_void;
+    // SAFETY: nil or the data `set_dragging_frame` stored.
+    let data =
+        unsafe { corefoundation::collections::data(objc::arc::associated(receiver, key) as _) };
+    let number = |at: usize| {
+        let start = at * size_of::<f64>();
+        let bytes = data.as_ref()?.get(start..start + size_of::<f64>())?;
+        Some(f64::from_ne_bytes(bytes.try_into().ok()?))
+    };
+    let number = |at| number(at).unwrap_or_default();
+    NSRect {
+        origin: NSPoint {
+            x: number(0),
+            y: number(1),
+        },
+        size: NSSize {
+            width: number(2),
+            height: number(3),
+        },
+    }
+}
+
+/// `-[NSView beginDraggingSessionWithItems:event:source:]`, which returns
+/// before the drag starts: it is followed from the next turn of the loop.
+///
+/// FIXME (ACCURACY): only the first item's image is shown.
+unsafe extern "C" fn begin_dragging_session(
+    receiver: Id,
+    _sel: Sel,
+    items: Id,
+    event: Id,
+    source: Id,
+) -> Id {
+    // SAFETY: a view of this crate's.
+    let window = unsafe { crate::view::window_of(receiver) };
+    let items = crate::collection::elements(items);
+    if current().is_some() || window.is_null() || items.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let writers: Vec<Id> = items
+        .iter()
+        .map(|item| crate::props::object(*item, "item"))
+        .collect();
+    let pasteboard = crate::pasteboard::for_dragging();
+    // SAFETY: `-writeObjects:` is `BOOL (id, SEL, NSArray *)`.
+    unsafe {
+        let writers = crate::collection::array(&writers);
+        objc::msg_send!(pasteboard, objc::sel::get("writeObjects:"), writers => Id; u8);
+    }
+    let pointer = match crate::nsevent::fields_of(event) {
+        Some(fields) => fields.location,
+        None => crate::window::pointer_location(window),
+    };
+    // SAFETY: an `NSDraggingItem`.
+    let frame = unsafe { dragging_frame(items[0], objc::sel::get("draggingFrame")) };
+    let contents = crate::props::object(items[0], "contents");
+    let image = objc::class::lookup(c"NSImage").expect("declared in `classes`");
+    // SAFETY: null or a live object.
+    let is_image = unsafe { objc::object::class_of(contents) }
+        .is_some_and(|class| class.chain().any(|c| std::ptr::eq(c, image)));
+    // The image's lower left corner in the window, whichever way up the view is.
+    let corners = [
+        frame.origin,
+        NSPoint {
+            x: frame.origin.x,
+            y: frame.origin.y + frame.size.height,
+        },
+    ]
+    .map(|point| crate::view::point_to_window(receiver, point));
+    let corner = NSPoint {
+        x: corners[0].x,
+        y: corners[0].y.min(corners[1].y),
+    };
+    let on_screen = |point| crate::window::point_to_screen(window, point);
+    let drag = begin(
+        source,
+        pasteboard,
+        if is_image {
+            contents
+        } else {
+            std::ptr::null_mut()
+        },
+        on_screen(pointer),
+        on_screen(corner),
+    );
+    // SAFETY: `-performSelector:withObject:afterDelay:` is
+    // `void (id, SEL, SEL, id, NSTimeInterval)`; it retains the session.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Sel, Id, f64) =
+            std::mem::transmute(objc::msg::entry());
+        f(
+            drag.session,
+            objc::sel::get("performSelector:withObject:afterDelay:"),
+            objc::sel::get("_track"),
+            std::ptr::null_mut(),
+            0.0,
+        );
+    }
+    drag.session
+}
+
+/// Follow the session [`begin_dragging_session`] began, to its end.
+unsafe extern "C" fn track_session(receiver: Id, _sel: Sel) {
+    let Some(drag) = current().filter(|drag| drag.session == receiver) else {
+        return;
+    };
+    let will_begin = "draggingSession:willBeginAtPoint:";
+    if implements(drag.source, will_begin) {
+        // SAFETY: `void (id, SEL, NSDraggingSession *, NSPoint)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, Id, NSPoint) =
+                std::mem::transmute(objc::msg::entry());
+            f(
+                drag.source,
+                objc::sel::get(will_begin),
+                drag.session,
+                drag.at,
+            );
+        }
+    }
+    let shown = ImageWindow::new(&drag);
+    let operation = track(shown.as_ref());
+    drop(shown);
+    finish(operation);
+}
+
 fn of_current(field: impl FnOnce(&Drag) -> Id) -> Id {
     current().map_or(std::ptr::null_mut(), |drag| field(&drag))
 }
@@ -667,6 +821,8 @@ pub(crate) fn install() {
         "unregisterDraggedTypes" => unregister, c"v16@0:8";
         "dragImage:at:offset:event:pasteboard:source:slideBack:" => view_drag_image,
             c"v84@0:8@16{CGPoint=dd}24{CGSize=dd}40@56@64@72c80";
+        "beginDraggingSessionWithItems:event:source:" => begin_dragging_session,
+            c"@40@0:8@16@24@32";
     });
     methods!(class(c"NSDragDestination"), {
         "draggingPasteboard" => dragging_pasteboard, c"@16@0:8";
@@ -677,7 +833,20 @@ pub(crate) fn install() {
         "draggingSequenceNumber" => dragging_sequence_number, c"q16@0:8";
         "draggingLocation" => location_in_window, c"{CGPoint=dd}16@0:8";
     });
+    methods!(class(c"NSDraggingItem"), {
+        "initWithPasteboardWriter:" => item_with_writer, c"@24@0:8@16";
+        "item" => crate::props::get_object, c"@16@0:8";
+        "setDraggingFrame:contents:" => set_dragging_frame,
+            c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+        "draggingFrame" => dragging_frame, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
+    });
+    crate::props::properties!(class(c"NSDraggingSession"), {
+        integer "draggingFormation", "setDraggingFormation:";
+        bool "animatesToStartingPositionsOnCancelOrFail",
+            "setAnimatesToStartingPositionsOnCancelOrFail:";
+    });
     methods!(class(c"NSDraggingSession"), {
+        "_track" => track_session, c"v16@0:8";
         "draggingPasteboard" => dragging_pasteboard, c"@16@0:8";
         "draggingSequenceNumber" => dragging_sequence_number, c"q16@0:8";
         "draggingLocation" => location_on_screen, c"{CGPoint=dd}16@0:8";

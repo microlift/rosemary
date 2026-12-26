@@ -40,6 +40,12 @@ const CSSLOT_ENTITLEMENTS: u32 = 5;
 /// Where `CS_CodeDirectory.identOffset` sits: after `magic`, `length`,
 /// `version`, `flags` and `hashOffset`.
 const CODEDIRECTORY_IDENT_OFFSET: usize = 20;
+/// Where `CS_CodeDirectory.version` sits.
+const CODEDIRECTORY_VERSION: usize = 8;
+/// Where `CS_CodeDirectory.teamOffset` sits.
+const CODEDIRECTORY_TEAM_OFFSET: usize = 48;
+/// `CS_SUPPORTSTEAMID`: the first version with a team offset.
+const CODEDIRECTORY_SUPPORTS_TEAM_ID: u32 = 0x20200;
 
 /// A `SecCodeRef` or a `SecRequirementRef`.
 ///
@@ -270,6 +276,103 @@ pub unsafe extern "C" fn SecCodeCopySelf(_flags: u32, out: *mut CFTypeRef) -> OS
     SUCCESS
 }
 
+/// `errSecCSNoSuchCode`: no running code has the attributes asked for.
+const NO_SUCH_CODE: OSStatus = -67065;
+/// Where the process id sits in an `audit_token_t`.
+const AUDIT_TOKEN_PID: usize = 5;
+
+/// The process a `SecCodeCopyGuestWithAttributes` dictionary names, by its id
+/// or by its audit token.
+///
+/// # Safety
+///
+/// `attributes` is null or a live `CFDictionary`.
+unsafe fn guest_pid(attributes: CFTypeRef) -> Option<i32> {
+    // SAFETY: the caller's guarantee.
+    let value = unsafe { corefoundation::propertylist::value_of(attributes) }?;
+    if let Some(corefoundation::plist::Value::Integer(pid)) = value.get("pid") {
+        return i32::try_from(*pid).ok();
+    }
+    let Some(corefoundation::plist::Value::Data(token)) = value.get("audit") else {
+        return None;
+    };
+    let (words, _) = token.as_chunks::<4>();
+    Some(i32::from_ne_bytes(*words.get(AUDIT_TOKEN_PID)?))
+}
+
+/// `OSStatus SecCodeCopyGuestWithAttributes(SecCodeRef host, CFDictionaryRef
+/// attributes, SecCSFlags flags, SecCodeRef *guest)`
+///
+/// # Safety
+///
+/// `attributes` is null or a live `CFDictionary`, and `out` null or writable.
+pub unsafe extern "C" fn SecCodeCopyGuestWithAttributes(
+    _host: CFTypeRef,
+    attributes: CFTypeRef,
+    _flags: u32,
+    out: *mut CFTypeRef,
+) -> OSStatus {
+    if out.is_null() {
+        return OBJECT_REQUIRED;
+    }
+    // SAFETY: the caller's guarantee.
+    let process = unsafe { guest_pid(attributes) }.and_then(darwin::process::describe);
+    let Some(process) = process else {
+        return NO_SUCH_CODE;
+    };
+    let description = corefoundation::string::from_bytes(process.path.as_bytes(), false);
+    // SAFETY: writable, checked above.
+    unsafe { *out = new(Kind::Code, description) };
+    SUCCESS
+}
+
+/// `OSStatus SecCodeCopySigningInformation(SecStaticCodeRef, SecCSFlags,
+/// CFDictionaryRef *)`
+///
+/// What the signature itself states. The certificates are left out, which the
+/// caller sees as an ad hoc signature's missing key.
+///
+/// # Safety
+///
+/// `code` is null or an object this runtime allocated; `out` is null or writable.
+pub unsafe extern "C" fn SecCodeCopySigningInformation(
+    code: CFTypeRef,
+    _flags: u32,
+    out: *mut CFTypeRef,
+) -> OSStatus {
+    use corefoundation::plist::Value;
+    if out.is_null() {
+        return OBJECT_REQUIRED;
+    }
+    // SAFETY: the caller's guarantee; the description is read once it is ours.
+    let path = unsafe {
+        if !is(code, Kind::Code) {
+            return INVALID_OBJECT_REF;
+        }
+        description(code)
+    };
+    let Some(path) = path else {
+        return INVALID_OBJECT_REF;
+    };
+    let Ok(bytes) = read_code(&path) else {
+        return STATIC_CODE_NOT_FOUND;
+    };
+    let mut entries = std::collections::BTreeMap::new();
+    if let Some(identifier) = signing_identifier(&bytes) {
+        entries.insert("identifier".to_string(), Value::String(identifier));
+    }
+    if let Some(team) = team_identifier(&bytes) {
+        entries.insert("teamid".to_string(), Value::String(team));
+    }
+    if let Some(held) = entitlements(&bytes) {
+        entries.insert("entitlements-dict".to_string(), held);
+    }
+    let information = corefoundation::propertylist::object_from_value(&Value::Dictionary(entries));
+    // SAFETY: writable, checked above.
+    unsafe { *out = information.unwrap_or(std::ptr::null()) };
+    SUCCESS
+}
+
 /// `OSStatus SecCodeCheckValidity(SecCodeRef code, SecCSFlags flags,
 /// SecRequirementRef requirement)`
 ///
@@ -452,6 +555,20 @@ pub(crate) fn signing_identifier(bytes: &[u8]) -> Option<String> {
     identifier_in(superblob(bytes)?)
 }
 
+/// The team the guest's slice of `bytes` is signed by.
+fn team_identifier(bytes: &[u8]) -> Option<String> {
+    let directory = blob_in_slot(superblob(bytes)?, CSSLOT_CODEDIRECTORY)?;
+    if be32(directory, CODEDIRECTORY_VERSION)? < CODEDIRECTORY_SUPPORTS_TEAM_ID {
+        return None;
+    }
+    let start = be32(directory, CODEDIRECTORY_TEAM_OFFSET)? as usize;
+    if start == 0 {
+        return None;
+    }
+    let text = std::ffi::CStr::from_bytes_until_nul(directory.get(start..)?).ok()?;
+    Some(text.to_str().ok()?.to_string())
+}
+
 fn identifier_in(superblob: &[u8]) -> Option<String> {
     let directory = blob_in_slot(superblob, CSSLOT_CODEDIRECTORY)?;
     if be32(directory, 0)? != CSMAGIC_CODEDIRECTORY {
@@ -519,6 +636,8 @@ exports::exports! {
         "SecRequirementCopyString" => SecRequirementCopyString,
         "SecCodeCopyDesignatedRequirement" => SecCodeCopyDesignatedRequirement,
         "SecCodeCopySelf" => SecCodeCopySelf,
+        "SecCodeCopyGuestWithAttributes" => SecCodeCopyGuestWithAttributes,
+        "SecCodeCopySigningInformation" => SecCodeCopySigningInformation,
         "SecCodeCheckValidity" => SecCodeCheckValidity,
     }
 }

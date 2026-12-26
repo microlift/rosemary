@@ -219,7 +219,7 @@ unsafe extern "C" fn run_modal(receiver: Id, _sel: Sel) -> i64 {
     let chosen: Vec<String> = paths
         .iter()
         .filter_map(|host| {
-            use std::os::unix::ffi::OsStrExt;
+            use libc::os::ffi::OsStrExt;
             let host = std::path::Path::new(std::ffi::OsStr::from_bytes(host));
             let guest = prefix::ns::to_guest(host).and_then(|g| g.to_str().map(str::to_owned));
             if guest.is_none() {

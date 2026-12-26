@@ -246,6 +246,31 @@ pub struct Resource {
     pub inline_sampler: Option<InlineSampler>,
     /// Byte offset of an indirect resource in the Metal buffer at this index.
     pub argument_offset: Option<u32>,
+    /// The boolean global this argument exists under; see [`StageOutput`].
+    pub gate: Option<u32>,
+}
+
+/// The layout of one argument buffer, as `-newArgumentEncoderWithBufferIndex:`
+/// writes it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArgumentBuffer {
+    /// The Metal buffer index the buffer is bound at.
+    pub index: u32,
+    pub size: u32,
+    pub alignment: u32,
+    /// In the order of their IDs.
+    pub members: Vec<ArgumentMember>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArgumentMember {
+    /// The `[[id(n)]]` of the first element.
+    pub id: u32,
+    pub count: u32,
+    /// `None` for data held in the buffer itself.
+    pub resource: Option<ResourceKind>,
+    pub offset: u32,
+    pub stride: u32,
 }
 
 /// A `constexpr sampler`, in the values of the `MTLSampler*` enumerations the
@@ -325,6 +350,7 @@ pub enum Builtin {
     SampleId,
     SampleMask,
     Depth,
+    Stencil,
     RenderTargetArrayIndex,
     ViewportArrayIndex,
     ThreadPositionInGrid,
@@ -343,9 +369,11 @@ pub enum StageBinding {
         location: u32,
         interpolation: Option<Interpolation>,
     },
-    /// A fragment colour attachment.
+    /// A fragment colour attachment, and which of its blend equation's
+    /// sources this is: `[[index(n)]]`.
     RenderTarget {
         index: u32,
+        source: u32,
     },
     Builtin(Builtin),
 }
@@ -361,6 +389,8 @@ pub struct StageInput {
     /// stays signless, but Vulkan matches the input's signedness against the
     /// attribute's `SINT` or `UINT` format.
     pub signed: bool,
+    /// The boolean global this argument exists under; see [`StageOutput`].
+    pub gate: Option<u32>,
 }
 
 /// One component of an entry point's returned value.
@@ -374,6 +404,10 @@ pub struct StageOutput {
     pub name: Option<String>,
     /// `[[invariant]]`: computed identically by every pipeline using it.
     pub invariant: bool,
+    /// `[[function_constant(name)]]`: the `bool` global without which there
+    /// is no such output. Specialization settles it, and emission never sees
+    /// one it could.
+    pub gate: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -382,6 +416,7 @@ pub struct EntryPoint {
     pub stage: Stage,
     /// Test depth and stencil before executing a fragment function.
     pub early_fragment_tests: bool,
+    pub argument_buffers: Vec<ArgumentBuffer>,
     pub resources: Vec<Resource>,
     pub inputs: Vec<StageInput>,
     pub outputs: Vec<StageOutput>,
@@ -610,6 +645,12 @@ pub enum FloatUnaryOp {
     Asin,
     Acos,
     Atan,
+    Sinh,
+    Cosh,
+    Tanh,
+    Asinh,
+    Acosh,
+    Atanh,
     Floor,
     Ceil,
     /// Metal's `round`: to nearest, halfway cases away from zero.
@@ -646,11 +687,23 @@ pub enum ConvertOp {
     UnpackHalf2x16,
     /// A `float2` narrowed to two `half`s, read as a `uint`.
     PackHalf2x16,
+    /// A `uint` read as normalized integers, 4 of 8 bits or 2 of 16.
+    UnpackNormalized {
+        signed: bool,
+        lanes: u8,
+    },
+    /// A float vector rounded to normalized integers, read as a `uint`.
+    PackNormalized {
+        signed: bool,
+        lanes: u8,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InstructionKind {
     GlobalInvocationId,
+    /// How many samples each pixel of the render pass has.
+    SampleCount,
     /// A function-scope variable: LLVM's `alloca`, which Metal spells as a
     /// `thread` local. The type is what the variable holds.
     LocalVariable {
@@ -832,6 +885,10 @@ pub enum InstructionKind {
         lod: Option<Operand>,
         component: u32,
     },
+    /// How many samples each texel of a multisampled texture has.
+    TextureQuerySamples {
+        texture: Operand,
+    },
     /// Metal `discard_fragment()`. It does not terminate the block.
     DiscardFragment,
     /// Metal's `threadgroup_barrier` and `simdgroup_barrier`, which AIR spells
@@ -922,6 +979,19 @@ pub enum Terminator {
     Unreachable,
 }
 
+impl EntryPoint {
+    /// The globals deciding which arguments and outputs exist.
+    pub(crate) fn gates(&self) -> impl Iterator<Item = usize> {
+        let resources = self.resources.iter().filter_map(|resource| resource.gate);
+        let inputs = self.inputs.iter().filter_map(|input| input.gate);
+        let outputs = self.outputs.iter().filter_map(|output| output.gate);
+        resources
+            .chain(inputs)
+            .chain(outputs)
+            .map(|index| index as usize)
+    }
+}
+
 impl Module {
     pub fn verify(&self) -> Result<(), TranslateError> {
         let mut diagnostics = Vec::new();
@@ -959,11 +1029,15 @@ impl Module {
                         format!("{} has an empty resource array", function.name),
                     ));
                 }
-                if !bindings.insert((
-                    resource_namespace(resource.kind),
-                    resource.index,
-                    resource.argument_offset,
-                )) {
+                // Gated arguments may share an index: specialization leaves the
+                // ones which exist.
+                if resource.gate.is_none()
+                    && !bindings.insert((
+                        resource_namespace(resource.kind),
+                        resource.index,
+                        resource.argument_offset,
+                    ))
+                {
                     diagnostics.push(Diagnostic::new(
                         Phase::IrVerification,
                         format!("{} has a duplicate Metal resource index", function.name),

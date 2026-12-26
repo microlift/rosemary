@@ -71,10 +71,10 @@ const SDL_ENTRY_POINTS: &[&str] = &[
 fn main() {
     println!("cargo:rerun-if-changed=mojoal");
 
-    // One Mac's headers serve both of its architectures, which is all this takes
-    // from them, so pkg-config need not be set up for cross-compiling.
-    let apple = |name| std::env::var(name).is_ok_and(|triple| triple.contains("-apple-"));
-    if apple("HOST") && apple("TARGET") {
+    // SDL's headers are all this takes. One Mac's serve both of its architectures, and
+    // anyone's serve Windows, so pkg-config need not be set up for cross-compiling.
+    let is = |name, system| std::env::var(name).is_ok_and(|triple| triple.contains(system));
+    if is("HOST", "-apple-") && is("TARGET", "-apple-") || is("TARGET", "-windows-") {
         // SAFETY: a build script is single-threaded here.
         unsafe { std::env::set_var("PKG_CONFIG_ALLOW_CROSS", "1") };
     }

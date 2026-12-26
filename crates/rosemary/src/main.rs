@@ -47,6 +47,14 @@ fn run(
     policy: ImportPolicy,
     backend: Backend,
 ) -> ExitCode {
+    // Asked again of a runtime already in a sandbox: whoever started it need
+    // not have, and the kernel saw only the runtime start.
+    let confined = std::ffi::CString::new(path)
+        .is_ok_and(|path| darwin::sandbox::may_execute(c"process-exec*", &path).is_err());
+    if confined {
+        eprintln!("rosemary: {path}: not allowed by this process's sandbox");
+        return ExitCode::FAILURE;
+    }
     let mut argv = vec![OsString::from(guest)];
     argv.extend(args);
     rosemary::stats::start();
@@ -103,7 +111,9 @@ fn run(
         // `exit` and re-enter the JIT. Compiling a region needs live
         // thread-locals (Cranelift's among them), so a handler whose code had
         // not yet been translated would panic instead of running.
-        Ok(status) => std::process::exit(status),
+        // The C library's, since Windows' own exit runs no handlers.
+        // SAFETY: nothing here is left to unwind.
+        Ok(status) => unsafe { libc::exit(status) },
         // A stop is a diagnostic, not a crash.
         Err(e) => {
             eprintln!("rosemary: {path}: {e}");
@@ -176,10 +186,11 @@ fn emulated(
 /// `/bin/sh` would be handed the host's ELF shell instead of the prefix's.
 fn program_path(path: &str) -> String {
     let host = prefix::ns::host_path(path);
-    match host.exists() {
-        true => host.to_string_lossy().into_owned(),
-        false => path.to_string(),
-    }
+    let found = match host.exists() {
+        true => &host.to_string_lossy(),
+        false => path,
+    };
+    libc::os::fs::slashed(found)
 }
 
 /// How many nested `#!` interpreters are followed, as Darwin's kernel does.
@@ -191,7 +202,7 @@ const SHEBANG_DEPTH: usize = 4;
 /// The interpreter is a guest path, so `#!/bin/sh` is the prefix's shell
 /// and not this host's. A file with no `#!` line is returned unchanged.
 fn shebang(path: &str, mut args: Vec<OsString>) -> Result<(String, Vec<OsString>), String> {
-    use std::os::unix::ffi::OsStringExt;
+    use libc::os::ffi::OsStringExt;
     let mut path = path.to_owned();
     for _ in 0..SHEBANG_DEPTH {
         let Ok(on_disk) = std::ffi::CString::new(path.as_str()) else {
@@ -231,7 +242,7 @@ fn shebang(path: &str, mut args: Vec<OsString>) -> Result<(String, Vec<OsString>
 /// its data beside the link, as `_NSGetExecutablePath` reports it on a Mac.
 fn guest_spelling(path: &str) -> String {
     let path = std::path::Path::new(path);
-    let host = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let host = libc::os::fs::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     prefix::ns::to_guest(&host)
         .unwrap_or(host)
         .to_string_lossy()

@@ -88,6 +88,18 @@ impl Emitter {
                     .map_err(build_error)?;
                 let coordinate =
                     self.texture_coordinate(function, coordinate, array_index.as_ref(), values)?;
+                // Without derivatives Metal samples the base level, which a
+                // bias still moves.
+                let base = Operand::Float {
+                    ty: Type::Float { bits: 32 },
+                    bits: 0,
+                };
+                let (bias, lod) = match (bias, lod) {
+                    (bias, None) if !self.derivatives && gradient.is_none() && gather.is_none() => {
+                        (&None, Some(bias.as_ref().unwrap_or(&base)))
+                    }
+                    (bias, lod) => (bias, lod.as_ref()),
+                };
                 // Image operands follow their mask bits in order: Bias first.
                 let mut mask = ImageOperands::NONE;
                 let mut extra = Vec::new();
@@ -196,7 +208,21 @@ impl Emitter {
                 };
                 let (ty, result_id, narrowed) =
                     self.texel_result(&image_type, &function.values[result.0 as usize], result_id)?;
-                let image = self.operand(texture, values)?;
+                let image = match texture {
+                    _ if image_type.dimension != TextureDimension::Cube
+                        || !image_type.sampled_image() =>
+                    {
+                        self.operand(texture, values)?
+                    }
+                    Operand::Value(cube) if let Some((_, faces)) = self.cube_faces.get(cube) => {
+                        *faces
+                    }
+                    _ => {
+                        return Err(emission(
+                            "a texel read from a cube texture that is not a shader argument",
+                        ));
+                    }
+                };
                 let coordinate =
                     self.texture_coordinate(function, coordinate, array_index.as_ref(), values)?;
                 let mut mask = ImageOperands::NONE;
@@ -234,7 +260,12 @@ impl Emitter {
                     return Err(emission("texture query has no texture operand"));
                 };
                 self.capability(Capability::ImageQuery)?;
-                let lanes = coordinate_lanes(&image_type) + u8::from(image_type.array);
+                // A cube's size is one face's.
+                let extents = match image_type.dimension {
+                    TextureDimension::Cube => 2,
+                    _ => coordinate_lanes(&image_type),
+                };
+                let lanes = extents + u8::from(image_type.array);
                 let size_type = self.type_id(&if lanes == 1 {
                     Type::u32()
                 } else {
@@ -249,6 +280,15 @@ impl Emitter {
                 // named, and
                 // Metal's `get_width()` on a texture it only reads names none.
                 let level = match lod {
+                    // A storage image is a view of one level.
+                    Some(lod) if !image_type.sampled_image() => {
+                        if !matches!(lod, Operand::Integer { value: 0, .. }) {
+                            return Err(emission(
+                                "the size of a storage image's other levels has no Vulkan form",
+                            ));
+                        }
+                        None
+                    }
                     Some(lod) => Some(self.operand(lod, values)?),
                     None if image_type.sampled_image()
                         && !image_type.multisampled
@@ -277,6 +317,14 @@ impl Emitter {
                         .composite_extract(ty, result_id, size, [*component])
                         .map_err(build_error)?;
                 }
+            }
+            InstructionKind::TextureQuerySamples { texture } => {
+                self.capability(Capability::ImageQuery)?;
+                let ty = self.type_id(&Type::u32())?;
+                let image = self.operand(texture, values)?;
+                self.builder
+                    .image_query_samples(ty, result_id, image)
+                    .map_err(build_error)?;
             }
             _ => unreachable!("not a texture instruction"),
         }

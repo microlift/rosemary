@@ -1121,7 +1121,7 @@ mod tests {
         // SAFETY: every selector this reads is a nullary accessor.
         unsafe {
             let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> R =
-                std::mem::transmute(objc::msg::entry());
+                std::mem::transmute(objc::msg::entry_returning::<R>());
             f(receiver, objc::sel::get(selector))
         }
     }

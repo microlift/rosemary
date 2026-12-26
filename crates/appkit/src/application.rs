@@ -150,7 +150,78 @@ unsafe extern "C" fn delegate(receiver: Id, _sel: Sel) -> Id {
 /// this one's.
 unsafe extern "C" fn set_delegate(receiver: Id, _sel: Sel, value: Id) {
     // SAFETY: an application.
-    unsafe { (*(receiver as *mut Application)).delegate = value };
+    let old = std::mem::replace(
+        unsafe { &mut (*(receiver as *mut Application)).delegate },
+        value,
+    );
+    observe_as_delegate(receiver, old, value);
+}
+
+/// The notifications AppKit makes a delegate which implements the method an
+/// observer of. A program may post one itself and expect its delegate to hear.
+const DELEGATE_NOTIFICATIONS: [(&str, &str); 15] = [
+    (WILL_FINISH_LAUNCHING, "applicationWillFinishLaunching:"),
+    (DID_FINISH_LAUNCHING, "applicationDidFinishLaunching:"),
+    (WILL_BECOME_ACTIVE, "applicationWillBecomeActive:"),
+    (DID_BECOME_ACTIVE, "applicationDidBecomeActive:"),
+    (WILL_RESIGN_ACTIVE, "applicationWillResignActive:"),
+    (
+        "NSApplicationDidResignActiveNotification",
+        "applicationDidResignActive:",
+    ),
+    ("NSApplicationWillHideNotification", "applicationWillHide:"),
+    ("NSApplicationDidHideNotification", "applicationDidHide:"),
+    (
+        "NSApplicationWillUnhideNotification",
+        "applicationWillUnhide:",
+    ),
+    (
+        "NSApplicationDidUnhideNotification",
+        "applicationDidUnhide:",
+    ),
+    (
+        "NSApplicationWillUpdateNotification",
+        "applicationWillUpdate:",
+    ),
+    (
+        "NSApplicationDidUpdateNotification",
+        "applicationDidUpdate:",
+    ),
+    (WILL_TERMINATE, "applicationWillTerminate:"),
+    (
+        DID_CHANGE_SCREEN_PARAMETERS,
+        "applicationDidChangeScreenParameters:",
+    ),
+    (
+        "NSApplicationDidChangeOcclusionStateNotification",
+        "applicationDidChangeOcclusionState:",
+    ),
+];
+
+fn observe_as_delegate(app: Id, old: Id, new: Id) {
+    let center = foundation::notification::default_center_object();
+    for (name, selector) in DELEGATE_NOTIFICATIONS {
+        let sel = objc::sel::get(selector);
+        let name = foundation::string::from_str(name);
+        // SAFETY: the center's own methods, with a delegate that is live or nil.
+        unsafe {
+            if !old.is_null() {
+                objc::msg_send!(
+                    center,
+                    objc::sel::get("removeObserver:name:object:"),
+                    old => Id, name => Id, app => Id; ()
+                );
+            }
+            if objc::object::class_of(new).is_some_and(|class| class.method(sel).is_some()) {
+                objc::msg_send!(
+                    center,
+                    objc::sel::get("addObserver:selector:name:object:"),
+                    new => Id, sel => Sel, name => Id, app => Id; ()
+                );
+            }
+        }
+        objc::arc::release(name);
+    }
 }
 
 unsafe extern "C" fn main_menu(receiver: Id, _sel: Sel) -> Id {
@@ -225,10 +296,8 @@ unsafe extern "C" fn is_active(receiver: Id, _sel: Sel) -> u8 {
 /// tracks focus from the notifications instead - Unity does, and drops keyboard
 /// input until it hears - needs them said once.
 ///
-/// The delegate is sent each directly as well as through the notification
-/// center, because AppKit registers a delegate for the notifications it declares
-/// the moment it is set, and a program that only implements the delegate method
-/// never registers as an observer of anything.
+/// The delegate hears each through the notification center, which
+/// `-setDelegate:` registered it with.
 ///
 /// `aevt`/`oapp` is raised where Apple raises it - after the program has had
 /// `applicationWillFinishLaunching:` to install its handlers, and before it is
@@ -238,11 +307,11 @@ unsafe extern "C" fn is_active(receiver: Id, _sel: Sel) -> u8 {
 unsafe extern "C" fn finish_launching(receiver: Id, _sel: Sel) {
     // SAFETY: an application.
     let delegate = unsafe { (*(receiver as *const Application)).delegate };
-    for (name, selector) in [
-        (WILL_FINISH_LAUNCHING, "applicationWillFinishLaunching:"),
-        (DID_FINISH_LAUNCHING, "applicationDidFinishLaunching:"),
-        (WILL_BECOME_ACTIVE, "applicationWillBecomeActive:"),
-        (DID_BECOME_ACTIVE, "applicationDidBecomeActive:"),
+    for name in [
+        WILL_FINISH_LAUNCHING,
+        DID_FINISH_LAUNCHING,
+        WILL_BECOME_ACTIVE,
+        DID_BECOME_ACTIVE,
     ] {
         if name == DID_FINISH_LAUNCHING {
             // SAFETY: an application, and a delegate the program set.
@@ -257,9 +326,6 @@ unsafe extern "C" fn finish_launching(receiver: Id, _sel: Sel) {
                 );
             }
         }
-        let notification = foundation::notification::make(name, receiver, std::ptr::null_mut());
-        // SAFETY: a delegate method is `void (id, SEL, NSNotification *)`.
-        unsafe { send_if_implemented(delegate, selector, notification) };
         foundation::notification::post(name, receiver, std::ptr::null_mut());
     }
     // After the delegate has built its menus, and before any key press, so
@@ -617,6 +683,36 @@ fn queued_event(mask: u64, dequeue: bool) -> Id {
     objc::arc::autorelease(event)
 }
 
+/// `-discardEventsMatchingMask:beforeEvent:`: drop the queued events `mask`
+/// takes, up to `before` when it is still queued.
+unsafe extern "C" fn discard_events(_receiver: Id, _sel: Sel, mask: u64, before: Id) {
+    let mut queue = posted_events();
+    let end = queue
+        .iter()
+        .position(|event| *event == before as usize)
+        .unwrap_or(queue.len());
+    let mut index = 0;
+    let mut dropped = Vec::new();
+    queue.retain(|event| {
+        let drop = index < end && event_matches_mask(*event as Id, mask);
+        index += 1;
+        if drop {
+            dropped.push(*event);
+        }
+        !drop
+    });
+    // Released outside the lock: a release can run a guest's `-dealloc`.
+    std::mem::drop(queue);
+    for event in dropped {
+        objc::arc::release(event as Id);
+    }
+}
+
+/// `-accessibilityFocusedWindow`: the key window, which is where the focus is.
+unsafe extern "C" fn accessibility_focused_window(_receiver: Id, _sel: Sel) -> Id {
+    crate::window::key_window()
+}
+
 /// `-nextEventMatchingMask:untilDate:inMode:dequeue:`.
 ///
 /// A program that drives its own loop - UE3 does - calls this instead of
@@ -737,12 +833,6 @@ unsafe extern "C" fn terminate(receiver: Id, _sel: Sel, _sender: Id) {
     if !unsafe { should_terminate(receiver) } {
         return;
     }
-    // SAFETY: an application.
-    let delegate = unsafe { (*(receiver as *const Application)).delegate };
-    let notification =
-        foundation::notification::make(WILL_TERMINATE, receiver, std::ptr::null_mut());
-    // SAFETY: a delegate method is `void (id, SEL, NSNotification *)`.
-    unsafe { send_if_implemented(delegate, "applicationWillTerminate:", notification) };
     foundation::notification::post(WILL_TERMINATE, receiver, std::ptr::null_mut());
     darwin::exit::finalize(0);
     std::process::exit(0);
@@ -1080,6 +1170,67 @@ unsafe extern "C" fn set_menu_for(receiver: Id, sel: Sel, menu: Id) {
     *slot = objc::arc::retain(menu);
 }
 
+/// The Window menu's item for `window`: the one that orders it front.
+fn windows_item(menu: Id, window: Id) -> Id {
+    crate::menu::item_sending(menu, objc::sel::get("makeKeyAndOrderFront:"), window)
+}
+
+/// `-addWindowsItem:title:filename:`. A window already listed keeps its title,
+/// and a file's name is shown as it is given.
+unsafe extern "C" fn add_windows_item(
+    receiver: Id,
+    _sel: Sel,
+    window: Id,
+    title: Id,
+    _is_filename: u8,
+) {
+    // SAFETY: an application.
+    let menu = unsafe { (*(receiver as *const Application)).windows_menu };
+    if menu.is_null() || window.is_null() || !windows_item(menu, window).is_null() {
+        return;
+    }
+    let key = foundation::string::from_str("");
+    let action = objc::sel::get("makeKeyAndOrderFront:");
+    // SAFETY: each selector's own prototype, on a menu and the item it made.
+    unsafe {
+        let add = objc::sel::get("addItemWithTitle:action:keyEquivalent:");
+        let item = objc::msg_send!(menu, add, title => Id, action => Sel, key => Id; Id);
+        objc::msg_send!(item, objc::sel::get("setTarget:"), window => Id; ());
+    }
+    objc::arc::release(key);
+}
+
+/// `-changeWindowsItem:title:filename:`, which lists a window that is not yet.
+unsafe extern "C" fn change_windows_item(
+    receiver: Id,
+    sel: Sel,
+    window: Id,
+    title: Id,
+    is_filename: u8,
+) {
+    // SAFETY: an application.
+    let menu = unsafe { (*(receiver as *const Application)).windows_menu };
+    let item = windows_item(menu, window);
+    // SAFETY: a menu item, or the caller's obligations unchanged.
+    unsafe {
+        match item.is_null() {
+            true => add_windows_item(receiver, sel, window, title, is_filename),
+            false => objc::msg_send!(item, objc::sel::get("setTitle:"), title => Id; ()),
+        }
+    }
+}
+
+/// `-removeWindowsItem:`
+unsafe extern "C" fn remove_windows_item(receiver: Id, _sel: Sel, window: Id) {
+    // SAFETY: an application.
+    let menu = unsafe { (*(receiver as *const Application)).windows_menu };
+    let item = windows_item(menu, window);
+    if !item.is_null() {
+        // SAFETY: an item of this menu's.
+        unsafe { objc::msg_send!(menu, objc::sel::get("removeItem:"), item => Id; ()) }
+    }
+}
+
 /// `-postEvent:atStart:`. The queue owns the event until it is dequeued or sent.
 unsafe extern "C" fn post_event(_receiver: Id, _sel: Sel, event: Id, at_start: u8) {
     if event.is_null() {
@@ -1161,12 +1312,25 @@ pub(crate) unsafe extern "C" fn current_event(_receiver: Id, _sel: Sel) -> Id {
     CURRENT_EVENT.load(Ordering::Acquire) as Id
 }
 
+/// The events that take a tooltip down: any press or scroll.
+const ENDS_TOOL_TIP: u64 = {
+    use crate::nsevent::kind::*;
+    1 << LEFT_MOUSE_DOWN
+        | 1 << RIGHT_MOUSE_DOWN
+        | 1 << OTHER_MOUSE_DOWN
+        | 1 << KEY_DOWN
+        | 1 << SCROLL_WHEEL
+};
+
 /// `-sendEvent:`, the entry point a subclass overrides and then calls up into.
 ///
 /// Every event passes through here on its way to its window: SDL's
 /// `SDL3Application` handles the keyboard in its override and nowhere else,
 /// and `QNSApplication` filters before calling `super`.
 unsafe extern "C" fn send_event(_receiver: Id, _sel: Sel, event: Id) {
+    if ENDS_TOOL_TIP & 1 << crate::nsevent::kind_of(event) != 0 {
+        crate::tooltip::dismiss();
+    }
     crate::event::route_from_application(event);
 }
 
@@ -1317,34 +1481,6 @@ unsafe extern "C" fn run_modal_for_window(receiver: Id, sel: Sel, window: Id) ->
     unsafe { (*(receiver as *const Application)).modal_code }
 }
 
-/// Send `selector` to `target` if it has one, and do nothing if it does not.
-///
-/// An *optional* protocol method, which `applicationDidFinishLaunching:` is - so
-/// a delegate that does not implement one is a program making a choice, not a
-/// program that is broken. Everything else in this tree that cannot find a
-/// method reports it; this is the one place where not finding it is the answer.
-///
-/// # Safety
-///
-/// `target` must be null or live, and `selector` must name a method taking one
-/// object and returning nothing.
-unsafe fn send_if_implemented(target: Id, selector: &str, argument: Id) {
-    if target.is_null() {
-        return;
-    }
-    let sel = objc::sel::get(selector);
-    let Some(method) = (unsafe { objc::object::class_of(target) }).and_then(|c| c.method(sel))
-    else {
-        return;
-    };
-    let f: unsafe extern "C" fn(Id, Sel, Id) = unsafe {
-        std::mem::transmute::<*const c_void, unsafe extern "C" fn(Id, Sel, Id)>(
-            method.implementation(),
-        )
-    };
-    unsafe { f(target, sel, argument) };
-}
-
 /// `BOOL NSApplicationLoad(void)`: makes sure `NSApp` exists - the program's
 /// own, if it made one - so Cocoa can be used from code that did not start
 /// with `NSApplicationMain`.
@@ -1487,6 +1623,13 @@ pub(crate) fn install() {
         "presentationOptions" => presentation_options, c"Q16@0:8";
         "setPresentationOptions:" => set_presentation_options, c"v24@0:8Q16";
         "nextEventMatchingMask:untilDate:inMode:dequeue:" => next_event, c"@48@0:8Q16@24@32B40";
+        "discardEventsMatchingMask:beforeEvent:" => discard_events, c"v32@0:8Q16@24";
+        "accessibilityFocusedWindow" => accessibility_focused_window, c"@16@0:8";
+        // Another program is brought forward by the host's own rules.
+        "yieldActivationToApplicationWithBundleIdentifier:" => ignored_sender, c"v24@0:8@16";
+        // Nothing here relaunches a program at login.
+        "disableRelaunchOnLogin" => ignored_nullary, c"v16@0:8";
+        "enableRelaunchOnLogin" => ignored_nullary, c"v16@0:8";
         "windows" => windows, c"@16@0:8";
         "orderedWindows" => ordered_windows, c"@16@0:8";
         "enumerateWindowsWithOptions:usingBlock:" => enumerate_windows, c"v32@0:8Q16@?24";
@@ -1497,6 +1640,9 @@ pub(crate) fn install() {
         "setServicesMenu:" => set_menu_for, c"v24@0:8@16";
         "windowsMenu" => menu_for, c"@16@0:8";
         "setWindowsMenu:" => set_menu_for, c"v24@0:8@16";
+        "addWindowsItem:title:filename:" => add_windows_item, c"v36@0:8@16@24c32";
+        "changeWindowsItem:title:filename:" => change_windows_item, c"v36@0:8@16@24c32";
+        "removeWindowsItem:" => remove_windows_item, c"v24@0:8@16";
         "helpMenu" => menu_for, c"@16@0:8";
         "setHelpMenu:" => set_menu_for, c"v24@0:8@16";
         "dockMenu" => menu_for, c"@16@0:8";
@@ -1868,6 +2014,42 @@ mod tests {
             *SEEN.lock().expect("no panic"),
             ["will", "example-player://experiences/start?id=1", "did"]
         );
+    }
+
+    /// Chromium posts this notification rather than sending `-terminate:`.
+    #[test]
+    fn a_delegate_hears_a_notification_the_program_posts() {
+        crate::bootstrap();
+        static HEARD: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+        unsafe extern "C" fn will_terminate(_receiver: Id, _sel: Sel, _notification: Id) {
+            *HEARD.lock().expect("no panic") += 1;
+        }
+        let class = corefoundation::base::register(
+            c"RosemaryTestTerminateDelegate",
+            objc::class::lookup(c"NSObject"),
+            size_of::<usize>(),
+            false,
+        );
+        class.add_method(
+            objc::sel::get("applicationWillTerminate:"),
+            will_terminate as *const c_void,
+            c"v24@0:8@16",
+        );
+        let delegate = objc::object::create_instance(class, 0);
+        let app = objc::object::create_instance(
+            objc::class::lookup(c"NSApplication").expect("NSApplication"),
+            INSTANCE_SIZE,
+        );
+        let sel = objc::sel::get("setDelegate:");
+        // SAFETY: an application and a delegate this test made.
+        unsafe { set_delegate(app, sel, delegate) };
+        foundation::notification::post(WILL_TERMINATE, app, std::ptr::null_mut());
+        assert_eq!(*HEARD.lock().expect("no panic"), 1);
+        // SAFETY: as above.
+        unsafe { set_delegate(app, sel, std::ptr::null_mut()) };
+        foundation::notification::post(WILL_TERMINATE, app, std::ptr::null_mut());
+        assert_eq!(*HEARD.lock().expect("no panic"), 1);
+        objc::arc::release(delegate);
     }
 
     #[test]

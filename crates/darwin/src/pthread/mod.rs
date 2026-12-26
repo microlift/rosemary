@@ -8,6 +8,7 @@ mod once;
 pub mod raw;
 mod rwlock;
 mod sched;
+mod stacks;
 pub mod sync;
 
 #[cfg(test)]
@@ -15,6 +16,7 @@ pub(crate) mod testing;
 
 pub use attr::{Attributes, HostAttr};
 pub use consts::*;
+use libc::os::error::ErrorExt;
 pub use once::once_with_status;
 pub use sync::{MutexAttr, once};
 
@@ -50,7 +52,16 @@ pub fn id() -> u32 {
         // `KERN_PROC_INC_THREAD` lists it under.
         unsafe { libc::pthread_getthreadid_np() as u32 }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
+    #[cfg(windows)]
+    {
+        (unsafe { libc::gettid() }) as u32
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        windows
+    )))]
     {
         unsafe { libc::pthread_self() as u32 }
     }
@@ -128,24 +139,64 @@ mod thread_ids {
         }
     }
 
+    /// What `CURRENT` holds once the thread's destructors have run: guest TSD
+    /// destructors can still ask who they are, and must not register again.
+    /// Also while it is being registered, which allocates and so may ask too.
+    const GONE: *const Registration = std::ptr::without_provenance(usize::MAX);
+
+    // A host pthread key frees the registration, not a destructor of Rust's:
+    // `pthread_self` is called by guest allocators that are the default malloc
+    // zone (PartitionAlloc), and Rust allocates from that zone, with its list
+    // of destructors borrowed, to note one.
     thread_local! {
-        static CURRENT: Registration =
-            Registration::new(super::thread_bits(unsafe { libc::pthread_self() }));
+        static CURRENT: std::cell::Cell<*const Registration> =
+            const { std::cell::Cell::new(std::ptr::null()) };
+    }
+
+    static KEY: std::sync::LazyLock<libc::pthread_key_t> = std::sync::LazyLock::new(|| {
+        let mut key = 0;
+        // SAFETY: a live out-parameter and a destructor for what `current` stores.
+        let rc = unsafe { libc::pthread_key_create(&mut key, Some(forget)) };
+        assert_eq!(rc, 0, "no pthread key left to track threads with");
+        key
+    });
+
+    unsafe extern "C" fn forget(registration: *mut std::ffi::c_void) {
+        CURRENT.with(|current| current.set(GONE));
+        // SAFETY: the box `current` leaked, which nothing reaches any more.
+        drop(unsafe { Box::from_raw(registration.cast::<Registration>()) });
+    }
+
+    /// The calling thread, registered on first sight; `None` as it ends.
+    fn current() -> Option<&'static Thread> {
+        let mut at = CURRENT.with(std::cell::Cell::get);
+        if at == GONE {
+            return None;
+        }
+        if at.is_null() {
+            CURRENT.with(|current| current.set(GONE));
+            let host = super::thread_bits(unsafe { libc::pthread_self() });
+            at = Box::into_raw(Box::new(Registration::new(host)));
+            CURRENT.with(|current| current.set(at));
+            // SAFETY: a live key.
+            unsafe { libc::pthread_setspecific(*KEY, at.cast()) };
+        }
+        // SAFETY: the box lives until `forget`, which this thread runs last.
+        Some(unsafe { &(*at).thread })
     }
 
     pub fn register() {
-        // Guest TSD destructors can still call pthread_self during teardown.
-        let _ = CURRENT.try_with(|_| {});
+        current();
     }
 
     pub fn set_qos(qos: u64) {
-        let _ = CURRENT.try_with(|me| me.thread.qos.store(qos, Ordering::Release));
+        if let Some(me) = current() {
+            me.qos.store(qos, Ordering::Release);
+        }
     }
 
     pub fn current_qos() -> u64 {
-        CURRENT
-            .try_with(|me| me.thread.qos.load(Ordering::Acquire))
-            .unwrap_or_default()
+        current().map_or(0, |me| me.qos.load(Ordering::Acquire))
     }
 
     pub fn qos(thread: u64) -> Option<u64> {
@@ -177,8 +228,8 @@ mod thread_ids {
         loop {
             // Never enter cancellation cleanup with an internal lock held.
             unsafe { super::testcancel() };
-            let registered = CURRENT.try_with(|me| {
-                let mut wait = me.thread.wait.lock().unwrap_or_else(|e| e.into_inner());
+            let registered = current().map(|me| {
+                let mut wait = me.wait.lock().unwrap_or_else(|e| e.into_inner());
                 // Cancellation between testcancel and registration needs a recheck.
                 if std::mem::take(&mut wait.check_cancel) {
                     return false;
@@ -193,13 +244,9 @@ mod thread_ids {
     }
 
     pub fn end_wait() {
-        let _ = CURRENT.try_with(|me| {
-            me.thread
-                .wait
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .condition = None;
-        });
+        if let Some(me) = current() {
+            me.wait.lock().unwrap_or_else(|e| e.into_inner()).condition = None;
+        }
     }
 
     #[test]
@@ -526,7 +573,7 @@ pub unsafe extern "C" fn __pthread_kill(thread: crate::mach::space::Name, signal
     match starnix::signal::send_to_thread_of(pid, tid, host) {
         Ok(()) => 0,
         Err(e) => {
-            crate::errno::set(e.raw_os_error().unwrap_or(libc::ESRCH));
+            crate::errno::set(e.errno().unwrap_or(libc::ESRCH));
             -1
         }
     }
@@ -558,7 +605,7 @@ pub unsafe extern "C" fn cancel(thread: u64) -> i32 {
 ///
 /// `thread` is a `pthread_t` this process issued.
 pub unsafe extern "C" fn get_stackaddr_np(thread: u64) -> u64 {
-    if let Some(stack) = moved_main_stack(thread) {
+    if let Some(stack) = moved_stack(thread) {
         return stack.end;
     }
     #[cfg(target_os = "macos")]
@@ -577,7 +624,7 @@ pub unsafe extern "C" fn get_stackaddr_np(thread: u64) -> u64 {
 ///
 /// As [`get_stackaddr_np`].
 pub unsafe extern "C" fn get_stacksize_np(thread: u64) -> u64 {
-    if let Some(stack) = moved_main_stack(thread) {
+    if let Some(stack) = moved_stack(thread) {
         return stack.end - stack.start;
     }
     #[cfg(target_os = "macos")]
@@ -587,21 +634,25 @@ pub unsafe extern "C" fn get_stacksize_np(thread: u64) -> u64 {
     unsafe { stack_of(thread) }.map_or(0, |(_, size)| size as u64)
 }
 
-/// The main thread's `pthread_t` and the stack the runtime moved it onto.
-static MAIN_STACK: std::sync::OnceLock<(u64, core::ops::Range<u64>)> = std::sync::OnceLock::new();
+static MOVED_STACKS: stacks::Stacks = stacks::Stacks::new();
 
-/// Record that the calling thread - the process's main one - is about to run on
-/// `stack` instead of the stack the host started it on.
+/// Record that the calling thread runs on `stack` instead of the stack the host
+/// started it on, until [`forget_stack`].
 ///
 /// An `LC_UNIXTHREAD` program is entered on a stack the runtime laid its
-/// arguments out on, and the host's attributes still describe the old one. A
-/// conservative collector (Mono's Boehm) scans from its stack pointer up to
-/// what `pthread_get_stackaddr_np` says is the top, so the old answer walks it
-/// off the end of the new stack.
-pub fn set_main_stack(stack: core::ops::Range<u64>) {
+/// arguments out on, an emulated thread's frames are on one of their own, and the
+/// host's attributes still describe the old one. A conservative collector (Mono's
+/// Boehm) scans from its stack pointer up to what `pthread_get_stackaddr_np` says
+/// is the top, so the old answer walks it off the end of the new stack.
+pub fn set_stack(stack: core::ops::Range<u64>) {
     // SAFETY: always safe to call.
-    let me = thread_bits(unsafe { libc::pthread_self() });
-    let _ = MAIN_STACK.set((me, stack));
+    MOVED_STACKS.set(thread_bits(unsafe { libc::pthread_self() }), stack);
+}
+
+/// Undo the calling thread's [`set_stack`], before its `pthread_t` can be another's.
+pub fn forget_stack() {
+    // SAFETY: always safe to call.
+    MOVED_STACKS.forget(thread_bits(unsafe { libc::pthread_self() }));
 }
 
 /// Map all of the calling (main) thread's stack, as Darwin's exec does, and
@@ -612,7 +663,7 @@ pub fn set_main_stack(stack: core::ops::Range<u64>) {
 /// than the limit. HotSpot guards the bottom pages of the thread it starts on,
 /// placed by the limit, and `mprotect` on the unmapped range fails.
 pub fn commit_main_stack() {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         // SAFETY: a zeroed attribute object is what `pthread_getattr_np` fills
         // in, and it is only read on success.
@@ -663,15 +714,14 @@ pub fn commit_main_stack() {
             )
         };
         if mapped as u64 == bottom {
-            set_main_stack(bottom..top);
+            set_stack(bottom..top);
         }
     }
 }
 
-/// The moved stack, when `thread` is the main thread and it was moved.
-fn moved_main_stack(thread: u64) -> Option<core::ops::Range<u64>> {
-    let (main, stack) = MAIN_STACK.get()?;
-    (thread_bits(thread_of(thread)) == *main).then(|| stack.clone())
+/// The stack `thread` was moved to, if it was.
+fn moved_stack(thread: u64) -> Option<core::ops::Range<u64>> {
+    MOVED_STACKS.get(thread_bits(thread_of(thread)))
 }
 
 /// The `(lowest address, size)` of `thread`'s stack, out of the host's
@@ -801,9 +851,9 @@ pub unsafe extern "C" fn cpu_number_np(out: u64) -> i32 {
     if out == 0 {
         return err::EINVAL;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let cpu = unsafe { libc::sched_getcpu() }.max(0) as u64;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let cpu = 0u64;
     unsafe { *(out as usize as *mut u64) = cpu };
     0
@@ -912,7 +962,7 @@ pub unsafe extern "C" fn set_qos_class_self_np(class: u32, relative: i32) -> i32
     if !(QOS_MIN_RELATIVE_PRIORITY..=0).contains(&relative) {
         return qos_einval();
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if let Some(nice) = nice {
         // A relative priority runs 0 down to -15 within a class, so it lowers this
         // thread a little further inside the band the class already chose.
@@ -922,7 +972,7 @@ pub unsafe extern "C" fn set_qos_class_self_np(class: u32, relative: i32) -> i32
         // scheduling hint not taken, which is not the guest's error to see.
         unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice - relative / 4) };
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = nice;
     // A Darwin host takes the class itself, which decides between performance and
     // efficiency cores as it would for the program running natively.
@@ -1374,6 +1424,13 @@ unsafe extern "C" fn testcancel() {
     };
 }
 
+#[cfg(windows)]
+use libc::{
+    pthread_getconcurrency, pthread_setconcurrency, pthread_testcancel,
+    with_cleanup as rosemary_with_cleanup,
+};
+
+#[cfg(not(windows))]
 unsafe extern "C" {
     fn rosemary_with_cleanup(
         body: unsafe extern "C" fn(),

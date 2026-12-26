@@ -38,7 +38,27 @@ static PAGES: Mutex<Pages> = Mutex::new(Pages {
 });
 
 /// The stubs for one slot, given how far behind each stub its data word is.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", windows))]
+fn stub(page: usize) -> [u8; SLOT] {
+    // Both loads end 10 bytes into their stub; rip-relative is from there.
+    let disp = |at: usize| (-((page + at + 10) as i64) as i32).to_le_bytes();
+    let mut code = [0xcc; SLOT];
+    // mov rdx, rcx; mov rcx, [rip - page]; jmp [rcx + 16]
+    code[..3].copy_from_slice(&[0x48, 0x89, 0xca]);
+    code[3..6].copy_from_slice(&[0x48, 0x8b, 0x0d]);
+    code[6..10].copy_from_slice(&disp(0));
+    code[10..13].copy_from_slice(&[0xff, 0x61, 0x10]);
+    // The hidden struct pointer stays in rcx, so self moves from rdx to r8:
+    // mov r8, rdx; mov rdx, [rip - page - 16]; jmp [rdx + 16]
+    code[STRET..STRET + 3].copy_from_slice(&[0x49, 0x89, 0xd0]);
+    code[STRET + 3..STRET + 6].copy_from_slice(&[0x48, 0x8b, 0x15]);
+    code[STRET + 6..STRET + 10].copy_from_slice(&disp(STRET));
+    code[STRET + 10..STRET + 13].copy_from_slice(&[0xff, 0x62, 0x10]);
+    code
+}
+
+/// The stubs for one slot, given how far behind each stub its data word is.
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 fn stub(page: usize) -> [u8; SLOT] {
     // Both loads end 10 bytes into their stub; rip-relative is from there.
     let disp = |at: usize| (-((page + at + 10) as i64) as i32).to_le_bytes();

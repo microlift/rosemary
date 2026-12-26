@@ -134,7 +134,7 @@ fn an_image_a_run_dlopened_is_compiled_and_runs_from_its_cache() {
         skip!("cannot build x86_64 fixtures")
     };
     let plugin = Path::new(&path).with_file_name("libplugin.dylib");
-    let plugin = std::fs::canonicalize(plugin).expect("the fixture's plugin");
+    let plugin = libc::os::fs::canonicalize(plugin).expect("the fixture's plugin");
     let plugin = plugin.to_str().expect("a UTF-8 fixture path");
     let dir = cache("aot-cache-dlopen");
     let quiet = [("ROSEMARY_AOT_BACKGROUND", "0")];
@@ -177,6 +177,7 @@ fn an_image_a_run_dlopened_is_compiled_and_runs_from_its_cache() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn a_profiled_run_from_the_cache_names_the_images_own_addresses() {
     let Some(path) = common::profile_fixture() else {
         skip!("cannot build x86_64 fixtures")

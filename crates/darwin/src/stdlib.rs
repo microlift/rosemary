@@ -7,7 +7,8 @@
 //! is one) answers that with `SIGILL`. Darwin's `atoi` is `(int)strtol(s, NULL,
 //! 10)` and its `abs` wraps, and guests count on both.
 
-use std::ffi::{c_char, c_int, c_long, c_longlong};
+use libc::c_long;
+use std::ffi::{c_char, c_int, c_longlong};
 
 /// `int atoi(const char *str)`: the `long` [`atol`] reads, truncated.
 ///

@@ -689,6 +689,24 @@ pub extern "C" fn thread_abort(thread: Name) -> i32 {
     KERN_SUCCESS
 }
 
+/// `SWITCH_OPTION_WAIT`, the one `thread_switch` option that sleeps.
+const SWITCH_OPTION_WAIT: i32 = 2;
+
+/// `kern_return_t thread_switch(mach_port_name_t, int option,
+/// mach_msg_timeout_t option_time)`
+///
+/// The thread to run next and the depressed priority are hints to the
+/// scheduler, which is only told that this thread can wait.
+pub extern "C" fn thread_switch(_thread: Name, option: i32, milliseconds: u32) -> i32 {
+    match option {
+        SWITCH_OPTION_WAIT => {
+            std::thread::sleep(std::time::Duration::from_millis(milliseconds.into()));
+        }
+        _ => std::thread::yield_now(),
+    }
+    KERN_SUCCESS
+}
+
 /// `kern_return_t thread_policy_set(thread_act_t, thread_policy_flavor_t,
 /// thread_policy_t, mach_msg_type_number_t)`
 ///

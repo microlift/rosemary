@@ -559,10 +559,14 @@ unsafe fn installed_in(view: Id, key: bool, first: Id, out: &mut Vec<Installed>)
             true => crate::view::bounds_of(view),
             false => tracked.rect,
         };
+        let visible = crate::view::visible_rect_of(view);
         out.push(Installed {
             area: objc::arc::retain(area),
             active: is_active(tracked.options, key, tracked.owner == first),
-            holds: !hidden && point.is_some_and(|p| crate::view::holds(view, rect, p)),
+            holds: !hidden
+                && point.is_some_and(|p| {
+                    crate::view::holds(view, rect, p) && crate::view::holds(view, visible, p)
+                }),
         });
     }
     for child in unsafe { crate::view::children(view) } {
@@ -807,6 +811,8 @@ static SHAPES: &[&str] = &[
     "_windowResizeNorthEastSouthWestCursor",
     "_windowResizeNorthWestSouthEastCursor",
     "busyButClickableCursor",
+    "zoomInCursor",
+    "zoomOutCursor",
 ];
 
 fn cursor_for(shape: usize) -> Id {

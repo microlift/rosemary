@@ -61,6 +61,8 @@ enum Payload {
     /// `SecPolicyCreateBasicX509`: a chain to a trusted root, no name and no
     /// extended key usage required.
     BasicX509,
+    /// `SecPolicyCreateSSL` for a server of this name, empty for any.
+    ServerSsl(String),
     Trust(Trust),
 }
 
@@ -448,20 +450,25 @@ pub unsafe extern "C" fn SecTrustCreateWithCertificates(
         }
     }
     // SAFETY: the caller's guarantee.
+    let mut server = None;
     for policy in unsafe { one_or_many(policies) } {
         // SAFETY: as above.
-        if !matches!(unsafe { payload(policy) }, Some(Payload::BasicX509)) {
-            eprintln!(
-                "rosemary: security: SecTrustCreateWithCertificates: only the basic X.509 policy is supported"
-            );
-            return PARAM;
+        match unsafe { payload(policy) } {
+            Some(Payload::BasicX509) => {}
+            Some(Payload::ServerSsl(name)) => server = Some(name.clone()),
+            _ => {
+                eprintln!(
+                    "rosemary: security: SecTrustCreateWithCertificates: only the basic X.509 and SSL server policies are supported"
+                );
+                return PARAM;
+            }
         }
     }
     if chain.is_empty() {
         return PARAM;
     }
     // SAFETY: writable, checked above.
-    unsafe { trust.write(new(Payload::Trust(Trust::new(chain, None)))) };
+    unsafe { trust.write(new(Payload::Trust(Trust::new(chain, server)))) };
     SUCCESS
 }
 
@@ -711,6 +718,76 @@ pub unsafe extern "C" fn SecTrustEvaluate(trust: CFTypeRef, out: *mut u32) -> OS
     SUCCESS
 }
 
+/// `SecPolicyRef SecPolicyCreateSSL(Boolean server, CFStringRef hostname)`.
+///
+/// Null for the client policy, which nothing here evaluates.
+///
+/// # Safety
+///
+/// `hostname` is null or a live `CFString`.
+pub unsafe extern "C" fn SecPolicyCreateSSL(server: u8, hostname: CFTypeRef) -> CFTypeRef {
+    if server == 0 {
+        eprintln!("rosemary: security: SecPolicyCreateSSL: the client policy is not implemented");
+        return std::ptr::null();
+    }
+    // SAFETY: the caller's guarantee.
+    let name = unsafe { corefoundation::string::as_string(hostname) }
+        .map(|name| String::from_utf8_lossy(&name.utf8()).into_owned())
+        .unwrap_or_default();
+    new(Payload::ServerSsl(name))
+}
+
+/// The type of a certificate, a policy and a trust.
+///
+/// FIXME (ACCURACY): Apple gives each its own; here one class holds them all.
+pub extern "C" fn SecCertificateGetTypeID() -> usize {
+    corefoundation::base::type_id_of(class())
+}
+
+/// `CFArrayRef SecTrustCopyCertificateChain(SecTrustRef)`.
+///
+/// # Safety
+///
+/// `trust` is null or a live object.
+pub unsafe extern "C" fn SecTrustCopyCertificateChain(trust: CFTypeRef) -> CFTypeRef {
+    // SAFETY: the caller's guarantee.
+    match unsafe { payload(trust) } {
+        Some(Payload::Trust(trust)) => corefoundation::collections::new_array(
+            trust.certificates(),
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        ),
+        _ => std::ptr::null(),
+    }
+}
+
+/// `bool SecTrustEvaluateWithError(SecTrustRef, CFErrorRef *)`.
+///
+/// # Safety
+///
+/// `trust` is null or a live object, and `error` null or writable.
+pub unsafe extern "C" fn SecTrustEvaluateWithError(trust: CFTypeRef, error: *mut CFTypeRef) -> u8 {
+    /// `errSecNotTrusted`.
+    const NOT_TRUSTED: i64 = -67843;
+    // SAFETY: the caller's guarantee.
+    let trusted = matches!(unsafe { payload(trust) },
+        Some(Payload::Trust(trust)) if trust.evaluate().result == result::UNSPECIFIED);
+    if !error.is_null() {
+        let why = match trusted {
+            true => std::ptr::null_mut(),
+            false => foundation::error::create(
+                "NSOSStatusErrorDomain",
+                NOT_TRUSTED,
+                "The certificate is not trusted.",
+                &[],
+            ),
+        };
+        // SAFETY: writable, per the caller.
+        unsafe { error.write(why as CFTypeRef) };
+    }
+    trusted as u8
+}
+
 /// `int SecRandomCopyBytes(SecRandomRef, size_t, void *)`. The generator
 /// argument is `kSecRandomDefault` - null - in every caller.
 ///
@@ -744,6 +821,11 @@ exports::exports! {
         "SecTrustGetCertificateCount" => SecTrustGetCertificateCount,
         "SecTrustGetCertificateAtIndex" => SecTrustGetCertificateAtIndex,
         "SecRandomCopyBytes" => SecRandomCopyBytes,
+        "SecCertificateGetTypeID" => SecCertificateGetTypeID,
+        "SecPolicyCreateSSL" => SecPolicyCreateSSL,
+        "SecPolicyGetTypeID" => SecCertificateGetTypeID,
+        "SecTrustCopyCertificateChain" => SecTrustCopyCertificateChain,
+        "SecTrustEvaluateWithError" => SecTrustEvaluateWithError,
         "SecTrustCopyAnchorCertificates" => SecTrustCopyAnchorCertificates,
         "SecTrustSettingsCopyCertificates" => SecTrustSettingsCopyCertificates,
         "SecTrustSettingsCopyTrustSettings" => SecTrustSettingsCopyTrustSettings,

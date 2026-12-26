@@ -88,6 +88,16 @@ pub struct HostPages {
     /// Read on every binding, so it is not behind the lock.
     whole: AtomicU64,
     imports: Mutex<Vec<Import>>,
+    /// Set where the pages are the guest's own, handed over by
+    /// `-newBufferWithBytesNoCopy:`.
+    lent: Option<Lent>,
+}
+
+/// How the guest takes back pages it lent: its deallocator, a block this owns
+/// or null, and the length it gave.
+struct Lent {
+    deallocator: usize,
+    length: u64,
 }
 
 // SAFETY: `base` is a private mapping which lives as long as this value, and
@@ -126,6 +136,40 @@ impl Gpu {
             size,
             whole: AtomicU64::new(0),
             imports: Mutex::new(Vec::new()),
+            lent: None,
+        })
+    }
+
+    /// The guest's own `length` bytes at `base` as a buffer's pages, or `None`
+    /// where the device cannot import them: Metal too takes only whole pages.
+    ///
+    /// # Safety
+    ///
+    /// The guest keeps the pages mapped until `deallocator`, a block or null,
+    /// is called with them.
+    pub unsafe fn borrow_host_pages(
+        &self,
+        base: *mut u8,
+        length: u64,
+        deallocator: objc::object::Id,
+    ) -> Option<HostPages> {
+        let host = self.host_import.as_ref()?;
+        if !(base as u64).is_multiple_of(host.alignment) || !length.is_multiple_of(host.alignment) {
+            return None;
+        }
+        let deallocator = match deallocator.is_null() {
+            true => 0,
+            false => objc::block::copy(deallocator) as usize,
+        };
+        Some(HostPages {
+            base,
+            size: length,
+            whole: AtomicU64::new(0),
+            imports: Mutex::new(Vec::new()),
+            lent: Some(Lent {
+                deallocator,
+                length,
+            }),
         })
     }
 
@@ -285,6 +329,24 @@ impl Gpu {
             }
             self.host_imported
                 .fetch_sub(import.end - import.start, Ordering::Relaxed);
+        }
+        if let Some(lent) = pages.lent {
+            let block = lent.deallocator as objc::object::Id;
+            if block.is_null() {
+                return;
+            }
+            let _darwin = darwin::tls::DarwinThread::enter();
+            // SAFETY: a block this value copied, of the type
+            // `void (^)(void *pointer, NSUInteger length)`.
+            unsafe {
+                if let Some(invoke) = objc::block::invoke(block) {
+                    let call: unsafe extern "C" fn(objc::object::Id, *mut u8, u64) =
+                        std::mem::transmute(invoke);
+                    darwin::call_as_darwin!(call(block, pages.base, lent.length));
+                }
+            }
+            darwin::call_as_darwin!(objc::block::release(block));
+            return;
         }
         // SAFETY: the mapping this value made, which nothing imports now.
         unsafe { libc::munmap(pages.base.cast(), pages.size as usize) };

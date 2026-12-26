@@ -1,3 +1,4 @@
+use libc::os::error::ErrorExt;
 use microlift::arch::x86_64::context::RegisterContext;
 use static_init::dynamic;
 
@@ -275,7 +276,7 @@ pub(crate) unsafe fn protect_hook(address: u64, len: u64, prot: i32) -> i32 {
     match protect(address as usize, len as usize, prot) {
         0 => 0,
         _ => std::io::Error::last_os_error()
-            .raw_os_error()
+            .errno()
             .unwrap_or(libc::EINVAL),
     }
 }

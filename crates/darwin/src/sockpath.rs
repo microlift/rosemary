@@ -8,8 +8,9 @@
 //! part, [`bound`] once the file exists, and [`to_guest`] for every address
 //! the kernel hands back.
 
+use libc::os::error::ErrorExt;
+use libc::os::ffi::{OsStrExt, OsStringExt};
 use std::ffi::OsStr;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 /// A guest's `sun_path` as the host should be given it.
@@ -70,14 +71,14 @@ pub fn to_guest(host: &[u8]) -> Option<Vec<u8>> {
 fn to_guest_with(host: &[u8], aliases: &Path) -> Option<Vec<u8>> {
     let end = host.iter().position(|&b| b == 0).unwrap_or(host.len());
     let host = Path::new(OsStr::from_bytes(&host[..end]));
-    if !host.is_absolute() {
+    if !host.has_root() {
         return None;
     }
     let file = match host.strip_prefix(aliases).ok().and_then(|rest| {
         let mut parts = rest.components();
         let link = parts.next()?;
         Some(
-            std::fs::read_link(aliases.join(link))
+            libc::os::fs::read_link(aliases.join(link))
                 .ok()?
                 .join(parts.as_path()),
         )
@@ -114,7 +115,7 @@ fn through_alias(path: &[u8], aliases: &Path) -> Result<HostPath, i32> {
     if bytes.len() > host_capacity() {
         return Err(libc::ENAMETOOLONG);
     }
-    let errno = |e: std::io::Error| e.raw_os_error().unwrap_or(libc::EIO);
+    let errno = |e: std::io::Error| e.errno().unwrap_or(libc::EIO);
     server::location::prepare(aliases).map_err(errno)?;
     link(Path::new(OsStr::from_bytes(dir)), &aliases.join(&key)).map_err(errno)?;
     Ok(HostPath {
@@ -129,7 +130,7 @@ fn through_alias(path: &[u8], aliases: &Path) -> Result<HostPath, i32> {
 fn link(target: &Path, link: &Path) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    if std::fs::read_link(link).is_ok_and(|now| now == target) {
+    if libc::os::fs::read_link(link).is_ok_and(|now| now == target) {
         return Ok(());
     }
     let mut staged = link.as_os_str().to_owned();
@@ -139,9 +140,9 @@ fn link(target: &Path, link: &Path) -> std::io::Result<()> {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let staged = PathBuf::from(staged);
-    std::os::unix::fs::symlink(target, &staged)?;
-    std::fs::rename(&staged, link).inspect_err(|_| {
-        let _ = std::fs::remove_file(&staged);
+    libc::os::fs::symlink(target, &staged)?;
+    libc::os::fs::rename(&staged, link).inspect_err(|_| {
+        let _ = libc::os::fs::remove_file(&staged);
     })
 }
 
@@ -209,12 +210,13 @@ mod tests {
     /// reports for it reads back as that file.
     #[test]
     fn a_socket_path_longer_than_sun_path_binds_connects_and_reads_back() {
-        let root = std::env::temp_dir().join(format!("sockpath-{}", std::process::id()));
+        let root = libc::os::fs::temp_dir().join(format!("sockpath-{}", std::process::id()));
         let aliases = root.join("a");
         let dir = root.join("d".repeat(60)).join("e".repeat(60));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("x.sock");
-        let file = file.as_os_str().as_bytes();
+        let file = libc::os::fs::slashed(file.to_str().unwrap());
+        let file = file.as_bytes();
         assert!(file.len() > host_capacity());
 
         let size = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
@@ -225,7 +227,9 @@ mod tests {
         let server = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
         assert_eq!(
             unsafe { libc::bind(server, (&raw const address).cast(), size) },
-            0
+            0,
+            "{}",
+            crate::errno::get()
         );
         assert_eq!(unsafe { libc::listen(server, 1) }, 0);
         assert!(dir.join("x.sock").exists());
@@ -248,7 +252,11 @@ mod tests {
             0
         );
         let reported: Vec<u8> = peer.sun_path.iter().map(|&c| c as u8).collect();
-        assert_eq!(to_guest_with(&reported, &aliases).unwrap(), file);
+        let guest = prefix::ns::to_guest(Path::new(OsStr::from_bytes(file))).unwrap();
+        assert_eq!(
+            to_guest_with(&reported, &aliases).unwrap(),
+            guest.as_os_str().as_bytes()
+        );
 
         // SAFETY: descriptors this test owns and no longer uses.
         unsafe {
@@ -262,20 +270,21 @@ mod tests {
     /// is pointed at the right one rather than trusted.
     #[test]
     fn a_stale_alias_is_replaced() {
-        let root = std::env::temp_dir().join(format!("sockpath-stale-{}", std::process::id()));
+        let root = libc::os::fs::temp_dir().join(format!("sockpath-stale-{}", std::process::id()));
         let aliases = root.join("a");
         let dir = root.join("f".repeat(120));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("y.sock");
-        let file = file.as_os_str().as_bytes();
+        let file = libc::os::fs::slashed(file.to_str().unwrap());
+        let file = file.as_bytes();
         let first = through_alias(file, &aliases).unwrap();
         let end = first.bytes.iter().rposition(|&b| b == b'/').unwrap();
         let link = PathBuf::from(OsStr::from_bytes(&first.bytes[..end]));
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&root, &link).unwrap();
+        libc::os::fs::remove_file(&link).unwrap();
+        libc::os::fs::symlink(&root, &link).unwrap();
 
         through_alias(file, &aliases).unwrap();
-        assert_eq!(std::fs::read_link(&link).unwrap(), dir);
+        assert_eq!(libc::os::fs::read_link(&link).unwrap(), dir);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

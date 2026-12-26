@@ -337,7 +337,7 @@ impl Drop for DateFormat {
 }
 
 /// The English month names, long then abbreviated.
-const MONTHS: [(&str, &str); 12] = [
+pub(crate) const MONTHS: [(&str, &str); 12] = [
     ("January", "Jan"),
     ("February", "Feb"),
     ("March", "Mar"),
@@ -356,7 +356,7 @@ const MONTHS: [(&str, &str); 12] = [
 ///
 /// Sunday first because that is the order a `CFDateFormatter` weekday array is
 /// in, and a caller indexes it with a weekday number where Sunday is 1.
-const WEEKDAYS: [(&str, &str); 7] = [
+pub(crate) const WEEKDAYS: [(&str, &str); 7] = [
     ("Sunday", "Sun"),
     ("Monday", "Mon"),
     ("Tuesday", "Tue"),
@@ -1205,6 +1205,11 @@ mod calendar_api {
         unsafe { calendar(receiver) }.map_or(std::ptr::null_mut(), |c| c.timezone as Id)
     }
 
+    unsafe extern "C" fn first_weekday(receiver: Id, _sel: Sel) -> usize {
+        // SAFETY: a calendar.
+        unsafe { calendar(receiver) }.map_or(1, |c| c.first_weekday as usize)
+    }
+
     /// The wall-clock seconds of `date` in the calendar's zone, as Unix time.
     ///
     /// # Safety
@@ -1325,6 +1330,7 @@ mod calendar_api {
             "setLocale:" => set_locale, c"v24@0:8@16";
             "setTimeZone:" => set_time_zone, c"v24@0:8@16";
             "timeZone" => time_zone, c"@16@0:8";
+            "firstWeekday" => first_weekday, c"Q16@0:8";
             "components:fromDate:toDate:options:" => components_between, c"@48@0:8Q16@24@32Q40";
         });
     }
@@ -1525,6 +1531,42 @@ mod number_api {
         }
     }
 
+    /// What a style writes around a number's digits.
+    ///
+    /// # Safety
+    ///
+    /// `receiver` is a formatter.
+    unsafe fn affixes(receiver: Id) -> (String, String) {
+        // SAFETY: per the caller.
+        let Some(format) = (unsafe { format(receiver) }) else {
+            return Default::default();
+        };
+        let prefix = match format.is_currency() {
+            true => format.currency_symbol.clone().unwrap_or_else(|| "$".into()),
+            false => String::new(),
+        };
+        let suffix = match format.style {
+            number_style::PERCENT => "%",
+            _ => "",
+        };
+        (prefix, suffix.into())
+    }
+
+    unsafe extern "C" fn positive_prefix(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a formatter.
+        autoreleased(&unsafe { affixes(receiver) }.0)
+    }
+
+    unsafe extern "C" fn negative_prefix(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a formatter.
+        autoreleased(&format!("-{}", unsafe { affixes(receiver) }.0))
+    }
+
+    unsafe extern "C" fn suffix(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a formatter.
+        autoreleased(&unsafe { affixes(receiver) }.1)
+    }
+
     pub(super) fn install() {
         let base = objc::class::lookup(c"NSNumberFormatter").expect("registered by number_class");
         crate::define::methods!(base, {
@@ -1553,6 +1595,10 @@ mod number_api {
             "setFormat:" => ignored_object, c"v24@0:8@16";
             "setLocalizesFormat:" => ignored_flag, c"v20@0:8c16";
             "setHasThousandSeparators:" => set_uses_grouping_separator, c"v20@0:8c16";
+            "positivePrefix" => positive_prefix, c"@16@0:8";
+            "negativePrefix" => negative_prefix, c"@16@0:8";
+            "positiveSuffix" => suffix, c"@16@0:8";
+            "negativeSuffix" => suffix, c"@16@0:8";
             "stringFromNumber:" => string_from_number, c"@24@0:8@16";
             "stringForObjectValue:" => string_from_number, c"@24@0:8@16";
             "numberFromString:" => number_from_string, c"@24@0:8@16";

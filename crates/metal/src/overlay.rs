@@ -9,7 +9,7 @@
 //! neither blend nor scale with filtering into one channel order from
 //! another.
 
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use libc::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, Weak};
 
 use appkit::backing::{
@@ -622,7 +622,7 @@ pub(crate) fn import_attempts_for_test() -> usize {
 
 #[cfg(test)]
 static TEST_MEMORY_IMPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, not(target_os = "macos")))]
 pub(crate) fn memory_imports_for_test() -> usize {
     TEST_MEMORY_IMPORTS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -638,7 +638,7 @@ static INJECT_UNSUPPORTED_IMPORT_ONCE: std::sync::atomic::AtomicBool =
 pub(crate) fn fail_next_dma_import_for_test() {
     INJECT_IMPORT_FAILURE_ONCE.store(true, std::sync::atomic::Ordering::Release);
 }
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, not(target_os = "macos")))]
 pub(crate) fn fail_next_unsupported_dma_import_for_test() {
     INJECT_UNSUPPORTED_IMPORT_ONCE.store(true, std::sync::atomic::Ordering::Release);
 }

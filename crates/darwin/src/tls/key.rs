@@ -10,8 +10,9 @@
 //! Three backends, fixed at build time:
 //!
 //! * **macOS**: the host's keys. The host's array *is* the Darwin array.
-//! * **x86-64 Linux and FreeBSD**: an allocator over the synthetic array
-//!   [`super::tsd_base`] builds, with libpthread's layout and teardown.
+//! * **x86-64 Linux and FreeBSD, and Windows**: an allocator over the synthetic array
+//!   [`super::tsd_base`] builds, with libpthread's layout and teardown. On Windows only
+//!   emulated guests read it, through the thread pointer they are given.
 //! * **Anywhere else** (AArch64 Linux): the host's keys, which nothing can read off a
 //!   thread pointer - see [`addressable`]. Until the guest's thread pointer can be set
 //!   there, a Darwin index would promise a read that does not work.
@@ -45,7 +46,7 @@ pub struct Key(u32);
 /// pointer addresses - which is what lets a descriptor carry a key for `tlv_get_addr`
 /// to read directly.
 pub const fn addressable() -> bool {
-    cfg!(any(target_os = "macos", installs_tsd_register))
+    cfg!(any(target_os = "macos", owns_tsd_keys))
 }
 
 impl Key {
@@ -86,7 +87,7 @@ impl Key {
     }
 }
 
-#[cfg(not(installs_tsd_register))]
+#[cfg(not(owns_tsd_keys))]
 mod imp {
     use super::*;
 
@@ -134,7 +135,7 @@ mod imp {
     }
 }
 
-#[cfg(installs_tsd_register)]
+#[cfg(owns_tsd_keys)]
 mod imp {
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -294,7 +295,7 @@ mod imp {
     }
 }
 
-#[cfg(installs_tsd_register)]
+#[cfg(owns_tsd_keys)]
 pub(crate) use imp::run_destructors;
 
 #[cfg(test)]
@@ -315,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "macos", installs_tsd_register))]
+    #[cfg(any(target_os = "macos", owns_tsd_keys))]
     fn dynamic_keys_are_numbered_as_darwin_numbers_them() {
         let key = Key::create(None).unwrap();
         assert!(
@@ -327,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "macos", installs_tsd_register))]
+    #[cfg(any(target_os = "macos", owns_tsd_keys))]
     fn the_value_is_the_word_the_thread_pointer_addresses() {
         let key = Key::create(None).unwrap();
         key.set(0x5eed as *mut c_void);
@@ -397,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(installs_tsd_register)]
+    #[cfg(owns_tsd_keys)]
     fn a_static_key_destructor_runs_at_thread_exit() {
         static SEEN: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "C" fn record(value: *mut c_void) {
@@ -420,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(installs_tsd_register)]
+    #[cfg(owns_tsd_keys)]
     fn an_uncreated_dynamic_key_cannot_be_set() {
         let key = Key::create(None).unwrap();
         assert_eq!(key.delete(), 0);

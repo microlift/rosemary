@@ -1385,7 +1385,10 @@ macro_rules! with_return_address {
         #[cfg(target_arch = "x86_64")]
         #[unsafe(naked)]
         pub unsafe extern "C" fn $name(object: Id) -> Id {
-            core::arch::naked_asm!("mov rsi, [rsp]", "jmp {target}", target = sym $target)
+            #[cfg(not(windows))]
+            core::arch::naked_asm!("mov rsi, [rsp]", "jmp {target}", target = sym $target);
+            #[cfg(windows)]
+            core::arch::naked_asm!("mov rdx, [rsp]", "jmp {target}", target = sym $target);
         }
         #[cfg(target_arch = "aarch64")]
         #[unsafe(naked)]
@@ -1407,6 +1410,15 @@ pub unsafe extern "C" fn objc_retainAutoreleasedReturnValue(object: Id) -> Id {
         return object;
     }
     crate::arc::retain(object)
+}
+
+/// [`objc_retainAutoreleasedReturnValue`] for newer compilers, which emit it
+/// without the marker instruction the callee looks for.
+///
+/// FIXME (ACCURACY): so the callee autoreleases the object, and the pool keeps
+/// its reference until it drains. Apple's takes it back out of the pool.
+pub unsafe extern "C" fn objc_claimAutoreleasedReturnValue(object: Id) -> Id {
+    unsafe { objc_retainAutoreleasedReturnValue(object) }
 }
 
 pub unsafe extern "C" fn objc_unsafeClaimAutoreleasedReturnValue(object: Id) -> Id {

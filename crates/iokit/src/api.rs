@@ -463,6 +463,21 @@ element_field!(
     0
 );
 element_field!(
+    /// How many bits of its report the element takes.
+    IOHIDElementGetReportSize,
+    u32,
+    |e: &crate::hid::Element| e.report_bits(),
+    0
+);
+element_field!(
+    /// Which report the element is in: 0, as the described ones are not
+    /// numbered.
+    IOHIDElementGetReportID,
+    u32,
+    |_: &crate::hid::Element| 0,
+    0
+);
+element_field!(
     /// The lowest value this element reports.
     IOHIDElementGetLogicalMin,
     CFIndex,
@@ -536,6 +551,13 @@ pub unsafe extern "C" fn IOHIDValueGetIntegerValue(v: CFTypeRef) -> CFIndex {
     unsafe { value::borrow(v) }.map_or(0, |v| v.integer as CFIndex)
 }
 
+/// `const uint8_t *IOHIDValueGetBytePtr(IOHIDValueRef)`: the value's first
+/// `IOHIDValueGetLength` bytes, little-endian.
+pub unsafe extern "C" fn IOHIDValueGetBytePtr(v: CFTypeRef) -> *const u8 {
+    // SAFETY: as `IOHIDValueGetIntegerValue`.
+    unsafe { value::borrow(v) }.map_or(std::ptr::null(), |v| (&raw const v.integer).cast())
+}
+
 /// The width of the element's value in its HID report.
 pub unsafe extern "C" fn IOHIDValueGetLength(v: CFTypeRef) -> CFIndex {
     let Some(value) = (unsafe { value::borrow(v) }) else {
@@ -546,15 +568,7 @@ pub unsafe extern "C" fn IOHIDValueGetLength(v: CFTypeRef) -> CFIndex {
     else {
         return 0;
     };
-    match element.source {
-        crate::hid::Source::Axis(_) | crate::hid::Source::GamepadAxis(_, _) => {
-            size_of::<i16>() as CFIndex
-        }
-        crate::hid::Source::Button(_)
-        | crate::hid::Source::GamepadButton(_)
-        | crate::hid::Source::Hat(_) => size_of::<u8>() as CFIndex,
-        crate::hid::Source::Collection => 0,
-    }
+    element.report_bits().div_ceil(u8::BITS) as CFIndex
 }
 
 /// Unused, but part of the shape: a caller may ask for a scaled reading.

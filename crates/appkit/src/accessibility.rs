@@ -89,6 +89,28 @@ pub extern "C" fn NSAccessibilityUnignoredAncestor(element: Id) -> Id {
     at
 }
 
+/// `NSArray *NSAccessibilityUnignoredChildren(NSArray *)`: each child, or for
+/// one that says it is ignored, its own unignored children in its place.
+pub extern "C" fn NSAccessibilityUnignoredChildren(children: Id) -> Id {
+    fn gather(children: Id, depth: usize, out: &mut Vec<Id>) {
+        /// Deeper than any interface; a tree that is its own child ends here.
+        const DEEPEST: usize = 64;
+        let own = objc::sel::get("accessibilityChildren");
+        for child in crate::collection::elements(children) {
+            let ignored = NSAccessibilityUnignoredAncestor(child) != child;
+            if !ignored {
+                out.push(child);
+            } else if depth < DEEPEST && responds(child, own) {
+                // SAFETY: `-accessibilityChildren` returns an NSArray.
+                gather(unsafe { objc::msg_send!(child, own; Id) }, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    gather(children, 0, &mut out);
+    crate::collection::array(&out)
+}
+
 /// `NSRect NSAccessibilityFrameInView(NSView *, NSRect)`: the rectangle in
 /// screen coordinates.
 pub unsafe extern "C" fn NSAccessibilityFrameInView(view: Id, rect: NSRect) -> NSRect {
@@ -192,8 +214,148 @@ unsafe extern "C" fn accessibility_enabled(_receiver: Id, _sel: Sel) -> u8 {
 
 unsafe extern "C" fn set_ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
 
+/// `-accessibilityFrame`: the frame a program set, or for an element placed in
+/// its parent, that frame on the screen. A view or window that set neither
+/// overrides this.
+unsafe extern "C" fn element_frame(receiver: Id, _sel: Sel) -> NSRect {
+    let kept = frame_in(receiver, &FRAME);
+    let Some(inside) = frame_in(receiver, &FRAME_IN_PARENT) else {
+        return kept.unwrap_or_default();
+    };
+    // SAFETY: `-accessibilityParent` is `id (id, SEL)` and `-accessibilityFrame`
+    // `NSRect (id, SEL)`.
+    let parent: NSRect = unsafe {
+        let parent = objc::msg_send!(receiver, objc::sel::get("accessibilityParent"); Id);
+        if parent.is_null() {
+            return inside;
+        }
+        let f: unsafe extern "C" fn(Id, Sel) -> NSRect =
+            std::mem::transmute(objc::msg::entry_stret());
+        f(parent, objc::sel::get("accessibilityFrame"))
+    };
+    NSRect {
+        origin: foundation::geometry::NSPoint {
+            x: parent.origin.x + inside.origin.x,
+            y: parent.origin.y + inside.origin.y,
+        },
+        size: inside.size,
+    }
+}
+
+/// Where an element's frames are kept, as four numbers each.
+static FRAME: u8 = 0;
+static FRAME_IN_PARENT: u8 = 0;
+
+fn frame_in(element: Id, key: &'static u8) -> Option<NSRect> {
+    let data = objc::arc::associated(element, key as *const u8 as *const std::ffi::c_void);
+    // SAFETY: nil or the data [`keep_frame`] stored.
+    let bytes = unsafe { corefoundation::collections::data(data as _) }?;
+    let numbers: Vec<f64> = bytes
+        .as_chunks::<{ size_of::<f64>() }>()
+        .0
+        .iter()
+        .map(|b| f64::from_ne_bytes(*b))
+        .collect();
+    let [x, y, width, height] = numbers[..] else {
+        return None;
+    };
+    Some(NSRect {
+        origin: foundation::geometry::NSPoint { x, y },
+        size: foundation::geometry::NSSize { width, height },
+    })
+}
+
+fn keep_frame(element: Id, key: &'static u8, frame: NSRect) {
+    let (at, size) = (frame.origin, frame.size);
+    let bytes: Vec<u8> = [at.x, at.y, size.width, size.height]
+        .into_iter()
+        .flat_map(f64::to_ne_bytes)
+        .collect();
+    let data = corefoundation::collections::new_data(bytes) as Id;
+    objc::arc::set_associated(element, key as *const u8 as *const std::ffi::c_void, data);
+    objc::arc::release(data);
+}
+
+unsafe extern "C" fn set_element_frame(receiver: Id, _sel: Sel, frame: NSRect) {
+    keep_frame(receiver, &FRAME, frame);
+}
+
+unsafe extern "C" fn frame_in_parent(receiver: Id, _sel: Sel) -> NSRect {
+    frame_in(receiver, &FRAME_IN_PARENT).unwrap_or_default()
+}
+
+unsafe extern "C" fn set_frame_in_parent(receiver: Id, _sel: Sel, frame: NSRect) {
+    keep_frame(receiver, &FRAME_IN_PARENT, frame);
+}
+
+/// `-accessibilityAddChildElement:`.
+unsafe extern "C" fn add_child_element(receiver: Id, _sel: Sel, child: Id) {
+    // SAFETY: the accessibility properties of two elements.
+    unsafe {
+        let children = objc::msg_send!(receiver, objc::sel::get("accessibilityChildren"); Id);
+        let mut children = crate::collection::elements(children);
+        children.push(child);
+        let children = crate::collection::array(&children);
+        let set = objc::sel::get("setAccessibilityChildren:");
+        objc::msg_send!(receiver, set, children => Id; ());
+        let set = objc::sel::get("setAccessibilityParent:");
+        objc::msg_send!(child, set, receiver => Id; ());
+    }
+}
+
+/// `+accessibilityElementWithRole:frame:label:parent:`.
+unsafe extern "C" fn element_with_role(
+    class: Id,
+    _sel: Sel,
+    role: Id,
+    frame: NSRect,
+    label: Id,
+    parent: Id,
+) -> Id {
+    // SAFETY: a class this runtime declared or a subclass of it, and the
+    // properties installed on it.
+    unsafe {
+        let element = objc::msg_send!(class, objc::sel::get("alloc"); Id);
+        let element = objc::msg_send!(element, objc::sel::get("init"); Id);
+        for (selector, value) in [
+            ("setAccessibilityRole:", role),
+            ("setAccessibilityLabel:", label),
+            ("setAccessibilityParent:", parent),
+        ] {
+            objc::msg_send!(element, objc::sel::get(selector), value => Id; ());
+        }
+        keep_frame(element, &FRAME, frame);
+        objc::arc::autorelease(element)
+    }
+}
+
+fn install_element() {
+    let class = objc::class::lookup(c"NSAccessibilityElement").expect("declared in `classes`");
+    crate::define::class_methods!(class, {
+        "accessibilityElementWithRole:frame:label:parent:" => element_with_role,
+            c"@72@0:8@16{CGRect={CGPoint=dd}{CGSize=dd}}24@56@64";
+    });
+    crate::define::methods!(class, {
+        "accessibilityFrame" => element_frame, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
+        "setAccessibilityFrame:" => set_element_frame,
+            c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+        "accessibilityFrameInParentSpace" => frame_in_parent,
+            c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
+        "setAccessibilityFrameInParentSpace:" => set_frame_in_parent,
+            c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+        "accessibilityAddChildElement:" => add_child_element, c"v24@0:8@16";
+    });
+}
+
 pub(crate) fn install() {
-    for name in [c"NSView", c"NSWindow", c"NSCell", c"NSApplication"] {
+    install_element();
+    for name in [
+        c"NSView",
+        c"NSWindow",
+        c"NSCell",
+        c"NSApplication",
+        c"NSAccessibilityElement",
+    ] {
         let Some(class) = objc::class::lookup(name) else {
             continue;
         };

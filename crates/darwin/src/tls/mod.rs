@@ -119,7 +119,7 @@ unsafe extern "C" fn release(block: *mut core::ffi::c_void) {
     // SAFETY: the key is this module's own and `block` is the array it held.
     if unsafe { libc::pthread_setspecific(synthetic_key(), block as *const _) } == 0 {
         // SAFETY: just installed as this thread's array.
-        #[cfg(installs_tsd_register)]
+        #[cfg(owns_tsd_keys)]
         unsafe {
             key::run_destructors(words)
         };
@@ -173,7 +173,7 @@ fn allocate() -> u64 {
 }
 
 pub fn host_thread_pointer() -> u64 {
-    #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+    #[cfg(all(not(any(target_os = "macos", windows)), target_arch = "aarch64"))]
     {
         let tp: u64;
         unsafe {
@@ -181,7 +181,7 @@ pub fn host_thread_pointer() -> u64 {
         };
         tp
     }
-    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+    #[cfg(all(not(any(target_os = "macos", windows)), target_arch = "x86_64"))]
     {
         let tp: u64;
         unsafe { std::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, preserves_flags)) };
@@ -189,6 +189,7 @@ pub fn host_thread_pointer() -> u64 {
     }
     #[cfg(any(
         target_os = "macos",
+        windows,
         not(any(target_arch = "aarch64", target_arch = "x86_64"))
     ))]
     {
@@ -239,7 +240,11 @@ pub fn darwin_entry_refusal() -> Option<String> {
     {
         tpidrro::refusal()
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(windows)]
+    {
+        Some("Windows gives no thread the gs base a Mac program reads its own state from".into())
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", target_arch = "aarch64"))))]
     {
         None
     }

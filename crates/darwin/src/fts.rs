@@ -1,4 +1,5 @@
-use std::ffi::{CStr, c_char, c_int, c_long, c_void};
+use libc::c_long;
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::null_mut;
 
 use crate::stat::Stat;
@@ -937,12 +938,13 @@ mod tests {
 
     /// A small tree of `test`'s own, so tests running in parallel do not share one.
     fn tree(test: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("darwin-fts-{}-{test}", std::process::id()));
+        let dir =
+            libc::os::fs::temp_dir().join(format!("darwin-fts-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("b.txt"), b"b").unwrap();
         std::fs::write(dir.join("sub/a.txt"), b"aa").unwrap();
-        std::os::unix::fs::symlink("b.txt", dir.join("link")).unwrap();
+        libc::os::fs::symlink("b.txt", dir.join("link")).unwrap();
         dir
     }
 
@@ -1029,6 +1031,7 @@ mod tests {
 
     /// Children of `/` are named `/bin`, not `//bin`, while they are current.
     #[test]
+    #[cfg_attr(windows, ignore = "needs a prefix, where / is no drive")]
     fn a_root_of_slash_does_not_double_its_separator() {
         let argv = [c"/".as_ptr(), std::ptr::null()];
         // SAFETY: as above, without a comparison.

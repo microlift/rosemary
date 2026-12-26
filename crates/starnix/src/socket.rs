@@ -1,6 +1,8 @@
-//! Unix-domain sockets.
+//! Who is at the ends of a socket.
 
-use std::os::fd::AsRawFd;
+use std::net::SocketAddr;
+
+use libc::os::fd::AsRawFd;
 
 use crate::sys;
 
@@ -17,13 +19,67 @@ pub fn peer(socket: &impl AsRawFd) -> Option<Peer> {
     sys::peer(socket.as_raw_fd())
 }
 
+/// Where a TCP connection stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpState {
+    Closed,
+    Listen,
+    SynSent,
+    SynReceived,
+    Established,
+    CloseWait,
+    FinWait1,
+    Closing,
+    LastAck,
+    FinWait2,
+    TimeWait,
+}
+
+/// A TCP or UDP socket some process holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InternetSocket {
+    /// Whether it was made as an IPv6 socket, which can still carry IPv4.
+    pub v6: bool,
+    pub local: SocketAddr,
+    /// Unspecified, with port 0, for a socket that is not connected.
+    pub remote: SocketAddr,
+    /// `None` for UDP.
+    pub tcp: Option<TcpState>,
+}
+
+/// The TCP or UDP socket that `fd` is in process `pid`. `None` for any other
+/// descriptor, and on a host that does not say.
+pub fn internet(pid: i32, fd: i32) -> Option<InternetSocket> {
+    sys::internet_socket(pid, fd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn an_internet_socket_is_known_by_its_endpoints() {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let me = crate::process::me();
+
+        let socket = internet(me, client.as_raw_fd()).unwrap();
+        assert!(!socket.v6);
+        assert_eq!(socket.local, client.local_addr().unwrap());
+        assert_eq!(socket.remote, client.peer_addr().unwrap());
+        assert_eq!(socket.tcp, Some(TcpState::Established));
+
+        let socket = internet(me, listener.as_raw_fd()).unwrap();
+        assert_eq!(socket.local, listener.local_addr().unwrap());
+        assert_eq!(socket.remote.port(), 0);
+        assert_eq!(socket.tcp, Some(TcpState::Listen));
+    }
+
+    #[test]
     fn a_socket_pair_is_this_user_at_both_ends() {
-        let (one, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (one, _other) = libc::os::net::UnixStream::pair().unwrap();
         let peer = peer(&one).unwrap();
         // SAFETY: the identity getters have no preconditions.
         assert_eq!(peer.uid, unsafe { libc::geteuid() });

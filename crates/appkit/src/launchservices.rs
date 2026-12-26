@@ -458,6 +458,15 @@ unsafe extern "C" fn LSRegisterURL(url: CFTypeRef, _update: u8) -> OSStatus {
     }
 }
 
+/// `OSStatus LSRegisterFSRef(const FSRef *, Boolean update)`, as
+/// [`LSRegisterURL`].
+unsafe extern "C" fn LSRegisterFSRef(reference: *const c_void, _update: u8) -> OSStatus {
+    match reference.is_null() {
+        true => PARAM_ERR,
+        false => NO_ERR,
+    }
+}
+
 /// `kLSSharedFileListSessionLoginItems`'s value.
 pub const SESSION_LOGIN_ITEMS: &str = "com.apple.LSSharedFileList.SessionLoginItems";
 
@@ -506,6 +515,67 @@ unsafe extern "C" fn LSSharedFileListItemRemove(_list: CFTypeRef, _item: CFTypeR
     PARAM_ERR
 }
 
+/// `LSSharedFileListItemRef LSSharedFileListInsertItemFSRef(LSSharedFileListRef,
+/// LSSharedFileListItemRef after, CFStringRef name, IconRef, const FSRef *,
+/// CFDictionaryRef set, CFArrayRef clear)`
+///
+/// Null, the answer for an item that could not be inserted: a prefix has no
+/// login to open one at.
+unsafe extern "C" fn LSSharedFileListInsertItemFSRef(
+    _list: CFTypeRef,
+    _after: CFTypeRef,
+    _name: CFTypeRef,
+    _icon: *const c_void,
+    _reference: *const c_void,
+    _set: CFTypeRef,
+    _clear: CFTypeRef,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `LSSharedFileListItemRef LSSharedFileListInsertItemURL(LSSharedFileListRef,
+/// LSSharedFileListItemRef after, CFStringRef name, IconRef, CFURLRef,
+/// CFDictionaryRef set, CFArrayRef clear)`, as
+/// [`LSSharedFileListInsertItemFSRef`].
+unsafe extern "C" fn LSSharedFileListInsertItemURL(
+    _list: CFTypeRef,
+    _after: CFTypeRef,
+    _name: CFTypeRef,
+    _icon: *const c_void,
+    _url: CFTypeRef,
+    _set: CFTypeRef,
+    _clear: CFTypeRef,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `CFTypeRef LSSharedFileListItemCopyProperty(LSSharedFileListItemRef,
+/// CFStringRef)`
+unsafe extern "C" fn LSSharedFileListItemCopyProperty(
+    _item: CFTypeRef,
+    _name: CFTypeRef,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `OSStatus LSSharedFileListItemResolve(LSSharedFileListItemRef,
+/// LSSharedFileListResolutionFlags, CFURLRef *, FSRef *)`
+unsafe extern "C" fn LSSharedFileListItemResolve(
+    _item: CFTypeRef,
+    _flags: u32,
+    _url: *mut CFTypeRef,
+    _reference: *mut c_void,
+) -> OSStatus {
+    PARAM_ERR
+}
+
+/// `kLSSharedFileListItemBeforeFirst` and `kLSSharedFileListItemLast`: places
+/// rather than items, which macOS spells as these small numbers.
+pub const LIST_PLACES: &[(&str, u64)] = &[
+    ("_kLSSharedFileListItemBeforeFirst", 1),
+    ("_kLSSharedFileListItemLast", 2),
+];
+
 /// `CFStringRef LSSharedFileListItemCopyDisplayName(LSSharedFileListItemRef)`
 unsafe extern "C" fn LSSharedFileListItemCopyDisplayName(_item: CFTypeRef) -> CFTypeRef {
     std::ptr::null()
@@ -530,6 +600,11 @@ exports::exports! {
         "LSCopyAllRoleHandlersForContentType" => LSCopyAllRoleHandlersForContentType,
         "LSCopyApplicationURLsForURL" => LSCopyApplicationURLsForURL,
         "LSRegisterURL" => LSRegisterURL,
+        "LSRegisterFSRef" => LSRegisterFSRef,
+        "LSSharedFileListInsertItemFSRef" => LSSharedFileListInsertItemFSRef,
+        "LSSharedFileListInsertItemURL" => LSSharedFileListInsertItemURL,
+        "LSSharedFileListItemCopyProperty" => LSSharedFileListItemCopyProperty,
+        "LSSharedFileListItemResolve" => LSSharedFileListItemResolve,
         "LSSharedFileListCreate" => LSSharedFileListCreate,
         "LSSharedFileListCopySnapshot" => LSSharedFileListCopySnapshot,
         "LSSharedFileListItemRemove" => LSSharedFileListItemRemove,

@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use super::kern::*;
 use super::msg::{self, BITS_COMPLEX, BODY, HEADER, descriptor};
 use super::space::{self, MACH_PORT_NULL, Name};
-use super::wire::{Address, Receiver};
+use super::wire::{Address, CONTROL, Receiver};
 
 /// `mach_msg` ids of a request and its reply; Darwin's MIG uses other ranges.
 const REQUEST_ID: i32 = 0x5243_5400;
@@ -77,11 +77,11 @@ pub struct Answer {
 /// The control port's address for the task `pid` at `image`.
 pub fn address(pid: i32, image: u64) -> Address {
     // splitmix64, so neighbouring pids are far apart and nothing lands on the
-    // small addresses; never zero, which is `MACH_PORT_NULL`'s.
+    // small addresses.
     let mut z = (u64::from(pid as u32) << 32 ^ image).wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    (z ^ (z >> 31)).max(1)
+    (z ^ (z >> 31)) | CONTROL
 }
 
 /// The host pid this process's control port was started for.
@@ -98,6 +98,12 @@ pub fn start() {
     let Some((pid, image)) = space::task_of(space::TASK_SELF) else {
         return;
     };
+    // FIXME (ACCURACY): the kernel answers for a task that starts inside a
+    // sandbox too. Here one that could make the socket at its own address could
+    // make those of others, and answer for them.
+    if starnix::sandbox::confined(host) {
+        return;
+    }
     let port = match Receiver::bind_at(address(pid, image)) {
         Ok(port) => port,
         Err(error) => {

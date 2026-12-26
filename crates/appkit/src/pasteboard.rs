@@ -295,6 +295,11 @@ unsafe extern "C" fn pasteboard_with_name(_class: Id, _sel: Sel, name: Id) -> Id
     named(&type_bytes(name))
 }
 
+/// The board a drag carries what it drags on.
+pub(crate) fn for_dragging() -> Id {
+    named(b"Apple CFPasteboard drag")
+}
+
 unsafe extern "C" fn pasteboard_with_unique_name(_class: Id, _sel: Sel) -> Id {
     let name = {
         let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
@@ -585,7 +590,7 @@ fn asks_for_strings(classes: Id) -> bool {
 }
 
 /// One `-writeObjects:` argument as the item it becomes on the board.
-fn written_item(object: Id) -> Option<Vec<Entry>> {
+fn written_item(object: Id, board: Id) -> Option<Vec<Entry>> {
     if is_string(object) {
         return Some(vec![Entry {
             ty: STRING.as_bytes().to_vec(),
@@ -594,7 +599,7 @@ fn written_item(object: Id) -> Option<Vec<Entry>> {
         }]);
     }
     if !is_item(object) {
-        return None;
+        return written_by(object, board);
     }
     // SAFETY: an `NSPasteboardItem`, which this module laid out.
     let item = unsafe { &*(object as *const Item) };
@@ -607,11 +612,48 @@ fn written_item(object: Id) -> Option<Vec<Entry>> {
     Some(unsafe { item.own.as_ref() }.cloned().unwrap_or_default())
 }
 
-/// `-writeObjects:` for strings and `NSPasteboardItem`s, each one item.
+/// What an `NSPasteboardWriting` object puts on `board`, or `None` for an
+/// object that is not one.
 ///
-/// Other objects need an `NSPasteboardWriting` implementation; returning `NO`
-/// for one is the API's ordinary way to say it cannot be written, rather than
-/// claiming success and losing its contents.
+/// Its promised types are asked for at once rather than when they are read.
+fn written_by(object: Id, board: Id) -> Option<Vec<Entry>> {
+    let types = objc::sel::get("writableTypesForPasteboard:");
+    let value = objc::sel::get("pasteboardPropertyListForType:");
+    // SAFETY: a live object, and the protocol's own prototypes.
+    unsafe {
+        let class = objc::object::class_of(object)?;
+        if class.method(types).is_none() || class.method(value).is_none() {
+            return None;
+        }
+        let types = objc::msg_send!(object, types, board => Id; Id);
+        Some(
+            crate::collection::elements(types)
+                .into_iter()
+                .map(|ty| written_entry(ty, objc::msg_send!(object, value, ty => Id; Id)))
+                .collect(),
+        )
+    }
+}
+
+/// `value`, a string, data or a property list, as `ty` on a board.
+fn written_entry(ty: Id, value: Id) -> Entry {
+    // SAFETY: nil or an object the guest just answered.
+    let data = unsafe { corefoundation::collections::data(value as CFTypeRef) };
+    let (data, property_list) = match data {
+        Some(data) => (Some(data.to_vec()), 0),
+        None if is_string(value) => (Some(type_bytes(value)), 0),
+        None => (None, objc::arc::retain(value) as usize),
+    };
+    Entry {
+        ty: type_bytes(ty),
+        data,
+        property_list,
+    }
+}
+
+/// `-writeObjects:` for strings, `NSPasteboardItem`s and what else implements
+/// `NSPasteboardWriting`, each one item. `NO` for any other object, which is
+/// the API's ordinary way to say it cannot be written.
 unsafe extern "C" fn write_objects(receiver: Id, _sel: Sel, objects: Id) -> u8 {
     let Some(objects) = (unsafe { collections::array(objects as CFTypeRef) }) else {
         return 0;
@@ -619,7 +661,7 @@ unsafe extern "C" fn write_objects(receiver: Id, _sel: Sel, objects: Id) -> u8 {
     let objects: Vec<Id> = objects.values.iter().map(|object| *object as Id).collect();
     let Some(mut items) = objects
         .iter()
-        .map(|object| written_item(*object))
+        .map(|object| written_item(*object, receiver))
         .collect::<Option<Vec<_>>>()
     else {
         return 0;

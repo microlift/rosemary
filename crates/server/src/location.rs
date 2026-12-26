@@ -6,14 +6,20 @@
 //! its path, so two spellings of one prefix meet the same server and a prefix
 //! moved elsewhere does not.
 
+use libc::os::fs::{DirBuilderExt, MetadataExt};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 /// The mode Rosemary creates its directories with: this user's alone.
 const PRIVATE_MODE: u32 = 0o700;
 /// Group and other permission bits, none of which a trusted directory has.
 const SHARED_BITS: u32 = 0o077;
+
+/// The runtime directory's own directories: the sockets of Mach ports, those of
+/// the ports tasks are controlled through, and the services registered by name.
+pub const PORTS: &str = "mach";
+pub const CONTROL_PORTS: &str = "control";
+pub const SERVICES: &str = "bootstrap";
 
 /// Where this user's runtime directory for Rosemary is.
 ///
@@ -30,7 +36,7 @@ pub fn runtime_directory() -> PathBuf {
 /// only the last resort, and [`prepare`] refuses one another user got to first.
 #[cfg(target_vendor = "apple")]
 fn fallback_base() -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     let mut buf = vec![0u8; libc::PATH_MAX as usize];
     // SAFETY: `buf` is writable for the length passed.
     let len = unsafe {
@@ -47,11 +53,18 @@ fn fallback_base() -> PathBuf {
     PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len - 1])).join("rosemary")
 }
 
-#[cfg(not(target_vendor = "apple"))]
+/// Windows' is in the user's profile, which its own access list closes to others.
+#[cfg(windows)]
+fn fallback_base() -> PathBuf {
+    std::env::temp_dir().join("rosemary")
+}
+
+#[cfg(not(any(target_vendor = "apple", windows)))]
 fn fallback_base() -> PathBuf {
     shared_tmp_base()
 }
 
+#[cfg(not(windows))]
 fn shared_tmp_base() -> PathBuf {
     // SAFETY: `getuid` has no preconditions.
     PathBuf::from(format!("/tmp/rosemary-{}", unsafe { libc::getuid() }))
@@ -67,7 +80,7 @@ pub fn private_runtime_directory(name: &str) -> io::Result<PathBuf> {
 /// The directory a server for `domain` keeps its socket and lock in; `None`
 /// is the processes that run outside any prefix.
 pub fn directory_for(domain: Option<&Path>) -> PathBuf {
-    let leaf = match domain.and_then(|dir| std::fs::metadata(dir).ok()) {
+    let leaf = match domain.and_then(|dir| libc::os::fs::metadata(dir).ok()) {
         Some(meta) => format!("server-{:x}-{:x}", meta.dev(), meta.ino()),
         None => "server-host".to_string(),
     };
@@ -110,22 +123,18 @@ pub fn prepare(directory: &Path) -> io::Result<()> {
 /// Create `directory` private, or check that the one already there is: a real
 /// directory, not a link, owned by this user, and closed to everyone else.
 fn ensure_private(directory: &Path) -> io::Result<()> {
-    match std::fs::DirBuilder::new()
+    let made = std::fs::DirBuilder::new()
         .mode(PRIVATE_MODE)
-        .create(directory)
-    {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    let meta = std::fs::symlink_metadata(directory)?;
+        .create(directory);
+    // A process in a sandbox may look at the directory and not make it.
+    let meta = libc::os::fs::symlink_metadata(directory).map_err(|e| made.err().unwrap_or(e))?;
     // SAFETY: `getuid` has no preconditions.
     let me = unsafe { libc::getuid() };
     let problem = if !meta.file_type().is_dir() {
         "is not a directory"
     } else if meta.uid() != me {
         "belongs to another user"
-    } else if meta.mode() & SHARED_BITS != 0 {
+    } else if cfg!(unix) && meta.mode() & SHARED_BITS != 0 {
         "is open to other users"
     } else {
         return Ok(());
@@ -139,7 +148,6 @@ fn ensure_private(directory: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
@@ -150,11 +158,12 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "files keep one permission bit")]
     fn a_runtime_directory_others_can_write_is_refused() {
         let parent = scratch("open");
         let directory = parent.join("server");
         std::fs::create_dir(&directory).unwrap();
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o777)).unwrap();
+        libc::os::fs::set_mode(&directory, 0o777).unwrap();
         let error = prepare(&directory).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         std::fs::remove_dir_all(parent).unwrap();
@@ -165,9 +174,9 @@ mod tests {
         let parent = scratch("link");
         let target = parent.join("elsewhere");
         std::fs::create_dir(&target).unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        libc::os::fs::set_mode(&target, 0o700).unwrap();
         let directory = parent.join("server");
-        std::os::unix::fs::symlink(&target, &directory).unwrap();
+        libc::os::fs::symlink(&target, &directory).unwrap();
         let error = prepare(&directory).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         std::fs::remove_dir_all(parent).unwrap();
@@ -183,15 +192,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "files keep one permission bit")]
     fn a_custom_directory_leaves_its_parent_permissions_alone() {
         let parent =
             std::env::temp_dir().join(format!("rosemary-server-parent-{}", std::process::id()));
         std::fs::create_dir_all(&parent).unwrap();
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o750)).unwrap();
+        libc::os::fs::set_mode(&parent, 0o750).unwrap();
         let directory = parent.join("server");
         prepare(&directory).unwrap();
-        assert_eq!(std::fs::metadata(&parent).unwrap().mode() & 0o777, 0o750);
-        assert_eq!(std::fs::metadata(&directory).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            libc::os::fs::metadata(&parent).unwrap().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(
+            libc::os::fs::metadata(&directory).unwrap().mode() & 0o777,
+            0o700
+        );
         std::fs::remove_dir_all(parent).unwrap();
     }
 }

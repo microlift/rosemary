@@ -1,12 +1,13 @@
+use libc::os::error::ErrorExt;
+use libc::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ffi::c_void;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use super::handoff;
 use super::kern::*;
 use super::local;
 use super::ool;
 use super::space::{self, MACH_PORT_DEAD, MACH_PORT_NULL, Name};
-use super::wire::{self, Datagram, MAX_RIGHTS, Receiver};
+use super::wire::{self, Arrival, Datagram, MAX_RIGHTS, Receiver};
 
 /// `MACH_MSG_TYPE_*`, the dispositions a header field or descriptor can carry.
 pub const MOVE_RECEIVE: u32 = 16;
@@ -88,6 +89,9 @@ mod trailer {
     pub const AUDIT_AT: usize = 20;
 }
 
+/// `KERNEL_AUDIT_TOKEN_VALUE`.
+const KERNEL_AUDIT_TOKEN: [u32; 8] = [0; 8];
+
 /// What a trailer says about a message's sender: its `audit_token_t`.
 ///
 /// The host pid is the kernel's word, through the socket; who that process is
@@ -123,7 +127,7 @@ fn audit_token(sender: Option<i32>) -> [u32; 8] {
 /// carry as a [`Reference`], then the payload.
 mod envelope {
     pub const MAGIC: u32 = 0x3372_4d43;
-    pub const VERSION: u32 = 3;
+    pub const VERSION: u32 = 4;
     /// Offsets in the fixed part.
     pub const BITS_AT: usize = 8;
     pub const ID_AT: usize = 12;
@@ -134,9 +138,21 @@ mod envelope {
     /// and how many bytes of it the message uses.
     pub const MEMORY_FD_AT: usize = 28;
     pub const MEMORY_LEN_AT: usize = 32;
-    pub const REPLY_AT: usize = 40;
+    /// Where in the memory object the payload is, or [`INLINE`] for one that
+    /// follows the references in the datagram.
+    pub const SPILL_AT: usize = 40;
+    pub const INLINE: u64 = u64::MAX;
+    pub const REPLY_AT: usize = 48;
+    /// Beside the message's own bits: this is a notification, which a kernel
+    /// sends itself and not on behalf of the task it is about.
+    pub const FROM_KERNEL: u32 = 0x0080_0000;
     pub const FIXED: usize = REPLY_AT + super::REFERENCE;
 }
+
+/// The largest message a task may send, not counting out-of-line memory: XNU's
+/// `IPC_KMSG_MAX_SPACE`. What a datagram cannot hold travels in the message's
+/// memory object.
+const MAX_INLINE: usize = 64 * 1024 * 1024;
 
 /// A port reference as it crosses: 24 bytes, never a name.
 const REFERENCE: usize = 24;
@@ -332,6 +348,9 @@ mod refkind {
     /// A send right to a memory entry: its object is the descriptor at
     /// `fd_index`, its window `size` bytes from `address`.
     pub const MEMORY: u8 = 6;
+    /// A send right to an open file, from `fileport_makeport`: the descriptor
+    /// at `fd_index`.
+    pub const FILE: u8 = 7;
 }
 
 #[derive(Clone, Copy)]
@@ -448,7 +467,7 @@ impl Reference {
                         .and_then(|index| message.take_fd(index))
                         // SAFETY: a descriptor that arrived over `SCM_RIGHTS`,
                         // now owned by this process.
-                        .map(|fd| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+                        .map(|fd| unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) });
                     space::insert_send_with(self.address, claim)
                 }
             },
@@ -485,12 +504,21 @@ impl Reference {
                 // SAFETY: a descriptor that arrived over `SCM_RIGHTS`, now
                 // owned by this process.
                 Some(fd) => super::entry::adopt(
-                    unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+                    unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) },
                     self.address,
                     self.size,
                     self.protection,
                     self.is_copy,
                 ),
+                None => MACH_PORT_DEAD,
+            },
+            refkind::FILE => match usize::try_from(self.fd_index)
+                .ok()
+                .and_then(|index| message.take_fd(index))
+            {
+                // SAFETY: a descriptor that arrived over `SCM_RIGHTS`, now
+                // owned by this process.
+                Some(fd) => super::fileport::insert(unsafe { OwnedFd::from_raw_fd(fd) }),
                 None => MACH_PORT_DEAD,
             },
             _ => MACH_PORT_NULL,
@@ -518,6 +546,11 @@ enum Pending {
         entry: std::sync::Arc<super::entry::Entry>,
         moved: Option<Name>,
     },
+    /// The same for an open file.
+    File {
+        file: std::sync::Arc<OwnedFd>,
+        moved: Option<Name>,
+    },
 }
 
 impl Pending {
@@ -527,7 +560,8 @@ impl Pending {
             Pending::Copied
             | Pending::Moved(_)
             | Pending::Deallocate { .. }
-            | Pending::Memory { .. } => {}
+            | Pending::Memory { .. }
+            | Pending::File { .. } => {}
             Pending::Receive { moved, address } => {
                 // SAFETY: the descriptors taken out of the space above, never
                 // handed to anything else.
@@ -547,9 +581,14 @@ impl Pending {
     /// The send succeeded: consume what the disposition said it would.
     fn commit(self) {
         match self {
-            Pending::Copied | Pending::Memory { moved: None, .. } => {}
+            Pending::Copied
+            | Pending::Memory { moved: None, .. }
+            | Pending::File { moved: None, .. } => {}
             Pending::Moved(name)
             | Pending::Memory {
+                moved: Some(name), ..
+            }
+            | Pending::File {
                 moved: Some(name), ..
             } => {
                 super::space::mach_port_deallocate(space::TASK_SELF, name);
@@ -599,6 +638,21 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>), 
             },
             Some(Pending::Memory {
                 entry,
+                moved: (disposition == MOVE_SEND).then_some(name),
+            }),
+        ));
+    }
+    if matches!(disposition, COPY_SEND | MOVE_SEND)
+        && let Some(file) = super::fileport::lookup(name)
+    {
+        return Ok((
+            Reference {
+                kind: refkind::FILE,
+                disposition: MOVE_SEND as u8,
+                ..Reference::NONE
+            },
+            Some(Pending::File {
+                file,
                 moved: (disposition == MOVE_SEND).then_some(name),
             }),
         ));
@@ -698,8 +752,11 @@ struct Carried {
     records: Vec<Record>,
     references: Vec<Reference>,
     /// The memory object's index among the datagram's descriptors, and how many
-    /// of its bytes the records use.
+    /// of its bytes the message uses.
     memory: Option<(usize, u64)>,
+    /// Where in the memory object the payload is, and its length, when the
+    /// datagram had no room for it.
+    spilled: Option<(u64, usize)>,
 }
 
 impl Carried {
@@ -708,15 +765,18 @@ impl Carried {
         records: Vec::new(),
         references: Vec::new(),
         memory: None,
+        spilled: None,
     };
 }
 
-/// The datagram for a message: the envelope, then the payload.
+/// The datagram for a message: the envelope, then the payload unless it was
+/// spilled.
 fn encode(bits: u32, id: i32, carried: &Carried, payload: &[u8]) -> Vec<u8> {
     let (memory_fd, memory_len) = match carried.memory {
         Some((index, len)) => (index as i32, len),
         None => (-1, 0),
     };
+    let (spill, payload_len) = carried.spilled.unwrap_or((envelope::INLINE, payload.len()));
     let mut wire_bytes = Vec::with_capacity(
         envelope::FIXED
             + carried.records.len() * RECORD
@@ -729,9 +789,10 @@ fn encode(bits: u32, id: i32, carried: &Carried, payload: &[u8]) -> Vec<u8> {
     wire_bytes.extend_from_slice(&id.to_le_bytes());
     wire_bytes.extend_from_slice(&(carried.records.len() as u32).to_le_bytes());
     wire_bytes.extend_from_slice(&(carried.references.len() as u32).to_le_bytes());
-    wire_bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    wire_bytes.extend_from_slice(&(payload_len as u32).to_le_bytes());
     wire_bytes.extend_from_slice(&memory_fd.to_le_bytes());
     wire_bytes.extend_from_slice(&memory_len.to_le_bytes());
+    wire_bytes.extend_from_slice(&spill.to_le_bytes());
     carried.reply.encode(&mut wire_bytes);
     for record in &carried.records {
         record.encode(&mut wire_bytes);
@@ -743,23 +804,27 @@ fn encode(bits: u32, id: i32, carried: &Carried, payload: &[u8]) -> Vec<u8> {
     wire_bytes
 }
 
-/// Queue a `MACH_NOTIFY_NO_SENDERS` message on the port at `destination`.
+/// Queue a `<mach/notify.h>` message on the port at `destination`.
 ///
-/// What a kernel would write on a port's behalf: a `mach_no_senders_notification_t`
-/// - header, `NDR_record_t`, and the make-send count - arriving as a message with
-/// no reply port, which is how a MIG notify server tells it from a request.
-pub fn deliver_no_senders(destination: wire::Address, count: u32) {
+/// What a kernel would write on a port's behalf: a header, an `NDR_record_t` and
+/// one word - the make-send count, or the name the message is about - arriving
+/// with no reply port, which is how a MIG notify server tells it from a request.
+pub fn deliver_notification(destination: wire::Address, id: i32, word: u32) {
     /// `NDR_record`: little-endian integers, ASCII characters, IEEE floats.
     const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
     let mut payload = Vec::with_capacity(NDR.len() + 4);
     payload.extend_from_slice(&NDR);
-    payload.extend_from_slice(&count.to_le_bytes());
-    let bytes = encode(
-        MOVE_SEND_ONCE,
-        space::NOTIFY_NO_SENDERS,
-        &Carried::NOTHING,
-        &payload,
-    );
+    payload.extend_from_slice(&word.to_le_bytes());
+    let bits = MOVE_SEND_ONCE | envelope::FROM_KERNEL;
+    let bytes = encode(bits, id, &Carried::NOTHING, &payload);
+    // A destination that is gone has nothing left to tell.
+    let _ = wire::send(destination, &bytes, &[]);
+}
+
+/// Queue a message of nothing but its header, with `id`, on the port at
+/// `destination`, as `notifyd` does.
+pub fn deliver_empty(destination: wire::Address, id: i32) {
+    let bytes = encode(MOVE_SEND, id, &Carried::NOTHING, &[]);
     // A destination that is gone has nothing left to tell.
     let _ = wire::send(destination, &bytes, &[]);
 }
@@ -774,9 +839,9 @@ fn attach(
     reference: &mut Reference,
     held: Option<&Pending>,
     fds: &mut Vec<std::ffi::c_int>,
-    claims: &mut Vec<std::os::fd::OwnedFd>,
+    claims: &mut Vec<libc::os::fd::OwnedFd>,
 ) {
-    use std::os::fd::AsRawFd;
+    use libc::os::fd::AsRawFd;
     match reference.kind {
         refkind::RECEIVE => {
             if let Some(Pending::Receive { moved, .. }) = held {
@@ -798,6 +863,12 @@ fn attach(
             if let Some(Pending::Memory { entry, .. }) = held {
                 reference.fd_index = fds.len() as i16;
                 fds.push(entry.object.fd());
+            }
+        }
+        refkind::FILE => {
+            if let Some(Pending::File { file, .. }) = held {
+                reference.fd_index = fds.len() as i16;
+                fds.push(file.as_raw_fd());
             }
         }
         refkind::SEND if reference.disposition as u32 != MOVE_SEND_ONCE => {
@@ -827,18 +898,46 @@ fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
+/// What [`send`] answers for a destination with no room for the message now,
+/// which is no `mach_msg_return_t`: the caller waits for room instead.
+const QUEUE_FULL: i32 = -1;
+
+/// [`send`], waiting for room at the destination as long as the caller would.
+///
+/// A host with a send that waits for a full queue never gets here; XNU's
+/// datagram sockets refuse at once and have nothing to wait on.
+///
+/// # Safety
+///
+/// As [`send`].
+unsafe fn send_waiting(msg: *const u8, send_size: u32, option: i32, timeout: u32) -> i32 {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(1);
+    let deadline = wire::Deadline::after(match option & SEND_TIMEOUT != 0 {
+        true => timeout.min(i32::MAX as u32) as i32,
+        false => -1,
+    });
+    loop {
+        // SAFETY: the caller's obligation.
+        match unsafe { send(msg, send_size) } {
+            QUEUE_FULL if deadline.remaining_ms() == 0 => return MACH_SEND_TIMED_OUT,
+            QUEUE_FULL => std::thread::sleep(POLL),
+            result => return result,
+        }
+    }
+}
+
 /// # Safety
 ///
 /// `msg` addresses a `mach_msg_header_t` and `send_size` readable bytes.
 unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
     let size = send_size as usize;
-    if !(HEADER..=wire::MAX_MESSAGE).contains(&size) {
+    if !(HEADER..=MAX_INLINE).contains(&size) {
         return MACH_SEND_TOO_LARGE;
     }
     // SAFETY: the caller's message, of the size it stated.
     let bytes = unsafe { read_message(msg, size) };
 
-    let bits = word(&bytes, 0);
+    let bits = word(&bytes, 0) & !envelope::FROM_KERNEL;
     let remote_name = word(&bytes, 8);
     let local_name = word(&bytes, 12);
     let id = word(&bytes, 20) as i32;
@@ -979,6 +1078,16 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
         payload_at = at;
     }
 
+    let mut payload = &bytes[payload_at..];
+    let envelope_len = envelope::FIXED + records.len() * RECORD + references.len() * REFERENCE;
+    let mut spilled = None;
+    if envelope_len + payload.len() > wire::MAX_MESSAGE {
+        spilled = Some((memory_len, payload.len()));
+        regions.push((payload.as_ptr() as u64, payload.len() as u64));
+        memory_len += payload.len() as u64;
+        payload = &[];
+    }
+
     // Held until the send is done, so the receiver gets its own descriptor for
     // the object before this one is closed.
     let memory = match ool::gather(&regions) {
@@ -991,10 +1100,17 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
     });
     // Last, and named by nothing in the envelope, so the receiver closes it
     // with whatever else it did not take.
+    let sockets: Vec<_> = pending
+        .iter()
+        .filter_map(|held| match held {
+            Pending::File { file, .. } => handoff::Kept::socket(file),
+            _ => None,
+        })
+        .collect();
     let moves_receive = pending
         .iter()
         .any(|held| matches!(held, Pending::Receive { .. }));
-    let token = match handoff::NEEDED && moves_receive {
+    let token = match handoff::NEEDED && (moves_receive || !sockets.is_empty()) {
         true => match handoff::Token::new() {
             Ok(token) => Some(token),
             Err(_) => return failure(pending, MACH_SEND_NO_BUFFER),
@@ -1012,23 +1128,26 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
         records,
         references,
         memory: memory_at,
+        spilled,
     };
-    let wire_bytes = encode(bits, id, &carried, &bytes[payload_at..]);
+    let wire_bytes = encode(bits, id, &carried, payload);
     if wire_bytes.len() > wire::MAX_MESSAGE {
         return failure(pending, MACH_SEND_TOO_LARGE);
     }
 
     match wire::send(destination, &wire_bytes, &fds) {
         Ok(()) => {
-            let mut moved = Vec::new();
+            let mut kept = sockets;
             for held in pending {
                 match (held, &token) {
-                    (Pending::Receive { moved: right, .. }, Some(_)) => moved.push(right),
+                    (Pending::Receive { moved: right, .. }, Some(_)) => {
+                        kept.push(handoff::Kept::Right(right));
+                    }
                     (held, _) => held.commit(),
                 }
             }
             if let Some(token) = token {
-                handoff::hold(token, moved);
+                handoff::hold(token, kept);
             }
             // A send-once right is spent by the message that used it, and the
             // destination's own right is released when it was moved.
@@ -1039,11 +1158,21 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
             }
             MACH_MSG_SUCCESS
         }
-        Err(error) => failure(
-            pending,
-            send_failure(error.raw_os_error().unwrap_or(libc::ECONNREFUSED)),
-        ),
+        Err(error) => {
+            let code = match error.errno() {
+                Some(libc::ENOBUFS | libc::EAGAIN) => QUEUE_FULL,
+                errno => send_failure(errno.unwrap_or(libc::ECONNREFUSED)),
+            };
+            failure(pending, code)
+        }
     }
+}
+
+/// `boolean_t voucher_mach_msg_set(mach_msg_header_t *)`: attach the calling
+/// thread's voucher to a message, and say whether there was one. No thread
+/// here has a voucher.
+pub extern "C" fn voucher_mach_msg_set(_msg: *mut c_void) -> i32 {
+    0
 }
 
 /// Say once that a descriptor of `kind` was refused, since a guest that sends
@@ -1062,12 +1191,17 @@ fn announce_unsupported(kind: u8) {
     }
 }
 
-/// Take the next message for `rcv_name`, and the port it actually arrived on -
-/// which is a member when the caller is receiving on a port set.
-fn next_message(rcv_name: Name, timeout_ms: i32) -> Result<(Datagram, Name), i32> {
+/// Take the next message for `rcv_name` that `takes` accepts, and the port it
+/// actually arrived on - which is a member when the caller is receiving on a
+/// port set. One it turns down stays queued.
+fn next_message(
+    rcv_name: Name,
+    timeout_ms: i32,
+    takes: Option<&dyn Fn(&[u8]) -> bool>,
+) -> Result<(Arrival, Name), i32> {
     if let Some(port) = space::receiver(rcv_name) {
-        return match port.receive(timeout_ms) {
-            Ok(Some(message)) => Ok((message, rcv_name)),
+        return match port.receive_if(timeout_ms, takes) {
+            Ok(Some(arrival)) => Ok((arrival, rcv_name)),
             Ok(None) => Err(MACH_RCV_TIMED_OUT),
             Err(error) => Err(receive_failure(&error)),
         };
@@ -1083,13 +1217,6 @@ fn next_message(rcv_name: Name, timeout_ms: i32) -> Result<(Datagram, Name), i32
     if ports.is_empty() {
         return Err(MACH_RCV_INVALID_NAME);
     }
-    // A message held back from a too-small buffer is not on the socket any more,
-    // so the set has to be asked about it before anything is polled.
-    for (name, port) in &ports {
-        if let Some(held) = port.take_held() {
-            return Ok((held, *name));
-        }
-    }
     let fds: Vec<_> = ports.iter().map(|(_, port)| port.fd()).collect();
     let deadline = wire::Deadline::after(timeout_ms);
     loop {
@@ -1097,8 +1224,8 @@ fn next_message(rcv_name: Name, timeout_ms: i32) -> Result<(Datagram, Name), i32
             return Err(MACH_RCV_TIMED_OUT);
         };
         let (name, port) = &ports[index];
-        match port.receive(0) {
-            Ok(Some(message)) => return Ok((message, *name)),
+        match port.receive_if(0, takes) {
+            Ok(Some(arrival)) => return Ok((arrival, *name)),
             // Another thread receiving on the same set took it first, or it
             // was refused; either way the wait goes on.
             Ok(None) => continue,
@@ -1113,6 +1240,88 @@ fn receive_failure(error: &std::io::Error) -> i32 {
         std::io::ErrorKind::UnexpectedEof => MACH_RCV_PORT_DIED,
         _ => MACH_RCV_INVALID_NAME,
     }
+}
+
+/// What an envelope says of the message behind it.
+struct Layout {
+    id: i32,
+    complex: bool,
+    records: Vec<Record>,
+    reference_count: usize,
+    payload_len: usize,
+    memory_fd: i32,
+    memory_len: u64,
+    /// Where in the memory object the payload is, if it is not in the datagram.
+    spill: Option<u64>,
+    from_kernel: bool,
+}
+
+impl Layout {
+    /// `None` for a datagram that is no message, or whose parts run past it.
+    fn parse(bytes: &[u8]) -> Option<Layout> {
+        if bytes.len() < envelope::FIXED
+            || word(bytes, 0) != envelope::MAGIC
+            || word(bytes, 4) != envelope::VERSION
+        {
+            return None;
+        }
+        let count = word(bytes, envelope::RECORDS_AT) as usize;
+        let reference_count = word(bytes, envelope::REFERENCES_AT) as usize;
+        let payload_len = word(bytes, envelope::PAYLOAD_AT) as usize;
+        let long = |at: usize| Some(u64::from_le_bytes(bytes[at..at + 8].try_into().ok()?));
+        let memory_len = long(envelope::MEMORY_LEN_AT)?;
+        let spill = Some(long(envelope::SPILL_AT)?).filter(|at| *at != envelope::INLINE);
+        let payload_at = envelope::FIXED + count * RECORD + reference_count * REFERENCE;
+        let holds_payload = match spill {
+            Some(at) => at
+                .checked_add(payload_len as u64)
+                .is_some_and(|end| end <= memory_len),
+            None => bytes.len() >= payload_at + payload_len,
+        };
+        if reference_count > MAX_RIGHTS || bytes.len() < payload_at || !holds_payload {
+            return None;
+        }
+        let records: Vec<Record> = (0..count)
+            .filter_map(|i| Record::decode(&bytes[envelope::FIXED + i * RECORD..]))
+            .collect();
+        if !records
+            .iter()
+            .all(|record| record.fits(reference_count, memory_len))
+        {
+            return None;
+        }
+        Some(Layout {
+            id: word(bytes, envelope::ID_AT) as i32,
+            complex: count > 0 || word(bytes, envelope::BITS_AT) & BITS_COMPLEX != 0,
+            records,
+            reference_count,
+            payload_len,
+            memory_fd: word(bytes, envelope::MEMORY_FD_AT) as i32,
+            memory_len,
+            spill,
+            from_kernel: word(bytes, envelope::BITS_AT) & envelope::FROM_KERNEL != 0,
+        })
+    }
+
+    /// The bytes of the body and its descriptors as the receiver is given them.
+    fn body(&self) -> usize {
+        match self.complex {
+            true => BODY + self.records.iter().map(Record::received_len).sum::<usize>(),
+            false => 0,
+        }
+    }
+
+    /// `msgh_size` as the receiver is given it.
+    fn size(&self) -> usize {
+        HEADER + self.body() + self.payload_len
+    }
+}
+
+/// The `msgh_size` and `msgh_id` of the next message on `port`, which stays
+/// queued. `None` when none is waiting.
+pub(super) fn waiting(port: &Receiver) -> Option<(u32, i32)> {
+    let layout = Layout::parse(&port.peek().ok()??)?;
+    Some((layout.size() as u32, layout.id))
 }
 
 /// Receive one waiting message on `rcv_name` without blocking, as a kqueue's
@@ -1164,67 +1373,56 @@ unsafe fn receive(
     let large = option & RCV_LARGE != 0;
     let elements = ((option >> TRAILER_ELEMENTS_SHIFT) & TRAILER_ELEMENTS_MASK) as usize;
     let trailer_size = trailer::SIZES[elements.min(trailer::SIZES.len() - 1)];
-    let (mut message, arrived_on) = match next_message(rcv_name, timeout_ms) {
-        Ok(taken) => taken,
+    let fits = |size: usize| size + trailer_size <= rcv_size as usize;
+    // With `MACH_RCV_LARGE` a message the buffer has no room for stays queued,
+    // for a second call with a bigger one or for another thread's.
+    let takes = |bytes: &[u8]| Layout::parse(bytes).is_none_or(|layout| fits(layout.size()));
+    let takes: Option<&dyn Fn(&[u8]) -> bool> = match large {
+        true => Some(&takes),
+        false => None,
+    };
+    let (arrival, arrived_on) = match next_message(rcv_name, timeout_ms, takes) {
+        Ok(found) => found,
         Err(code) => return code,
     };
-
-    let bytes = &message.bytes;
-    if bytes.len() < envelope::FIXED
-        || word(bytes, 0) != envelope::MAGIC
-        || word(bytes, 4) != envelope::VERSION
-    {
-        return MACH_RCV_BODY_ERROR;
-    }
-    let sender_bits = word(bytes, envelope::BITS_AT);
-    let id = word(bytes, envelope::ID_AT) as i32;
-    let count = word(bytes, envelope::RECORDS_AT) as usize;
-    let reference_count = word(bytes, envelope::REFERENCES_AT) as usize;
-    let payload_len = word(bytes, envelope::PAYLOAD_AT) as usize;
-    let memory_fd = word(bytes, envelope::MEMORY_FD_AT) as i32;
-    let memory_len = u64::from_le_bytes(
-        bytes[envelope::MEMORY_LEN_AT..envelope::MEMORY_LEN_AT + 8]
-            .try_into()
-            .unwrap(),
-    );
-    let references_at = envelope::FIXED + count * RECORD;
-    let payload_at = references_at + reference_count * REFERENCE;
-    if reference_count > MAX_RIGHTS || bytes.len() < payload_at + payload_len {
-        return MACH_RCV_BODY_ERROR;
-    }
-    let records: Vec<Record> = (0..count)
-        .filter_map(|i| Record::decode(&bytes[envelope::FIXED + i * RECORD..]))
-        .collect();
-    if !records
-        .iter()
-        .all(|record| record.fits(reference_count, memory_len))
-    {
-        return MACH_RCV_BODY_ERROR;
-    }
-
-    let complex = count > 0 || sender_bits & BITS_COMPLEX != 0;
-    let body = match complex {
-        true => BODY + records.iter().map(Record::received_len).sum::<usize>(),
-        false => 0,
-    };
-    let size = HEADER + body + payload_len;
-    if size + trailer_size > rcv_size as usize {
-        // Without `MACH_RCV_LARGE` the message is destroyed, which is what
-        // dropping `message` does - including any rights it carried. With it,
-        // the caller means to come back with a bigger buffer, so the message is
-        // kept for the next receive on the same port.
-        if large {
-            if rcv_size as usize >= HEADER {
+    let mut message = match arrival {
+        Arrival::Message(message) => message,
+        Arrival::Left(bytes) => {
+            if let Some(layout) = Layout::parse(&bytes)
+                && rcv_size as usize >= HEADER
+            {
+                let size = layout.size() as u32;
                 // SAFETY: at least a header's worth of the caller's buffer,
                 // just checked.
-                unsafe { write_header(msg, 0, size as u32, MACH_PORT_NULL, arrived_on, id) };
+                unsafe { write_header(msg, 0, size, MACH_PORT_NULL, arrived_on, layout.id) };
             }
-            if let Some(port) = space::receiver(arrived_on) {
-                port.hold(message);
-            }
+            return MACH_RCV_TOO_LARGE;
         }
+    };
+    let Some(layout) = Layout::parse(&message.bytes) else {
+        return MACH_RCV_BODY_ERROR;
+    };
+    let size = layout.size();
+    // The message is destroyed, which is what dropping `message` does -
+    // including any rights it carried.
+    if !fits(size) {
         return MACH_RCV_TOO_LARGE;
     }
+    let body = layout.body();
+    let complex = layout.complex;
+    let Layout {
+        id,
+        records,
+        reference_count,
+        payload_len,
+        memory_fd,
+        memory_len,
+        spill,
+        from_kernel,
+        ..
+    } = layout;
+    let references_at = envelope::FIXED + records.len() * RECORD;
+    let payload_at = references_at + reference_count * REFERENCE;
 
     // A memory object that does not hold what its sender said makes the whole
     // message unreadable, so it is refused before any right in it is adopted.
@@ -1318,7 +1516,10 @@ unsafe fn receive(
         };
         received.write(&mut descriptors);
     }
-    drop(memory);
+    let payload = match (spill, &memory) {
+        (Some(at), Some(memory)) => memory.bytes(at, payload_len as u64),
+        _ => &message.bytes[payload_at..payload_at + payload_len],
+    };
 
     let mut bits =
         (reply.disposition as u32 & BITS_PORTS_MASK) | (MOVE_RECEIVE << BITS_LOCAL_SHIFT);
@@ -1330,11 +1531,7 @@ unsafe fn receive(
     unsafe {
         write_header(msg, bits, size as u32, reply_name, arrived_on, id);
         core::ptr::copy_nonoverlapping(descriptors.as_ptr(), msg.add(HEADER), descriptors.len());
-        core::ptr::copy_nonoverlapping(
-            message.bytes.as_ptr().add(payload_at),
-            msg.add(HEADER + body),
-            payload_len,
-        );
+        core::ptr::copy_nonoverlapping(payload.as_ptr(), msg.add(HEADER + body), payload.len());
         // The trailer, which `msgh_size` does not count and `rcv_size` must.
         write_word(msg, size, TRAILER_FORMAT_0);
         write_word(msg, size + 4, trailer_size as u32);
@@ -1346,7 +1543,10 @@ unsafe fn receive(
             write_word(msg, size + trailer::SEQNO_AT, 0);
         }
         if elements as u32 >= trailer::SENDER {
-            let audit = audit_token(message.sender);
+            let audit = match from_kernel {
+                true => KERNEL_AUDIT_TOKEN,
+                false => audit_token(message.sender),
+            };
             // `security_token_t` is the sender's euid and egid.
             write_word(msg, size + trailer::SENDER_AT, audit[1]);
             write_word(msg, size + trailer::SENDER_AT + 4, audit[2]);
@@ -1457,12 +1657,9 @@ pub unsafe extern "C" fn mach_msg(
     let msg = msg.cast::<u8>();
     if option & SEND_MSG != 0 {
         // SAFETY: the caller's message, of the size it passed.
-        let sent = unsafe { send(msg, send_size) };
+        let sent = unsafe { send_waiting(msg, send_size, option, timeout) };
         if sent != MACH_MSG_SUCCESS {
-            return match option & SEND_TIMEOUT != 0 && sent == MACH_SEND_NO_BUFFER {
-                true => MACH_SEND_TIMED_OUT,
-                false => sent,
-            };
+            return sent;
         }
     }
     if option & RCV_MSG != 0 {
@@ -1504,7 +1701,7 @@ pub unsafe extern "C" fn mach_msg_overwrite(
     }
     if option & SEND_MSG != 0 {
         // SAFETY: the caller's message, of the size it passed.
-        let sent = unsafe { send(msg.cast(), send_size) };
+        let sent = unsafe { send_waiting(msg.cast(), send_size, option, timeout) };
         if sent != MACH_MSG_SUCCESS {
             return sent;
         }
@@ -1552,7 +1749,7 @@ pub unsafe extern "C" fn mach_msg_destroy(msg: *mut c_void) {
         )
     };
     // SAFETY: as above, and the size is the message's own.
-    let bytes = unsafe { read_message(msg, size.clamp(HEADER, wire::MAX_MESSAGE)) };
+    let bytes = unsafe { read_message(msg, size.clamp(HEADER, MAX_INLINE)) };
 
     destroy_port(word(&bytes, 8), bits & BITS_PORTS_MASK);
     if bits & BITS_COMPLEX == 0 || bytes.len() < HEADER + BODY {
@@ -2161,6 +2358,7 @@ mod tests {
 
     #[test]
     fn a_sender_that_deallocates_out_of_line_memory_gives_its_pages_up() {
+        const SENT: [u8; 8] = *b"out-line";
         let port = allocate_receive();
         let mut address = 0u64;
         let page = starnix::system::page_size();
@@ -2168,18 +2366,23 @@ mod tests {
         let rc = unsafe { super::super::vm::vm_allocate(space::TASK_SELF, &mut address, page, 1) };
         assert_eq!(rc, KERN_SUCCESS);
         // SAFETY: the page just allocated.
-        unsafe { (address as *mut u8).write(0x5a) };
-        let descriptor = out_of_line(descriptor::OOL, address, 1, [1, VIRTUAL_COPY, 0]);
-        assert_eq!(send_complex(port, &[descriptor], &[]), MACH_MSG_SUCCESS);
-        assert!(
-            !starnix::memory::mapped(address as usize),
-            "the sender's page is gone"
+        unsafe { (address as *mut [u8; 8]).write(SENT) };
+        let descriptor = out_of_line(
+            descriptor::OOL,
+            address,
+            SENT.len() as u32,
+            [1, VIRTUAL_COPY, 0],
         );
+        assert_eq!(send_complex(port, &[descriptor], &[]), MACH_MSG_SUCCESS);
+        // A concurrent test may have been given the address since.
+        let mut left = [0; SENT.len()];
+        let readable = starnix::memory::read(address as usize, &mut left).is_ok();
+        assert!(!readable || left != SENT, "the sender's page is gone");
         let arrived = take(port, 1000).expect("the message");
-        // SAFETY: the byte the receive placed there.
+        // SAFETY: the bytes the receive placed there.
         assert_eq!(
-            unsafe { *(quad(&arrived, HEADER + BODY) as *const u8) },
-            0x5a
+            unsafe { *(quad(&arrived, HEADER + BODY) as *const [u8; 8]) },
+            SENT
         );
         space::destroy(port);
     }
@@ -2483,6 +2686,110 @@ mod tests {
         (rc == MACH_MSG_SUCCESS).then_some(buf)
     }
 
+    /// Mojo sends what fits its own buffer inline, which is more than one of
+    /// the host's datagrams holds.
+    #[test]
+    fn a_message_larger_than_a_datagram_arrives_whole() {
+        for size in [wire::MAX_MESSAGE / 2, 3 * wire::MAX_MESSAGE] {
+            sends_and_receives(size);
+        }
+    }
+
+    fn sends_and_receives(size: usize) {
+        let port = allocate_receive();
+        let payload: Vec<u8> = (0..size).map(|i| (i / 7) as u8).collect();
+        let mut sent = message(0, port, MACH_PORT_NULL, 9, &payload);
+        // SAFETY: a whole message of the size in its header.
+        let rc = unsafe { mach_msg_send(sent.as_mut_ptr().cast()) };
+        assert_eq!(rc, MACH_MSG_SUCCESS);
+
+        let mut buffer = vec![0u8; HEADER + payload.len() + TRAILER];
+        // SAFETY: as many writable bytes as stated.
+        let rc = unsafe {
+            mach_msg(
+                buffer.as_mut_ptr().cast(),
+                RCV_MSG | RCV_TIMEOUT,
+                0,
+                buffer.len() as u32,
+                port,
+                1000,
+                MACH_PORT_NULL,
+            )
+        };
+        assert_eq!(rc, MACH_MSG_SUCCESS);
+        assert_eq!(word(&buffer, 4) as usize, HEADER + payload.len());
+        assert!(buffer[HEADER..HEADER + payload.len()] == payload[..]);
+        space::destroy(port);
+    }
+
+    #[test]
+    fn a_port_that_goes_away_is_reported_to_whoever_asked_about_its_send_right() {
+        let port = allocate_receive();
+        let notify = allocate_receive();
+        // A name of its own, as a right that came from another task has.
+        let address = space::address_of(port).unwrap();
+        let right = space::insert_send(address);
+        let request = |notify| {
+            let mut previous = MACH_PORT_NULL;
+            // SAFETY: a live local for the name of the last request's port.
+            let rc = unsafe {
+                space::mach_port_request_notification(
+                    space::TASK_SELF,
+                    right,
+                    space::NOTIFY_DEAD_NAME,
+                    0,
+                    notify,
+                    MAKE_SEND_ONCE,
+                    &mut previous,
+                )
+            };
+            assert_eq!(rc, KERN_SUCCESS);
+            previous
+        };
+        assert_eq!(request(notify), MACH_PORT_NULL);
+        assert!(take(notify, 200).is_none(), "the port is still there");
+
+        space::destroy(port);
+        let told = take(notify, 2000).expect("a dead-name notification");
+        assert_eq!(word(&told, 20) as i32, 0o110, "MACH_NOTIFY_DEAD_NAME");
+        assert_eq!(word(&told, HEADER + 8), right, "the name that died");
+        assert!(
+            space::with_right(right, |r| matches!(r, space::Right::Dead { refs: 2 })).unwrap(),
+            "a dead name, with a reference for the notification"
+        );
+        space::destroy(right);
+        space::destroy(notify);
+    }
+
+    #[test]
+    fn a_dead_name_request_can_be_withdrawn() {
+        let port = allocate_receive();
+        let notify = allocate_receive();
+        let right = space::insert_send(space::address_of(port).unwrap());
+        for (notify, had_one) in [(notify, false), (MACH_PORT_NULL, true)] {
+            let mut previous = MACH_PORT_NULL;
+            // SAFETY: a live local for the name of the last request's port.
+            let rc = unsafe {
+                space::mach_port_request_notification(
+                    space::TASK_SELF,
+                    right,
+                    space::NOTIFY_DEAD_NAME,
+                    0,
+                    notify,
+                    MAKE_SEND_ONCE,
+                    &mut previous,
+                )
+            };
+            assert_eq!(rc, KERN_SUCCESS);
+            assert_eq!(previous != MACH_PORT_NULL, had_one, "the request replaced");
+            space::destroy(previous);
+        }
+        space::destroy(port);
+        assert!(take(notify, 300).is_none(), "nobody asks any more");
+        space::destroy(right);
+        space::destroy(notify);
+    }
+
     fn request_no_senders(port: Name, notify: Name) {
         // SAFETY: a null `previous` is allowed.
         let rc = unsafe {
@@ -2587,6 +2894,7 @@ mod tests {
     /// The case this exists for: the holder of the right is another process, and
     /// it exiting is the only thing that releases it.
     #[test]
+    #[cfg_attr(windows, ignore = "no fork")]
     fn a_holder_process_that_exits_is_reported_as_no_senders() {
         let port = allocate_receive();
         let notify = allocate_receive();

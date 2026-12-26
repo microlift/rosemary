@@ -27,10 +27,59 @@ pub(super) struct Token {
 }
 
 const PUNCTUATORS: &[&str] = &[
-    "<<=", ">>=", "...", "::", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||",
-    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "{", "}", "[", "]", "(", ")", "<", ">", ";",
-    ",", ".", ":", "+", "-", "*", "/", "%", "&", "|", "^", "!", "~", "?", "=", "#",
+    "<<=",
+    ">>=",
+    "...",
+    "::",
+    "->",
+    "++",
+    "--",
+    "<<",
+    ">>",
+    "<=",
+    ">=",
+    "==",
+    "!=",
+    "&&",
+    "||",
+    "+=",
+    "-=",
+    "*=",
+    "/=",
+    "%=",
+    "&=",
+    "|=",
+    "^=",
+    "{",
+    "}",
+    "[",
+    "]",
+    "(",
+    ")",
+    "<",
+    ">",
+    ";",
+    ",",
+    ".",
+    ":",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "&",
+    "|",
+    "^",
+    "!",
+    "~",
+    "?",
+    "=",
+    "#",
+    EMPTY_STRING,
 ];
+
+/// The only string a function body here can hold: `__asm__("")`'s.
+pub(super) const EMPTY_STRING: &str = "\"\"";
 
 /// Split `text` into tokens; `first_line` is the line `text` starts on.
 pub(super) fn lex(text: &str, first_line: usize) -> Result<Vec<Token>, TranslateError> {
@@ -87,6 +136,59 @@ pub(super) fn lex(text: &str, first_line: usize) -> Result<Vec<Token>, Translate
     Ok(tokens)
 }
 
+/// `0x1.8p-3f`: `start` is at the `0x`, `point` after the whole digits.
+fn hex_float(
+    text: &str,
+    start: usize,
+    point: usize,
+    line: usize,
+) -> Result<(Kind, usize), TranslateError> {
+    let bytes = text.as_bytes();
+    let digits_end = |mut at: usize, hex: bool| {
+        while bytes.get(at).is_some_and(|byte| match hex {
+            true => byte.is_ascii_hexdigit(),
+            false => byte.is_ascii_digit(),
+        }) {
+            at += 1;
+        }
+        at
+    };
+    let mut at = point;
+    let whole = &text[start + 2..point];
+    let mut fraction = "";
+    if bytes[at] == b'.' {
+        let end = digits_end(at + 1, true);
+        fraction = &text[at + 1..end];
+        at = end;
+    }
+    let malformed = || syntax_error(line, format!("malformed literal {}", &text[start..at]));
+    if !matches!(bytes.get(at), Some(b'p' | b'P')) {
+        return Err(malformed());
+    }
+    let mut exponent_start = at + 1;
+    if bytes.get(exponent_start) == Some(&b'+') {
+        exponent_start += 1;
+    }
+    let signed = usize::from(bytes.get(exponent_start) == Some(&b'-'));
+    let end = digits_end(exponent_start + signed, false);
+    let exponent: i32 = text[exponent_start..end].parse().map_err(|_| malformed())?;
+    let mantissa =
+        u64::from_str_radix(&format!("{whole}{fraction}"), 16).map_err(|_| malformed())?;
+    // A double holds the digits exactly, so scaling by powers of two rounds
+    // nothing a `float` could tell apart.
+    if mantissa >= 1 << f64::MANTISSA_DIGITS {
+        return Err(malformed());
+    }
+    let exponent = exponent.saturating_sub(4 * fraction.len() as i32);
+    let value = mantissa as f64 * 2f64.powi(exponent);
+    let (half, end) = match bytes.get(end) {
+        Some(b'f' | b'F') => (false, end + 1),
+        Some(b'h' | b'H') => (true, end + 1),
+        _ => (false, end),
+    };
+    Ok((Kind::Float { value, half }, end))
+}
+
 fn number(text: &str, start: usize, line: usize) -> Result<(Kind, usize), TranslateError> {
     let bytes = text.as_bytes();
     let mut at = start;
@@ -95,6 +197,9 @@ fn number(text: &str, start: usize, line: usize) -> Result<(Kind, usize), Transl
         at += 2;
         while at < bytes.len() && bytes[at].is_ascii_hexdigit() {
             at += 1;
+        }
+        if matches!(bytes.get(at), Some(b'.' | b'p' | b'P')) {
+            return hex_float(text, start, at, line);
         }
         let digits = &text[start + 2..at];
         let value = u64::from_str_radix(digits, 16)

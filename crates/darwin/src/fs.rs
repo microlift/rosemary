@@ -1,5 +1,6 @@
+use libc::os::error::ErrorExt;
+use libc::os::ffi::OsStrExt;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use crate::stat::{DARWIN_PATH_MAX, guest_path, may_write, with_fallback};
@@ -262,6 +263,73 @@ pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: libc::
     make_dir(dirfd, &path, mode)
 }
 
+/// `int mkfifo(const char *, mode_t)`
+///
+/// # Safety
+///
+/// As [`mkdir`].
+pub unsafe extern "C" fn mkfifo(path: *const c_char, mode: libc::mode_t) -> c_int {
+    // SAFETY: the caller's.
+    unsafe { mkfifoat(crate::stat::DARWIN_AT_FDCWD, path, mode) }
+}
+
+/// `int mkfifoat(int, const char *, mode_t)`
+///
+/// # Safety
+///
+/// As [`mkdirat`].
+pub unsafe extern "C" fn mkfifoat(dirfd: c_int, path: *const c_char, mode: libc::mode_t) -> c_int {
+    if path.is_null() {
+        crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    let dirfd = match dirfd {
+        crate::stat::DARWIN_AT_FDCWD => libc::AT_FDCWD,
+        fd => fd,
+    };
+    // SAFETY: non-null, and a `const char *` is NUL-terminated by contract.
+    let path = prefix::ns::to_host_at(dirfd, unsafe { CStr::from_ptr(path) });
+    let kind = libc::S_IFIFO | (mode & !libc::S_IFMT);
+    // SAFETY: a NUL-terminated path, and the caller's descriptor.
+    let rc = unsafe { libc::mknodat(dirfd, path.as_ptr(), kind, 0) };
+    if rc == 0 && crate::credentials::creates_as_another() {
+        crate::credentials::created(dirfd, &path);
+    }
+    rc
+}
+
+/// `int mknod(const char *, mode_t, dev_t)`
+///
+/// # Safety
+///
+/// As [`mkdir`].
+pub unsafe extern "C" fn mknod(path: *const c_char, mode: libc::mode_t, device: i32) -> c_int {
+    // SAFETY: the caller's.
+    unsafe { mknodat(crate::stat::DARWIN_AT_FDCWD, path, mode, device) }
+}
+
+/// `int mknodat(int, const char *, mode_t, dev_t)`
+///
+/// Darwin makes a FIFO for anybody and everything else for the superuser,
+/// which the host does not take this process for.
+///
+/// # Safety
+///
+/// As [`mkdirat`].
+pub unsafe extern "C" fn mknodat(
+    dirfd: c_int,
+    path: *const c_char,
+    mode: libc::mode_t,
+    _device: i32,
+) -> c_int {
+    if mode & libc::S_IFMT == libc::S_IFIFO {
+        // SAFETY: the caller's.
+        return unsafe { mkfifoat(dirfd, path, mode) };
+    }
+    crate::errno::set(libc::EPERM);
+    -1
+}
+
 /// Make the directory at host path `path`, relative to `dirfd`, and record it
 /// as the guest's when it is acting as another user.
 ///
@@ -293,6 +361,75 @@ pub unsafe extern "C" fn chmod(path: *const c_char, mode: libc::mode_t) -> c_int
     })
 }
 
+/// `int lchmod(const char *, mode_t)`
+///
+/// # Safety
+///
+/// `path` is a NUL-terminated string.
+pub unsafe extern "C" fn lchmod(path: *const c_char, mode: libc::mode_t) -> c_int {
+    // SAFETY: the caller's.
+    unsafe {
+        fchmodat(
+            crate::stat::DARWIN_AT_FDCWD,
+            path,
+            mode,
+            DARWIN_AT_SYMLINK_NOFOLLOW,
+        )
+    }
+}
+
+/// `key_t ftok(const char *, int)`: made of the file's identity, so of the
+/// guest's file and not the host's at the same path.
+///
+/// # Safety
+///
+/// `path` is a NUL-terminated string.
+pub unsafe extern "C" fn ftok(path: *const c_char, id: c_int) -> libc::key_t {
+    with_fallback(path, |path| {
+        // SAFETY: a NUL-terminated host path.
+        let key = unsafe { libc::ftok(path, id) };
+        (key, key != -1)
+    })
+}
+
+/// `char *getwd(char *)`
+///
+/// # Safety
+///
+/// `buffer` is writable for `MAXPATHLEN` bytes.
+pub unsafe extern "C" fn getwd(buffer: *mut c_char) -> *mut c_char {
+    // SAFETY: the caller's.
+    unsafe { getcwd(buffer, DARWIN_PATH_MAX as libc::size_t) }
+}
+
+/// `nl_catd catopen(const char *, int)`
+///
+/// FIXME (ACCURACY): a name without a slash is looked for along `NLSPATH` and
+/// in the system's message catalogs, which a prefix has none of.
+///
+/// # Safety
+///
+/// `name` is a NUL-terminated string.
+#[cfg(target_os = "macos")]
+pub unsafe extern "C" fn catopen(name: *const c_char, flag: c_int) -> *mut c_void {
+    unsafe extern "C" {
+        fn catopen(name: *const c_char, flag: c_int) -> *mut c_void;
+    }
+    const FAILED: *mut c_void = usize::MAX as *mut c_void;
+    // SAFETY: the caller's string.
+    if name.is_null() || !unsafe { CStr::from_ptr(name) }.to_bytes().contains(&b'/') {
+        crate::errno::set(libc::ENOENT);
+        return FAILED;
+    }
+    with_fallback(name, |path| {
+        // SAFETY: a NUL-terminated host path.
+        let catalog = unsafe { catopen(path, flag) };
+        (catalog, catalog != FAILED)
+    })
+}
+
+const DARWIN_AT_SYMLINK_NOFOLLOW: c_int = 0x20;
+
 /// `int fchmodat(int fd, const char *path, mode_t mode, int flag)`
 ///
 /// Darwin spells `AT_FDCWD` and `AT_SYMLINK_NOFOLLOW` its own way; any other
@@ -308,7 +445,6 @@ pub unsafe extern "C" fn fchmodat(
     mode: libc::mode_t,
     flag: c_int,
 ) -> c_int {
-    const DARWIN_AT_SYMLINK_NOFOLLOW: c_int = 0x20;
     if flag & !DARWIN_AT_SYMLINK_NOFOLLOW != 0 {
         crate::errno::set(libc::EINVAL);
         return -1;
@@ -489,6 +625,30 @@ pub unsafe extern "C" fn lchflags(path: *const c_char, _flags: u32) -> c_int {
         crate::errno::set(libc::ENOTSUP);
         (-1, false)
     })
+}
+
+/// `int chflags(const char *, uint32_t)`
+///
+/// FIXME (ACCURACY): refused off macOS, which has no file flags to set.
+///
+/// # Safety
+///
+/// `path` is a NUL-terminated string.
+pub unsafe extern "C" fn chflags(path: *const c_char, flags: u32) -> c_int {
+    #[cfg(target_os = "macos")]
+    return with_fallback(path, |path| {
+        if !may_write(path) {
+            return (-1, false);
+        }
+        // SAFETY: a NUL-terminated host path.
+        let rc = unsafe { libc::chflags(path, flags) };
+        (rc, rc == 0)
+    });
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: the caller's obligation, unchanged.
+    unsafe {
+        lchflags(path, flags)
+    }
 }
 
 /// `int fchflags(int, uint32_t)`, refused as [`lchflags`] is once the
@@ -681,13 +841,13 @@ pub unsafe extern "C" fn clonefileat(
         let source = unsafe { CStr::from_ptr(path) };
         let source = Path::new(std::ffi::OsStr::from_bytes(source.to_bytes()));
         let result = match flags & CLONE_NOFOLLOW != 0 {
-            true => std::fs::symlink_metadata(source),
-            false => std::fs::metadata(source),
+            true => libc::os::fs::symlink_metadata(source),
+            false => libc::os::fs::metadata(source),
         };
         match result {
             Ok(_) => (true, true),
             Err(error) => {
-                crate::errno::set(error.raw_os_error().unwrap_or(libc::EIO));
+                crate::errno::set(error.errno().unwrap_or(libc::EIO));
                 (false, false)
             }
         }
@@ -706,7 +866,7 @@ pub unsafe extern "C" fn clonefileat(
         match crate::clonecopy::clonefile(from_path, destination, flags & CLONE_NOFOLLOW != 0) {
             Ok(()) => (0, true),
             Err(error) => {
-                crate::errno::set(error.raw_os_error().unwrap_or(libc::EIO));
+                crate::errno::set(error.errno().unwrap_or(libc::EIO));
                 (-1, true)
             }
         }
@@ -721,6 +881,17 @@ pub unsafe extern "C" fn clonefileat(
 pub unsafe extern "C" fn clonefile(from: *const c_char, to: *const c_char, flags: c_int) -> c_int {
     let here = crate::stat::DARWIN_AT_FDCWD;
     unsafe { clonefileat(here, from, here, to, flags) }
+}
+
+/// `int renamex_np(const char *, const char *, unsigned int)`
+///
+/// # Safety
+///
+/// Both paths are NUL-terminated strings.
+pub unsafe extern "C" fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> c_int {
+    let here = crate::stat::DARWIN_AT_FDCWD;
+    // SAFETY: the caller's.
+    unsafe { renameatx_np(here, from, here, to, flags) }
 }
 
 /// `int renameatx_np(int, const char *, int, const char *, unsigned int)`
@@ -760,7 +931,7 @@ pub unsafe extern "C" fn renameatx_np(
     if !may_write(from.as_ptr()) || !may_write(to.as_ptr()) {
         return -1;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         let mut linux = 0;
         if flags & RENAME_SWAP != 0 {
@@ -806,7 +977,17 @@ pub unsafe extern "C" fn renameatx_np(
         // SAFETY: two NUL-terminated host paths.
         unsafe { libc::rename(from.as_ptr(), to.as_ptr()) }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(target_os = "macos")]
+    // SAFETY: two NUL-terminated host paths, and the flags checked above.
+    unsafe {
+        libc::renamex_np(from.as_ptr(), to.as_ptr(), flags)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        windows,
+        target_os = "freebsd",
+        target_os = "macos"
+    )))]
     {
         if flags != 0 {
             crate::errno::set(libc::ENOTSUP);
@@ -1419,6 +1600,10 @@ exports::exports! {
         "rmdir" => rmdir,
         "mkdir" => mkdir,
         "mkdirat" => mkdirat,
+        "mkfifo" => mkfifo,
+        "mkfifoat" => mkfifoat,
+        "mknod" => mknod,
+        "mknodat" => mknodat,
         "chmod" => chmod,
         "fchmodat" => fchmodat,
         "chown" => chown,
@@ -1442,9 +1627,16 @@ exports::exports! {
     functions in crate::library::SYSTEM_C {
         "getcwd" => getcwd,
         "remove" => remove,
+        "chflags" => chflags,
         "lchflags" => lchflags,
         "mkstemp" => mkstemp,
         "mkstemps" => mkstemps,
+        "lchmod" => lchmod,
+        #[cfg(target_os = "macos")]
+        "catopen" => catopen,
+        "ftok" => ftok,
+        "getwd" => getwd,
+        "renamex_np" => renamex_np,
         "mkdtemp" => mkdtemp,
         "mkdtempat_np" => mkdtempat_np,
         "mkpath_np" => mkpath_np,
@@ -1457,14 +1649,14 @@ exports::exports! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::PermissionsExt;
+    use libc::os::fd::AsRawFd;
+    use libc::os::fs::PermissionsExt;
 
     /// A file with no holes has its data at the start and its only hole, the
     /// implicit one, at the end - whichever way the host numbers the two.
     #[test]
     fn lseek_finds_holes_and_data_by_darwins_numbering() {
-        let at = std::env::temp_dir().join(format!("rosemary-lseek-{}", std::process::id()));
+        let at = libc::os::fs::temp_dir().join(format!("rosemary-lseek-{}", std::process::id()));
         std::fs::write(&at, vec![1u8; 4096]).unwrap();
         let file = std::fs::File::open(&at).unwrap();
         let _ = std::fs::remove_file(&at);
@@ -1498,7 +1690,7 @@ mod tests {
 
     #[test]
     fn fchflags_refuses_an_open_file_and_a_closed_descriptor() {
-        let file = std::fs::File::open("/").unwrap();
+        let file = libc::os::fs::open_directory("/").unwrap();
         assert_eq!(fchflags(file.as_raw_fd(), 0), -1);
         assert_eq!(crate::errno::get(), libc::ENOTSUP);
         assert_eq!(fchflags(-1, 0), -1);
@@ -1507,7 +1699,7 @@ mod tests {
 
     #[test]
     fn ffsctl_refuses_a_file_system_request_and_a_closed_descriptor() {
-        let file = std::fs::File::open("/").unwrap();
+        let file = libc::os::fs::open_directory("/").unwrap();
         let mut flags = 0u32;
         let data = (&raw mut flags).cast();
         assert_eq!(
@@ -1526,7 +1718,7 @@ mod tests {
     impl Scratch {
         fn new(test: &str) -> Self {
             let dir =
-                std::env::temp_dir().join(format!("rosemary-fs-{test}-{}", std::process::id()));
+                libc::os::fs::temp_dir().join(format!("rosemary-fs-{test}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("a temporary directory");
             Self(dir)
@@ -1534,12 +1726,17 @@ mod tests {
 
         fn c_path(&self, name: &str) -> CString {
             let path = self.0.join(name);
-            CString::new(path.as_os_str().as_bytes()).expect("no NUL")
+            CString::new(libc::os::fs::slashed(path.to_str().expect("UTF-8"))).expect("no NUL")
         }
 
         /// A read-only descriptor for `name`, closed on drop.
         fn open(&self, name: &str) -> std::fs::File {
-            std::fs::File::open(self.0.join(name)).expect("an openable path")
+            let path = self.0.join(name);
+            match path.is_dir() {
+                true => libc::os::fs::open_directory(path),
+                false => std::fs::File::open(path),
+            }
+            .expect("an openable path")
         }
     }
 
@@ -1550,6 +1747,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "files keep one permission bit")]
     fn mkpath_np_makes_every_missing_ancestor() {
         let scratch = Scratch::new("mkpath-ancestors");
         let path = scratch.c_path("a/b/c/./");
@@ -1557,7 +1755,7 @@ mod tests {
         let made = scratch.0.join("a/b/c");
         assert!(made.is_dir());
         assert_eq!(
-            std::fs::metadata(&made).unwrap().permissions().mode() & 0o777,
+            libc::os::fs::metadata(&made).unwrap().permissions().mode() & 0o777,
             0o700
         );
     }
@@ -1636,7 +1834,7 @@ mod tests {
         const DARWIN_AT_SYMLINK_FOLLOW: c_int = 0x40;
         let scratch = Scratch::new("linkat-follow");
         std::fs::write(scratch.0.join("file"), b"x").expect("a file");
-        std::os::unix::fs::symlink("file", scratch.0.join("link")).expect("a symlink");
+        libc::os::fs::symlink("file", scratch.0.join("link")).expect("a symlink");
         let dir = scratch.open(".");
         let fd = dir.as_raw_fd();
         // SAFETY: a live directory descriptor and NUL-terminated relative paths.
@@ -1647,7 +1845,7 @@ mod tests {
             assert_eq!(linkat(fd, c"link".as_ptr(), fd, c"bad".as_ptr(), 0x100), -1);
         }
         assert_eq!(crate::errno::get(), libc::EINVAL);
-        let kind = |name| std::fs::symlink_metadata(scratch.0.join(name)).unwrap();
+        let kind = |name| libc::os::fs::symlink_metadata(scratch.0.join(name)).unwrap();
         assert!(kind("same").file_type().is_symlink());
         assert!(kind("hard").file_type().is_file());
     }
@@ -1673,12 +1871,13 @@ mod tests {
         };
         assert_eq!(read, 5);
         assert_eq!(
-            std::fs::read_link(scratch.0.join("link")).unwrap(),
+            libc::os::fs::read_link(scratch.0.join("link")).unwrap(),
             Path::new("there")
         );
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "files keep one permission bit")]
     fn fchmodat_translates_darwin_at_fdcwd_and_refuses_unknown_flags() {
         let scratch = Scratch::new("fchmodat");
         std::fs::write(scratch.0.join("file"), b"x").expect("a file");
@@ -1690,7 +1889,7 @@ mod tests {
             assert_eq!(fchmodat(here, path.as_ptr(), 0o644, 0x100), -1);
         }
         assert_eq!(crate::errno::get(), libc::EINVAL);
-        let mode = std::fs::metadata(scratch.0.join("file"))
+        let mode = libc::os::fs::metadata(scratch.0.join("file"))
             .unwrap()
             .permissions()
             .mode();
@@ -1708,14 +1907,13 @@ mod tests {
         std::fs::create_dir_all(scratch.0.join("locked/inner")).expect("a directory");
         let dir = scratch.open("locked/inner");
         let locked = scratch.0.join("locked");
-        let permissions = |mode| std::fs::Permissions::from_mode(mode);
         // No search permission above `inner`: only a lookup that starts from
         // the descriptor, rather than from an absolute spelling of it, works.
-        std::fs::set_permissions(&locked, permissions(0o000)).expect("a chmod");
+        libc::os::fs::set_mode(&locked, 0o000).expect("a chmod");
         // SAFETY: a live directory descriptor and a NUL-terminated relative path.
         let rc = unsafe { mkdirat(dir.as_raw_fd(), c"child".as_ptr(), 0o755) };
         let error = std::io::Error::last_os_error();
-        std::fs::set_permissions(&locked, permissions(0o755)).expect("a chmod");
+        libc::os::fs::set_mode(&locked, 0o755).expect("a chmod");
         assert_eq!(rc, 0, "mkdirat: {error}");
         assert!(scratch.0.join("locked/inner/child").is_dir());
     }
@@ -1820,7 +2018,7 @@ mod tests {
         std::fs::create_dir_all(scratch.0.join("root/sub/dir")).expect("a directory");
         std::fs::write(scratch.0.join("root/sub/file"), b"x").expect("a file");
         std::fs::write(scratch.0.join("outside"), b"x").expect("a file");
-        std::os::unix::fs::symlink("..", scratch.0.join("root/up")).expect("a symlink");
+        libc::os::fs::symlink("..", scratch.0.join("root/up")).expect("a symlink");
         let root = scratch.open("root");
         let fd = root.as_raw_fd();
         // SAFETY: a live directory descriptor and NUL-terminated relative paths.

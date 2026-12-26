@@ -14,10 +14,59 @@ pub type Shim = crate::signal::Shim;
 // The host's own libcurl - `/usr/lib/libcurl.4.dylib`, which is the same
 // library the guest links against by install name, so this is the passthrough
 // the rest of the runtime performs through a slot, reached here by name.
+#[cfg(not(windows))]
 #[link(name = "curl")]
 unsafe extern "C" {
     fn curl_easy_setopt(handle: *mut c_void, option: c_int, ...) -> c_int;
     fn curl_easy_getinfo(handle: *mut c_void, info: c_int, ...) -> c_int;
+}
+#[cfg(windows)]
+use loaded::{curl_easy_getinfo, curl_easy_setopt};
+
+/// Windows has no libcurl of its own, so one is used if it is found.
+#[cfg(windows)]
+mod loaded {
+    use super::*;
+
+    const CURLE_NOT_BUILT_IN: c_int = 4;
+    /// The part of a `CURLINFO` that says what it answers.
+    const CURLINFO_TYPEMASK: c_int = 0xf0_0000;
+    const CURLINFO_LONG: c_int = 0x20_0000;
+
+    /// Calls the function `name` of three arguments, which the convention passes alike
+    /// whether or not they are variable.
+    unsafe fn call(name: &str, handle: *mut c_void, number: c_int, value: u64) -> c_int {
+        let Some(function) = darwin::host_symbol(name) else {
+            return CURLE_NOT_BUILT_IN;
+        };
+        // SAFETY: the two functions below have this type.
+        let function: unsafe extern "C" fn(*mut c_void, c_int, u64) -> c_int =
+            unsafe { std::mem::transmute(function as usize) };
+        // SAFETY: the caller's obligation.
+        unsafe { function(handle, number, value) }
+    }
+
+    pub unsafe fn curl_easy_setopt(handle: *mut c_void, option: c_int, value: u64) -> c_int {
+        // SAFETY: the caller's obligation.
+        unsafe { call("curl_easy_setopt", handle, option, value) }
+    }
+
+    pub unsafe fn curl_easy_getinfo(handle: *mut c_void, info: c_int, out: u64) -> c_int {
+        if info & CURLINFO_TYPEMASK != CURLINFO_LONG {
+            // SAFETY: the caller's obligation.
+            return unsafe { call("curl_easy_getinfo", handle, info, out) };
+        }
+        // The library's `long` is half as wide as the guest's.
+        let mut value: c_int = 0;
+        // SAFETY: as above, with room for the `long` it writes.
+        unsafe {
+            let status = call("curl_easy_getinfo", handle, info, &raw mut value as u64);
+            if status == 0 {
+                (out as *mut i64).write_unaligned(value.into());
+            }
+            status
+        }
+    }
 }
 
 /// The multiplier curl encodes an option's type with, and the tag that means a function

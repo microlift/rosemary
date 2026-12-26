@@ -157,6 +157,13 @@ unsafe extern "C" fn refresh_interval(receiver: Id, _sel: Sel) -> f64 {
     1.0 / refresh_rate(receiver)
 }
 
+/// The main screen's `-backingScaleFactor`, or one without a display.
+pub(crate) fn main_scale() -> f64 {
+    sdl3::video::displays().first().map_or(1.0, |display| {
+        f64::from(sdl3::video::display_content_scale(*display))
+    })
+}
+
 unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
     sdl3::video::display_content_scale(display_of(receiver)) as f64
 }
@@ -611,6 +618,11 @@ const CG_ERROR_FAILURE: i32 = 1001;
 /// Refused: SDL gives no exclusive claim on a display, and a caller told it has one
 /// would go on to assume it can change the mode. The caller is expected to carry on
 /// with a window, as it does when another process holds the display.
+#[allow(non_snake_case)]
+pub extern "C" fn CGDisplayUsesForceToGray() -> u8 {
+    0
+}
+
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGDisplayCapture(_display: u32) -> i32 {
     CG_ERROR_FAILURE

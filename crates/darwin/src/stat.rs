@@ -633,6 +633,17 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: u32) -> c
     })
 }
 
+/// `int creat(const char *, mode_t)`
+///
+/// # Safety
+///
+/// As [`open`].
+pub unsafe extern "C" fn creat(path: *const c_char, mode: libc::mode_t) -> c_int {
+    use crate::fcntl::oflag::{O_CREAT, O_TRUNC, O_WRONLY};
+    // SAFETY: the caller's obligations, unchanged.
+    unsafe { open(path, O_WRONLY | O_CREAT | O_TRUNC, mode.into()) }
+}
+
 /// `O_DP_GETRAWENCRYPTED` and `O_DP_GETRAWUNENCRYPTED`, which ask for a
 /// protected file's bytes as stored.
 const O_DP_GETRAW: c_int = 0x0001 | 0x0002;
@@ -1371,6 +1382,29 @@ pub unsafe extern "C" fn getmntinfo(out: *mut *mut Statfs, _flags: c_int) -> c_i
     1
 }
 
+/// `int getmntinfo_r_np(struct statfs **, int)`: [`getmntinfo`], into memory
+/// the caller frees.
+///
+/// # Safety
+///
+/// `out` is a writable pointer slot or null.
+pub unsafe extern "C" fn getmntinfo_r_np(out: *mut *mut Statfs, _flags: c_int) -> c_int {
+    if out.is_null() {
+        crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    // SAFETY: a fresh allocation of the size copied, and the caller's slot.
+    unsafe {
+        let copy = libc::malloc(size_of::<Statfs>()).cast::<Statfs>();
+        if copy.is_null() {
+            return -1;
+        }
+        std::ptr::copy_nonoverlapping(root_mount(), copy, 1);
+        out.write(copy);
+    }
+    1
+}
+
 /// The one mount this runtime reports, as [`getmntinfo`] and [`getfsstat`] both
 /// answer it.
 fn root_mount() -> &'static Statfs {
@@ -1462,6 +1496,8 @@ exports::exports! {
         "statvfs" => statvfs,
         "fstatvfs" => fstatvfs,
         "getmntinfo" | "getmntinfo$INODE64" => getmntinfo,
+        "getmntinfo_r_np" | "getmntinfo_r_np$INODE64" => getmntinfo_r_np,
+        "creat" | "creat$NOCANCEL" => creat,
         "devname" => devname,
         "realpath" => realpath,
     }
@@ -1479,8 +1515,8 @@ fn base(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libc::os::fs::PermissionsExt;
     use std::ffi::CString;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn statvfs_is_darwins_sixty_four_bytes() {
@@ -1517,12 +1553,12 @@ mod tests {
     /// A legacy caller's buffer is 120 bytes, and what follows it is its own.
     #[test]
     fn a_legacy_stat_stays_inside_its_buffer() {
-        let at = std::env::temp_dir().join(format!("rosemary-ostat-{}", std::process::id()));
+        let at = libc::os::fs::temp_dir().join(format!("rosemary-ostat-{}", std::process::id()));
         std::fs::write(&at, vec![0u8; 4321]).expect("a file");
         let file = std::fs::File::open(&at).expect("open");
         let _ = std::fs::remove_file(&at);
         let mut buffer = [0xa5u8; 144];
-        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let fd = libc::os::fd::AsRawFd::as_raw_fd(&file);
         // SAFETY: an open descriptor and a buffer larger than a `LegacyStat`.
         let rc = unsafe { unsuffixed(buffer.as_mut_ptr().cast(), true, |out| fstat(fd, out)) };
         assert_eq!(rc, 0);
@@ -1537,7 +1573,7 @@ mod tests {
     /// The layout is the guest's, and the size a guest reads is the file's.
     #[test]
     fn a_size_survives_the_conversion() {
-        let at = std::env::temp_dir().join(format!("rosemary-stat-{}", std::process::id()));
+        let at = libc::os::fs::temp_dir().join(format!("rosemary-stat-{}", std::process::id()));
         std::fs::write(&at, vec![0u8; 1234]).expect("a file");
         let path = CString::new(at.to_str().expect("utf-8")).expect("no NUL");
         let mut out = Stat::default();
@@ -1552,7 +1588,7 @@ mod tests {
     /// And the case-insensitive fallback reaches through it.
     #[test]
     fn a_lowercased_path_still_stats() {
-        let dir = std::env::temp_dir().join(format!("rosemary-stat-ci-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-stat-ci-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Contents")).expect("a directory");
         std::fs::write(dir.join("Contents").join("Game.ios"), b"xyz").expect("a file");
@@ -1572,7 +1608,8 @@ mod tests {
 
     #[test]
     fn open_translates_darwin_status_flags() {
-        let at = std::env::temp_dir().join(format!("rosemary-open-flags-{}", std::process::id()));
+        let at =
+            libc::os::fs::temp_dir().join(format!("rosemary-open-flags-{}", std::process::id()));
         std::fs::write(&at, b"x").expect("a file");
         let path = CString::new(at.to_str().expect("utf-8")).expect("no NUL");
 
@@ -1611,7 +1648,8 @@ mod tests {
 
     #[test]
     fn openat_translates_at_fdcwd_flags_and_mode() {
-        let at = std::env::temp_dir().join(format!("rosemary-openat-cwd-{}", std::process::id()));
+        let at =
+            libc::os::fs::temp_dir().join(format!("rosemary-openat-cwd-{}", std::process::id()));
         let _ = std::fs::remove_file(&at);
         let path = CString::new(at.to_str().expect("utf-8")).expect("no NUL");
         let guest_flags = crate::fcntl::oflag::O_WRONLY
@@ -1628,7 +1666,7 @@ mod tests {
         // SAFETY: a descriptor this test just opened.
         unsafe { libc::close(fd) };
 
-        let permissions = std::fs::metadata(&at)
+        let permissions = libc::os::fs::metadata(&at)
             .expect("the created file")
             .permissions()
             .mode()
@@ -1639,7 +1677,8 @@ mod tests {
 
     #[test]
     fn openat_resolves_a_relative_path_against_its_descriptor() {
-        let dir = std::env::temp_dir().join(format!("rosemary-openat-dir-{}", std::process::id()));
+        let dir =
+            libc::os::fs::temp_dir().join(format!("rosemary-openat-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a directory");
         let directory = CString::new(dir.to_str().expect("utf-8")).expect("no NUL");
@@ -1671,7 +1710,8 @@ mod tests {
 
     #[test]
     fn openat_case_folds_relative_to_its_descriptor() {
-        let dir = std::env::temp_dir().join(format!("rosemary-openat-case-{}", std::process::id()));
+        let dir =
+            libc::os::fs::temp_dir().join(format!("rosemary-openat-case-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Contents")).expect("a directory");
         std::fs::write(dir.join("Contents").join("Game.ios"), b"x").expect("a file");
@@ -1705,7 +1745,8 @@ mod tests {
 
     #[test]
     fn fstatat_translates_at_fdcwd() {
-        let at = std::env::temp_dir().join(format!("rosemary-fstatat-cwd-{}", std::process::id()));
+        let at =
+            libc::os::fs::temp_dir().join(format!("rosemary-fstatat-cwd-{}", std::process::id()));
         std::fs::write(&at, vec![0u8; 321]).expect("a file");
         let path = CString::new(at.to_str().expect("utf-8")).expect("no NUL");
         let mut out = Stat::default();
@@ -1718,11 +1759,12 @@ mod tests {
 
     #[test]
     fn fstatat_resolves_relative_to_its_descriptor_and_honours_nofollow() {
-        let dir = std::env::temp_dir().join(format!("rosemary-fstatat-dir-{}", std::process::id()));
+        let dir =
+            libc::os::fs::temp_dir().join(format!("rosemary-fstatat-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Contents")).expect("a directory");
         std::fs::write(dir.join("Contents").join("Game.ios"), b"xyz").expect("a file");
-        std::os::unix::fs::symlink("Contents/Game.ios", dir.join("link")).expect("a symlink");
+        libc::os::fs::symlink("Contents/Game.ios", dir.join("link")).expect("a symlink");
         let directory = CString::new(dir.to_str().expect("utf-8")).expect("no NUL");
         // SAFETY: a NUL-terminated directory path and Darwin scalar arguments.
         let dirfd = unsafe { open(directory.as_ptr(), crate::fcntl::oflag::O_RDONLY, 0) };
@@ -1758,7 +1800,7 @@ mod tests {
     fn resolve_beneath_finds_what_is_inside_and_refuses_what_is_not() {
         const AT_RESOLVE_BENEATH: c_int = 0x2000;
         const O_RESOLVE_BENEATH: c_int = 0x1000;
-        let dir = std::env::temp_dir().join(format!("rosemary-beneath-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-beneath-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("inside")).expect("a directory");
         std::fs::write(dir.join("inside").join("file"), b"ab").expect("a file");

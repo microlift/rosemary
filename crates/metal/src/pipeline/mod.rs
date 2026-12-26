@@ -550,6 +550,7 @@ pub(crate) fn install() {
         "setAlphaToOneEnabled:",
         "setRasterizationEnabled:",
         "setInputPrimitiveTopology:",
+        "setSupportIndirectCommandBuffers:",
     ] {
         descriptor.replace_method(
             objc::sel::get(selector),
@@ -634,6 +635,7 @@ mod tests {
             access: metal_translate::ir::Access::Read,
             sampled: true,
             texel_buffer: false,
+            cube_faces: false,
             inline_sampler: None,
             argument_offset: None,
         }

@@ -752,6 +752,22 @@ pub(crate) fn front_to_back() -> Vec<Id> {
     windows
 }
 
+/// `-orderedIndex`: from one, the shown windows front to back and then the
+/// rest. A panel has no place among them.
+unsafe extern "C" fn ordered_index(receiver: Id, _sel: Sel) -> isize {
+    let panel = objc::class::lookup(c"NSPanel");
+    let hidden = all().into_iter().filter(|w| !is_shown(*w));
+    front_to_back()
+        .into_iter()
+        .chain(hidden)
+        .filter(|w| {
+            // SAFETY: a live window of this crate's.
+            !panel.is_some_and(|p| unsafe { corefoundation::base::is_kind_of(w.cast(), p) })
+        })
+        .position(|w| w == receiver)
+        .map_or(isize::MAX, |at| at as isize + 1)
+}
+
 /// Every window this crate has made, most recent last.
 pub fn all() -> Vec<Id> {
     WINDOWS
@@ -874,8 +890,12 @@ fn install_frame_view(receiver: Id) {
 }
 
 /// `+[NSWindow frameViewClassForStyleMask:]`.
-unsafe extern "C" fn frame_view_class(_receiver: Id, _sel: Sel, _style_mask: usize) -> Id {
-    objc::class::lookup(c"NSThemeFrame").map_or(std::ptr::null_mut(), |class| {
+unsafe extern "C" fn frame_view_class(_receiver: Id, _sel: Sel, style_mask: usize) -> Id {
+    let name = match style_mask & style::TITLED != 0 {
+        true => c"NSThemeFrame",
+        false => c"NSNextStepFrame",
+    };
+    objc::class::lookup(name).map_or(std::ptr::null_mut(), |class| {
         class as *const objc::class::Class as Id
     })
 }
@@ -911,7 +931,8 @@ fn tile_close_button(object: Id) -> Option<(NSPoint, CGFloat)> {
     // SAFETY: `-_closeButtonOrigin` is `NSPoint (id, SEL)`, and `-frame` is
     // this file's.
     let tiled = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSPoint = std::mem::transmute(objc::msg::entry());
+        let f: unsafe extern "C" fn(Id, Sel) -> NSPoint =
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         (
             f(window.frame_view, objc::sel::get("_closeButtonOrigin")),
             frame(object, objc::sel::get("frame")).size.height,
@@ -1112,12 +1133,20 @@ unsafe extern "C" fn titlebar_accessories(receiver: Id, _sel: Sel) -> Id {
     objc::arc::autorelease(array as Id)
 }
 
-/// Whether `object` is an `NSPanel`, which gets a titlebar and no menu bar.
+/// Whether `object` is an `NSPanel`.
 fn is_panel(object: Id) -> bool {
     // SAFETY: an object this runtime allocated, or a class.
     unsafe { objc::object::class_of(object) }.is_some_and(|c| {
         objc::class::lookup(c"NSPanel").is_some_and(|k| c.chain().any(|x| std::ptr::eq(x, k)))
     })
+}
+
+/// Whether a window goes without a menu bar: a panel, or a dialog that is all
+/// content, with none of the buttons a document window has.
+fn is_menuless(object: Id, style_mask: usize) -> bool {
+    const BUTTONS: usize = style::CLOSABLE | style::MINIATURIZABLE | style::RESIZABLE;
+    is_panel(object)
+        || style_mask & (style::FULL_SIZE_CONTENT | BUTTONS) == style::FULL_SIZE_CONTENT
 }
 
 /// The height of the chrome this runtime draws above a window's content, in
@@ -1142,7 +1171,7 @@ fn inset_of(object: Id, style_mask: usize, fullscreen: bool) -> CGFloat {
     crate::decor::inset_for(
         crate::decor::config(),
         style_mask & style::TITLED != 0,
-        is_panel(object),
+        is_menuless(object, style_mask),
         fullscreen,
         style_mask & style::FULL_SIZE_CONTENT != 0,
     )
@@ -1568,7 +1597,7 @@ pub(crate) fn facts(object: Id) -> Option<crate::decor::Facts> {
         closable: mask & style::CLOSABLE != 0,
         miniaturizable: mask & style::MINIATURIZABLE != 0,
         resizable: mask & style::RESIZABLE != 0,
-        panel: is_panel(object),
+        menuless: is_menuless(object, mask),
         fullscreen: is_fullscreen(sdl),
         revealed: false,
         shown: window.shown != 0 && window.miniaturized == 0,
@@ -2798,8 +2827,41 @@ fn default_first_responder(receiver: Id) -> Id {
     }
 }
 
+thread_local! {
+    /// The window whose ordering in progress also makes it key: the message
+    /// which orders it has no argument to say so.
+    static KEY_WHEN_ORDERED: std::cell::Cell<Id> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// Send `-orderWindow:relativeTo:`, which is how AppKit's other ordering
+/// methods order a window and so the one a subclass overrides to learn of it.
+fn send_order(receiver: Id, mode: isize, other: isize, make_key: bool) {
+    let _held = objc::arc::Held::new(receiver);
+    let key = if make_key {
+        receiver
+    } else {
+        std::ptr::null_mut()
+    };
+    let outer = KEY_WHEN_ORDERED.replace(key);
+    // SAFETY: `-orderWindow:relativeTo:` is `void (id, SEL, NSInteger, NSInteger)`.
+    unsafe {
+        objc::msg_send!(
+            receiver,
+            objc::sel::get("orderWindow:relativeTo:"),
+            mode => isize,
+            other => isize; ()
+        );
+    }
+    KEY_WHEN_ORDERED.set(outer);
+}
+
 unsafe extern "C" fn make_key_and_order_front(receiver: Id, _sel: Sel, _sender: Id) {
-    order_front(receiver, true);
+    send_order(receiver, ordering::ABOVE, 0, true);
+}
+
+/// `-orderBack:`.
+unsafe extern "C" fn order_back(receiver: Id, _sel: Sel, _sender: Id) {
+    send_order(receiver, ordering::BELOW, 0, false);
 }
 
 /// `-orderFront:`: AppKit does not change the key window for this.
@@ -2809,7 +2871,7 @@ unsafe extern "C" fn order_front_selector(receiver: Id, _sel: Sel, _sender: Id) 
     // compositor focuses a toplevel it has just mapped.
     let first_toplevel_ordering =
         window.shown == 0 && presentation(window) == Presentation::Toplevel;
-    order_front(receiver, first_toplevel_ordering);
+    send_order(receiver, ordering::ABOVE, 0, first_toplevel_ordering);
 }
 
 /// `-makeKeyWindow`: `-orderFront:` no longer does this for a window already on
@@ -2899,6 +2961,8 @@ fn order_front(receiver: Id, make_key: bool) {
     }
     window_of(receiver).shown = 1;
     window_of(receiver).ordered = ORDERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    // The host may give it the focus later, which the focus event says.
+    coreservices::process::set_in_front(has_host_focus());
     trace!(
         "{receiver:p} shown at sdl {:?} size {:?}",
         sdl3::video::window_position(sdl),
@@ -2952,18 +3016,17 @@ mod ordering {
     pub const ABOVE: isize = 1;
 }
 
-/// `-orderWindow:relativeTo:`. Like `-orderFront:`, it never makes the window
-/// key.
+/// `-orderWindow:relativeTo:`, which makes the window key only on behalf of
+/// `-makeKeyAndOrderFront:`.
 ///
 /// FIXME (ACCURACY): the host offers no stacking against a particular window,
 /// so above any window is the top, and below one leaves a window that is
 /// already on the screen where it is.
 unsafe extern "C" fn order_window_relative_to(receiver: Id, _sel: Sel, mode: isize, _other: isize) {
+    let make_key = KEY_WHEN_ORDERED.replace(std::ptr::null_mut()) == receiver;
     match mode {
-        ordering::OUT => unsafe {
-            order_out(receiver, objc::sel::get("orderOut:"), std::ptr::null_mut())
-        },
-        ordering::ABOVE => order_front(receiver, false),
+        ordering::OUT => take_off_screen(receiver),
+        ordering::ABOVE => order_front(receiver, make_key),
         ordering::BELOW if window_of(receiver).shown == 0 => order_front(receiver, false),
         _ => {}
     }
@@ -3010,7 +3073,7 @@ fn dialog_owner(receiver: Id) -> sdl3::Window {
 /// `-setIsVisible:`, which is `-orderFront:` or `-orderOut:` by its argument.
 unsafe extern "C" fn set_is_visible(receiver: Id, _sel: Sel, visible: u8) {
     match visible {
-        0 => unsafe { order_out(receiver, objc::sel::get("orderOut:"), std::ptr::null_mut()) },
+        0 => send_order_out(receiver),
         _ => unsafe {
             order_front_selector(
                 receiver,
@@ -3021,7 +3084,22 @@ unsafe extern "C" fn set_is_visible(receiver: Id, _sel: Sel, visible: u8) {
     }
 }
 
+fn send_order_out(receiver: Id) {
+    // SAFETY: `-orderOut:` is `void (id, SEL, id)`.
+    unsafe {
+        objc::msg_send!(
+            receiver,
+            objc::sel::get("orderOut:"),
+            std::ptr::null_mut() => Id; ()
+        );
+    }
+}
+
 unsafe extern "C" fn order_out(receiver: Id, _sel: Sel, _sender: Id) {
+    send_order(receiver, ordering::OUT, 0, false);
+}
+
+fn take_off_screen(receiver: Id) {
     trace!("{receiver:p} ordered out");
     let _held = objc::arc::Held::new(receiver);
     let sdl = window_of(receiver).sdl;
@@ -3048,7 +3126,7 @@ unsafe extern "C" fn order_out(receiver: Id, _sel: Sel, _sender: Id) {
 /// keyed by it, such as a Metal swapchain with its threads and device files.
 /// A window that a live window still hangs from is only hidden, because that
 /// child could not be shown again without it.
-pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
+pub(crate) unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     crate::event::forget_announced(receiver);
     crate::sheet::forget(receiver);
     crate::drag::forget(receiver);
@@ -3095,8 +3173,9 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
         &mut window.accessories,
         std::ptr::null_mut(),
     ));
-    // SAFETY: `-orderOut:` is `void (id, SEL, id)`; it also gives up key status.
-    unsafe { order_out(receiver, sel, std::ptr::null_mut()) };
+    // Not sent: a subclass must not hear of a window being freed. It also gives
+    // up key status.
+    take_off_screen(receiver);
     let sdl = window.sdl;
     if !sdl.is_null() && !parents_live_window(sdl) {
         crate::opengl::protect_remade_family(sdl);
@@ -3114,11 +3193,10 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
 
 /// `-close`: the delegate hears `-windowWillClose:` while the window is still
 /// on screen, and the application then decides whether that was its last one.
-unsafe extern "C" fn close(receiver: Id, sel: Sel) {
+unsafe extern "C" fn close(receiver: Id, _sel: Sel) {
     let _held = objc::arc::Held::new(receiver);
     crate::event::post_for(receiver, WILL_CLOSE);
-    // SAFETY: `-orderOut:` is `void (id, SEL, id)`.
-    unsafe { order_out(receiver, sel, std::ptr::null_mut()) };
+    send_order_out(receiver);
     crate::application::window_closed();
 }
 
@@ -3337,6 +3415,13 @@ unsafe extern "C" fn is_excluded_from_windows_menu(receiver: Id, _sel: Sel) -> u
 
 unsafe extern "C" fn set_excluded_from_windows_menu(receiver: Id, _sel: Sel, value: u8) {
     window_of(receiver).excluded_from_windows_menu = value as usize;
+    if value != 0 {
+        let app = crate::application::shared();
+        // SAFETY: `void (id, SEL, NSWindow *)`.
+        unsafe {
+            objc::msg_send!(app, objc::sel::get("removeWindowsItem:"), receiver => Id; ());
+        }
+    }
 }
 
 unsafe extern "C" fn is_key_window(receiver: Id, _sel: Sel) -> u8 {
@@ -4037,6 +4122,18 @@ unsafe extern "C" fn is_full_screen(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).fullscreen != 0) as u8
 }
 
+/// `-setIsMiniaturized:`, `-miniaturize:` and `-deminiaturize:` by a flag.
+unsafe extern "C" fn set_is_miniaturized(receiver: Id, _sel: Sel, value: u8) {
+    let name = match value != 0 {
+        true => "miniaturize:",
+        false => "deminiaturize:",
+    };
+    // SAFETY: `void (id, SEL, id)`, both.
+    unsafe {
+        objc::msg_send!(receiver, objc::sel::get(name), std::ptr::null_mut() => Id; ());
+    }
+}
+
 unsafe extern "C" fn is_miniaturized(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).miniaturized != 0) as u8
 }
@@ -4382,7 +4479,7 @@ fn children() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
 ///
 /// FIXME (ACCURACY): a child ordered below its parent is shown above it, as
 /// the host offers no stacking against a particular window.
-unsafe extern "C" fn add_child_window(receiver: Id, _sel: Sel, child: Id, _ordered: isize) {
+unsafe extern "C" fn add_child_window(receiver: Id, _sel: Sel, child: Id, ordered: isize) {
     if child.is_null() {
         return;
     }
@@ -4392,7 +4489,9 @@ unsafe extern "C" fn add_child_window(receiver: Id, _sel: Sel, child: Id, _order
         table.push((receiver as usize, child as usize));
     }
     if window_of(receiver).shown != 0 && window_of(child).shown == 0 {
-        order_front(child, false);
+        // SAFETY: `-windowNumber` is `NSInteger (id, SEL)`.
+        let parent = unsafe { objc::msg_send!(receiver, objc::sel::get("windowNumber"); isize) };
+        send_order(child, ordered, parent, false);
     }
 }
 
@@ -4668,7 +4767,7 @@ unsafe extern "C" fn remove_frame_using_name(_class: Id, _sel: Sel, name: Id) {
 fn rebase_saved_frame(frame: &mut NSRect, saved_screen: NSRect) {
     let screens = sdl3::video::displays()
         .into_iter()
-        .filter_map(|display| sdl3::video::display_usable_bounds(display))
+        .filter_map(sdl3::video::display_usable_bounds)
         .map(|b| crate::geometry::rect_from_sdl(b.x, b.y, b.w, b.h));
     let mut screens = screens.peekable();
     let Some(&fallback) = screens.peek() else {
@@ -4894,7 +4993,7 @@ pub(crate) fn install() {
         "hidesOnDeactivate" => hides_on_deactivate, c"c16@0:8";
         "setExcludedFromWindowsMenu:" => set_excluded_from_windows_menu, c"v20@0:8c16";
         "isExcludedFromWindowsMenu" => is_excluded_from_windows_menu, c"c16@0:8";
-        "orderBack:" => ignored_object, c"v24@0:8@16";
+        "orderBack:" => order_back, c"v24@0:8@16";
         "occlusionState" => visible_occlusion, c"Q16@0:8";
         "setToolbar:" => ignored_object, c"v24@0:8@16";
         "contentBorderThicknessForEdge:" => zero_border, c"d24@0:8Q16";
@@ -4917,6 +5016,7 @@ pub(crate) fn install() {
         "setShowsResizeIndicator:" => ignored_flag, c"v20@0:8c16";
         "standardWindowButton:" => standard_window_button, c"@24@0:8Q16";
         "windowNumber" => window_number, c"q16@0:8";
+        "orderedIndex" => ordered_index, c"q16@0:8";
         "setTitlebarAppearsTransparent:" => set_titlebar_transparent, c"v20@0:8c16";
         "titlebarAppearsTransparent" => titlebar_transparent, c"c16@0:8";
         "setTitleVisibility:" => set_title_visibility, c"v24@0:8q16";
@@ -4987,6 +5087,7 @@ pub(crate) fn install() {
         "performMiniaturize:" => miniaturize, c"v24@0:8@16";
         "deminiaturize:" => deminiaturize, c"v24@0:8@16";
         "isMiniaturized" => is_miniaturized, c"c16@0:8";
+        "setIsMiniaturized:" => set_is_miniaturized, c"v20@0:8c16";
         "isZoomed" => is_zoomed, c"c16@0:8";
         "center" => ignored, c"v16@0:8";
         "display" => display_window, c"v16@0:8";
@@ -5190,6 +5291,17 @@ mod tests {
             make_key_window(second, objc::sel::get("makeKeyWindow"));
             assert_eq!(key_window(), first);
         }
+    }
+
+    #[test]
+    fn a_dialog_that_is_all_content_has_no_menu_bar() {
+        crate::bootstrap();
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        let dialog = style::TITLED | style::FULL_SIZE_CONTENT;
+        assert!(is_menuless(window, dialog));
+        assert!(!is_menuless(window, dialog | style::CLOSABLE));
+        assert!(!is_menuless(window, style::TITLED));
+        objc::arc::release(window);
     }
 
     #[test]
@@ -5977,6 +6089,10 @@ mod tests {
     /// A guest NSOpenGLContext must keep its native context when its SDL popup
     /// is reparented by an unrelated parent window recreation.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows gives a hidden window no framebuffer to draw in"
+    )]
     fn gl_popup_rehome_preserves_guest_context_and_surface_ownership() {
         if !sdl3::isolated::run_here() {
             return;

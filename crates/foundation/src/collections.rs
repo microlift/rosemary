@@ -143,15 +143,56 @@ unsafe extern "C" fn last_object(receiver: Id, sel: Sel) -> Id {
 /// `values` ordered by sending each pair `compare`, as `-[a compare:b]`,
 /// stably, as Apple's merge sort is.
 fn sort_by_selector(values: &mut [CFTypeRef], compare: Sel) {
+    values.sort_by(|a, b| compared(*a, *b, compare));
+}
+
+/// The order `-[a compare:b]` puts two objects in.
+fn compared(a: CFTypeRef, b: CFTypeRef, compare: Sel) -> std::cmp::Ordering {
     // SAFETY: `NSComparisonResult (id, SEL, id)`, which a comparison selector is.
     let call: unsafe extern "C" fn(Id, Sel, Id) -> isize =
         unsafe { std::mem::transmute(objc::msg::entry()) };
-    // SAFETY: the guest's method, sent to two of the array's objects.
-    values.sort_by(|a, b| match unsafe { call(*a as Id, compare, *b as Id) } {
-        ..0 => std::cmp::Ordering::Less,
-        0 => std::cmp::Ordering::Equal,
-        _ => std::cmp::Ordering::Greater,
-    });
+    // SAFETY: the guest's method, sent to one of the collection's objects.
+    unsafe { call(a as Id, compare, b as Id) }.cmp(&0)
+}
+
+/// `-isEqualToArray:`.
+unsafe extern "C" fn is_equal_to_array(receiver: Id, _sel: Sel, other: Id) -> bool {
+    // SAFETY: arrays if they are ours.
+    let (Some(a), Some(b)) = (
+        unsafe { collections::array(receiver as CFTypeRef) },
+        unsafe { collections::array(other as CFTypeRef) },
+    ) else {
+        return false;
+    };
+    a.values.len() == b.values.len()
+        && a.values
+            .iter()
+            .zip(&b.values)
+            .all(|(v, w)| a.policy.equal(*v, *w))
+}
+
+/// `-isEqual:` of an array.
+unsafe extern "C" fn array_is_equal(receiver: Id, sel: Sel, other: Id) -> bool {
+    // SAFETY: the caller's objects; one that is no array is not equal.
+    receiver == other || unsafe { is_equal_to_array(receiver, sel, other) }
+}
+
+/// `-isEqual:` of a dictionary.
+unsafe extern "C" fn dictionary_is_equal(receiver: Id, sel: Sel, other: Id) -> bool {
+    // SAFETY: as `array_is_equal`.
+    receiver == other || unsafe { is_equal_to_dictionary(receiver, sel, other) }
+}
+
+/// `-isEqual:` of a set.
+unsafe extern "C" fn set_is_equal(receiver: Id, sel: Sel, other: Id) -> bool {
+    // SAFETY: as `array_is_equal`.
+    receiver == other || unsafe { set_is_equal_to_set(receiver, sel, other) } != 0
+}
+
+/// `-hash` of a collection, which is its count on macOS too.
+unsafe extern "C" fn count_as_hash(receiver: Id, _sel: Sel) -> usize {
+    // SAFETY: `NSUInteger (id, SEL)`, which every collection answers.
+    unsafe { objc::msg_send!(receiver, objc::sel::get("count"); usize) }
 }
 
 unsafe extern "C" fn sorted_array_using_selector(receiver: Id, _sel: Sel, compare: Sel) -> Id {
@@ -528,6 +569,16 @@ unsafe extern "C" fn remove_object_at_index(receiver: Id, _sel: Sel, index: usiz
     }
     let gone = a.values.remove(index);
     a.policy.release(gone);
+}
+
+/// `-removeObjectsAtIndexes:`, from the last so that none moves another.
+unsafe extern "C" fn remove_objects_at_indexes(receiver: Id, sel: Sel, indexes: Id) {
+    for (start, end) in crate::indexset::ranges_of(indexes).into_iter().rev() {
+        for index in (start..end).rev() {
+            // SAFETY: the receiver this was sent to.
+            unsafe { remove_object_at_index(receiver, sel, index) };
+        }
+    }
 }
 
 unsafe extern "C" fn remove_last_object(receiver: Id, sel: Sel) {
@@ -973,6 +1024,62 @@ unsafe extern "C" fn write_to_file(receiver: Id, _sel: Sel, path: Id, atomically
     write_bytes_to_file(&path, bytes, atomically != 0).is_ok() as u8
 }
 
+/// The path of a file URL, autoreleased.
+unsafe fn path_of_url(url: Id) -> Id {
+    // SAFETY: `NSString * (id, SEL)` on an `NSURL`, or nil.
+    unsafe { objc::msg_send!(url, objc::sel::get("path"); Id) }
+}
+
+/// `-[NSData writeToURL:atomically:]`, for a file URL.
+unsafe extern "C" fn write_to_url(receiver: Id, sel: Sel, url: Id, atomically: u8) -> u8 {
+    // SAFETY: as above.
+    unsafe { write_to_file(receiver, sel, path_of_url(url), atomically) }
+}
+
+/// `-[NSData writeToFile:options:error:]`.
+unsafe extern "C" fn write_to_file_options(
+    receiver: Id,
+    _sel: Sel,
+    path: Id,
+    options: usize,
+    error: *mut Id,
+) -> u8 {
+    /// `NSDataWritingAtomic`.
+    const ATOMIC: usize = 1;
+    /// `NSDataWritingWithoutOverwriting`.
+    const WITHOUT_OVERWRITING: usize = 2;
+    // SAFETY: an `NSString`, or nil, and an `NSData` receiver.
+    let (path, bytes) = unsafe {
+        (
+            String::from_utf8_lossy(&crate::string::bytes(path)).into_owned(),
+            collections::data(receiver as CFTypeRef),
+        )
+    };
+    let Some(bytes) = bytes else { return 0 };
+    let written = match options & WITHOUT_OVERWRITING != 0 {
+        true => std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(prefix::ns::host_path(&path))
+            .and_then(|mut file| std::io::Write::write_all(&mut file, bytes)),
+        false => write_bytes_to_file(&path, bytes, options & ATOMIC != 0),
+    };
+    // SAFETY: null or writable, per the caller.
+    unsafe { crate::filemanager::report(error, &prefix::ns::host_path(&path), written) }
+}
+
+/// `-[NSData writeToURL:options:error:]`, for a file URL.
+unsafe extern "C" fn write_to_url_options(
+    receiver: Id,
+    sel: Sel,
+    url: Id,
+    options: usize,
+    error: *mut Id,
+) -> u8 {
+    // SAFETY: as above.
+    unsafe { write_to_file_options(receiver, sel, path_of_url(url), options, error) }
+}
+
 /// `-[NSArray writeToFile:atomically:]` and `-[NSDictionary ...]`: an XML
 /// property list, or NO for contents that are not property list types.
 unsafe extern "C" fn write_plist_to_file(receiver: Id, _sel: Sel, path: Id, atomically: u8) -> u8 {
@@ -996,6 +1103,44 @@ unsafe extern "C" fn write_plist_to_url(receiver: Id, sel: Sel, url: Id, atomica
     let path = unsafe { objc::msg_send!(url, objc::sel::get("path"); Id) };
     // SAFETY: as above.
     unsafe { write_plist_to_file(receiver, sel, path, atomically) }
+}
+
+/// `-writeToURL:error:`, atomically.
+unsafe extern "C" fn write_plist_to_url_error(
+    receiver: Id,
+    _sel: Sel,
+    url: Id,
+    error: *mut Id,
+) -> u8 {
+    /// `NSFileWriteUnsupportedSchemeError`.
+    const UNSUPPORTED_SCHEME: i64 = 518;
+    /// `NSPropertyListWriteStreamError`, which is what contents that are not
+    /// property list types get.
+    const NOT_WRITTEN: i64 = 3851;
+    let refuse = |code, why: &str| {
+        if !error.is_null() {
+            // SAFETY: writable, per the caller.
+            unsafe { *error = crate::error::make("NSCocoaErrorDomain", code, why) };
+        }
+        0
+    };
+    // SAFETY: `BOOL (id, SEL)` on an `NSURL`.
+    if unsafe { objc::msg_send!(url, objc::sel::get("isFileURL"); u8) } == 0 {
+        return refuse(UNSUPPORTED_SCHEME, "The URL is not a file's.");
+    }
+    // SAFETY: a file URL's path, and a collection of this runtime's.
+    let (path, value) = unsafe {
+        (
+            String::from_utf8_lossy(&crate::string::bytes(path_of_url(url))).into_owned(),
+            corefoundation::propertylist::value_of(receiver as CFTypeRef),
+        )
+    };
+    let Some(value) = value else {
+        return refuse(NOT_WRITTEN, "The contents are not a property list.");
+    };
+    let written = write_bytes_to_file(&path, &corefoundation::plist::write_xml(&value), true);
+    // SAFETY: null or writable, per the caller.
+    unsafe { crate::filemanager::report(error, &prefix::ns::host_path(&path), written) }
 }
 
 pub(crate) fn write_bytes_to_file(
@@ -1782,6 +1927,25 @@ unsafe extern "C" fn dictionary_object_enumerator(receiver: Id, sel: Sel) -> Id 
 }
 
 /// `-allKeys`, which is an `NSArray` of the keys in insertion order.
+/// `-keysSortedByValueUsingSelector:`.
+unsafe extern "C" fn keys_sorted_by_value(receiver: Id, _sel: Sel, compare: Sel) -> Id {
+    // SAFETY: a dictionary.
+    let Some(d) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
+        return std::ptr::null_mut();
+    };
+    let mut pairs = d.entries().to_vec();
+    pairs.sort_by(|(_, a), (_, b)| compared(*a, *b, compare));
+    let keys: Vec<CFTypeRef> = pairs.iter().map(|(k, _)| *k).collect();
+    // SAFETY: a fresh object holding live ones.
+    unsafe {
+        api::CFAutorelease(collections::new_array(
+            &keys,
+            Policy::from_type_callbacks(),
+            false,
+        )) as Id
+    }
+}
+
 unsafe extern "C" fn all_keys(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a dictionary.
     let Some(d) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
@@ -2955,6 +3119,12 @@ unsafe extern "C" fn set_is_subset(receiver: Id, _sel: Sel, other: Id) -> u8 {
     set.values().iter().all(|v| superset.contains(*v)) as u8
 }
 
+/// `-[NSOrderedSet isSupersetOfSet:]`, and `NSSet`'s.
+unsafe extern "C" fn set_is_superset(receiver: Id, sel: Sel, other: Id) -> u8 {
+    // SAFETY: the same two sets, the other way round.
+    unsafe { set_is_subset(other, sel, receiver) }
+}
+
 unsafe extern "C" fn set_is_equal_to_set(receiver: Id, sel: Sel, other: Id) -> u8 {
     // SAFETY: two sets, or nil.
     let counts = unsafe {
@@ -3025,8 +3195,11 @@ pub(crate) fn install() {
         "setByAddingObjectsFromSet:" => set_by_adding_objects, c"@24@0:8@16";
         "setByAddingObjectsFromArray:" => set_by_adding_objects, c"@24@0:8@16";
         "intersectsSet:" => set_intersects, c"c24@0:8@16";
+        "isSupersetOfSet:" => set_is_superset, c"c24@0:8@16";
         "isSubsetOfSet:" => set_is_subset, c"c24@0:8@16";
         "isEqualToSet:" => set_is_equal_to_set, c"c24@0:8@16";
+        "isEqual:" => set_is_equal, c"B24@0:8@16";
+        "hash" => count_as_hash, c"Q16@0:8";
         "countByEnumeratingWithState:objects:count:" => set_enumerate, c"Q40@0:8^{?=Q^@^QQ5}16^@24Q32";
         "copy" => set_copy, c"@16@0:8";
         "copyWithZone:" => set_copy_with_zone, c"@24@0:8^v16";
@@ -3067,6 +3240,7 @@ pub(crate) fn install() {
     methods!(array, {
         "writeToFile:atomically:" => write_plist_to_file, c"B28@0:8@16c24";
         "writeToURL:atomically:" => write_plist_to_url, c"B28@0:8@16c24";
+        "writeToURL:error:" => write_plist_to_url_error, c"B32@0:8@16^@24";
         "count" => count, c"Q16@0:8";
         "arrayByAddingObject:" => array_by_adding_object, c"@24@0:8@16";
         "arrayByAddingObjectsFromArray:" => array_by_adding_objects, c"@24@0:8@16";
@@ -3080,6 +3254,9 @@ pub(crate) fn install() {
         "lastObject" => last_object, c"@16@0:8";
         "componentsJoinedByString:" => components_joined_by_string, c"@24@0:8@16";
         "valueForKey:" => array_value_for_key, c"@24@0:8@16";
+        "isEqualToArray:" => is_equal_to_array, c"B24@0:8@16";
+        "isEqual:" => array_is_equal, c"B24@0:8@16";
+        "hash" => count_as_hash, c"Q16@0:8";
         "sortedArrayUsingSelector:" => sorted_array_using_selector, c"@24@0:8:16";
         "sortedArrayUsingComparator:" => sorted_array_using_comparator, c"@24@0:8@?16";
         "sortedArrayUsingFunction:context:" => sorted_array_using_function, c"@32@0:8^?16^v24";
@@ -3114,6 +3291,7 @@ pub(crate) fn install() {
         "addObject:" => add_object, c"v24@0:8@16";
         "addObjectsFromArray:" => add_objects_from_array, c"v24@0:8@16";
         "removeObjectAtIndex:" => remove_object_at_index, c"v24@0:8Q16";
+        "removeObjectsAtIndexes:" => remove_objects_at_indexes, c"v24@0:8@16";
         "removeObject:" => remove_object, c"v24@0:8@16";
         "removeObjectIdenticalTo:" => remove_object_identical_to, c"v24@0:8@16";
         "removeLastObject" => remove_last_object, c"v16@0:8";
@@ -3140,6 +3318,7 @@ pub(crate) fn install() {
     methods!(dictionary_class, {
         "writeToFile:atomically:" => write_plist_to_file, c"B28@0:8@16c24";
         "writeToURL:atomically:" => write_plist_to_url, c"B28@0:8@16c24";
+        "writeToURL:error:" => write_plist_to_url_error, c"B32@0:8@16^@24";
         "count" => dictionary_count, c"Q16@0:8";
         "objectForKey:" => object_for_key, c"@24@0:8@16";
         "objectForKeyedSubscript:" => object_for_key, c"@24@0:8@16";
@@ -3151,9 +3330,12 @@ pub(crate) fn install() {
         "mutableCopy" => dictionary_mutable_copy, c"@16@0:8";
         "mutableCopyWithZone:" => dictionary_mutable_copy_with_zone, c"@24@0:8^v16";
         "valueForKey:" => dictionary_value_for_key, c"@24@0:8@16";
+        "keysSortedByValueUsingSelector:" => keys_sorted_by_value, c"@24@0:8:16";
         "allKeysForObject:" => all_keys_for_object, c"@24@0:8@16";
         "objectsForKeys:notFoundMarker:" => objects_for_keys_not_found_marker, c"@32@0:8@16@24";
         "isEqualToDictionary:" => is_equal_to_dictionary, c"B24@0:8@16";
+        "isEqual:" => dictionary_is_equal, c"B24@0:8@16";
+        "hash" => count_as_hash, c"Q16@0:8";
         "keyEnumerator" => key_enumerator, c"@16@0:8";
         "objectEnumerator" => dictionary_object_enumerator, c"@16@0:8";
         "countByEnumeratingWithState:objects:count:" => dictionary_enumerate, c"Q40@0:8^{?=Q^@^QQ5}16^@24Q32";
@@ -3210,6 +3392,9 @@ pub(crate) fn install() {
     });
     methods!(data, {
         "writeToFile:atomically:" => write_to_file, c"B28@0:8@16c24";
+        "writeToURL:atomically:" => write_to_url, c"B28@0:8@16c24";
+        "writeToFile:options:error:" => write_to_file_options, c"B40@0:8@16Q24^@32";
+        "writeToURL:options:error:" => write_to_url_options, c"B40@0:8@16Q24^@32";
         "init" => data_init, c"@16@0:8";
         "initWithData:" => data_init_with_data, c"@24@0:8@16";
         "initWithBase64EncodedString:options:" => data_init_with_base64_string, c"@32@0:8@16Q24";

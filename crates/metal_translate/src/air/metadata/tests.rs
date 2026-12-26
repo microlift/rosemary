@@ -89,14 +89,19 @@ fn decodes_a_fragment_stage_interface_from_metadata() {
         interface.outputs,
         vec![StageOutput {
             field: Some(0),
-            binding: StageBinding::RenderTarget { index: 0 },
+            binding: StageBinding::RenderTarget {
+                index: 0,
+                source: 0
+            },
             name: None,
             invariant: false,
+            gate: None,
         }]
     );
     assert_eq!(
         interface.inputs,
         vec![StageInput {
+            gate: None,
             argument: 0,
             binding: StageBinding::Location {
                 location: 3,
@@ -233,6 +238,34 @@ fn decodes_modern_node_operands_and_value_wrappers() {
     assert!(matches!(text, Some(MetadataOperand::Metadata(0))));
     assert!(empty.is_none());
     assert_eq!(metadata.named("entry"), Some([2].as_slice()));
+}
+
+/// The global's own name may be mangled; this is the one Metal looks up.
+#[test]
+fn a_function_constant_is_named_by_its_metadata() {
+    let module = bitcode_block(block(
+        8,
+        vec![
+            record(1, &[0]),
+            record(8, &[3, 0, 0, 0]),
+            block(
+                15,
+                vec![
+                    record(1, string("uint")), // metadata 0
+                    record(1, string("flip")), // metadata 1
+                    record(2, &[3, 0]),        // metadata 2: module value 0
+                    record(3, &[3, 1, 2]),     // metadata 3: value, type, name
+                    record(4, string("air.function_constants")),
+                    record(10, &[3]),
+                ],
+            ),
+        ],
+    ));
+    let metadata = Metadata::decode(&module, &types()).unwrap();
+    assert_eq!(
+        metadata.function_constant_names(),
+        HashMap::from([(0, "flip")])
+    );
 }
 
 #[test]

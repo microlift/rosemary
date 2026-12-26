@@ -230,6 +230,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "no fork")]
     fn waitid_reports_a_child_in_darwins_layout() {
         // SAFETY: the child only exits.
         let pid = unsafe { libc::fork() };
@@ -259,16 +260,17 @@ mod tests {
         // Killed by the host's SIGUSR1, Darwin's 30, with a core.
         assert_eq!(status_to_darwin(libc::SIGUSR1 | 0x80), 30 | 0x80);
         // Continued, which each host spells its own way.
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(target_os = "linux", windows, target_os = "freebsd"))]
         assert_eq!(status_to_darwin(HOST_CONTINUED), DARWIN_CONTINUED);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     const HOST_CONTINUED: c_int = 0xffff;
     #[cfg(target_os = "freebsd")]
     const HOST_CONTINUED: c_int = 0x13;
 
     #[test]
+    #[cfg_attr(windows, ignore = "no fork")]
     fn a_child_is_reaped_with_its_exit_status() {
         // SAFETY: the child only exits.
         let pid = unsafe { libc::fork() };

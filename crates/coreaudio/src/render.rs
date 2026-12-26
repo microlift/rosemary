@@ -43,8 +43,24 @@ const _: () = {
     assert!(std::mem::offset_of!(TimeStamp, flags) == 56);
 };
 
-/// `kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid`.
-const TIME_VALID: u32 = 1 | 2;
+/// `kAudioTimeStampSampleTimeValid`, `kAudioTimeStampHostTimeValid` and
+/// `kAudioTimeStampRateScalarValid`.
+const TIME_VALID: u32 = 1 | 2 | 4;
+
+impl TimeStamp {
+    /// Now, `sample_time` frames into a stream playing at its nominal rate.
+    // FIXME (ACCURACY): the frames play once those already queued have, which
+    // is up to a device buffer later than this says.
+    pub fn now(sample_time: f64) -> TimeStamp {
+        TimeStamp {
+            sample_time,
+            host_time: crate::host_time(),
+            rate_scalar: 1.0,
+            flags: TIME_VALID,
+            ..TimeStamp::default()
+        }
+    }
+}
 
 /// `AudioBuffer`.
 #[repr(C)]
@@ -222,13 +238,7 @@ fn pull(
         }
     }
 
-    let now = TimeStamp {
-        sample_time: *rendered as f64,
-        host_time: 0,
-        rate_scalar: 1.0,
-        flags: TIME_VALID,
-        ..TimeStamp::default()
-    };
+    let now = TimeStamp::now(*rendered as f64);
     let mut action_flags = 0u32;
     // SAFETY: `callback.proc` is a host-callable pointer this runtime was handed
     // for the guest's function, and every structure it is given outlives the
@@ -321,6 +331,18 @@ fn tally(played: usize, silenced: usize) {
     eprintln!("audio: fed {played} bytes, silenced {silenced}, {voices} voices mixing");
 }
 
+/// The file at `path`, made once per process, or a report of why not.
+fn create_dump(path: &std::path::Path) -> Option<std::fs::File> {
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    std::fs::File::create(path)
+        .inspect_err(|error| {
+            REPORTED.call_once(|| {
+                eprintln!("rosemary: cannot dump audio to {}: {error}", path.display());
+            });
+        })
+        .ok()
+}
+
 /// `ROSEMARY_DUMP_AUDIO_SOURCE=FILE`: append every buffer a guest callback
 /// filled, before anything in this crate touched it.
 ///
@@ -342,7 +364,7 @@ fn dump_source(bytes: &[u8]) {
 
     let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
     if file.is_none() {
-        *file = std::fs::File::create(path).ok();
+        *file = create_dump(path);
     }
     if let Some(file) = file.as_mut() {
         let _ = file.write_all(bytes);
@@ -365,7 +387,7 @@ fn dump(bytes: &[u8]) {
     };
     let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
     if file.is_none() {
-        *file = std::fs::File::create(path).ok();
+        *file = create_dump(path);
     }
     if let Some(file) = file.as_mut() {
         let _ = file.write_all(bytes);

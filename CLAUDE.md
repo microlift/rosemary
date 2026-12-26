@@ -72,6 +72,8 @@ All members live in `crates/*` (see `Cargo.toml` for the full member/dependency 
 * **`server`** — the per-prefix process server (Rosemary's `wineserver`): which pids are guests, their
   executables and threads, answered over a private socket; started on demand as `rosemary server`. `darwin`'s
   `process` module and `mach::tasks` build Darwin's structures from it.
+* **`posix`** — the workspace's `libc`. The real `libc` crate on Unix; on Windows, the same names over Win32 with Linux's
+  x86-64 values and layouts, plus `libc::os` for the Unix-only parts of `std`. See `docs/windows.md`.
 * **`starnix`** — what the host kernel says about processes, the machine, sockets and descriptors (`/proc` on
   Linux, `sysctl(KERN_PROC)` on FreeBSD, `libproc`/Mach on macOS), behind one host-neutral API. Host-info
   `#[cfg]`s belong in its `sys/` backends, not in `server` or `darwin`.

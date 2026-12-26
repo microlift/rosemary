@@ -437,6 +437,31 @@ pub extern "C" fn task_policy_get(
     KERN_INVALID_ARGUMENT
 }
 
+/// `kern_return_t task_policy_set(task_policy_set_t, task_policy_flavor_t,
+/// task_policy_t, mach_msg_type_number_t)`
+///
+/// Accepted for any task there is, and dropped, as `thread_policy_set` is:
+/// every flavour is a hint to a scheduler that may ignore it.
+pub extern "C" fn task_policy_set(
+    task: Name,
+    _flavor: u32,
+    _info: *const c_void,
+    _count: u32,
+) -> i32 {
+    match space::target(task) {
+        Ok(_) => KERN_SUCCESS,
+        Err(code) => code,
+    }
+}
+
+/// `kern_return_t task_create_identity_token(task_t, task_id_token_t *)`
+///
+/// FIXME (ACCURACY): refused. A token's one use is naming a task to a kernel
+/// that charges it for memory, and the host's kernel knows none of these names.
+pub extern "C" fn task_create_identity_token(_task: Name, _out: *mut Name) -> i32 {
+    KERN_FAILURE
+}
+
 /// `kern_return_t task_suspend(task_t)`
 ///
 /// The task's threads park where they are, and it answers for its memory

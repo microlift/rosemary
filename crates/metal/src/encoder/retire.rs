@@ -125,6 +125,8 @@ pub(crate) struct Submission {
     pub(super) retained: Vec<OwnedObjcRef>,
     pub(super) uploads: Vec<GpuBuffer>,
     pub(super) staging: Vec<GpuBuffer>,
+    /// Surfaces this work wrote, and the copies of them to publish.
+    pub(super) surface_copies: Vec<(Arc<SurfaceImage>, GpuBuffer)>,
     pub(super) framebuffers: Vec<vk::Framebuffer>,
     /// The parallel render sub-encoders' command buffers this one executed.
     pub(super) secondaries: Vec<gpu::SecondaryContext>,
@@ -159,6 +161,7 @@ impl Submission {
         self.uploads
             .iter()
             .chain(&self.staging)
+            .chain(self.surface_copies.iter().map(|(_, copy)| copy))
             .map(|buffer| buffer.length)
             .chain(self.captures.iter().map(|capture| capture.buffer.length))
             .sum()
@@ -244,6 +247,12 @@ impl Submission {
         }
         for staging in self.staging.drain(..) {
             self.gpu.destroy_buffer(staging);
+        }
+        for (image, copy) in self.surface_copies.drain(..) {
+            if result.is_ok() {
+                image.publish(&copy);
+            }
+            self.gpu.release_staging_buffer(copy);
         }
         for secondary in self.secondaries.drain(..) {
             self.gpu.release_secondary(secondary);

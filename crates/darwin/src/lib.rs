@@ -23,7 +23,6 @@
 use std::ffi::CString;
 
 pub mod accounts;
-#[cfg(not(target_os = "macos"))]
 pub mod acl;
 pub mod appmailbox;
 #[cfg(not(target_os = "macos"))]
@@ -63,7 +62,7 @@ pub mod fmtcheck;
 pub mod fortify;
 pub mod fs;
 pub mod fts;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod getopt;
 pub mod glob;
 pub mod heap;
@@ -72,9 +71,12 @@ pub mod icu;
 pub mod idle;
 pub mod images;
 pub mod ioctl;
+#[cfg(target_os = "macos")]
+pub mod ipcname;
 pub mod kqueue;
 #[cfg(not(target_os = "macos"))]
 pub mod langinfo;
+pub mod launch;
 pub mod libc_backend;
 pub mod libgen;
 pub mod libmacho;
@@ -85,6 +87,7 @@ pub mod malloc;
 pub mod math;
 pub mod modes;
 pub mod net;
+pub mod notify;
 pub mod oslog;
 pub mod pam;
 pub mod passthrough;
@@ -127,6 +130,7 @@ pub mod tls;
 pub mod translation;
 pub mod ulock;
 mod unfair_lock;
+mod unprefixed;
 #[cfg(not(target_os = "macos"))]
 pub mod utmpx;
 pub mod uuid;
@@ -140,6 +144,10 @@ pub mod wait_word;
 pub mod xattr;
 pub mod xlocale;
 pub mod xpc;
+#[cfg(windows)]
+pub mod zlib;
+#[cfg(target_os = "macos")]
+mod zones;
 
 /// The environment a guest's `main` receives as `envp`, as `NAME=VALUE`.
 ///
@@ -149,7 +157,7 @@ pub fn guest_environment() -> Vec<CString> {
     if libc_backend::using_builtin() {
         return env::entries();
     }
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     // Bytes, not text: a value is an arbitrary byte string.
     std::env::vars_os()
         .filter_map(|(k, v)| CString::new([k.as_bytes(), b"=", v.as_bytes()].concat()).ok())
@@ -243,7 +251,11 @@ fn load_host_libraries() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             {
+                #[cfg(not(windows))]
                 let soname = c"libm.so.6";
+                // There the C library is linked in, and curl is the user's to supply.
+                #[cfg(windows)]
+                let soname = c"libcurl.dll";
                 // SAFETY: a soname the dynamic loader resolves, opened globally
                 // so its exports join the default search, and never closed.
                 unsafe {
@@ -277,6 +289,7 @@ fn guest_host_symbol(symbol: &str, find: fn(&str) -> Option<u64>) -> Option<u64>
         || strict::enabled()
         || !host_fallback_allowed(name)
         || stdio_refuses(name)
+        || unprefixed::refuses(name)
     {
         return None;
     }
@@ -288,7 +301,7 @@ fn guest_host_symbol(symbol: &str, find: fn(&str) -> Option<u64>) -> Option<u64>
 pub fn deny_host_fallback(provider: &mut machish::resolve::NativeDylibProvider) {
     divergent::deny_in(provider);
     if libc_backend::using_builtin() {
-        for name in stdio::REFUSED {
+        for name in stdio::REFUSED.iter().chain(unprefixed::REFUSED) {
             provider.deny(&format!("_{name}"));
         }
     }
@@ -309,7 +322,11 @@ pub fn shim_symbol(symbol: &str) -> Option<u64> {
     if let Some(addr) = implemented_variant(symbol, implemented) {
         return Some(addr);
     }
-    if divergent::contains(name) || !host_fallback_allowed(name) || stdio_refuses(name) {
+    if divergent::contains(name)
+        || !host_fallback_allowed(name)
+        || stdio_refuses(name)
+        || unprefixed::refuses(name)
+    {
         return None;
     }
     host_symbol(name)
@@ -322,6 +339,10 @@ pub fn refusal(symbol: &str) -> String {
         Some(why) => format!("{symbol}: no Darwin-compatible implementation on this host: {why}"),
         None if stdio_refuses(name) => format!(
             "{symbol}: not implemented by the builtin stdio, and the host's cannot use its streams"
+        ),
+        None if unprefixed::refuses(name) => format!(
+            "{symbol}: not implemented by the builtin libc, and the host's would not see the \
+             guest's file system"
         ),
         None if strict::enabled() && host_symbol(name).is_some() => format!(
             "{symbol}: nothing in this tree implements it, and {} withdraws the host's own",
@@ -391,6 +412,10 @@ static DEFAULT_MODULES: &[exports::Module] = &[
     spawn::MODULE,
     icu::MODULE,
     progname::MODULE,
+    #[cfg(target_os = "macos")]
+    ipcname::MODULE,
+    #[cfg(windows)]
+    zlib::MODULE,
 ];
 
 /// Builtin libc modules shared by macOS and non-macOS hosts.
@@ -415,7 +440,10 @@ static SHARED_MODULES: &[exports::Module] = &[
     sysdir::MODULE,
     signal::entry::MODULE,
     mach::MODULE,
+    mach::fileport::MODULE,
     fs::MODULE,
+    filesec::MODULE,
+    acl::MODULE,
     libgen::MODULE,
     libmacho::MODULE,
     xattr::MODULE,
@@ -438,6 +466,11 @@ static SHARED_MODULES: &[exports::Module] = &[
     sprintf::MODULE,
     strfmt::MODULE,
     xpc::MODULE,
+    notify::MODULE,
+    launch::MODULE,
+    bsd::codesign::MODULE,
+    #[cfg(target_os = "macos")]
+    zones::MODULE,
 ];
 
 /// Builtin modules whose guest exports are not yet ported to macOS.
@@ -467,15 +500,13 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
     asl::MODULE,
     #[cfg(target_arch = "x86_64")]
     fenv::MODULE,
-    acl::MODULE,
-    filesec::MODULE,
     fmtcheck::MODULE,
     langinfo::MODULE,
     #[cfg(target_os = "linux")]
     utmpx::MODULE,
     vis::MODULE,
     wait::MODULE,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     getopt::MODULE,
 ];
 
@@ -554,6 +585,7 @@ pub mod library {
     pub const DYLD: &str = "/usr/lib/system/libdyld.dylib";
     pub const KEYMGR: &str = "/usr/lib/system/libkeymgr.dylib";
     pub const MACHO: &str = "/usr/lib/system/libmacho.dylib";
+    pub const QUARANTINE: &str = "/usr/lib/system/libquarantine.dylib";
     pub const SYSTEM_ASL: &str = "/usr/lib/system/libsystem_asl.dylib";
     pub const SYSTEM_BLOCKS: &str = "/usr/lib/system/libsystem_blocks.dylib";
     pub const SYSTEM_C: &str = "/usr/lib/system/libsystem_c.dylib";
@@ -569,6 +601,7 @@ pub mod library {
     pub const SYSTEM_PLATFORM: &str = "/usr/lib/system/libsystem_platform.dylib";
     pub const SYSTEM_PTHREAD: &str = "/usr/lib/system/libsystem_pthread.dylib";
     pub const SYSTEM_SANDBOX: &str = "/usr/lib/system/libsystem_sandbox.dylib";
+    pub const SANDBOX: &str = "/usr/lib/libsandbox.1.dylib";
     pub const SYSTEM_TRACE: &str = "/usr/lib/system/libsystem_trace.dylib";
     pub const UNWIND: &str = "/usr/lib/system/libunwind.dylib";
     pub const XPC: &str = "/usr/lib/system/libxpc.dylib";

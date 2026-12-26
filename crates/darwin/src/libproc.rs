@@ -1,3 +1,4 @@
+use libc::os::error::ErrorExt;
 use std::ffi::{c_int, c_void};
 
 const PROC_PIDLISTFDS: c_int = 1;
@@ -45,10 +46,10 @@ const _: () = {
     assert!(size_of::<ProcTaskInfo>() == 96);
 };
 
-/// This process's descriptors, as `proc_fdinfo` records.
-fn open_descriptors() -> std::io::Result<Vec<ProcFdInfo>> {
+/// `pid`'s descriptors, as `proc_fdinfo` records.
+fn open_descriptors(pid: i32) -> std::io::Result<Vec<ProcFdInfo>> {
     use starnix::process::DescriptorKind;
-    Ok(starnix::process::descriptors()?
+    Ok(starnix::process::descriptors_of(pid)?
         .into_iter()
         .map(|entry| ProcFdInfo {
             fd: entry.fd,
@@ -60,6 +61,190 @@ fn open_descriptors() -> std::io::Result<Vec<ProcFdInfo>> {
             },
         })
         .collect())
+}
+
+/// `PROC_PIDLISTFDS`.
+///
+/// # Safety
+///
+/// `buffer` is null or writable for `size` bytes.
+unsafe fn list_descriptors(pid: i32, buffer: *mut c_void, size: c_int) -> c_int {
+    let fds = match open_descriptors(pid) {
+        Ok(fds) => fds,
+        Err(error) => {
+            crate::errno::set(error.errno().unwrap_or(libc::EIO));
+            return 0;
+        }
+    };
+    if buffer.is_null() {
+        return (fds.len() * size_of::<ProcFdInfo>()) as c_int;
+    }
+    let room = (size as usize / size_of::<ProcFdInfo>()).min(fds.len());
+    // SAFETY: `room` entries fit in what the caller said it has, and the two
+    // do not overlap.
+    unsafe { std::ptr::copy_nonoverlapping(fds.as_ptr(), buffer.cast::<ProcFdInfo>(), room) };
+    (room * size_of::<ProcFdInfo>()) as c_int
+}
+
+/// `struct in_sockinfo`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct InSockInfo {
+    insi_fport: i32,
+    insi_lport: i32,
+    insi_gencnt: u64,
+    insi_flags: u32,
+    insi_flow: u32,
+    insi_vflag: u8,
+    insi_ip_ttl: u8,
+    rfu_1: u32,
+    insi_faddr: [u8; 16],
+    insi_laddr: [u8; 16],
+    insi_v4_v6: [u32; 4],
+}
+
+/// `struct tcp_sockinfo`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TcpSockInfo {
+    tcpsi_ini: InSockInfo,
+    tcpsi_state: i32,
+    tcpsi_timer: [i32; 4],
+    tcpsi_mss: i32,
+    tcpsi_flags: u32,
+    rfu_1: u32,
+    tcpsi_tp: u64,
+}
+
+/// `struct proc_fileinfo` and `struct socket_info`, as `struct socket_fdinfo`
+/// holds them. The protocol part is a union as large as its Unix-domain
+/// member; `other_protocols` is the rest of it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SocketFdInfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: i64,
+    fi_type: i32,
+    fi_guardflags: u32,
+    soi_stat: [u64; 17],
+    soi_so: u64,
+    soi_pcb: u64,
+    soi_type: i32,
+    soi_protocol: i32,
+    soi_family: i32,
+    soi_options_to_buffers: [u32; 17],
+    soi_kind: i32,
+    rfu_1: u32,
+    pri_tcp: TcpSockInfo,
+    other_protocols: [u64; 51],
+}
+
+const _: () = {
+    assert!(size_of::<InSockInfo>() == 80);
+    assert!(size_of::<TcpSockInfo>() == 120);
+    assert!(std::mem::offset_of!(SocketFdInfo, soi_kind) == 24 + 232);
+    assert!(size_of::<SocketFdInfo>() == 792);
+};
+
+/// `PROC_PIDFDSOCKETINFO`.
+const PROC_PIDFDSOCKETINFO: c_int = 3;
+/// `SOCKINFO_IN` and `SOCKINFO_TCP`.
+const SOCKINFO_IN: i32 = 1;
+const SOCKINFO_TCP: i32 = 2;
+/// `INI_IPV4` and `INI_IPV6`.
+const INI_IPV4: u8 = 1;
+const INI_IPV6: u8 = 2;
+/// Darwin's `AF_INET`, `AF_INET6`, `SOCK_STREAM` and `SOCK_DGRAM`.
+const AF_INET: i32 = 2;
+const AF_INET6: i32 = 30;
+const SOCK_STREAM: i32 = 1;
+const SOCK_DGRAM: i32 = 2;
+/// `IPPROTO_TCP` and `IPPROTO_UDP`.
+const IPPROTO_TCP: i32 = 6;
+const IPPROTO_UDP: i32 = 17;
+
+/// FIXME (ACCURACY): the buffers' sizes, the options and the kernel's own
+/// handles are left zero: no host but macOS says them.
+fn socket_record(socket: &starnix::socket::InternetSocket) -> SocketFdInfo {
+    use starnix::socket::TcpState;
+    use std::net::{IpAddr, SocketAddr};
+    // `in4in6_addr` holds an IPv4 address in its last word.
+    let address = |end: SocketAddr| match end.ip() {
+        IpAddr::V4(v4) => (u128::from(u32::from(v4))).to_be_bytes(),
+        IpAddr::V6(v6) => v6.octets(),
+    };
+    let port = |end: SocketAddr| i32::from(end.port().to_be());
+    // SAFETY: plain data, valid when zeroed.
+    let mut info: SocketFdInfo = unsafe { std::mem::zeroed() };
+    info.fi_type = FDTYPE_SOCKET as i32;
+    info.soi_family = if socket.v6 { AF_INET6 } else { AF_INET };
+    (info.soi_type, info.soi_protocol, info.soi_kind) = match socket.tcp {
+        Some(_) => (SOCK_STREAM, IPPROTO_TCP, SOCKINFO_TCP),
+        None => (SOCK_DGRAM, IPPROTO_UDP, SOCKINFO_IN),
+    };
+    info.pri_tcp.tcpsi_ini = InSockInfo {
+        insi_fport: port(socket.remote),
+        insi_lport: port(socket.local),
+        insi_vflag: if socket.local.is_ipv4() {
+            INI_IPV4
+        } else {
+            INI_IPV6
+        },
+        insi_faddr: address(socket.remote),
+        insi_laddr: address(socket.local),
+        ..InSockInfo::default()
+    };
+    if let Some(state) = socket.tcp {
+        // `TSI_S_*`.
+        info.pri_tcp.tcpsi_state = match state {
+            TcpState::Closed => 0,
+            TcpState::Listen => 1,
+            TcpState::SynSent => 2,
+            TcpState::SynReceived => 3,
+            TcpState::Established => 4,
+            TcpState::CloseWait => 5,
+            TcpState::FinWait1 => 6,
+            TcpState::Closing => 7,
+            TcpState::LastAck => 8,
+            TcpState::FinWait2 => 9,
+            TcpState::TimeWait => 10,
+        };
+    }
+    info
+}
+
+/// `int proc_pidfdinfo(int pid, int fd, int flavor, void *buffer, int
+/// buffersize)`: bytes written, for the TCP and UDP sockets of a guest.
+///
+/// # Safety
+///
+/// `buffer` is null or writable for `size` bytes.
+pub unsafe extern "C" fn proc_pidfdinfo(
+    pid: c_int,
+    fd: c_int,
+    flavor: c_int,
+    buffer: *mut c_void,
+    size: c_int,
+) -> c_int {
+    let pid = if pid == 0 {
+        crate::process::host_self()
+    } else {
+        crate::process::host_pid(pid)
+    };
+    let error = if flavor != PROC_PIDFDSOCKETINFO {
+        eprintln!("rosemary: proc_pidfdinfo: flavor {flavor} is not implemented");
+        libc::ENOTSUP
+    } else if !crate::process::visible(pid) {
+        libc::ESRCH
+    } else if let Some(socket) = starnix::socket::internet(pid, fd) {
+        // SAFETY: the caller's buffer.
+        return unsafe { copy_record(socket_record(&socket), buffer, size) };
+    } else {
+        libc::EBADF
+    };
+    crate::errno::set(error);
+    0
 }
 
 pub unsafe extern "C" fn proc_pidinfo(
@@ -79,13 +264,17 @@ pub unsafe extern "C" fn proc_pidinfo(
         crate::errno::set(libc::EINVAL);
         return 0;
     }
-    // Another guest's task and BSD records come from the process server; its
-    // descriptors live in that process and are not answered for.
+    // Another guest's task and BSD records come from the process server, and
+    // its descriptors from the host, which knows nothing of guests.
     if pid != me {
         return match flavor {
             // SAFETY: the caller's buffer, as for this process below.
             PROC_PIDTASKINFO | PROC_PIDTBSDINFO | PROC_PIDTASKALLINFO => unsafe {
                 other_process_info(pid, flavor, buffer, size)
+            },
+            // SAFETY: as above.
+            PROC_PIDLISTFDS if crate::process::visible(pid) => unsafe {
+                list_descriptors(pid, buffer, size)
             },
             _ => {
                 crate::errno::set(libc::ESRCH);
@@ -98,26 +287,8 @@ pub unsafe extern "C" fn proc_pidinfo(
         PROC_PIDTBSDINFO | PROC_PIDTASKALLINFO => unsafe {
             other_process_info(pid, flavor, buffer, size)
         },
-        PROC_PIDLISTFDS => {
-            let fds = match open_descriptors() {
-                Ok(fds) => fds,
-                Err(error) => {
-                    crate::errno::set(error.raw_os_error().unwrap_or(libc::EIO));
-                    return 0;
-                }
-            };
-            let wanted = (fds.len() * size_of::<ProcFdInfo>()) as c_int;
-            if buffer.is_null() {
-                return wanted;
-            }
-            let room = (size as usize / size_of::<ProcFdInfo>()).min(fds.len());
-            // SAFETY: `room` entries fit in what the caller said it has, and
-            // the two do not overlap.
-            unsafe {
-                std::ptr::copy_nonoverlapping(fds.as_ptr(), buffer.cast::<ProcFdInfo>(), room)
-            };
-            (room * size_of::<ProcFdInfo>()) as c_int
-        }
+        // SAFETY: the caller's buffer.
+        PROC_PIDLISTFDS => unsafe { list_descriptors(pid, buffer, size) },
         PROC_PIDTASKINFO => {
             let wanted = size_of::<ProcTaskInfo>() as c_int;
             if buffer.is_null() {
@@ -598,6 +769,7 @@ exports::exports! {
         "kpersona_pidinfo" => kpersona_pidinfo,
         "proc_get_wakemon_params" => proc_get_wakemon_params,
         "proc_pidinfo" => proc_pidinfo,
+        "proc_pidfdinfo" => proc_pidfdinfo,
         "proc_name" => proc_name,
         "proc_pidpath" => proc_pidpath,
         "proc_pid_rusage" => proc_pid_rusage,
@@ -636,6 +808,29 @@ mod tests {
 
         let wanted = unsafe { proc_pidinfo(0, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
         assert!(wanted > 0 && wanted % size_of::<ProcFdInfo>() as c_int == 0);
+    }
+
+    #[test]
+    #[cfg(not(any(windows, target_os = "freebsd")))]
+    fn a_listening_socket_is_described_by_its_port() {
+        use std::os::fd::AsRawFd;
+        const LISTEN: i32 = 1;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // SAFETY: plain data, valid when zeroed.
+        let mut info: SocketFdInfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<SocketFdInfo>() as c_int;
+        let fd = listener.as_raw_fd();
+        // SAFETY: a record of the size it is said to be.
+        let written =
+            unsafe { proc_pidfdinfo(0, fd, PROC_PIDFDSOCKETINFO, (&raw mut info).cast(), size) };
+        assert_eq!(written, size);
+        assert_eq!(info.pri_tcp.tcpsi_ini.insi_lport, i32::from(port.to_be()));
+        assert_eq!(info.pri_tcp.tcpsi_state, LISTEN);
+        // SAFETY: as above.
+        let closed =
+            unsafe { proc_pidfdinfo(0, 9999, PROC_PIDFDSOCKETINFO, (&raw mut info).cast(), size) };
+        assert_eq!((closed, crate::errno::get()), (0, libc::EBADF));
     }
 
     #[test]

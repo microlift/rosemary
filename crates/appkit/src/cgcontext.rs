@@ -375,6 +375,16 @@ pub unsafe extern "C" fn CGContextGetCTM(context: CFTypeRef) -> CGAffineTransfor
     gstate(context).map_or(IDENTITY, |state| state.ctm)
 }
 
+/// `CGRect CGContextConvertRectToDeviceSpace(CGContextRef, CGRect)`: the box
+/// around the rectangle's image.
+pub unsafe extern "C" fn CGContextConvertRectToDeviceSpace(
+    context: CFTypeRef,
+    rect: NSRect,
+) -> NSRect {
+    // SAFETY: the caller's context.
+    unsafe { CGRectApplyAffineTransform(rect, CGContextGetCTM(context)) }
+}
+
 /// `CGContextSetCTM`, private but exported, and used by Cairo to put back a
 /// transform it read with `CGContextGetCTM`.
 pub unsafe extern "C" fn CGContextSetCTM(context: CFTypeRef, transform: CGAffineTransform) {
@@ -1254,6 +1264,31 @@ pub unsafe extern "C" fn CGContextShowGlyphsWithAdvances(
     show_glyphs(context, glyphs, &advances);
 }
 
+/// `void CGContextShowGlyphsAtPositions(CGContextRef, const CGGlyph *, const
+/// CGPoint *, size_t)`: each glyph at its own place in text space.
+pub unsafe extern "C" fn CGContextShowGlyphsAtPositions(
+    context: CFTypeRef,
+    glyphs: *const u16,
+    positions: *const NSPoint,
+    count: usize,
+) {
+    if glyphs.is_null() || positions.is_null() || count == 0 {
+        return;
+    }
+    let Some((face, size)) = state_face(context) else {
+        return;
+    };
+    // SAFETY: the caller supplies `count` of each.
+    let (glyphs, positions) = unsafe {
+        (
+            std::slice::from_raw_parts(glyphs, count),
+            std::slice::from_raw_parts(positions, count),
+        )
+    };
+    let positions: Vec<(f64, f64)> = positions.iter().map(|p| (p.x, p.y)).collect();
+    quartz::draw_glyphs(context, &face, size, glyphs, &positions);
+}
+
 pub unsafe extern "C" fn CGContextShowGlyphs(context: CFTypeRef, glyphs: *const u16, count: usize) {
     if glyphs.is_null() || count == 0 {
         return;
@@ -1326,6 +1361,9 @@ unsafe extern "C" fn CGContextBeginPage(_context: CFTypeRef, _media: *const NSRe
 /// `CGContextRef CGPDFContextCreateWithURL(CFURLRef, const CGRect *,
 /// CFDictionaryRef)`: NULL - there is no PDF writer, and a program printing to
 /// a file gets the failure it already handles.
+///
+/// `CGPDFContextCreate(CGDataConsumerRef, const CGRect *, CFDictionaryRef)` is
+/// the same for a consumer.
 unsafe extern "C" fn CGPDFContextCreateWithURL(
     _url: CFTypeRef,
     _media: *const NSRect,
@@ -1551,8 +1589,60 @@ const NULL_RECT: NSRect = NSRect {
     },
 };
 
+/// `CGDataConsumerRef CGDataConsumerCreateWithCFData(CFMutableDataRef)`: NULL,
+/// as only the PDF writer would write to one.
+unsafe extern "C" fn CGDataConsumerCreateWithCFData(_data: CFTypeRef) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `void CGPDFContextClose(CGContextRef)`, of the contexts never made.
+extern "C" fn CGPDFContextClose(_context: CFTypeRef) {}
+
+/// `CGPDFDocumentRef CGPDFDocumentCreateWithProvider(CGDataProviderRef)`: NULL,
+/// as for a file that is not a PDF.
+///
+/// FIXME (ACCURACY): `NSPDFImageRep`'s reader is not behind these calls.
+extern "C" fn CGPDFDocumentCreateWithProvider(_provider: CFTypeRef) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `size_t CGPDFDocumentGetNumberOfPages(CGPDFDocumentRef)`
+extern "C" fn CGPDFDocumentGetNumberOfPages(_document: CFTypeRef) -> usize {
+    0
+}
+
+/// `CGPDFPageRef CGPDFDocumentGetPage(CGPDFDocumentRef, size_t)`
+extern "C" fn CGPDFDocumentGetPage(_document: CFTypeRef, _page: usize) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `CGRect CGPDFPageGetBoxRect(CGPDFPageRef, CGPDFBox)`: `CGRectNull`, as for a
+/// page that is not there.
+extern "C" fn CGPDFPageGetBoxRect(_page: CFTypeRef, _box: i32) -> NSRect {
+    crate::geometry::CG_RECT_NULL
+}
+
+/// `int CGPDFPageGetRotationAngle(CGPDFPageRef)`
+extern "C" fn CGPDFPageGetRotationAngle(_page: CFTypeRef) -> i32 {
+    0
+}
+
+/// `void CGContextDrawPDFPage(CGContextRef, CGPDFPageRef)`
+extern "C" fn CGContextDrawPDFPage(_context: CFTypeRef, _page: CFTypeRef) {}
+
 exports::exports! {
     functions {
+        "CGDataConsumerCreateWithCFData" => CGDataConsumerCreateWithCFData,
+        "CGPDFContextCreate" => CGPDFContextCreateWithURL,
+        "CGPDFContextClose" => CGPDFContextClose,
+        "CGPDFDocumentCreateWithProvider" => CGPDFDocumentCreateWithProvider,
+        "CGPDFDocumentGetNumberOfPages" => CGPDFDocumentGetNumberOfPages,
+        "CGPDFDocumentGetPage" => CGPDFDocumentGetPage,
+        "CGPDFPageGetBoxRect" => CGPDFPageGetBoxRect,
+        "CGPDFPageGetRotationAngle" => CGPDFPageGetRotationAngle,
+        "CGContextDrawPDFPage" => CGContextDrawPDFPage,
+        "CGContextConvertRectToDeviceSpace" => CGContextConvertRectToDeviceSpace,
+        "CGContextShowGlyphsAtPositions" => CGContextShowGlyphsAtPositions,
         "CGBitmapContextCreate" => CGBitmapContextCreate,
         "CGBitmapContextCreateWithData" => CGBitmapContextCreateWithData,
         "CGBitmapContextGetData" => CGBitmapContextGetData,

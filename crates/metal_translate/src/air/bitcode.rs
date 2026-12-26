@@ -166,10 +166,12 @@ pub(super) fn parse_minimal_store_bitcode(bitcode: &Bitcode) -> Result<Module, T
         functions: vec![function],
         globals: Vec::new(),
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -252,6 +254,8 @@ fn parse_packed_air(
         )));
     };
     let body = function_blocks[entry];
+    let value_table = values::ValueTable::decode(module_block, body, &types, parameters)?;
+    let inline_samplers = metadata.inline_sampler_states();
     let callees = Callees {
         module_block,
         function_records,
@@ -259,11 +263,10 @@ fn parse_packed_air(
         types: &types,
         names,
         prefix,
+        inline_samplers: &inline_samplers,
         lowered: Default::default(),
         active: Default::default(),
     };
-    let value_table = values::ValueTable::decode(module_block, body, &types, parameters)?;
-    let inline_samplers = metadata.inline_sampler_states();
     let mut inline_resources = Vec::new();
     for (position, &state) in inline_samplers.iter().enumerate() {
         let word = value_table
@@ -276,6 +279,7 @@ fn parse_packed_air(
             .and_then(|position| position.checked_add(crate::ir::INLINE_SAMPLER_BASE))
             .ok_or_else(|| semantic("AIR module has too many inline samplers"))?;
         inline_resources.push(Resource {
+            gate: None,
             argument: (parameters.len() + position) as u32,
             kind: ResourceKind::Sampler,
             index,
@@ -293,7 +297,12 @@ fn parse_packed_air(
         .filter_map(|resource| Some((resource.argument, resource.ty.clone()?)))
         .collect();
     let sections = section_names(module_block);
-    let globals = value_table.global_variables(&types, names, &sections)?;
+    let globals = value_table.global_variables(
+        &types,
+        names,
+        &sections,
+        &metadata.function_constant_names(),
+    )?;
     let static_initializers = static_initializers(
         module_block,
         function_records,
@@ -333,6 +342,7 @@ fn parse_packed_air(
                 .get(resource.argument as usize)
                 .ok_or_else(|| semantic("AIR resource names a missing argument"))?;
             Ok(Resource {
+                gate: resource.gate,
                 argument: resource.argument,
                 kind: if resource.kind == ResourceKind::ArgumentBuffer {
                     ResourceKind::Buffer
@@ -364,6 +374,7 @@ fn parse_packed_air(
         functions: vec![function],
         globals,
         entries: vec![EntryPoint {
+            argument_buffers: arguments.buffers,
             early_fragment_tests: false,
             function: 0,
             stage,
@@ -481,30 +492,47 @@ pub(super) struct Callees<'a> {
     types: &'a [DecodedType],
     names: &'a HashMap<usize, String>,
     prefix: usize,
-    lowered: std::cell::RefCell<HashMap<usize, std::rc::Rc<Function>>>,
+    /// The module's inline sampler states. Every callee takes all of them
+    /// after its own parameters, as the entry point does.
+    pub(super) inline_samplers: &'a [usize],
+    /// By function, and by the Metal types of the textures and samplers it is
+    /// passed, which LLVM leaves opaque.
+    lowered: std::cell::RefCell<HashMap<(usize, Handles), std::rc::Rc<Function>>>,
     /// The callees being lowered, outermost first.
     active: std::cell::RefCell<Vec<usize>>,
 }
 
+/// The textures and samplers among a call's arguments, by position.
+type Handles = Vec<(u32, Type)>;
+
 impl Callees<'_> {
-    /// The lowered body of the function module value `value` names, or `None`
-    /// when it is only a declaration, such as an AIR intrinsic.
+    fn position(&self, value: usize) -> Option<usize> {
+        let ordinal = function_record_ordinal(self.module_block, value)?;
+        self.function_records
+            .iter()
+            .position(|(record, _)| *record == ordinal)
+    }
+
+    /// Whether the function module value `value` names has a body, unlike an
+    /// AIR intrinsic.
+    pub(super) fn defines(&self, value: usize) -> bool {
+        self.position(value).is_some()
+    }
+
+    /// The lowered body of the function module value `value` names, called
+    /// with `handles`.
     pub(super) fn lower(
         &self,
         value: usize,
-    ) -> Result<Option<std::rc::Rc<Function>>, TranslateError> {
-        if let Some(function) = self.lowered.borrow().get(&value) {
-            return Ok(Some(function.clone()));
+        handles: Handles,
+    ) -> Result<std::rc::Rc<Function>, TranslateError> {
+        let key = (value, handles);
+        if let Some(function) = self.lowered.borrow().get(&key) {
+            return Ok(function.clone());
         }
-        let Some(position) =
-            function_record_ordinal(self.module_block, value).and_then(|ordinal| {
-                self.function_records
-                    .iter()
-                    .position(|(record, _)| *record == ordinal)
-            })
-        else {
-            return Ok(None);
-        };
+        let position = self
+            .position(value)
+            .ok_or_else(|| semantic("AIR callee has no body"))?;
         let name = self
             .names
             .get(&value)
@@ -529,15 +557,15 @@ impl Callees<'_> {
                 name,
                 parameter_types: parameters,
                 result_type: result,
-                opaque_types: &HashMap::new(),
+                opaque_types: &key.1.iter().cloned().collect(),
                 callees: Some(self),
-                inline_samplers: &[],
+                inline_samplers: self.inline_samplers,
             },
         );
         self.active.borrow_mut().pop();
         let function = std::rc::Rc::new(lowered?);
-        self.lowered.borrow_mut().insert(value, function.clone());
-        Ok(Some(function))
+        self.lowered.borrow_mut().insert(key, function.clone());
+        Ok(function)
     }
 }
 

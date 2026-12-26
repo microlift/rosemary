@@ -1,5 +1,5 @@
+use libc::os::fd::OwnedFd;
 use std::collections::HashMap;
-use std::os::fd::OwnedFd;
 use std::sync::{Arc, RwLock};
 
 use super::kern::*;
@@ -68,6 +68,8 @@ pub enum Right {
         address: Address,
         refs: u32,
         claim: Option<OwnedFd>,
+        /// Who is to be told when the port is gone.
+        death: Option<super::senders::DeathRequest>,
     },
     /// A send-once right, which is destroyed by the message that uses it.
     SendOnce { address: Address },
@@ -82,6 +84,8 @@ pub enum Right {
         entry: Arc<super::entry::Entry>,
         refs: u32,
     },
+    /// A send right to an open file, from `fileport_makeport`.
+    File { file: Arc<OwnedFd>, refs: u32 },
     /// A send right to a task: another guest's, from `task_for_pid`, by its
     /// guest pid. Every question about the task goes to the process server,
     /// and every change to it to the task itself through the server.
@@ -113,7 +117,10 @@ impl Right {
             // it as a send right because that is what the task and host ports
             // are on a real system.
             Right::Semaphore(_) | Right::Special => type_of(RIGHT_SEND),
-            Right::Task { .. } | Right::Thread { .. } | Right::Memory { .. } => type_of(RIGHT_SEND),
+            Right::Task { .. }
+            | Right::Thread { .. }
+            | Right::Memory { .. }
+            | Right::File { .. } => type_of(RIGHT_SEND),
         }
     }
 }
@@ -225,6 +232,7 @@ pub fn move_receive(name: Name) -> Result<Receiver, i32> {
                     address: port.address(),
                     refs: send_refs,
                     claim: super::wire::claim(port.address()),
+                    death: None,
                 };
                 space.names.insert(name, left);
             }
@@ -269,6 +277,7 @@ pub fn insert_send_with(address: Address, carried: Option<OwnedFd>) -> Name {
                 address: existing,
                 refs,
                 claim,
+                ..
             } = right
                 && *existing == address
             {
@@ -288,6 +297,7 @@ pub fn insert_send_with(address: Address, carried: Option<OwnedFd>) -> Name {
                 address,
                 refs: 1,
                 claim,
+                death: None,
             },
         );
         name
@@ -382,6 +392,23 @@ pub fn task_died(name: Name) {
     with(|space| {
         if let Some(Right::Task { refs, .. }) = space.names.get(&name) {
             let refs = *refs;
+            space.names.insert(name, Right::Dead { refs });
+        }
+    })
+}
+
+/// The port at `address` is gone, which makes the send right `name` a dead name
+/// with one more reference: the notification that says so carries it.
+pub fn port_died(name: Name, address: Address) {
+    with(|space| {
+        if let Some(Right::Send {
+            address: held,
+            refs,
+            ..
+        }) = space.names.get(&name)
+            && *held == address
+        {
+            let refs = refs.saturating_add(1);
             space.names.insert(name, Right::Dead { refs });
         }
     })
@@ -490,7 +517,8 @@ fn release(space: &mut Space, name: Name) -> i32 {
         | Right::Dead { refs }
         | Right::Task { refs, .. }
         | Right::Thread { refs, .. }
-        | Right::Memory { refs, .. } => {
+        | Right::Memory { refs, .. }
+        | Right::File { refs, .. } => {
             *refs -= 1;
             if *refs == 0 {
                 space.names.remove(&name);
@@ -579,6 +607,140 @@ pub unsafe extern "C" fn mach_port_allocate(task: Name, right: u32, out: *mut Na
     KERN_SUCCESS
 }
 
+/// `MPO_*`, the options of `mach_port_construct` that change what is made.
+const MPO_INSERT_SEND_RIGHT: u32 = 0x10;
+/// `MPO_UNUSED_BITS`: the bits that are neither an option nor a port type.
+const MPO_UNUSED_BITS: u32 = !(0x23ff | 0x1_dc00);
+
+/// `mach_port_options_t`.
+#[repr(C)]
+pub struct PortOptions {
+    flags: u32,
+    /// `mach_port_limits_t`: the queue limit `MPO_QLIMIT` sets.
+    queue_limit: u32,
+    reserved: [u64; 2],
+}
+
+/// `kern_return_t mach_port_construct(ipc_space_t, mach_port_options_ptr_t,
+/// mach_port_context_t, mach_port_name_t *)`
+///
+/// FIXME (ACCURACY): the queue limit, the guard in `_context` and the kinds of
+/// port the options name are not kept, so nothing enforces them.
+///
+/// # Safety
+///
+/// `options` is a readable `mach_port_options_t`, and `out` a writable
+/// `mach_port_name_t`.
+pub unsafe extern "C" fn mach_port_construct(
+    task: Name,
+    options: *const PortOptions,
+    _context: u64,
+    out: *mut Name,
+) -> i32 {
+    if task != TASK_SELF {
+        return KERN_INVALID_TASK;
+    }
+    if options.is_null() || out.is_null() {
+        return KERN_INVALID_ADDRESS;
+    }
+    // SAFETY: the caller's options.
+    let flags = unsafe { (&raw const (*options).flags).read() };
+    if flags & MPO_UNUSED_BITS != 0 {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let Ok(port) = Receiver::bind() else {
+        return KERN_RESOURCE_SHORTAGE;
+    };
+    let name = insert(Right::Receive {
+        port: Arc::new(port),
+        send_refs: u32::from(flags & MPO_INSERT_SEND_RIGHT != 0),
+    });
+    // SAFETY: the caller's `mach_port_name_t`.
+    unsafe { out.write(name) };
+    KERN_SUCCESS
+}
+
+/// `kern_return_t mach_port_destruct(ipc_space_t, mach_port_name_t,
+/// mach_port_delta_t srdelta, mach_port_context_t guard)`: give up the receive
+/// right, and `srdelta` references to the send right beside it.
+///
+/// FIXME (ACCURACY): the guard is not checked, as none is kept.
+pub extern "C" fn mach_port_destruct(task: Name, name: Name, delta: i32, _guard: u64) -> i32 {
+    if task != TASK_SELF {
+        return KERN_INVALID_TASK;
+    }
+    with(|space| {
+        let send_refs = match space.names.get(&name) {
+            Some(Right::Receive { send_refs, .. }) => *send_refs,
+            Some(_) => return KERN_INVALID_RIGHT,
+            None => return KERN_INVALID_NAME,
+        };
+        let left = i64::from(send_refs) + i64::from(delta);
+        if delta > 0 || left < 0 {
+            return KERN_INVALID_VALUE;
+        }
+        match left {
+            0 => space.names.remove(&name),
+            _ => space.names.insert(name, Right::Dead { refs: left as u32 }),
+        };
+        KERN_SUCCESS
+    })
+}
+
+/// `kern_return_t mach_port_peek(ipc_space_t, mach_port_name_t,
+/// mach_msg_trailer_type_t, mach_port_seqno_t *, mach_msg_size_t *,
+/// mach_msg_id_t *, mach_msg_trailer_info_t, mach_msg_type_number_t *)`
+///
+/// `KERN_FAILURE` when no message is waiting. Ports keep no sequence numbers,
+/// so only the next message can be asked about.
+///
+/// FIXME (ACCURACY): the trailer is reported empty, without its sender.
+///
+/// # Safety
+///
+/// The out-parameters are writable, and the trailer for `*trailer_count` bytes.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mach_port_peek(
+    task: Name,
+    name: Name,
+    _trailer_type: u32,
+    seqno: *mut u32,
+    size: *mut u32,
+    id: *mut i32,
+    _trailer: *mut std::ffi::c_char,
+    trailer_count: *mut u32,
+) -> i32 {
+    if task != TASK_SELF {
+        return KERN_INVALID_TASK;
+    }
+    let Some(port) = receiver(name) else {
+        return match with_right(name, |_| ()) {
+            Some(()) => KERN_INVALID_RIGHT,
+            None => KERN_INVALID_NAME,
+        };
+    };
+    // SAFETY: the caller's sequence number, when it gives one.
+    if !seqno.is_null() && unsafe { *seqno } != 0 {
+        return KERN_FAILURE;
+    }
+    let Some((waiting, message_id)) = super::msg::waiting(&port) else {
+        return KERN_FAILURE;
+    };
+    // SAFETY: the caller's out-parameters, written when not null.
+    unsafe {
+        if !size.is_null() {
+            size.write(waiting);
+        }
+        if !id.is_null() {
+            id.write(message_id);
+        }
+        if !trailer_count.is_null() {
+            trailer_count.write(0);
+        }
+    }
+    KERN_SUCCESS
+}
+
 /// `kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t)`
 pub extern "C" fn mach_port_deallocate(task: Name, name: Name) -> i32 {
     match other_task(task) {
@@ -638,7 +800,8 @@ pub extern "C" fn mach_port_mod_refs(task: Name, name: Name, right: u32, delta: 
             | Right::Dead { refs }
             | Right::Task { refs, .. }
             | Right::Thread { refs, .. }
-            | Right::Memory { refs, .. } => {
+            | Right::Memory { refs, .. }
+            | Right::File { refs, .. } => {
                 let updated = *refs as i64 + delta as i64;
                 if updated < 0 {
                     return KERN_INVALID_VALUE;
@@ -690,9 +853,13 @@ pub unsafe extern "C" fn mach_port_get_refs(
     };
     let refs = match (held, held.type_bits() & type_of(right) != 0) {
         (_, false) => 0,
-        (Right::Send { refs, .. } | Right::Dead { refs } | Right::Memory { refs, .. }, true) => {
-            *refs
-        }
+        (
+            Right::Send { refs, .. }
+            | Right::Dead { refs }
+            | Right::Memory { refs, .. }
+            | Right::File { refs, .. },
+            true,
+        ) => *refs,
         (Right::Receive { send_refs, .. }, true) if right == RIGHT_SEND => *send_refs,
         (_, true) => 1,
     };
@@ -752,6 +919,7 @@ pub extern "C" fn mach_port_insert_right(
                 address,
                 refs: 1,
                 claim: super::wire::claim(address),
+                death: None,
             },
             super::msg::MAKE_SEND_ONCE | super::msg::MOVE_SEND_ONCE => Right::SendOnce { address },
             _ => return KERN_INVALID_VALUE,
@@ -943,19 +1111,20 @@ pub extern "C" fn mach_port_set_attributes(
 
 /// `MACH_NOTIFY_NO_SENDERS`, from `<mach/notify.h>`: `MACH_NOTIFY_FIRST + 6`.
 pub const NOTIFY_NO_SENDERS: i32 = 0o106;
+/// `MACH_NOTIFY_PORT_DELETED`: a name with a dead-name request was given up.
+pub const NOTIFY_PORT_DELETED: i32 = 0o101;
+/// `MACH_NOTIFY_DEAD_NAME`: the port behind a name was destroyed.
+pub const NOTIFY_DEAD_NAME: i32 = 0o110;
 
 /// `kern_return_t mach_port_request_notification(ipc_space_t, mach_port_name_t,
 /// mach_msg_id_t, mach_port_mscount_t, mach_port_name_t notify,
 /// mach_msg_type_name_t, mach_port_name_t *previous)`
 ///
-/// `MACH_NOTIFY_NO_SENDERS` is delivered - see [`super::senders`] - because a
-/// process that is the only thing keeping a helper alive is what the helper
-/// watches for: a crash handler that is never told its client has exited stays
-/// behind forever. Every other notification is recorded and never delivered.
-/// Inventing one would be worse than withholding it: a dead-name notification
-/// tells a client its server has died, so a spurious one makes a working server
-/// look dead, where the withheld direction says "still alive", which is the
-/// failure a caller can survive.
+/// `MACH_NOTIFY_NO_SENDERS` on a receive right and `MACH_NOTIFY_DEAD_NAME` on a
+/// send right are delivered - see [`super::senders`] - because they are how a
+/// process learns that the one at the other end has exited.
+///
+/// FIXME (ACCURACY): any other request is accepted and never delivered.
 ///
 /// # Safety
 ///
@@ -998,6 +1167,11 @@ pub unsafe extern "C" fn mach_port_request_notification(
         // SAFETY: the caller's `mach_port_name_t`.
         unsafe { previous.write(MACH_PORT_NULL) };
     }
+    if id == NOTIFY_DEAD_NAME
+        && let Some(result) = request_dead_name(name, destination, sync, previous)
+    {
+        return result;
+    }
     if id == NOTIFY_NO_SENDERS
         && let Some(port) = port
         && super::senders::request(port.address(), destination, sync)
@@ -1006,6 +1180,55 @@ pub unsafe extern "C" fn mach_port_request_notification(
     }
     announce_undelivered_notifications(id);
     KERN_SUCCESS
+}
+
+/// The dead-name half of [`mach_port_request_notification`]; `None` for a right
+/// whose port cannot be watched.
+fn request_dead_name(
+    name: Name,
+    notify: Option<Address>,
+    sync: u32,
+    previous: *mut Name,
+) -> Option<i32> {
+    use libc::os::fd::AsRawFd;
+    let mut replaced = None;
+    let answer = with(|space| match space.names.get_mut(&name)? {
+        // Already dead: `sync` asks for the news at once.
+        Right::Dead { refs } => match notify {
+            Some(notify) if sync != 0 => {
+                *refs = refs.saturating_add(1);
+                Some((KERN_SUCCESS, Some(notify)))
+            }
+            Some(_) => Some((KERN_INVALID_ARGUMENT, None)),
+            None => Some((KERN_SUCCESS, None)),
+        },
+        Right::Send {
+            address,
+            claim: Some(claim),
+            death,
+            ..
+        } => {
+            replaced = death.take().map(|death| death.withdraw());
+            if let Some(notify) = notify {
+                let watched =
+                    super::senders::watch_death(name, *address, claim.as_raw_fd(), notify);
+                *death = Some(watched?);
+            }
+            Some((KERN_SUCCESS, None))
+        }
+        _ => None,
+    });
+    let (result, tell) = answer?;
+    if let Some(notify) = tell {
+        super::msg::deliver_notification(notify, NOTIFY_DEAD_NAME, name);
+    }
+    if let Some(address) = replaced
+        && !previous.is_null()
+    {
+        // SAFETY: the caller's `mach_port_name_t`.
+        unsafe { previous.write(insert_send_once(address)) };
+    }
+    Some(result)
 }
 
 fn announce_undelivered_notifications(id: i32) {
@@ -1044,6 +1267,24 @@ mod tests {
             KERN_SUCCESS
         );
         refs
+    }
+
+    /// How Chromium makes the port behind each of its events.
+    #[test]
+    fn a_constructed_port_has_the_send_right_it_was_asked_for() {
+        let options = PortOptions {
+            flags: MPO_INSERT_SEND_RIGHT,
+            queue_limit: 0,
+            reserved: [0; 2],
+        };
+        let mut name = MACH_PORT_NULL;
+        // SAFETY: live locals.
+        let made = unsafe { mach_port_construct(TASK_SELF, &options, 0, &mut name) };
+        assert_eq!(made, KERN_SUCCESS);
+        assert!(receiver(name).is_some());
+        assert_eq!(refs(name, RIGHT_SEND), 1);
+        assert_eq!(mach_port_destruct(TASK_SELF, name, -1, 0), KERN_SUCCESS);
+        assert_eq!(mach_port_destruct(TASK_SELF, name, 0, 0), KERN_INVALID_NAME);
     }
 
     #[test]

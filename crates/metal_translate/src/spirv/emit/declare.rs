@@ -1,4 +1,5 @@
 use super::*;
+use crate::ir::{Parameter, TextureType};
 
 impl Emitter {
     pub(in crate::spirv) fn declare_resources(
@@ -70,25 +71,14 @@ impl Emitter {
             // Indirect fields share their parent's Metal slot. Allocate free
             // Vulkan bindings in this stage without moving direct resources.
             let index = if resource.argument_offset.is_some() {
-                (0..BINDINGS_PER_STAGE)
-                    .find(|&index| used.insert((descriptor_set, index)))
-                    .ok_or_else(|| {
-                        emission("too many argument buffer resources in one shader stage")
-                    })?
+                free_binding(&mut used, descriptor_set).ok_or_else(|| {
+                    emission("too many argument buffer resources in one shader stage")
+                })?
             } else {
                 resource.index
             };
             let binding = entry.stage.ordinal() * BINDINGS_PER_STAGE + index;
-            self.builder.decorate(
-                variable,
-                Decoration::DescriptorSet,
-                [SpirvOperand::LiteralBit32(descriptor_set)],
-            );
-            self.builder.decorate(
-                variable,
-                Decoration::Binding,
-                [SpirvOperand::LiteralBit32(binding)],
-            );
+            self.decorate_descriptor(variable, descriptor_set, binding);
             match (storage_class, resource.access) {
                 // SPIR-V only permits these decorations on memory objects.
                 (StorageClass::StorageBuffer, Access::Read) => self.builder.decorate(
@@ -128,11 +118,48 @@ impl Emitter {
                     &parameter.ty,
                     Type::Texture(texture) if texture.dimension == TextureDimension::Buffer
                 ),
+                cube_faces: false,
                 inline_sampler: resource.inline_sampler,
                 argument_offset: resource.argument_offset,
             });
+            let Some(faces) = read_cube_faces(function, parameter) else {
+                continue;
+            };
+            let faces = self.type_id(&Type::Texture(faces))?;
+            let pointer = self
+                .builder
+                .type_pointer(None, StorageClass::UniformConstant, faces);
+            let variable =
+                self.builder
+                    .variable(pointer, None, StorageClass::UniformConstant, None);
+            let index = free_binding(&mut used, descriptor_set)
+                .ok_or_else(|| emission("too many textures in one shader stage"))?;
+            let binding = entry.stage.ordinal() * BINDINGS_PER_STAGE + index;
+            self.decorate_descriptor(variable, descriptor_set, binding);
+            if self.spirv_version >= (1, 4) {
+                self.interface.push(variable);
+            }
+            let loaded = self.builder.id();
+            self.cube_faces.insert(parameter.value, (variable, loaded));
+            if let Some(cube) = reflected.last().cloned() {
+                reflected.push(ResourceBinding {
+                    binding,
+                    cube_faces: true,
+                    ..cube
+                });
+            }
         }
         Ok(reflected)
+    }
+
+    fn decorate_descriptor(&mut self, variable: u32, descriptor_set: u32, binding: u32) {
+        for (decoration, value) in [
+            (Decoration::DescriptorSet, descriptor_set),
+            (Decoration::Binding, binding),
+        ] {
+            self.builder
+                .decorate(variable, decoration, [SpirvOperand::LiteralBit32(value)]);
+        }
     }
 
     /// Declare `gl_WorkGroupSize` as a specialization constant vector.
@@ -209,18 +236,36 @@ impl Emitter {
                 .parameters
                 .get(input.argument as usize)
                 .ok_or_else(|| emission("stage input names a missing argument"))?;
-            // AIR can expose only x of the grid position; Vulkan always
-            // declares GlobalInvocationId as a three-component vector.
-            if input.binding == StageBinding::Builtin(Builtin::ThreadPositionInGrid)
-                && parameter.ty == Type::u32()
+            // Metal takes any prefix of a grid position, in 16 or 32 bits;
+            // Vulkan always declares three 32-bit components.
+            if let StageBinding::Builtin(
+                builtin @ (Builtin::ThreadPositionInGrid
+                | Builtin::ThreadPositionInThreadgroup
+                | Builtin::ThreadgroupPositionInGrid
+                | Builtin::ThreadgroupsPerGrid),
+            ) = input.binding
+                && parameter.ty != grid_position()
             {
-                self.declare_global_invocation_id()?;
-                self.stage_inputs
-                    .insert(parameter.value, self.global_invocation_id.unwrap());
+                let variable = if builtin == Builtin::ThreadPositionInGrid {
+                    self.declare_global_invocation_id()?;
+                    self.global_invocation_id.unwrap()
+                } else {
+                    let vector = self.type_id(&grid_position())?;
+                    let pointer = self.builder.type_pointer(None, StorageClass::Input, vector);
+                    let variable = self
+                        .builder
+                        .variable(pointer, None, StorageClass::Input, None);
+                    self.decorate_binding(variable, entry.stage, input.binding)?;
+                    self.interface.push(variable);
+                    variable
+                };
+                self.grid_inputs.insert(parameter.value, variable);
                 continue;
             }
             self.storage_type(&parameter.ty, StorageClass::Input)?;
+            let sample_mask = input.binding == StageBinding::Builtin(Builtin::SampleMask);
             let ty = match parameter.ty.signed_integer().filter(|_| input.signed) {
+                _ if sample_mask => self.unlaid_type_id(&sample_mask_words())?,
                 Some(signed) => {
                     let signed = self.type_id(&signed)?;
                     self.signed_inputs.insert(parameter.value, signed);
@@ -234,6 +279,9 @@ impl Emitter {
                 .variable(pointer, None, StorageClass::Input, None);
             self.decorate_binding(variable, entry.stage, input.binding)?;
             self.interface.push(variable);
+            if sample_mask {
+                self.sample_masks.push(variable);
+            }
             self.stage_inputs.insert(parameter.value, variable);
             // A kernel reaching the thread position through both a parameter
             // and the built-in instruction must share one Vulkan variable.
@@ -247,7 +295,12 @@ impl Emitter {
         for (position, output) in entry.outputs.iter().enumerate() {
             let ty = output_type(function, output, position)?;
             self.storage_type(&ty, StorageClass::Output)?;
-            let ty_id = self.type_id(&ty)?;
+            let sample_mask = output.binding == StageBinding::Builtin(Builtin::SampleMask);
+            let ty_id = if sample_mask {
+                self.unlaid_type_id(&sample_mask_words())?
+            } else {
+                self.type_id(&ty)?
+            };
             let pointer = self.builder.type_pointer(None, StorageClass::Output, ty_id);
             let variable = self
                 .builder
@@ -257,7 +310,11 @@ impl Emitter {
                 self.builder.decorate(variable, Decoration::Invariant, []);
             }
             self.interface.push(variable);
-            self.stage_outputs.push(variable);
+            let field = output.field.unwrap_or_default();
+            if sample_mask {
+                self.sample_masks.push(variable);
+            }
+            self.stage_outputs.push((variable, field));
         }
         Ok(())
     }
@@ -298,12 +355,19 @@ impl Emitter {
                     }
                 }
             }
-            StageBinding::RenderTarget { index } => {
+            StageBinding::RenderTarget { index, source } => {
                 self.builder.decorate(
                     variable,
                     Decoration::Location,
                     [SpirvOperand::LiteralBit32(index)],
                 );
+                if source != 0 {
+                    self.builder.decorate(
+                        variable,
+                        Decoration::Index,
+                        [SpirvOperand::LiteralBit32(source)],
+                    );
+                }
             }
             StageBinding::Builtin(builtin) => {
                 let builtin = self.spirv_builtin(builtin, stage)?;
@@ -358,6 +422,12 @@ impl Emitter {
                 self.writes_depth = true;
                 BuiltIn::FragDepth
             }
+            (Builtin::Stencil, _) => {
+                self.capability(Capability::StencilExportEXT)?;
+                self.extension("SPV_EXT_shader_stencil_export");
+                self.writes_stencil = true;
+                BuiltIn::FragStencilRefEXT
+            }
             (Builtin::RenderTargetArrayIndex, _) => {
                 self.capability(Capability::Geometry)?;
                 BuiltIn::Layer
@@ -389,6 +459,7 @@ impl Emitter {
         function: &Function,
     ) -> Result<u32, TranslateError> {
         self.collect_constants(function)?;
+        self.derivatives = entry.stage == Stage::Fragment;
         let merges = control_flow_merges(function)?;
         if entry.stage == Stage::Kernel {
             self.declare_global_invocation_id()?;
@@ -500,6 +571,14 @@ impl Emitter {
                 self.builder
                     .load(handle, Some(values[&parameter.value]), variable, None, [])
                     .map_err(build_error)?;
+                if let Some(&(variable, loaded)) = self.cube_faces.get(&parameter.value)
+                    && let Some(faces) = read_cube_faces(function, parameter)
+                {
+                    let faces = self.type_id(&Type::Texture(faces))?;
+                    self.builder
+                        .load(faces, Some(loaded), variable, None, [])
+                        .map_err(build_error)?;
+                }
                 continue;
             }
             let Type::Pointer { pointee, .. } = &parameter.ty else {
@@ -527,22 +606,23 @@ impl Emitter {
         values: &HashMap<ValueId, u32>,
     ) -> Result<(), TranslateError> {
         for parameter in &function.parameters {
+            if let Some(variable) = self.grid_inputs.get(&parameter.value).copied() {
+                self.materialize_grid_input(&parameter.ty, variable, values[&parameter.value])?;
+                continue;
+            }
             let Some(variable) = self.stage_inputs.get(&parameter.value).copied() else {
                 continue;
             };
             let ty = self.type_id(&parameter.ty)?;
             let result = values[&parameter.value];
-            if Some(variable) == self.global_invocation_id && parameter.ty == Type::u32() {
-                let vector = self.type_id(&Type::Vector {
-                    element: Box::new(Type::u32()),
-                    lanes: 3,
-                })?;
-                let position = self
+            if self.sample_masks.contains(&variable) {
+                let words = self.unlaid_type_id(&sample_mask_words())?;
+                let loaded = self
                     .builder
-                    .load(vector, None, variable, None, [])
+                    .load(words, None, variable, None, [])
                     .map_err(build_error)?;
                 self.builder
-                    .composite_extract(ty, Some(result), position, [0])
+                    .composite_extract(ty, Some(result), loaded, [0])
                     .map_err(build_error)?;
                 continue;
             }
@@ -563,6 +643,54 @@ impl Emitter {
                         .map_err(build_error)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Load the leading components of a grid position as `ty`.
+    fn materialize_grid_input(
+        &mut self,
+        ty: &Type,
+        variable: u32,
+        result: u32,
+    ) -> Result<(), TranslateError> {
+        let vector = self.type_id(&grid_position())?;
+        let position = self
+            .builder
+            .load(vector, None, variable, None, [])
+            .map_err(build_error)?;
+        let (element, words) = match ty {
+            Type::Vector { element, lanes } => (
+                element.as_ref(),
+                Type::Vector {
+                    element: Box::new(Type::u32()),
+                    lanes: *lanes,
+                },
+            ),
+            scalar => (scalar, Type::u32()),
+        };
+        let narrow = match element {
+            Type::Int { bits: 32, .. } => false,
+            Type::Int { bits: 16, .. } => true,
+            _ => return Err(emission("a grid position is not of 16 or 32-bit integers")),
+        };
+        let words_id = self.type_id(&words)?;
+        let id = (!narrow).then_some(result);
+        let taken = match words {
+            Type::Vector { lanes, .. } => self
+                .builder
+                .vector_shuffle(words_id, id, position, position, 0..u32::from(lanes))
+                .map_err(build_error)?,
+            _ => self
+                .builder
+                .composite_extract(words_id, id, position, [0])
+                .map_err(build_error)?,
+        };
+        if narrow {
+            let ty = self.type_id(ty)?;
+            self.builder
+                .u_convert(ty, Some(result), taken)
+                .map_err(build_error)?;
         }
         Ok(())
     }
@@ -623,6 +751,8 @@ impl Emitter {
             let pointee = self.unlaid_type_id(&global.ty)?;
             let pointer = self.builder.type_pointer(None, storage, pointee);
             let initializer = match &global.initializer {
+                // An undefined value is what a variable without one starts as.
+                Some(Operand::Undef(_)) => None,
                 Some(operand) if storage == StorageClass::Private => {
                     Some(self.constant_operand(operand)?)
                 }
@@ -641,6 +771,14 @@ impl Emitter {
             self.globals.insert(index as u32, (variable, storage));
         }
         Ok(())
+    }
+}
+
+/// The type Vulkan delivers a compute shader's positions and extents as.
+fn grid_position() -> Type {
+    Type::Vector {
+        element: Box::new(Type::u32()),
+        lanes: 3,
     }
 }
 
@@ -671,4 +809,43 @@ fn referenced_globals(function: &Function) -> BTreeSet<u32> {
         }
     }
     used
+}
+
+/// Take the lowest binding of a descriptor set no resource of the stage uses.
+fn free_binding(used: &mut BTreeSet<(u32, u32)>, descriptor_set: u32) -> Option<u32> {
+    (0..crate::ir::BINDINGS_PER_STAGE).find(|&index| used.insert((descriptor_set, index)))
+}
+
+/// The type of the faces of a sampled cube texture the function reads texels
+/// of. SPIR-V cannot fetch from a cube image.
+fn read_cube_faces(function: &Function, parameter: &Parameter) -> Option<TextureType> {
+    let Type::Texture(cube) = &parameter.ty else {
+        return None;
+    };
+    let read = cube.dimension == TextureDimension::Cube
+        && cube.sampled_image()
+        && function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|instruction| {
+                matches!(
+                    &instruction.kind,
+                    InstructionKind::TextureRead { texture: Operand::Value(value), .. }
+                        if *value == parameter.value
+                )
+            });
+    read.then(|| TextureType {
+        dimension: TextureDimension::D2,
+        array: true,
+        ..cube.clone()
+    })
+}
+
+/// Vulkan's `SampleMask`: enough words for every sample, one for Metal's.
+pub(super) fn sample_mask_words() -> Type {
+    Type::Array {
+        element: Box::new(Type::u32()),
+        count: 1,
+    }
 }

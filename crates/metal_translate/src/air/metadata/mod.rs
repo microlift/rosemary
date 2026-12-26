@@ -193,6 +193,29 @@ impl Metadata {
             .collect()
     }
 
+    /// The source name of each function constant `!air.function_constants`
+    /// lists, by the module value of its global.
+    pub(super) fn function_constant_names(&self) -> HashMap<usize, &str> {
+        self.named("air.function_constants")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&node| {
+                let [global, _type, Some(MetadataOperand::Metadata(name)), ..] = self.node(node)?
+                else {
+                    return None;
+                };
+                let global = match global.as_ref()? {
+                    MetadataOperand::Value(id) => *id,
+                    MetadataOperand::Metadata(value) => match self.values.get(*value)? {
+                        MetadataValue::Value(id) => *id,
+                        _ => return None,
+                    },
+                };
+                Some((global, self.string(*name)?))
+            })
+            .collect()
+    }
+
     pub(super) fn string(&self, index: usize) -> Option<&str> {
         match self.values.get(index)? {
             MetadataValue::String(text) => Some(text),
@@ -312,6 +335,8 @@ impl Metadata {
 /// known. The type comes from the entry function's parameter list.
 #[derive(Clone, Debug)]
 pub(super) struct MetadataResource {
+    /// The global the argument exists under.
+    pub gate: Option<u32>,
     pub argument: u32,
     pub kind: ResourceKind,
     pub index: u32,
@@ -322,13 +347,21 @@ pub(super) struct MetadataResource {
     /// LLVM type is opaque. A buffer's type comes from LLVM instead.
     pub ty: Option<Type>,
     /// One entry per structure field. Inline data has no descriptor.
-    pub fields: Vec<Option<IndirectResource>>,
+    pub fields: Vec<ArgumentField>,
+}
+
+/// One member of an argument buffer.
+#[derive(Clone, Debug)]
+pub(super) struct ArgumentField {
+    pub id: u32,
+    pub count: u32,
+    /// `None` for data held in the buffer itself.
+    pub resource: Option<IndirectResource>,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct IndirectResource {
     pub kind: ResourceKind,
-    pub count: u32,
     pub access: Access,
     pub name: Option<String>,
     pub ty: Option<Type>,
@@ -398,39 +431,28 @@ impl Metadata {
             inputs: Vec::new(),
             outputs: Vec::new(),
         };
-        // An argument or output Metal declares only while a function constant
-        // holds names that constant here in place of its kind. Which of them
-        // exist is a question for specialization, and until it answers one a
-        // gated binding would be bound whether it exists or not.
-        let gated = |items: &[Item<'_>]| {
-            items
-                .iter()
-                .any(|item| matches!(item, Item::Text("air.function_constant")))
-        };
-        let outputs = outputs
+        let mut outputs = outputs
             .into_iter()
             .map(|node| self.items(node, values, types))
             .collect::<Result<Vec<_>, _>>()?;
-        let inputs = inputs
+        let mut inputs = inputs
             .into_iter()
             .map(|node| self.items(node, values, types))
             .collect::<Result<Vec<_>, _>>()?;
+        let output_gates = self.take_gates(&mut outputs, values)?;
+        let input_gates = self.take_gates(&mut inputs, values)?;
         let mut next_output = first_generated_location(outputs.iter().map(Vec::as_slice));
         let mut next_input = first_generated_location(inputs.iter().map(Vec::as_slice));
-        for (position, items) in outputs.into_iter().enumerate() {
-            if gated(&items) {
-                return Err(semantic(format!(
-                    "AIR output {position} exists only under a function constant, which specialization does not yet gate"
-                )));
-            }
+        for (position, (items, gate)) in outputs.into_iter().zip(output_gates).enumerate() {
             interface.outputs.push(StageOutput {
                 field: Some(position as u32),
                 binding: output_binding(&items, &mut next_output)?,
                 name: varying_link_name(&items).or_else(|| argument_name(&items)),
                 invariant: false,
+                gate,
             });
         }
-        for items in inputs {
+        for (items, gate) in inputs.into_iter().zip(input_gates) {
             let (&Item::Number(argument), rest) = items
                 .split_first()
                 .ok_or_else(|| semantic("AIR interface descriptor is empty"))?
@@ -442,15 +464,11 @@ impl Metadata {
             let Some(Item::Text(tag)) = rest.first() else {
                 return Err(semantic("AIR interface descriptor has no kind"));
             };
-            if gated(&items) {
-                return Err(semantic(format!(
-                    "AIR argument {argument} exists only under a function constant, which specialization does not yet gate"
-                )));
-            }
             match resource_kind(tag) {
                 Some(kind) => {
                     let access = access(rest);
                     interface.resources.push(MetadataResource {
+                        gate,
                         argument,
                         fields: if kind == ResourceKind::ArgumentBuffer {
                             self.argument_fields(rest, values, types)?
@@ -470,6 +488,7 @@ impl Metadata {
                     });
                 }
                 None => interface.inputs.push(StageInput {
+                    gate,
                     argument,
                     binding: input_binding(tag, rest, &mut next_input)?,
                     name: varying_link_name(&items).or_else(|| argument_name(&items)),
@@ -480,12 +499,48 @@ impl Metadata {
         Ok(interface)
     }
 
+    /// Strip the function constant each descriptor exists under, which
+    /// precedes its kind, answering the globals holding them.
+    fn take_gates(
+        &self,
+        descriptors: &mut [Vec<Item<'_>>],
+        values: &ValueTable,
+    ) -> Result<Vec<Option<u32>>, TranslateError> {
+        descriptors
+            .iter_mut()
+            .map(|items| {
+                let Some(at) = items
+                    .iter()
+                    .position(|item| matches!(item, Item::Text("air.function_constant")))
+                else {
+                    return Ok(None);
+                };
+                let global = match items.get(at + 1) {
+                    Some(Item::Node(node)) => match self.node(*node).and_then(|n| n.first()) {
+                        Some(Some(MetadataOperand::Value(id))) => values.global_index(*id),
+                        Some(Some(MetadataOperand::Metadata(index))) => {
+                            match self.values.get(*index) {
+                                Some(MetadataValue::Value(id)) => values.global_index(*id),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+                .ok_or_else(|| semantic("AIR function constant predicate is not a global"))?;
+                items.drain(at..at + 2);
+                Ok(Some(global))
+            })
+            .collect()
+    }
+
     fn argument_fields(
         &self,
         items: &[Item<'_>],
         values: &ValueTable,
         types: &[DecodedType],
-    ) -> Result<Vec<Option<IndirectResource>>, TranslateError> {
+    ) -> Result<Vec<ArgumentField>, TranslateError> {
         let [Item::Node(node), ..] = keyed(items, "air.struct_type_info") else {
             return Err(semantic("AIR argument buffer has no structure metadata"));
         };
@@ -499,8 +554,13 @@ impl Metadata {
             let [Item::Number(_), Item::Text(tag), ..] = items.as_slice() else {
                 return Err(semantic("invalid AIR indirect argument"));
             };
+            let (id, count) = (location_index(&items)?, location_count(&items)?);
             if *tag == "air.indirect_constant" {
-                result.push(None);
+                result.push(ArgumentField {
+                    id,
+                    count,
+                    resource: None,
+                });
                 continue;
             }
             let kind = resource_kind(tag)
@@ -512,13 +572,16 @@ impl Metadata {
                 ResourceKind::Buffer => None,
                 _ => return Err(semantic("nested AIR argument buffer")),
             };
-            result.push(Some(IndirectResource {
-                kind,
-                count: location_count(&items)?,
-                access,
-                name: argument_name(&items),
-                ty,
-            }));
+            result.push(ArgumentField {
+                id,
+                count,
+                resource: Some(IndirectResource {
+                    kind,
+                    access,
+                    name: argument_name(&items),
+                    ty,
+                }),
+            });
         }
         Ok(result)
     }

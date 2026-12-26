@@ -104,7 +104,7 @@ impl Cache {
     pub fn register(&self, prefix: &Path) -> std::io::Result<()> {
         let refs = self.root.join("refs");
         std::fs::create_dir_all(&refs)?;
-        let absolute = std::path::absolute(prefix)?;
+        let absolute = libc::os::fs::absolute(prefix)?;
         let id = sha256_hex(absolute.as_os_str().as_encoded_bytes());
         std::fs::write(
             refs.join(&id[..16]),
@@ -122,9 +122,7 @@ impl Cache {
             let Ok(bytes) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let path = PathBuf::from(<OsString as std::os::unix::ffi::OsStringExt>::from_vec(
-                bytes,
-            ));
+            let path = PathBuf::from(<OsString as libc::os::ffi::OsStringExt>::from_vec(bytes));
             if crate::layout::created(&path) {
                 out.push(path);
             } else {
@@ -200,12 +198,11 @@ impl Cache {
 /// Remove a file, symlink or directory tree, making directories writable
 /// first so a read-only tree does not stop it.
 pub fn remove_any(path: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(path)?;
+    let meta = libc::os::fs::symlink_metadata(path)?;
     if !meta.is_dir() {
-        return std::fs::remove_file(path);
+        return libc::os::fs::remove_file(path);
     }
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+    let _ = libc::os::fs::set_mode(path, 0o755);
     for entry in std::fs::read_dir(path)? {
         remove_any(&entry?.path())?;
     }
@@ -213,7 +210,7 @@ pub fn remove_any(path: &Path) -> std::io::Result<()> {
 }
 
 fn size_of(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    let Ok(meta) = libc::os::fs::symlink_metadata(path) else {
         return 0;
     };
     if !meta.is_dir() {

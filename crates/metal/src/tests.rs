@@ -24,6 +24,7 @@ macro_rules! isolate_metal_fixture {
 mod arguments;
 mod control_flow;
 mod depth_stencil;
+mod fills;
 mod geometry;
 mod half_fallback;
 mod nonshared_events;
@@ -31,6 +32,7 @@ mod pipeline_buffers;
 mod queue_order;
 mod short_fallback;
 mod source_constants;
+mod surfaces;
 mod texture_threads;
 mod viewports;
 
@@ -1507,11 +1509,13 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
         globals: Vec::new(),
         entries: vec![
             ir::EntryPoint {
+                argument_buffers: Vec::new(),
                 early_fragment_tests: false,
                 function: 0,
                 stage: ir::Stage::Vertex,
                 resources: Vec::new(),
                 inputs: vec![ir::StageInput {
+                    gate: None,
                     argument: 0,
                     binding: ir::StageBinding::Location {
                         location: 0,
@@ -1525,9 +1529,11 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
                     binding: ir::StageBinding::Builtin(ir::Builtin::Position),
                     name: None,
                     invariant: false,
+                    gate: None,
                 }],
             },
             ir::EntryPoint {
+                argument_buffers: Vec::new(),
                 early_fragment_tests: false,
                 function: 1,
                 stage: ir::Stage::Fragment,
@@ -1535,9 +1541,13 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
                 inputs: Vec::new(),
                 outputs: vec![ir::StageOutput {
                     field: None,
-                    binding: ir::StageBinding::RenderTarget { index: 0 },
+                    binding: ir::StageBinding::RenderTarget {
+                        index: 0,
+                        source: 0,
+                    },
                     name: None,
                     invariant: false,
+                    gate: None,
                 }],
             },
         ],
@@ -6523,9 +6533,10 @@ fn a_new_texture_reads_zero_over_a_range_texels_were_written_to() {
             let clean = make();
             // SAFETY: a texture this test made.
             let image = unsafe { &object::body::<resource::Texture>(clean).image };
+            // A driver may want each image in memory of its own.
             reused |= image
                 .heap
-                .is_some_and(|(_, allocation)| !allocation.pristine);
+                .is_none_or(|(_, allocation)| !allocation.pristine);
             // SAFETY: as above.
             unsafe { get_bytes(clean, [0, 0, SIZE, SIZE], &mut read, row_bytes) };
             assert!(

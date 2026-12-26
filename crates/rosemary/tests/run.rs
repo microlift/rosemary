@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
     )
     .unwrap();
     std::fs::write(app.join("Contents/Resources/message.txt"), "bundle data\n").unwrap();
-    std::os::unix::fs::symlink(&app, dir.join("Linked.app")).unwrap();
+    libc::os::fs::symlink(&app, dir.join("Linked.app")).unwrap();
     for (flags, identity) in [
         (&[][..], true),
         (&["--emulated"][..], true),
@@ -60,7 +60,10 @@ int main(int argc, char **argv) {
         let path = if identity {
             "Linked.app/".to_string()
         } else {
-            format!("/Volumes/Host{}/Linked.app", dir.display())
+            // Seen through a prefix, whose view of the host is the same but for `/`.
+            let guest = common::guest_spelling(&dir);
+            let host = guest.strip_prefix("/Volumes/Host").unwrap_or(&guest);
+            format!("/Volumes/Host{host}/Linked.app")
         };
         let output = command
             .current_dir(&dir)
@@ -333,7 +336,7 @@ fn the_guest_loads_an_intel_dylib_of_its_own_and_calls_into_it() {
 /// must dispatch that call through [`rosemary::Native`] instead.
 #[test]
 fn the_native_guest_loads_a_dylib_and_runs_its_constructor() {
-    if !cfg!(target_arch = "x86_64") {
+    if !cfg!(target_arch = "x86_64") || !common::HAS_NATIVE_BACKEND {
         skip!("the x86-64 fixture is not native on this host")
     }
     let Some(path) = common::dlopen_fixture() else {
@@ -353,7 +356,7 @@ fn the_native_guest_loads_a_dylib_and_runs_its_constructor() {
 /// Native only - the emulated backend keeps every image.
 #[test]
 fn the_last_dlclose_of_a_native_image_finalizes_and_unloads_it() {
-    if !cfg!(target_arch = "x86_64") {
+    if !cfg!(target_arch = "x86_64") || !common::HAS_NATIVE_BACKEND {
         skip!("the x86-64 fixture is not native on this host")
     }
     let Some(path) = common::dlclose_fixture() else {
@@ -399,7 +402,9 @@ fn a_dynamically_loaded_image_runs_the_same_bridged_and_exited() {
     assert_eq!(fast_out, slow_out);
 }
 
+// Windows keeps one of a file's permission bits.
 #[test]
+#[cfg(unix)]
 fn the_mode_a_guest_opens_with_is_the_mode_the_file_gets() {
     let Some(path) = common::open_fixture() else {
         skip!("cannot build x86_64 fixtures")
@@ -440,10 +445,11 @@ fn the_mode_a_guest_opens_with_is_the_mode_the_file_gets() {
     }
 }
 
+#[cfg(unix)]
 /// A file's permission bits, as the guest's `umask(0)` left them.
 fn mode_of(path: &Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
+    use libc::os::fs::PermissionsExt;
+    libc::os::fs::metadata(path)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
         .permissions()
         .mode()

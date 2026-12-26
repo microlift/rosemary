@@ -30,6 +30,10 @@ pub(super) fn typed_air_intrinsic(
     result: &Type,
 ) -> Option<Result<InstructionKind, TranslateError>> {
     match air_operation(name)? {
+        "convert" => match arguments {
+            [value] => integer_conversion(name, value, result).map(Ok),
+            _ => None,
+        },
         "saturate" => Some(match arguments {
             [value] => float_splat(result, 0.0).and_then(|min| {
                 Ok(InstructionKind::FloatClamp {
@@ -44,6 +48,46 @@ pub(super) fn typed_air_intrinsic(
     }
 }
 
+/// `air.convert.<kind>.<type>.<kind>.<type>` between integers of two widths.
+/// A conversion to `bool` asks whether the value is nonzero.
+fn integer_conversion(name: &str, value: &Operand, result: &Type) -> Option<InstructionKind> {
+    let suffix: Vec<_> = name.split('.').skip(2).collect();
+    let ["u" | "s", to, source @ ("u" | "s"), from] = suffix.as_slice() else {
+        return None;
+    };
+    // `i32` or `v2i32`.
+    let bits = |ty: &str| ty.rsplit_once('i')?.1.parse::<u32>().ok();
+    let (to, from_bits) = (bits(to)?, bits(from)?);
+    let op = match () {
+        () if to == from_bits => return None,
+        () if to == 1 => {
+            let source = Type::Int {
+                bits: from_bits as u8,
+                signed: false,
+            };
+            let source = match result {
+                Type::Vector { lanes, .. } => Type::Vector {
+                    element: Box::new(source),
+                    lanes: *lanes,
+                },
+                _ => source,
+            };
+            return Some(InstructionKind::IntegerCompare {
+                predicate: IntegerPredicate::NotEqual,
+                lhs: value.clone(),
+                rhs: zero_composite(&source).ok()?,
+            });
+        }
+        () if to < from_bits => ConvertOp::IntegerTruncate,
+        () if *source == "s" => ConvertOp::SignExtend,
+        () => ConvertOp::ZeroExtend,
+    };
+    Some(InstructionKind::Convert {
+        op,
+        value: value.clone(),
+    })
+}
+
 /// The operation of an `air.` intrinsic name, without its accuracy prefix.
 fn air_operation(name: &str) -> Option<&str> {
     let operation = name.strip_prefix("air.")?.split('.').next()?;
@@ -56,7 +100,7 @@ fn air_operation(name: &str) -> Option<&str> {
 }
 
 /// `value` in every lane of a floating scalar or vector type.
-fn float_splat(ty: &Type, value: f64) -> Result<Operand, TranslateError> {
+pub(super) fn float_splat(ty: &Type, value: f64) -> Result<Operand, TranslateError> {
     match ty {
         Type::Float { bits: 16 } => Ok(Operand::Float {
             ty: ty.clone(),
@@ -257,6 +301,12 @@ pub(super) fn air_intrinsic(
         "asin" => unary(FloatUnaryOp::Asin),
         "acos" => unary(FloatUnaryOp::Acos),
         "atan" => unary(FloatUnaryOp::Atan),
+        "sinh" => unary(FloatUnaryOp::Sinh),
+        "cosh" => unary(FloatUnaryOp::Cosh),
+        "tanh" => unary(FloatUnaryOp::Tanh),
+        "asinh" => unary(FloatUnaryOp::Asinh),
+        "acosh" => unary(FloatUnaryOp::Acosh),
+        "atanh" => unary(FloatUnaryOp::Atanh),
         "floor" => unary(FloatUnaryOp::Floor),
         "ceil" => unary(FloatUnaryOp::Ceil),
         "round" => unary(FloatUnaryOp::Round),
@@ -605,11 +655,12 @@ pub(super) fn air_texture_intrinsic(
             }))
         }
         "read" => {
-            // (texture, coordinate, [array index], level or sample index).
+            // (texture, coordinate, [array index or cube face], level or
+            //  sample index, [access qualifier]).
             let [texture, coordinate, rest @ ..] = arguments else {
                 return Err(malformed());
             };
-            let (array_index, rest) = if array {
+            let (array_index, rest) = if array || shape == "cube" {
                 let [index, rest @ ..] = rest else {
                     return Err(malformed());
                 };
@@ -617,7 +668,7 @@ pub(super) fn air_texture_intrinsic(
             } else {
                 (None, rest)
             };
-            let [selector] = rest else {
+            let ([selector] | [selector, _]) = rest else {
                 return Err(malformed());
             };
             Ok(Some(InstructionKind::TextureRead {
@@ -632,7 +683,7 @@ pub(super) fn air_texture_intrinsic(
             let [texture, coordinate, rest @ ..] = arguments else {
                 return Err(malformed());
             };
-            let (array_index, rest) = if array {
+            let (array_index, rest) = if array || shape == "cube" {
                 let [index, rest @ ..] = rest else {
                     return Err(malformed());
                 };
@@ -653,6 +704,12 @@ pub(super) fn air_texture_intrinsic(
                 value: value.clone(),
             }))
         }
+        "get_num_samples" => match arguments {
+            [texture] => Ok(Some(InstructionKind::TextureQuerySamples {
+                texture: texture.clone(),
+            })),
+            _ => Err(malformed()),
+        },
         "get_width" | "get_height" | "get_depth" => {
             let [texture, lod @ ..] = arguments else {
                 return Err(malformed());

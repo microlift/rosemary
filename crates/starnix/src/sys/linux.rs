@@ -3,9 +3,13 @@
 pub mod memory;
 pub mod signal;
 
+pub(crate) use crate::sandbox::none as sandbox;
+
+use libc::os::fd::{BorrowedFd, RawFd};
+use libc::os::fs::MetadataExt;
+use std::ffi::c_int;
 use std::io;
-use std::os::fd::{BorrowedFd, RawFd};
-use std::os::unix::fs::MetadataExt;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -13,7 +17,7 @@ use crate::process::{
     Audit, Descriptor, DescriptorKind, FileId, Footprint, Identity, InUse, Process, Region, State,
     Thread, Usage,
 };
-use crate::socket::Peer;
+use crate::socket::{InternetSocket, Peer, TcpState};
 use crate::system::{CpuTicks, Memory, Swap, page_size};
 
 /// `/proc/<pid>/stat` from the state onwards, split on whitespace.
@@ -252,10 +256,79 @@ pub fn command_line(pid: i32) -> Option<Vec<u8>> {
     std::fs::read(format!("/proc/{pid}/cmdline")).ok()
 }
 
-pub fn descriptors() -> io::Result<Vec<Descriptor>> {
-    Ok(descriptors_in("/proc/self/fd")?
+pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
+    Ok(descriptors_in(&format!("/proc/{pid}/fd"))?
         .map(|(descriptor, _)| descriptor)
         .collect())
+}
+
+pub fn internet_socket(pid: i32, fd: c_int) -> Option<InternetSocket> {
+    let target = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?;
+    let inode = target
+        .to_str()?
+        .strip_prefix("socket:[")?
+        .strip_suffix(']')?
+        .to_owned();
+    // The process's own tables, since it may have another network namespace.
+    ["tcp", "tcp6", "udp", "udp6"]
+        .into_iter()
+        .find_map(|table| {
+            let text = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")).ok()?;
+            text.lines()
+                .skip(1)
+                .find_map(|line| socket_entry(line, &inode, table))
+        })
+}
+
+/// A `/proc/net/{tcp,tcp6,udp,udp6}` line, if it is `inode`'s.
+fn socket_entry(line: &str, inode: &str, table: &str) -> Option<InternetSocket> {
+    const LOCAL: usize = 1;
+    const REMOTE: usize = 2;
+    const STATE: usize = 3;
+    const INODE: usize = 9;
+    let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+    if *fields.get(INODE)? != inode {
+        return None;
+    }
+    let tcp = match table.starts_with("tcp") {
+        false => None,
+        // The kernel's `TCP_*`.
+        true => Some(match u8::from_str_radix(fields[STATE], 16).ok()? {
+            1 => TcpState::Established,
+            2 => TcpState::SynSent,
+            3 | 12 => TcpState::SynReceived,
+            4 => TcpState::FinWait1,
+            5 => TcpState::FinWait2,
+            6 => TcpState::TimeWait,
+            8 => TcpState::CloseWait,
+            9 => TcpState::LastAck,
+            10 => TcpState::Listen,
+            11 => TcpState::Closing,
+            _ => TcpState::Closed,
+        }),
+    };
+    Some(InternetSocket {
+        v6: table.ends_with('6'),
+        local: socket_address(fields[LOCAL])?,
+        remote: socket_address(fields[REMOTE])?,
+        tcp,
+    })
+}
+
+/// `address:port` as `/proc/net` prints it: the address as host-order words of
+/// network-order bytes, the port as a number.
+fn socket_address(text: &str) -> Option<SocketAddr> {
+    let (address, port) = text.split_once(':')?;
+    let mut bytes = Vec::with_capacity(16);
+    for at in (0..address.len()).step_by(8) {
+        let word = u32::from_str_radix(address.get(at..at + 8)?, 16).ok()?;
+        bytes.extend_from_slice(&word.to_ne_bytes());
+    }
+    let ip = match <[u8; 4]>::try_from(bytes.as_slice()) {
+        Ok(v4) => IpAddr::from(v4),
+        Err(_) => IpAddr::from(<[u8; 16]>::try_from(bytes.as_slice()).ok()?).to_canonical(),
+    };
+    Some(SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?))
 }
 
 /// The descriptors a `/proc/<pid>/fd` directory lists, each with its entry
@@ -402,11 +475,26 @@ pub fn memory() -> Memory {
 
 pub fn cpu_ticks() -> CpuTicks {
     let text = std::fs::read_to_string("/proc/stat").unwrap_or_default();
-    let Some(totals) = text.lines().find_map(|line| line.strip_prefix("cpu ")) else {
-        return CpuTicks::default();
-    };
-    // `user nice system idle ...`, in that order.
-    let mut fields = totals
+    text.lines()
+        .find_map(|line| line.strip_prefix("cpu "))
+        .map(ticks)
+        .unwrap_or_default()
+}
+
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let each = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("cpu")?.split_once(' '))
+        .filter(|(number, _)| !number.is_empty())
+        .map(|(_, fields)| ticks(fields))
+        .collect();
+    Some(each)
+}
+
+/// A `/proc/stat` line's `user nice system idle ...`, in that order.
+fn ticks(fields: &str) -> CpuTicks {
+    let mut fields = fields
         .split_whitespace()
         .map(|field| field.parse::<u64>().unwrap_or(0));
     let mut next = || fields.next().unwrap_or(0);
@@ -526,6 +614,22 @@ pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
 }
 
+pub fn reflink(source: &std::path::Path, dest: &std::path::Path) -> io::Result<()> {
+    use libc::os::fd::AsRawFd;
+    // `_IOW(0x94, 9, int)`, from <linux/fs.h>.
+    const FICLONE: u32 = 0x4004_9409;
+    let from = std::fs::File::open(source)?;
+    let to = std::fs::File::create_new(dest)?;
+    // SAFETY: two descriptors this function owns; FICLONE takes the source
+    // descriptor by value.
+    if unsafe { libc::ioctl(to.as_raw_fd(), FICLONE as _, from.as_raw_fd()) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    libc::os::fs::remove_file(dest)?;
+    Err(error)
+}
+
 pub fn reserve(fd: RawFd, offset: libc::off_t, length: libc::off_t) -> io::Result<()> {
     // SAFETY: takes no pointer.
     match unsafe { libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, offset, length) } {
@@ -628,6 +732,20 @@ pub fn xattr_remove_path(
 
 pub fn xattr_is_missing(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ENODATA)
+}
+
+pub fn hardware_address(name: &std::ffi::CStr) -> Option<[u8; 6]> {
+    let path = std::path::Path::new("/sys/class/net")
+        .join(name.to_str().ok()?)
+        .join("address");
+    let text = std::fs::read_to_string(path).ok()?;
+    let octets: Vec<u8> = text
+        .trim()
+        .split(':')
+        .map(|octet| u8::from_str_radix(octet, 16))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    octets.try_into().ok()
 }
 
 /// What `/sys/class/net/<name>` says carries the interface.
