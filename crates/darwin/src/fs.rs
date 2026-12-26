@@ -263,6 +263,73 @@ pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: libc::
     make_dir(dirfd, &path, mode)
 }
 
+/// `int mkfifo(const char *, mode_t)`
+///
+/// # Safety
+///
+/// As [`mkdir`].
+pub unsafe extern "C" fn mkfifo(path: *const c_char, mode: libc::mode_t) -> c_int {
+    // SAFETY: the caller's.
+    unsafe { mkfifoat(crate::stat::DARWIN_AT_FDCWD, path, mode) }
+}
+
+/// `int mkfifoat(int, const char *, mode_t)`
+///
+/// # Safety
+///
+/// As [`mkdirat`].
+pub unsafe extern "C" fn mkfifoat(dirfd: c_int, path: *const c_char, mode: libc::mode_t) -> c_int {
+    if path.is_null() {
+        crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    let dirfd = match dirfd {
+        crate::stat::DARWIN_AT_FDCWD => libc::AT_FDCWD,
+        fd => fd,
+    };
+    // SAFETY: non-null, and a `const char *` is NUL-terminated by contract.
+    let path = prefix::ns::to_host_at(dirfd, unsafe { CStr::from_ptr(path) });
+    let kind = libc::S_IFIFO | (mode & !libc::S_IFMT);
+    // SAFETY: a NUL-terminated path, and the caller's descriptor.
+    let rc = unsafe { libc::mknodat(dirfd, path.as_ptr(), kind, 0) };
+    if rc == 0 && crate::credentials::creates_as_another() {
+        crate::credentials::created(dirfd, &path);
+    }
+    rc
+}
+
+/// `int mknod(const char *, mode_t, dev_t)`
+///
+/// # Safety
+///
+/// As [`mkdir`].
+pub unsafe extern "C" fn mknod(path: *const c_char, mode: libc::mode_t, device: i32) -> c_int {
+    // SAFETY: the caller's.
+    unsafe { mknodat(crate::stat::DARWIN_AT_FDCWD, path, mode, device) }
+}
+
+/// `int mknodat(int, const char *, mode_t, dev_t)`
+///
+/// Darwin makes a FIFO for anybody and everything else for the superuser,
+/// which the host does not take this process for.
+///
+/// # Safety
+///
+/// As [`mkdirat`].
+pub unsafe extern "C" fn mknodat(
+    dirfd: c_int,
+    path: *const c_char,
+    mode: libc::mode_t,
+    _device: i32,
+) -> c_int {
+    if mode & libc::S_IFMT == libc::S_IFIFO {
+        // SAFETY: the caller's.
+        return unsafe { mkfifoat(dirfd, path, mode) };
+    }
+    crate::errno::set(libc::EPERM);
+    -1
+}
+
 /// Make the directory at host path `path`, relative to `dirfd`, and record it
 /// as the guest's when it is acting as another user.
 ///
@@ -1444,6 +1511,10 @@ exports::exports! {
         "rmdir" => rmdir,
         "mkdir" => mkdir,
         "mkdirat" => mkdirat,
+        "mkfifo" => mkfifo,
+        "mkfifoat" => mkfifoat,
+        "mknod" => mknod,
+        "mknodat" => mknodat,
         "chmod" => chmod,
         "fchmodat" => fchmodat,
         "chown" => chown,
