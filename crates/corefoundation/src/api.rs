@@ -1464,17 +1464,7 @@ pub unsafe extern "C" fn CFStringCompare(a: CFTypeRef, b: CFTypeRef, options: u6
     }) else {
         return 0;
     };
-    let (mut x, mut y) = (a.utf8(), b.utf8());
-    // `kCFCompareCaseInsensitive`.
-    if options & 1 != 0 {
-        x.make_ascii_lowercase();
-        y.make_ascii_lowercase();
-    }
-    match x.cmp(&y) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
+    compare_units(&a.utf16(), &b.utf16(), options) as CFIndex
 }
 
 /// `Boolean CFStringHasPrefix(CFStringRef, CFStringRef)`, by UTF-16 unit as
@@ -1607,10 +1597,13 @@ pub unsafe extern "C" fn CFStringFind(
 const COMPARE_CASE_INSENSITIVE: u64 = 1;
 const COMPARE_BACKWARDS: u64 = 4;
 const COMPARE_ANCHORED: u64 = 8;
-const COMPARE_NONLITERAL: u64 = 16;
+/// Compares canonically equivalent strings as equal.
+pub const COMPARE_NONLITERAL: u64 = 16;
 const COMPARE_LOCALIZED: u64 = 32;
+const COMPARE_NUMERICALLY: u64 = 64;
 const COMPARE_DIACRITIC_INSENSITIVE: u64 = 128;
 const COMPARE_WIDTH_INSENSITIVE: u64 = 256;
+const COMPARE_FORCED_ORDERING: u64 = 512;
 /// `kCFCompareIgnoreNonAlphanumeric`, CoreFoundation's private flag.
 const COMPARE_IGNORE_NON_ALPHANUMERIC: u64 = 1 << 16;
 const COMPOSITION_FLAGS: u64 = COMPARE_NONLITERAL | COMPARE_DIACRITIC_INSENSITIVE;
@@ -1767,6 +1760,75 @@ fn fold_unicode_cluster(
         }
     }
     end
+}
+
+/// The run of ASCII digits `units` starts with.
+fn digits(units: &[u16]) -> &[u16] {
+    let end = units
+        .iter()
+        .position(|&unit| !matches!(unit, 0x30..=0x39))
+        .unwrap_or(units.len());
+    &units[..end]
+}
+
+/// `a` against `b` as `CFStringCompareFlags` in `options` say.
+///
+/// Under `kCFCompareForcedOrdering`, strings equal by the other options are
+/// ordered by the first number written with fewer digits, then literally.
+pub fn compare_units(a: &[u16], b: &[u16], options: u64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let comparison = Comparison {
+        options,
+        turkic: false,
+    };
+    let (mut rest_a, mut rest_b) = (a, b);
+    // One cluster can fold to several characters where the other string spells
+    // them out, so what a side has left over waits for the other to catch up.
+    let (mut folded_a, mut folded_b) = (Vec::new(), Vec::new());
+    let mut written = Ordering::Equal;
+    loop {
+        if comparison.any(COMPARE_NUMERICALLY) && folded_a.is_empty() && folded_b.is_empty() {
+            let (x, y) = (digits(rest_a), digits(rest_b));
+            if !x.is_empty() && !y.is_empty() {
+                (rest_a, rest_b) = (&rest_a[x.len()..], &rest_b[y.len()..]);
+                let value = |run: &[u16]| {
+                    let zeros = run.iter().take_while(|&&digit| digit == 0x30).count();
+                    run[zeros..].to_vec()
+                };
+                let (value_x, value_y) = (value(x), value(y));
+                let order = value_x
+                    .len()
+                    .cmp(&value_y.len())
+                    .then_with(|| value_x.cmp(&value_y));
+                if order.is_ne() {
+                    return order;
+                }
+                written = written.then(x.len().cmp(&y.len()));
+                continue;
+            }
+        }
+        for (folded, rest) in [(&mut folded_a, &mut rest_a), (&mut folded_b, &mut rest_b)] {
+            while folded.is_empty() && !rest.is_empty() {
+                let end = fold_cluster(folded, rest, 0, comparison);
+                *rest = &rest[end..];
+            }
+        }
+        let shared = folded_a.len().min(folded_b.len());
+        if shared == 0 {
+            break;
+        }
+        let order = folded_a[..shared].cmp(&folded_b[..shared]);
+        if order.is_ne() {
+            return order;
+        }
+        folded_a.drain(..shared);
+        folded_b.drain(..shared);
+    }
+    let order = folded_a.len().cmp(&folded_b.len());
+    match order.is_eq() && comparison.any(COMPARE_FORCED_ORDERING) {
+        true => written.then_with(|| a.cmp(b)),
+        false => order,
+    }
 }
 
 struct FoldedNeedle {
@@ -2100,17 +2162,7 @@ pub unsafe extern "C" fn CFStringCompareWithOptions(
     let Some(range) = units.get(start..end) else {
         return 0;
     };
-    let mut x = String::from_utf16_lossy(range).into_bytes();
-    let mut y = b.utf8();
-    if options & 1 != 0 {
-        x.make_ascii_lowercase();
-        y.make_ascii_lowercase();
-    }
-    match x.cmp(&y) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
+    compare_units(range, &b.utf16(), options) as CFIndex
 }
 
 //
@@ -4914,6 +4966,47 @@ mod tests {
                     String::from_utf8(item.utf8()).unwrap()
                 })
                 .collect()
+        }
+    }
+
+    #[test]
+    fn strings_compare_as_their_options_say() {
+        use std::cmp::Ordering::{self, Equal, Greater, Less};
+        const CASELESS: u64 = COMPARE_CASE_INSENSITIVE | COMPARE_NONLITERAL;
+        const NUMERIC: u64 = COMPARE_NUMERICALLY | COMPARE_NONLITERAL;
+        const FORCED: u64 = COMPARE_FORCED_ORDERING;
+        let cases: &[(&str, &str, u64, Ordering)] = &[
+            ("6.9", "6.10", 0, Greater),
+            ("6.9", "6.10", NUMERIC, Less),
+            ("10.13.0", "10.13", NUMERIC, Greater),
+            ("a01", "a1", NUMERIC, Equal),
+            ("a01", "a1", NUMERIC | FORCED, Greater),
+            ("1 2", "1 02", NUMERIC | FORCED, Less),
+            (
+                "99999999999999999999999",
+                "100000000000000000000000",
+                NUMERIC,
+                Less,
+            ),
+            ("foo2", "Foo10", NUMERIC, Greater),
+            ("foo2", "Foo10", NUMERIC | CASELESS, Less),
+            ("\u{e9}", "e\u{301}", 0, Greater),
+            ("\u{e9}", "e\u{301}", COMPARE_NONLITERAL, Equal),
+            ("\u{e9}", "f", COMPARE_NONLITERAL, Less),
+            ("\u{e9}", "e", COMPARE_DIACRITIC_INSENSITIVE, Equal),
+            ("Stra\u{df}e", "STRASSE", CASELESS, Equal),
+            ("\u{df}", "SS", CASELESS | FORCED, Greater),
+            ("\u{ff21}", "A", COMPARE_WIDTH_INSENSITIVE, Equal),
+            ("\u{1f600}", "\u{fffd}", 0, Less),
+            ("\u{1f600}", "\u{fffd}", COMPARE_NONLITERAL, Greater),
+            ("", "a", NUMERIC, Less),
+        ];
+        for &(a, b, options, expected) in cases {
+            let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+            let found = compare_units(&units(a), &units(b), options);
+            assert_eq!(found, expected, "{a:?} {b:?} {options:#x}");
+            let swapped = compare_units(&units(b), &units(a), options);
+            assert_eq!(swapped, expected.reverse(), "{b:?} {a:?} {options:#x}");
         }
     }
 
