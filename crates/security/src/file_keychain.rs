@@ -243,6 +243,21 @@ pub unsafe extern "C" fn SecKeychainItemCreateFromContent(
             }
         }
     }
+    // SAFETY: the caller's guarantee.
+    unsafe { add_item(identity, length, data, item) }
+}
+
+/// Store the `length` bytes at `data` as `identity`'s, and name the new item.
+///
+/// # Safety
+///
+/// `data` is readable for `length` bytes, and `item` null or writable.
+unsafe fn add_item(
+    identity: Identity,
+    length: u32,
+    data: *const u8,
+    item: *mut CFTypeRef,
+) -> OSStatus {
     let value = match length {
         0 => Vec::new(),
         // SAFETY: the caller's guarantee.
@@ -256,6 +271,35 @@ pub unsafe extern "C" fn SecKeychainItemCreateFromContent(
         unsafe { item.write(new_item(identity)) };
     }
     SUCCESS
+}
+
+/// `OSStatus SecKeychainAddGenericPassword(SecKeychainRef, UInt32, const char
+/// *service, UInt32, const char *account, UInt32, const void *password,
+/// SecKeychainItemRef *)`.
+///
+/// # Safety
+///
+/// The names and the password are null or readable for their lengths, and
+/// `item` null or writable.
+pub unsafe extern "C" fn SecKeychainAddGenericPassword(
+    _keychain: CFTypeRef,
+    service_length: u32,
+    service: *const u8,
+    account_length: u32,
+    account: *const u8,
+    length: u32,
+    password: *const u8,
+    item: *mut CFTypeRef,
+) -> OSStatus {
+    if password.is_null() && length != 0 {
+        return PARAM;
+    }
+    // SAFETY: the caller's guarantee, for each.
+    unsafe {
+        let identity =
+            Identity::generic(text(service, service_length), text(account, account_length));
+        add_item(identity, length, password, item)
+    }
 }
 
 /// # Safety
@@ -304,6 +348,7 @@ pub unsafe extern "C" fn SecKeychainItemCopyKeychain(
 exports::exports! {
     functions {
         "SecKeychainAddCallback" => SecKeychainAddCallback,
+        "SecKeychainAddGenericPassword" => SecKeychainAddGenericPassword,
         "SecKeychainCopyDefault" => SecKeychainCopyDefault,
         "SecKeychainFindGenericPassword" => SecKeychainFindGenericPassword,
         "SecKeychainGetStatus" => SecKeychainGetStatus,
