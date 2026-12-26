@@ -1462,14 +1462,66 @@ unsafe extern "C" fn uppercase_with_locale(receiver: Id, _sel: Sel, locale: Id) 
     unsafe { recased(receiver, locale, api::CFStringUppercase) }
 }
 
-unsafe extern "C" fn compare(receiver: Id, _sel: Sel, other: Id) -> isize {
+/// `NSLiteralSearch`: do not take canonically equivalent characters as equal.
+const LITERAL_SEARCH: usize = 2;
+
+/// `NSStringCompareOptions` as `CFStringCompareFlags`, which say the opposite
+/// about canonical equivalence and agree on the rest.
+fn compare_flags(options: usize) -> u64 {
+    match options & LITERAL_SEARCH {
+        0 => options as u64 | corefoundation::api::COMPARE_NONLITERAL,
+        _ => (options & !LITERAL_SEARCH) as u64,
+    }
+}
+
+unsafe extern "C" fn compare(receiver: Id, sel: Sel, other: Id) -> isize {
     // SAFETY: two `NSString`s, or nil.
     let (a, b) = unsafe { (bytes(receiver), bytes(other)) };
-    match a.cmp(&b) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
+    match a.is_ascii() && b.is_ascii() {
+        true => a.cmp(&b) as isize,
+        // SAFETY: as above.
+        false => unsafe { compare_options(receiver, sel, other, 0) },
     }
+}
+
+/// The characters, in UTF-16 whatever the string stores.
+///
+/// # Safety
+///
+/// As [`bytes`].
+unsafe fn utf16(receiver: Id) -> Vec<u16> {
+    // SAFETY: the caller's guarantee.
+    match unsafe { corefoundation::string::as_string(receiver as CFTypeRef) } {
+        Some(string) => string.utf16(),
+        None => unsafe { subclass_units(receiver) }.unwrap_or_default(),
+    }
+}
+
+/// `-compare:options:`
+unsafe extern "C" fn compare_options(receiver: Id, _sel: Sel, other: Id, options: usize) -> isize {
+    // SAFETY: two `NSString`s, or nil.
+    let (a, b) = unsafe { (utf16(receiver), utf16(other)) };
+    corefoundation::api::compare_units(&a, &b, compare_flags(options)) as isize
+}
+
+/// `-compare:options:range:`, the range being of the receiver.
+unsafe extern "C" fn compare_options_range(
+    receiver: Id,
+    _sel: Sel,
+    other: Id,
+    options: usize,
+    range: NSRange,
+) -> isize {
+    // SAFETY: two `NSString`s, or nil.
+    let (a, b) = unsafe { (utf16(receiver), utf16(other)) };
+    let end = range.location.checked_add(range.length);
+    let Some(compared) = end.and_then(|end| a.get(range.location..end)) else {
+        objc::fail!(
+            "NSRangeException: -[NSString compare:options:range:]: {range:?} past length {}",
+            a.len()
+        );
+    };
+    corefoundation::api::compare_units(compared, &b, compare_flags(options)) as isize
 }
 
 fn ordering(order: std::cmp::Ordering) -> isize {
@@ -2073,6 +2125,8 @@ pub(crate) fn install() {
         "precomposedStringWithCompatibilityMapping" => precomposed_compatibility, c"@16@0:8";
         "decomposedStringWithCompatibilityMapping" => decomposed_compatibility, c"@16@0:8";
         "compare:" => compare, c"q24@0:8@16";
+        "compare:options:" => compare_options, c"q32@0:8@16Q24";
+        "compare:options:range:" => compare_options_range, c"q48@0:8@16Q24{_NSRange=QQ}32";
         "caseInsensitiveCompare:" => case_insensitive_compare, c"q24@0:8@16";
         "localizedCaseInsensitiveCompare:" => case_insensitive_compare, c"q24@0:8@16";
         "localizedCompare:" => localized_compare, c"q24@0:8@16";
