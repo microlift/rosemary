@@ -202,6 +202,10 @@ impl NativeDylibProvider {
     /// `prefix`, and never `dlopen` one. Unlike [`deny_prefix`](Self::deny_prefix)
     /// this is about where a symbol is imported *from*, so a host framework can
     /// be kept out wholesale.
+    ///
+    /// What such a library only re-exports is still answered: an umbrella
+    /// framework passes on libSystem's `exp2`, and a linker may record the
+    /// umbrella as where it came from.
     pub fn deny_library_prefix(&mut self, prefix: &str) -> &mut Self {
         self.deny_library_prefixes.push(prefix.to_string());
         self
@@ -211,6 +215,25 @@ impl NativeDylibProvider {
         self.deny_library_prefixes
             .iter()
             .any(|p| install_name.starts_with(p.as_str()))
+    }
+
+    /// Whether the image that defines `found` is one of the refused libraries.
+    fn defined_in_a_denied_library(&self, found: Resolved) -> bool {
+        // SAFETY: zero is a valid `Dl_info`, and `dladdr` only reads the address
+        // as a key.
+        let info = unsafe {
+            let mut info: libc::Dl_info = core::mem::zeroed();
+            match libc::dladdr(found.addr as usize as *const _, &mut info) {
+                0 => return true,
+                _ => info,
+            }
+        };
+        if info.dli_fname.is_null() {
+            return true;
+        }
+        // SAFETY: `dladdr` succeeded, so this is the image's NUL-terminated path.
+        let image = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
+        self.library_denied(&image.to_string_lossy())
     }
 
     /// Drop the default denylist.
@@ -322,7 +345,9 @@ impl SymbolProvider for NativeDylibProvider {
             .install_name()
             .is_some_and(|n| self.library_denied(n))
         {
-            return None;
+            return self
+                .lookup(sym.name)
+                .filter(|found| !self.defined_in_a_denied_library(*found));
         }
         if let Some(hit) = self.cache.borrow().get(sym.name) {
             return *hit;
