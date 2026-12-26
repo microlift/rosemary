@@ -752,6 +752,22 @@ pub(crate) fn front_to_back() -> Vec<Id> {
     windows
 }
 
+/// `-orderedIndex`: from one, the shown windows front to back and then the
+/// rest. A panel has no place among them.
+unsafe extern "C" fn ordered_index(receiver: Id, _sel: Sel) -> isize {
+    let panel = objc::class::lookup(c"NSPanel");
+    let hidden = all().into_iter().filter(|w| !is_shown(*w));
+    front_to_back()
+        .into_iter()
+        .chain(hidden)
+        .filter(|w| {
+            // SAFETY: a live window of this crate's.
+            !panel.is_some_and(|p| unsafe { corefoundation::base::is_kind_of(w.cast(), p) })
+        })
+        .position(|w| w == receiver)
+        .map_or(isize::MAX, |at| at as isize + 1)
+}
+
 /// Every window this crate has made, most recent last.
 pub fn all() -> Vec<Id> {
     WINDOWS
@@ -4106,6 +4122,18 @@ unsafe extern "C" fn is_full_screen(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).fullscreen != 0) as u8
 }
 
+/// `-setIsMiniaturized:`, `-miniaturize:` and `-deminiaturize:` by a flag.
+unsafe extern "C" fn set_is_miniaturized(receiver: Id, _sel: Sel, value: u8) {
+    let name = match value != 0 {
+        true => "miniaturize:",
+        false => "deminiaturize:",
+    };
+    // SAFETY: `void (id, SEL, id)`, both.
+    unsafe {
+        objc::msg_send!(receiver, objc::sel::get(name), std::ptr::null_mut() => Id; ());
+    }
+}
+
 unsafe extern "C" fn is_miniaturized(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).miniaturized != 0) as u8
 }
@@ -4988,6 +5016,7 @@ pub(crate) fn install() {
         "setShowsResizeIndicator:" => ignored_flag, c"v20@0:8c16";
         "standardWindowButton:" => standard_window_button, c"@24@0:8Q16";
         "windowNumber" => window_number, c"q16@0:8";
+        "orderedIndex" => ordered_index, c"q16@0:8";
         "setTitlebarAppearsTransparent:" => set_titlebar_transparent, c"v20@0:8c16";
         "titlebarAppearsTransparent" => titlebar_transparent, c"c16@0:8";
         "setTitleVisibility:" => set_title_visibility, c"v24@0:8q16";
@@ -5058,6 +5087,7 @@ pub(crate) fn install() {
         "performMiniaturize:" => miniaturize, c"v24@0:8@16";
         "deminiaturize:" => deminiaturize, c"v24@0:8@16";
         "isMiniaturized" => is_miniaturized, c"c16@0:8";
+        "setIsMiniaturized:" => set_is_miniaturized, c"v20@0:8c16";
         "isZoomed" => is_zoomed, c"c16@0:8";
         "center" => ignored, c"v16@0:8";
         "display" => display_window, c"v16@0:8";
