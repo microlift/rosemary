@@ -1,4 +1,6 @@
-use std::cell::{Cell, RefCell};
+#[cfg(target_os = "linux")]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -134,7 +136,7 @@ fn start() -> Result<Engine, String> {
     })
 }
 
-/// GTK's Vulkan initialization can exceed app fiber stacks.
+/// WebKit and GTK can both probe graphics drivers on a small app fiber.
 pub(crate) fn with_large_stack<T>(f: impl FnOnce() -> T) -> std::io::Result<T> {
     #[cfg(target_os = "linux")]
     if !pthread_stack_has_room() {
@@ -309,11 +311,6 @@ fn pthread_stack_has_room() -> bool {
     let marker = 0u8;
     let here = std::ptr::addr_of!(marker) as usize;
     (base..end).contains(&here) && here - base >= HOST_STACK_SIZE
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn with_large_stack<T>(f: impl FnOnce() -> T) -> std::io::Result<T> {
-    Ok(f())
 }
 
 /// The app ID of the Flatpak sandbox this process runs in, if it runs in one.

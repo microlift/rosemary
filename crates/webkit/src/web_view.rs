@@ -1093,13 +1093,7 @@ fn make_window(engine: &Engine, gtk: Ptr, width: c_int, height: c_int) -> Option
         (api.gtk_widget_grab_focus)(gtk);
         // Realized, the window has its `wl_surface`, whose id is what the
         // compositor knows it by; presented, it becomes a toplevel.
-        if let Err(error) = engine::with_large_stack(|| (api.gtk_widget_realize)(window)) {
-            engine::warn_once(&format!(
-                "could not allocate a larger stack for GTK: {error}"
-            ));
-            (api.gtk_window_destroy)(window);
-            return None;
-        }
+        (api.gtk_widget_realize)(window);
         let surface = (api.gtk_native_get_surface)((api.gtk_widget_get_native)(window));
         let proxy = match surface.is_null() {
             true => std::ptr::null_mut(),
@@ -1196,20 +1190,28 @@ unsafe extern "C" fn init_with_frame_configuration(
     let mut gtk = std::ptr::null_mut();
     let mut window = None;
     if let Some(engine) = engine::get() {
-        // SAFETY: a configuration, made or retained above.
-        gtk = unsafe { make_gtk_view(engine, configuration, id) };
-        if !gtk.is_null() {
-            window = make_window(
-                engine,
-                gtk,
-                frame.size.width.round() as c_int,
-                frame.size.height.round() as c_int,
-            );
-            if window.is_none() {
-                engine::warn_once(
-                    "a web view's GTK window has no Wayland surface; it will not show",
+        // WebKit can probe EGL and Vulkan in g_object_new before GTK
+        // probes Vulkan again when it realizes the window.
+        if let Err(error) = engine::with_large_stack(|| {
+            // SAFETY: a configuration, made or retained above.
+            gtk = unsafe { make_gtk_view(engine, configuration, id) };
+            if !gtk.is_null() {
+                window = make_window(
+                    engine,
+                    gtk,
+                    frame.size.width.round() as c_int,
+                    frame.size.height.round() as c_int,
                 );
+                if window.is_none() {
+                    engine::warn_once(
+                        "a web view's GTK window has no Wayland surface; it will not show",
+                    );
+                }
             }
+        }) {
+            engine::warn_once(&format!(
+                "could not allocate a larger stack for WebKit: {error}"
+            ));
         }
     }
     let (window, surface) = window.unwrap_or((std::ptr::null_mut(), 0));
@@ -2249,6 +2251,17 @@ mod tests {
     #[test]
     #[ignore = "requires WebKitGTK and a private compositor; run alone"]
     fn load_request_sends_custom_headers_to_http_server() {
+        // Studio creates web views on a 256 KiB fiber. Run the whole
+        // request on one thread so GTK keeps its thread affinity.
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(check_request_headers)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_request_headers() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::time::{Duration, Instant};
