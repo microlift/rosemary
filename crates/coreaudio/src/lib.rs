@@ -830,6 +830,7 @@ exports::exports! {
         "AudioHardwareUnload" => hal::AudioHardwareUnload,
         "AudioHardwareGetPropertyInfo" => hal::AudioHardwareGetPropertyInfo,
         "AudioHardwareGetProperty" => hal::AudioHardwareGetProperty,
+        "AudioHardwareRemovePropertyListener" => hal::AudioHardwareRemovePropertyListener,
         "AudioHardwareAddPropertyListener" => hal::AudioHardwareAddPropertyListener,
         "AudioDeviceGetPropertyInfo" => hal::AudioDeviceGetPropertyInfo,
         "AudioDeviceGetProperty" => hal::AudioDeviceGetProperty,

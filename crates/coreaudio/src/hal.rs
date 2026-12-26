@@ -1045,6 +1045,19 @@ pub unsafe extern "C" fn AudioHardwareAddPropertyListener(
     }
 }
 
+/// `OSStatus AudioHardwareRemovePropertyListener(AudioHardwarePropertyID,
+/// AudioHardwarePropertyListenerProc)`, for what
+/// [`AudioHardwareAddPropertyListener`] accepted.
+pub unsafe extern "C" fn AudioHardwareRemovePropertyListener(
+    _selector: u32,
+    listener: *const c_void,
+) -> i32 {
+    match listener.is_null() {
+        true => crate::status::PARAM_ERROR,
+        false => SUCCESS,
+    }
+}
+
 /// `OSStatus AudioDeviceGetPropertyInfo(AudioDeviceID, UInt32 inChannel,
 /// Boolean isInput, AudioDevicePropertyID, UInt32 *, Boolean *)`
 ///
