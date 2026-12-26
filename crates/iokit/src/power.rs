@@ -93,6 +93,23 @@ pub unsafe extern "C" fn IOPMAssertionCreateWithName(
     unsafe { grant(assertion) }
 }
 
+/// `IOReturn IOPMAssertionDeclareUserActivity(CFStringRef name,
+/// IOPMUserActiveType, IOPMAssertionID *)`, granted as above. An identifier
+/// passed in is an earlier declaration to renew, and is kept.
+pub unsafe extern "C" fn IOPMAssertionDeclareUserActivity(
+    _name: CFTypeRef,
+    _kind: u32,
+    assertion: *mut u32,
+) -> i32 {
+    // SAFETY: the caller's in and out parameter.
+    unsafe {
+        match assertion.as_ref() {
+            Some(held) if *held != 0 => 0,
+            _ => grant(assertion),
+        }
+    }
+}
+
 /// # Safety
 ///
 /// `assertion` is null or writable.
@@ -126,6 +143,7 @@ pub unsafe extern "C" fn IOPMAssertionRelease(_assertion: u32) -> i32 {
 exports::exports! {
     functions {
         "IOPMAssertionCreateWithDescription" => IOPMAssertionCreateWithDescription,
+        "IOPMAssertionDeclareUserActivity" => IOPMAssertionDeclareUserActivity,
         "IOPMAssertionCreateWithName" => IOPMAssertionCreateWithName,
         "IOPMCopyCPUPowerStatus" => IOPMCopyCPUPowerStatus,
         "IOPMAssertionRelease" => IOPMAssertionRelease,

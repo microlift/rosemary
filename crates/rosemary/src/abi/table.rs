@@ -2042,6 +2042,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("IORegistryEntryFromPath", U32, U32, P),
     sig!("IORegistryEntrySearchCFProperty", P, U32, P, P, P, U32),
     sig!("IORegistryEntryGetParentEntry", I32, U32, P, P),
+    sig!("IORegistryEntryGetChildEntry", I32, U32, P, P),
+    sig!("IOKitWaitQuiet", I32, U32, P),
+    sig!("IOServiceAuthorize", I32, U32, U32),
+    sig!("IOHIDUserDeviceCreateWithProperties", P, P, P, U32),
     // `kern_return_t IOServiceAddMatchingNotification(IONotificationPortRef,
     // const io_name_t, CFDictionaryRef, IOServiceMatchingCallback, void *refCon,
     // io_iterator_t *)`. The callback is `void (*)(void *, io_iterator_t)`.

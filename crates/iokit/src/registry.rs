@@ -265,6 +265,23 @@ pub unsafe extern "C" fn IORegistryEntryGetParentEntry(
     NO_DEVICE
 }
 
+/// `kern_return_t IORegistryEntryGetChildEntry(entry, plane, child)`: the
+/// entries here have no children.
+pub unsafe extern "C" fn IORegistryEntryGetChildEntry(
+    entry: IoObject,
+    plane: *const c_char,
+    child: *mut IoObject,
+) -> KernReturn {
+    // SAFETY: the same out parameter, with the same answer.
+    unsafe { IORegistryEntryGetParentEntry(entry, plane, child) }
+}
+
+/// `kern_return_t IOKitWaitQuiet(mach_port_t, mach_timespec_t *)`: no driver is
+/// ever still matching here.
+pub extern "C" fn IOKitWaitQuiet(_port: u32, _timeout: *const c_void) -> KernReturn {
+    SUCCESS
+}
+
 pub unsafe extern "C" fn IORegistryEntryGetRegistryEntryID(
     entry: IoObject,
     id: *mut u64,
@@ -682,6 +699,23 @@ pub unsafe extern "C" fn IOServiceOpen(
     UNSUPPORTED
 }
 
+/// `kern_return_t IOServiceAuthorize(io_service_t, uint32_t options)`: refused,
+/// as [`IOServiceOpen`] would refuse what it asks leave for.
+pub extern "C" fn IOServiceAuthorize(_service: IoObject, _options: u32) -> KernReturn {
+    UNSUPPORTED
+}
+
+/// `IOHIDUserDeviceRef IOHIDUserDeviceCreateWithProperties(CFAllocatorRef,
+/// CFDictionaryRef, IOOptionBits)`: null, as macOS answers a process without
+/// the entitlement to make virtual devices.
+pub extern "C" fn IOHIDUserDeviceCreateWithProperties(
+    _allocator: CFTypeRef,
+    _properties: CFTypeRef,
+    _options: u32,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
 /// `kIOReturnNotOpen`
 const NOT_OPEN: IOReturn = 0xe000_02cdu32 as i32;
 
@@ -831,6 +865,10 @@ exports::exports! {
         "IOObjectRetain" => IOObjectRetain,
         "IOObjectIsEqualTo" => IOObjectIsEqualTo,
         "IORegistryEntryFromPath" => IORegistryEntryFromPath,
+        "IORegistryEntryGetChildEntry" => IORegistryEntryGetChildEntry,
+        "IOKitWaitQuiet" => IOKitWaitQuiet,
+        "IOServiceAuthorize" => IOServiceAuthorize,
+        "IOHIDUserDeviceCreateWithProperties" => IOHIDUserDeviceCreateWithProperties,
         "IORegistryEntryGetParentEntry" => IORegistryEntryGetParentEntry,
         "IORegistryEntryGetRegistryEntryID" => IORegistryEntryGetRegistryEntryID,
         "IORegistryEntryCreateCFProperty" => IORegistryEntryCreateCFProperty,
