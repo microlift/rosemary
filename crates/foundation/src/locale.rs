@@ -225,6 +225,27 @@ fn preferred_languages_array() -> corefoundation::base::CFTypeRef {
     array
 }
 
+/// The language codes of ISO 639, as macOS lists them.
+const LANGUAGE_CODES: &str = include_str!("iso639.txt");
+
+/// `+ISOLanguageCodes`.
+unsafe extern "C" fn iso_language_codes(_class: Id, _sel: Sel) -> Id {
+    use corefoundation::base::CFTypeRef;
+    let codes: Vec<CFTypeRef> = LANGUAGE_CODES
+        .split_whitespace()
+        .map(|code| crate::string::from_str(code) as CFTypeRef)
+        .collect();
+    let policy = corefoundation::callbacks::Policy::from_type_callbacks();
+    let array = corefoundation::collections::new_array(&codes, policy, false);
+    // SAFETY: fresh objects this call owns, the strings now held by the array.
+    unsafe {
+        for code in codes {
+            corefoundation::api::CFRelease(code);
+        }
+        corefoundation::api::CFAutorelease(array) as Id
+    }
+}
+
 /// `+localeWithLocaleIdentifier:`.
 unsafe extern "C" fn locale_with_identifier(_class: Id, _sel: Sel, identifier: Id) -> Id {
     if identifier.is_null() {
@@ -623,6 +644,7 @@ pub(crate) fn install() {
         "autoupdatingCurrentLocale" => current_locale, c"@16@0:8";
         "systemLocale" => current_locale, c"@16@0:8";
         "preferredLanguages" => preferred_languages, c"@16@0:8";
+        "ISOLanguageCodes" => iso_language_codes, c"@16@0:8";
     });
     methods!(class, {
         "initWithLocaleIdentifier:" => init_with_identifier, c"@24@0:8@16";
