@@ -171,6 +171,30 @@ unsafe extern "C" fn is_equal_to_array(receiver: Id, _sel: Sel, other: Id) -> bo
             .all(|(v, w)| a.policy.equal(*v, *w))
 }
 
+/// `-isEqual:` of an array.
+unsafe extern "C" fn array_is_equal(receiver: Id, sel: Sel, other: Id) -> bool {
+    // SAFETY: the caller's objects; one that is no array is not equal.
+    receiver == other || unsafe { is_equal_to_array(receiver, sel, other) }
+}
+
+/// `-isEqual:` of a dictionary.
+unsafe extern "C" fn dictionary_is_equal(receiver: Id, sel: Sel, other: Id) -> bool {
+    // SAFETY: as `array_is_equal`.
+    receiver == other || unsafe { is_equal_to_dictionary(receiver, sel, other) }
+}
+
+/// `-isEqual:` of a set.
+unsafe extern "C" fn set_is_equal(receiver: Id, sel: Sel, other: Id) -> bool {
+    // SAFETY: as `array_is_equal`.
+    receiver == other || unsafe { set_is_equal_to_set(receiver, sel, other) } != 0
+}
+
+/// `-hash` of a collection, which is its count on macOS too.
+unsafe extern "C" fn count_as_hash(receiver: Id, _sel: Sel) -> usize {
+    // SAFETY: `NSUInteger (id, SEL)`, which every collection answers.
+    unsafe { objc::msg_send!(receiver, objc::sel::get("count"); usize) }
+}
+
 unsafe extern "C" fn sorted_array_using_selector(receiver: Id, _sel: Sel, compare: Sel) -> Id {
     // SAFETY: an array.
     let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
@@ -3136,6 +3160,8 @@ pub(crate) fn install() {
         "isSupersetOfSet:" => set_is_superset, c"c24@0:8@16";
         "isSubsetOfSet:" => set_is_subset, c"c24@0:8@16";
         "isEqualToSet:" => set_is_equal_to_set, c"c24@0:8@16";
+        "isEqual:" => set_is_equal, c"B24@0:8@16";
+        "hash" => count_as_hash, c"Q16@0:8";
         "countByEnumeratingWithState:objects:count:" => set_enumerate, c"Q40@0:8^{?=Q^@^QQ5}16^@24Q32";
         "copy" => set_copy, c"@16@0:8";
         "copyWithZone:" => set_copy_with_zone, c"@24@0:8^v16";
@@ -3190,6 +3216,8 @@ pub(crate) fn install() {
         "componentsJoinedByString:" => components_joined_by_string, c"@24@0:8@16";
         "valueForKey:" => array_value_for_key, c"@24@0:8@16";
         "isEqualToArray:" => is_equal_to_array, c"B24@0:8@16";
+        "isEqual:" => array_is_equal, c"B24@0:8@16";
+        "hash" => count_as_hash, c"Q16@0:8";
         "sortedArrayUsingSelector:" => sorted_array_using_selector, c"@24@0:8:16";
         "sortedArrayUsingComparator:" => sorted_array_using_comparator, c"@24@0:8@?16";
         "sortedArrayUsingFunction:context:" => sorted_array_using_function, c"@32@0:8^?16^v24";
@@ -3266,6 +3294,8 @@ pub(crate) fn install() {
         "allKeysForObject:" => all_keys_for_object, c"@24@0:8@16";
         "objectsForKeys:notFoundMarker:" => objects_for_keys_not_found_marker, c"@32@0:8@16@24";
         "isEqualToDictionary:" => is_equal_to_dictionary, c"B24@0:8@16";
+        "isEqual:" => dictionary_is_equal, c"B24@0:8@16";
+        "hash" => count_as_hash, c"Q16@0:8";
         "keyEnumerator" => key_enumerator, c"@16@0:8";
         "objectEnumerator" => dictionary_object_enumerator, c"@16@0:8";
         "countByEnumeratingWithState:objects:count:" => dictionary_enumerate, c"Q40@0:8^{?=Q^@^QQ5}16^@24Q32";
