@@ -33,11 +33,9 @@ impl Emitter {
                 let result = instruction
                     .result
                     .ok_or_else(|| emission("composite extract has no result"))?;
-                let ty = self.type_id(&function.values[result.0 as usize])?;
+                let member = &function.values[result.0 as usize];
                 let composite = self.operand(composite, values)?;
-                self.builder
-                    .composite_extract(ty, result_id, composite, [*index])
-                    .map_err(build_error)?;
+                self.extract(member, result_id, composite, &mut vec![*index])?;
             }
             InstructionKind::CompositeInsert {
                 composite,
@@ -47,9 +45,13 @@ impl Emitter {
                 let result = instruction
                     .result
                     .ok_or_else(|| emission("composite insert has no result"))?;
-                let ty = self.type_id(&function.values[result.0 as usize])?;
+                let aggregate = &function.values[result.0 as usize];
+                let ty = self.type_id(aggregate)?;
                 let composite = self.operand(composite, values)?;
                 let object = self.operand(object, values)?;
+                if let Some(members) = members_around_an_array(aggregate, *index) {
+                    return self.rebuild(ty, result_id, composite, object, *index, &members);
+                }
                 self.builder
                     .composite_insert(ty, result_id, object, composite, [*index])
                     .map_err(build_error)?;
@@ -155,4 +157,76 @@ impl Emitter {
         }
         Ok(())
     }
+
+    /// The member of `composite` at `path`, of type `member`.
+    ///
+    /// An array is taken out by element: a structure that a buffer also holds
+    /// has C arrays in SPIRV-Cross's Metal, which do not convert to the array
+    /// type it gives values.
+    fn extract(
+        &mut self,
+        member: &Type,
+        result_id: Option<u32>,
+        composite: u32,
+        path: &mut Vec<u32>,
+    ) -> Result<u32, TranslateError> {
+        let ty = self.type_id(member)?;
+        let Type::Array { element, count } = member else {
+            return self
+                .builder
+                .composite_extract(ty, result_id, composite, path.iter().copied())
+                .map_err(build_error);
+        };
+        let mut elements = Vec::with_capacity(*count as usize);
+        for position in 0..*count {
+            path.push(position);
+            elements.push(self.extract(element, None, composite, path)?);
+            path.pop();
+        }
+        self.builder
+            .composite_construct(ty, result_id, elements)
+            .map_err(build_error)
+    }
+
+    /// A copy of `composite` with `object` for its member `index`, as one
+    /// construction of all of them.
+    fn rebuild(
+        &mut self,
+        ty: u32,
+        result_id: Option<u32>,
+        composite: u32,
+        object: u32,
+        index: u32,
+        members: &[Type],
+    ) -> Result<(), TranslateError> {
+        let members = (0..)
+            .zip(members)
+            .map(|(position, member)| {
+                if position == index {
+                    return Ok(object);
+                }
+                self.extract(member, None, composite, &mut vec![position])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.builder
+            .composite_construct(ty, result_id, members)
+            .map_err(build_error)?;
+        Ok(())
+    }
+}
+
+/// The member types of `aggregate`, if its member `index` is an array.
+///
+/// SPIRV-Cross, which MoltenVK compiles shaders with, writes the insertion of
+/// one as a C array assignment, which is no Metal. It constructs around an
+/// array element by element.
+fn members_around_an_array(aggregate: &Type, index: u32) -> Option<Vec<Type>> {
+    let members: Vec<Type> = match aggregate {
+        Type::Struct(structure) => structure.fields.iter().map(|f| f.ty.clone()).collect(),
+        Type::Array { element, count } if matches!(**element, Type::Array { .. }) => {
+            vec![(**element).clone(); *count as usize]
+        }
+        _ => return None,
+    };
+    matches!(members.get(index as usize)?, Type::Array { .. }).then_some(members)
 }
