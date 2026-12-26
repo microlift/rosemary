@@ -2674,6 +2674,11 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("chdir", I32, P),
     sig!("fchdir", I32, I32),
     sig!("chmod", I32, P, U32),
+    sig!("lchmod", I32, P, U32),
+    sig!("ftok", I32, P, I32),
+    sig!("getwd", P, P),
+    sig!("renamex_np", I32, P, P, U32),
+    sig!("catopen", P, P, I32),
     // `filesec_t` is opaque; `chmodx_np` and the `statx_np` family take one
     // after the path or descriptor and the `struct stat`.
     sig!("chmodx_np", I32, P, P),

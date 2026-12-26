@@ -361,6 +361,75 @@ pub unsafe extern "C" fn chmod(path: *const c_char, mode: libc::mode_t) -> c_int
     })
 }
 
+/// `int lchmod(const char *, mode_t)`
+///
+/// # Safety
+///
+/// `path` is a NUL-terminated string.
+pub unsafe extern "C" fn lchmod(path: *const c_char, mode: libc::mode_t) -> c_int {
+    // SAFETY: the caller's.
+    unsafe {
+        fchmodat(
+            crate::stat::DARWIN_AT_FDCWD,
+            path,
+            mode,
+            DARWIN_AT_SYMLINK_NOFOLLOW,
+        )
+    }
+}
+
+/// `key_t ftok(const char *, int)`: made of the file's identity, so of the
+/// guest's file and not the host's at the same path.
+///
+/// # Safety
+///
+/// `path` is a NUL-terminated string.
+pub unsafe extern "C" fn ftok(path: *const c_char, id: c_int) -> libc::key_t {
+    with_fallback(path, |path| {
+        // SAFETY: a NUL-terminated host path.
+        let key = unsafe { libc::ftok(path, id) };
+        (key, key != -1)
+    })
+}
+
+/// `char *getwd(char *)`
+///
+/// # Safety
+///
+/// `buffer` is writable for `MAXPATHLEN` bytes.
+pub unsafe extern "C" fn getwd(buffer: *mut c_char) -> *mut c_char {
+    // SAFETY: the caller's.
+    unsafe { getcwd(buffer, DARWIN_PATH_MAX as libc::size_t) }
+}
+
+/// `nl_catd catopen(const char *, int)`
+///
+/// FIXME (ACCURACY): a name without a slash is looked for along `NLSPATH` and
+/// in the system's message catalogs, which a prefix has none of.
+///
+/// # Safety
+///
+/// `name` is a NUL-terminated string.
+#[cfg(target_os = "macos")]
+pub unsafe extern "C" fn catopen(name: *const c_char, flag: c_int) -> *mut c_void {
+    unsafe extern "C" {
+        fn catopen(name: *const c_char, flag: c_int) -> *mut c_void;
+    }
+    const FAILED: *mut c_void = usize::MAX as *mut c_void;
+    // SAFETY: the caller's string.
+    if name.is_null() || !unsafe { CStr::from_ptr(name) }.to_bytes().contains(&b'/') {
+        crate::errno::set(libc::ENOENT);
+        return FAILED;
+    }
+    with_fallback(name, |path| {
+        // SAFETY: a NUL-terminated host path.
+        let catalog = unsafe { catopen(path, flag) };
+        (catalog, catalog != FAILED)
+    })
+}
+
+const DARWIN_AT_SYMLINK_NOFOLLOW: c_int = 0x20;
+
 /// `int fchmodat(int fd, const char *path, mode_t mode, int flag)`
 ///
 /// Darwin spells `AT_FDCWD` and `AT_SYMLINK_NOFOLLOW` its own way; any other
@@ -376,7 +445,6 @@ pub unsafe extern "C" fn fchmodat(
     mode: libc::mode_t,
     flag: c_int,
 ) -> c_int {
-    const DARWIN_AT_SYMLINK_NOFOLLOW: c_int = 0x20;
     if flag & !DARWIN_AT_SYMLINK_NOFOLLOW != 0 {
         crate::errno::set(libc::EINVAL);
         return -1;
@@ -815,6 +883,17 @@ pub unsafe extern "C" fn clonefile(from: *const c_char, to: *const c_char, flags
     unsafe { clonefileat(here, from, here, to, flags) }
 }
 
+/// `int renamex_np(const char *, const char *, unsigned int)`
+///
+/// # Safety
+///
+/// Both paths are NUL-terminated strings.
+pub unsafe extern "C" fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> c_int {
+    let here = crate::stat::DARWIN_AT_FDCWD;
+    // SAFETY: the caller's.
+    unsafe { renameatx_np(here, from, here, to, flags) }
+}
+
 /// `int renameatx_np(int, const char *, int, const char *, unsigned int)`
 ///
 /// `RENAME_SWAP` and `RENAME_EXCL` are Linux's `RENAME_EXCHANGE` and
@@ -898,7 +977,17 @@ pub unsafe extern "C" fn renameatx_np(
         // SAFETY: two NUL-terminated host paths.
         unsafe { libc::rename(from.as_ptr(), to.as_ptr()) }
     }
-    #[cfg(not(any(target_os = "linux", windows, target_os = "freebsd")))]
+    #[cfg(target_os = "macos")]
+    // SAFETY: two NUL-terminated host paths, and the flags checked above.
+    unsafe {
+        libc::renamex_np(from.as_ptr(), to.as_ptr(), flags)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        windows,
+        target_os = "freebsd",
+        target_os = "macos"
+    )))]
     {
         if flags != 0 {
             crate::errno::set(libc::ENOTSUP);
@@ -1542,6 +1631,12 @@ exports::exports! {
         "lchflags" => lchflags,
         "mkstemp" => mkstemp,
         "mkstemps" => mkstemps,
+        "lchmod" => lchmod,
+        #[cfg(target_os = "macos")]
+        "catopen" => catopen,
+        "ftok" => ftok,
+        "getwd" => getwd,
+        "renamex_np" => renamex_np,
         "mkdtemp" => mkdtemp,
         "mkdtempat_np" => mkdtempat_np,
         "mkpath_np" => mkpath_np,
