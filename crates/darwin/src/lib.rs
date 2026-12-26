@@ -128,6 +128,7 @@ pub mod tls;
 pub mod translation;
 pub mod ulock;
 mod unfair_lock;
+mod unprefixed;
 #[cfg(not(target_os = "macos"))]
 pub mod utmpx;
 pub mod uuid;
@@ -286,6 +287,7 @@ fn guest_host_symbol(symbol: &str, find: fn(&str) -> Option<u64>) -> Option<u64>
         || strict::enabled()
         || !host_fallback_allowed(name)
         || stdio_refuses(name)
+        || unprefixed::refuses(name)
     {
         return None;
     }
@@ -297,7 +299,7 @@ fn guest_host_symbol(symbol: &str, find: fn(&str) -> Option<u64>) -> Option<u64>
 pub fn deny_host_fallback(provider: &mut machish::resolve::NativeDylibProvider) {
     divergent::deny_in(provider);
     if libc_backend::using_builtin() {
-        for name in stdio::REFUSED {
+        for name in stdio::REFUSED.iter().chain(unprefixed::REFUSED) {
             provider.deny(&format!("_{name}"));
         }
     }
@@ -318,7 +320,11 @@ pub fn shim_symbol(symbol: &str) -> Option<u64> {
     if let Some(addr) = implemented_variant(symbol, implemented) {
         return Some(addr);
     }
-    if divergent::contains(name) || !host_fallback_allowed(name) || stdio_refuses(name) {
+    if divergent::contains(name)
+        || !host_fallback_allowed(name)
+        || stdio_refuses(name)
+        || unprefixed::refuses(name)
+    {
         return None;
     }
     host_symbol(name)
@@ -331,6 +337,10 @@ pub fn refusal(symbol: &str) -> String {
         Some(why) => format!("{symbol}: no Darwin-compatible implementation on this host: {why}"),
         None if stdio_refuses(name) => format!(
             "{symbol}: not implemented by the builtin stdio, and the host's cannot use its streams"
+        ),
+        None if unprefixed::refuses(name) => format!(
+            "{symbol}: not implemented by the builtin libc, and the host's would not see the \
+             guest's file system"
         ),
         None if strict::enabled() && host_symbol(name).is_some() => format!(
             "{symbol}: nothing in this tree implements it, and {} withdraws the host's own",
