@@ -748,6 +748,35 @@ fn a_device_without_vulkan_refuses_resources() {
     }
 }
 
+/// A kernel's own limit is its pipeline's, and one no device could honor
+/// makes no pipeline.
+#[test]
+fn a_kernel_pipeline_reports_the_thread_limit_it_declares() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let pipeline_of = |limit: u32| {
+        let source =
+            format!("[[max_total_threads_per_threadgroup({limit})]] kernel void clear() {{}}");
+        let library = source_library(device, &source);
+        assert!(!library.is_null());
+        let name = foundation::string::from_str("clear");
+        let mut error = std::ptr::null_mut();
+        // SAFETY: a library, and a function of it, this test made.
+        let pipeline = unsafe {
+            let function = new_function_with_name(library, std::ptr::null(), name);
+            new_compute_pipeline(device, std::ptr::null(), function, &mut error)
+        };
+        assert_eq!(pipeline.is_null(), !error.is_null());
+        pipeline
+    };
+    // SAFETY: the pipeline made above.
+    let limit = unsafe { send_number_result(pipeline_of(48), "maxTotalThreadsPerThreadgroup") };
+    assert_eq!(limit, 48);
+    assert!(pipeline_of(i32::MAX as u32).is_null());
+}
+
 /// The whole compute path on a real device: translate, create a pipeline,
 /// encode a dispatch against a Vulkan buffer, and read the result back.
 #[test]
@@ -1511,6 +1540,7 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
             ir::EntryPoint {
                 argument_buffers: Vec::new(),
                 early_fragment_tests: false,
+                max_total_threads: None,
                 function: 0,
                 stage: ir::Stage::Vertex,
                 resources: Vec::new(),
@@ -1535,6 +1565,7 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
             ir::EntryPoint {
                 argument_buffers: Vec::new(),
                 early_fragment_tests: false,
+                max_total_threads: None,
                 function: 1,
                 stage: ir::Stage::Fragment,
                 resources: Vec::new(),

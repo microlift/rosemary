@@ -1359,9 +1359,22 @@ impl<'c, 'p> Lowerer<'c, 'p> {
         let mut lowerer = Lowerer::new(context, stage);
         lowerer.globals_base = globals.len() as u32;
         let mut parameters = Vec::new();
+        let max_total_threads = match &function.max_total_threads {
+            Some(limit) => match context.const_index(limit)? {
+                0 => {
+                    return Err(syntax_error(
+                        limit.line,
+                        "max_total_threads_per_threadgroup must be at least one",
+                    ));
+                }
+                limit => Some(limit),
+            },
+            None => None,
+        };
         let mut entry = EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: function.early_fragment_tests,
+            max_total_threads,
             function: index,
             stage,
             resources: Vec::new(),

@@ -252,6 +252,8 @@ pub struct EntryArtifact {
     pub resources: Vec<ResourceBinding>,
     /// The argument buffers the function takes.
     pub argument_buffers: Vec<crate::ir::ArgumentBuffer>,
+    /// See [`EntryPoint::max_total_threads`].
+    pub max_total_threads: Option<u32>,
     pub required: RequiredFeatures,
     /// A vertex function's attributes, for `-[MTLFunction vertexAttributes]`.
     pub vertex_inputs: Vec<StageVariable>,
@@ -517,6 +519,7 @@ fn emit_entry(
     let (vertex_inputs, varyings) = interface_reflection(entry, function);
     Ok(EntryArtifact {
         argument_buffers: entry.argument_buffers.clone(),
+        max_total_threads: entry.max_total_threads,
         name: function.name.clone(),
         stage: entry.stage,
         words,

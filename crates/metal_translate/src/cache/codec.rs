@@ -42,6 +42,8 @@ pub(super) fn encode(key: &[u8; 32], library: &TranslatedLibrary) -> Vec<u8> {
                 payload.push(member.resource.map_or(u8::MAX, resource_kind_tag));
             }
         }
+        // Zero is no limit a kernel can declare.
+        write_u32(&mut payload, entry.max_total_threads.unwrap_or(0));
         write_strings(&mut payload, &entry.required.capabilities);
         write_strings(&mut payload, &entry.required.extensions);
         for variables in [&entry.vertex_inputs, &entry.varyings] {
@@ -155,6 +157,7 @@ pub(super) fn decode(bytes: &[u8], key: &[u8; 32]) -> Option<TranslatedLibrary> 
                 members,
             });
         }
+        let max_total_threads = Some(reader.u32()?).filter(|limit| *limit != 0);
         let required = RequiredFeatures {
             capabilities: reader.strings()?,
             extensions: reader.strings()?,
@@ -173,6 +176,7 @@ pub(super) fn decode(bytes: &[u8], key: &[u8; 32]) -> Option<TranslatedLibrary> 
         let [vertex_inputs, varyings] = lists;
         entries.push(EntryArtifact {
             argument_buffers,
+            max_total_threads,
             name,
             stage,
             words,

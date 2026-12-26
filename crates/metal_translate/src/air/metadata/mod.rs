@@ -375,6 +375,7 @@ pub(super) struct StageInterface {
     pub resources: Vec<MetadataResource>,
     pub inputs: Vec<StageInput>,
     pub outputs: Vec<StageOutput>,
+    pub max_total_threads: Option<u32>,
 }
 
 impl Metadata {
@@ -398,7 +399,7 @@ impl Metadata {
         else {
             return Err(semantic("AIR declares more than one entry point"));
         };
-        let [function, outputs, inputs] = self
+        let [function, outputs, inputs, attributes @ ..] = self
             .node(*entry)
             .ok_or_else(|| semantic("AIR entry metadata is not a node"))?
         else {
@@ -430,7 +431,30 @@ impl Metadata {
             resources: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
+            max_total_threads: None,
         };
+        for attribute in attributes {
+            let Some(MetadataOperand::Metadata(node)) = attribute else {
+                return Err(semantic("AIR entry metadata has an unknown attribute"));
+            };
+            if let Some(name) = self.string(*node) {
+                return Err(semantic(format!("unsupported AIR entry attribute {name}")));
+            }
+            match self.items(*node, values, types)?.as_slice() {
+                [Item::Text("air.max_work_group_size"), Item::Number(limit)]
+                    if stage == Stage::Kernel =>
+                {
+                    let limit = u32::try_from(*limit).ok().filter(|limit| *limit != 0);
+                    interface.max_total_threads = Some(limit.ok_or_else(|| {
+                        semantic("air.max_work_group_size is not a number of threads")
+                    })?);
+                }
+                [Item::Text(name), ..] => {
+                    return Err(semantic(format!("unsupported AIR entry attribute {name}")));
+                }
+                _ => return Err(semantic("AIR entry metadata has an unknown attribute")),
+            }
+        }
         let mut outputs = outputs
             .into_iter()
             .map(|node| self.items(node, values, types))

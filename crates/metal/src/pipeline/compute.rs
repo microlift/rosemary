@@ -9,6 +9,8 @@ pub(crate) struct ComputePipeline {
     pub resources: Vec<ResourceBinding>,
     /// Parallel to `resources`.
     pub inline_samplers: Vec<vk::Sampler>,
+    /// The most threads one of its threadgroups may have.
+    max_total_threads: u32,
     /// One Vulkan pipeline per threadgroup size the guest has dispatched.
     variants: Mutex<crate::hash::FastMap<[u32; 3], vk::Pipeline>>,
     /// `ROSEMARY_METAL_PROFILE`: what its dispatches are totalled under.
@@ -21,6 +23,14 @@ impl ComputePipeline {
         device: objc::object::Id,
         entry: &EntryArtifact,
     ) -> Result<Self, String> {
+        let supported = gpu.limits.max_compute_work_group_invocations;
+        let max_total_threads = entry.max_total_threads.unwrap_or(supported);
+        if max_total_threads > supported {
+            return Err(format!(
+                "Specified total max threads per threadgroup ({max_total_threads}) exceeds the \
+                 maximum total threads per threadgroup supported ({supported})"
+            ));
+        }
         let module = gpu.create_shader_module(&entry.words, &entry.name)?;
         let layouts = layouts_for(gpu, &[&entry.resources])?;
         Ok(Self {
@@ -32,6 +42,7 @@ impl ComputePipeline {
             layouts,
             resources: entry.resources.clone(),
             inline_samplers: inline_samplers(gpu, &entry.resources),
+            max_total_threads,
             variants: Mutex::new(Default::default()),
             profile_label: crate::profile::pipeline_label(&[entry]),
         })
@@ -111,7 +122,7 @@ pub(super) unsafe extern "C" fn compute_pipeline_thread_width(receiver: Id, _sel
 
 pub(super) unsafe extern "C" fn compute_pipeline_max_threads(receiver: Id, _sel: Sel) -> u64 {
     let state = unsafe { object::body::<ComputePipeline>(receiver) };
-    u64::from(state.gpu.limits.max_compute_work_group_invocations)
+    u64::from(state.max_total_threads)
 }
 
 /// `-[MTLComputePipelineState dealloc]`.

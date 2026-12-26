@@ -159,6 +159,33 @@ fn source_msl_early_fragment_tests_become_an_execution_mode() {
 }
 
 #[test]
+fn source_msl_kernels_carry_their_thread_limit() {
+    let limit_of = |source: &str| {
+        let library = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap();
+        library.entries[0].max_total_threads
+    };
+    assert_eq!(limit_of("kernel void work() {}"), None);
+    let limited = "[[max_total_threads_per_threadgroup(48)]] kernel void work() {}";
+    assert_eq!(limit_of(limited), Some(48));
+    let computed = "[[max_total_threads_per_threadgroup(8 * 2)]] kernel void work() {}";
+    assert_eq!(limit_of(computed), Some(16));
+}
+
+#[test]
+fn source_msl_rejects_thread_limits_that_are_none() {
+    for source in [
+        "[[max_total_threads_per_threadgroup]] kernel void work() {}",
+        "[[max_total_threads_per_threadgroup(0)]] kernel void work() {}",
+        "[[max_total_threads_per_threadgroup(-1)]] kernel void work() {}",
+        "[[max_total_threads_per_threadgroup(8), max_total_threads_per_threadgroup(4)]]
+         kernel void work() {}",
+        "[[max_total_threads_per_threadgroup(8)]] fragment float4 color() { return 1.0; }",
+    ] {
+        assert!(parse_msl(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
 fn source_msl_rejects_early_tests_on_other_stages_and_depth_outputs() {
     for source in [
         "[[early_fragment_tests]] kernel void work() {}",
@@ -1720,6 +1747,7 @@ fn emits_a_writable_3d_texture_descriptor_in_its_metal_namespace() {
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
@@ -1816,6 +1844,7 @@ fn emits_structured_merges_for_a_loop_containing_a_conditional() {
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Fragment,
             resources: Vec::new(),
@@ -1897,6 +1926,7 @@ fn gives_each_short_circuit_selection_its_own_merge() {
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Fragment,
             resources: Vec::new(),
@@ -1958,6 +1988,7 @@ fn routes_several_returns_through_one_exit_block() {
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Fragment,
             resources: Vec::new(),
@@ -2077,6 +2108,7 @@ fn a_module_constant_table_becomes_a_private_variable() {
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
@@ -2206,6 +2238,7 @@ fn a_local_variable_is_declared_in_the_entry_block() {
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
@@ -2280,6 +2313,7 @@ fn buffer_kernel(values: Vec<Type>, instructions: Vec<Instruction>) -> Module {
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
@@ -2329,6 +2363,7 @@ fn typed_buffer_kernel(element: Type, values: Vec<Type>, instructions: Vec<Instr
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
@@ -2755,6 +2790,7 @@ fn a_constant_address_space_pointer_phi_keeps_its_buffer_storage_class() {
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
@@ -2809,6 +2845,7 @@ fn fragment_demote_is_negotiated_and_fully_reflected() {
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Fragment,
             resources: Vec::new(),
@@ -2938,6 +2975,7 @@ fn a_signed_texture_is_read_through_a_signed_image_type() {
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
@@ -3008,6 +3046,7 @@ fn a_signed_vertex_attribute_is_declared_signed() {
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Vertex,
             resources: Vec::new(),
@@ -3161,6 +3200,7 @@ fn sample_with_offset(offset: Operand) -> (rspirv::dr::Module, Vec<rspirv::dr::O
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![

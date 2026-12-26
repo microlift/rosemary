@@ -188,6 +188,7 @@ fn fog_module() -> Module {
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: Vec::new(),

@@ -416,6 +416,9 @@ pub struct EntryPoint {
     pub stage: Stage,
     /// Test depth and stencil before executing a fragment function.
     pub early_fragment_tests: bool,
+    /// `[[max_total_threads_per_threadgroup(N)]]`: the most threads a kernel
+    /// may be dispatched with in a threadgroup, where it says.
+    pub max_total_threads: Option<u32>,
     pub argument_buffers: Vec<ArgumentBuffer>,
     pub resources: Vec<Resource>,
     pub inputs: Vec<StageInput>,

@@ -356,3 +356,43 @@ fn numbers_generated_varyings_after_explicit_locations() {
         }
     );
 }
+
+/// A module whose one entry is a kernel with no arguments and `attribute`,
+/// whose number is the constant 2.
+fn kernel_with(attribute: &str) -> BitcodeBlock {
+    bitcode_block(block(
+        8,
+        vec![
+            record(1, &[0]),
+            record(8, &[3, 0, 0, 0]),
+            // Constants: SETTYPE i32, then 2.
+            block(11, vec![record(1, &[1]), record(4, &[4])]),
+            block(
+                15,
+                vec![
+                    record(1, string(attribute)),         // 0
+                    record(8, &[2, 0, 1, 1]),             // 1: attribute
+                    record(8, &[]),                       // 2: no arguments
+                    record(8, &[3, 0, 2, 2, 2, 2, 2, 1]), // 3: entry
+                    record(4, string("air.kernel")),
+                    record(10, &[3]),
+                ],
+            ),
+        ],
+    ))
+}
+
+#[test]
+fn a_kernel_entry_carries_its_thread_limit() {
+    let types = types();
+    let interface_of = |attribute| {
+        let module = kernel_with(attribute);
+        let metadata = Metadata::decode(&module, &types).unwrap();
+        let values = ValueTable::module_values(&module, &types).unwrap();
+        metadata.stage_interface(Stage::Kernel, &values, &types)
+    };
+    let limited = interface_of("air.max_work_group_size").unwrap();
+    assert_eq!(limited.max_total_threads, Some(2));
+    let refused = interface_of("air.something_else").unwrap_err();
+    assert!(refused.to_string().contains("air.something_else"));
+}

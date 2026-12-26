@@ -445,6 +445,7 @@ pub(super) struct Param {
 pub(super) struct FunctionDef {
     pub stage: Option<Stage>,
     pub early_fragment_tests: bool,
+    pub max_total_threads: Option<Expr>,
     pub template: Vec<TemplateParam>,
     /// For a static member of a class template's specialization, the
     /// arguments it specializes the class for.

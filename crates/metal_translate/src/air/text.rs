@@ -133,6 +133,7 @@ pub(super) fn parse_text(text: &str) -> Result<Module, TranslateError> {
         entries: vec![EntryPoint {
             argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources,

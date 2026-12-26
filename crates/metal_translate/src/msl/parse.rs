@@ -733,14 +733,19 @@ impl Parser<'_> {
         let line = self.line();
         let leading = self.attributes()?;
         let mut early_fragment_tests = false;
+        let mut max_total_threads = None;
         for attribute in &leading {
-            if attribute.name == "early_fragment_tests" && attribute.args.is_empty() {
-                early_fragment_tests = true;
-            } else {
-                return Err(syntax_error(
-                    attribute.line,
-                    format!("unsupported function attribute [[{}]]", attribute.name),
-                ));
+            match (attribute.name.as_str(), attribute.args.as_slice()) {
+                ("early_fragment_tests", []) => early_fragment_tests = true,
+                ("max_total_threads_per_threadgroup", [limit]) if max_total_threads.is_none() => {
+                    max_total_threads = Some(limit.clone());
+                }
+                (name, _) => {
+                    return Err(syntax_error(
+                        attribute.line,
+                        format!("unsupported function attribute [[{name}]]"),
+                    ));
+                }
             }
         }
         let stage = if self.eat_word("vertex") {
@@ -756,6 +761,12 @@ impl Parser<'_> {
             return Err(syntax_error(
                 line,
                 "early_fragment_tests requires a fragment function",
+            ));
+        }
+        if max_total_threads.is_some() && stage != Some(Stage::Kernel) {
+            return Err(syntax_error(
+                line,
+                "max_total_threads_per_threadgroup requires a kernel function",
             ));
         }
         let space = self.skip_qualifiers();
@@ -850,6 +861,7 @@ impl Parser<'_> {
             self.program.functions.push(FunctionDef {
                 stage,
                 early_fragment_tests,
+                max_total_threads,
                 template,
                 owner: Vec::new(),
                 ret: ty,
