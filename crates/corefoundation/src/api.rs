@@ -3166,6 +3166,36 @@ pub unsafe extern "C" fn CFArrayContainsValue(
         .is_some_and(|slice| slice.iter().any(|v| contents.policy.equal(*v, value))) as Boolean
 }
 
+/// `CFIndex CFArrayGetFirstIndexOfValue(CFArrayRef, CFRange, const void *)`,
+/// with the range flattened: -1 when no value in the range is equal.
+///
+/// # Safety
+///
+/// As [`CFArrayContainsValue`].
+pub unsafe extern "C" fn CFArrayGetFirstIndexOfValue(
+    array: CFTypeRef,
+    range_location: CFIndex,
+    range_length: CFIndex,
+    value: CFTypeRef,
+) -> CFIndex {
+    const NOT_FOUND: CFIndex = -1;
+    let Some(contents) = (unsafe { collections::array(array) }) else {
+        return NOT_FOUND;
+    };
+    let (Ok(start), Ok(count)) = (
+        usize::try_from(range_location),
+        usize::try_from(range_length),
+    ) else {
+        return NOT_FOUND;
+    };
+    let end = start.saturating_add(count).min(contents.values.len());
+    contents
+        .values
+        .get(start..end)
+        .and_then(|slice| slice.iter().position(|v| contents.policy.equal(*v, value)))
+        .map_or(NOT_FOUND, |at| (start + at) as CFIndex)
+}
+
 /// `void CFArrayAppendArray(CFMutableArrayRef, CFArrayRef, CFRange)`, with the
 /// range flattened.
 ///
@@ -4625,6 +4655,46 @@ pub unsafe extern "C" fn CFArrayCreateCopy(
     collections::new_array(&a.values.clone(), a.policy, false)
 }
 
+/// `CFMutableArrayRef CFArrayCreateMutableCopy(CFAllocatorRef, CFIndex, CFArrayRef)`
+///
+/// As [`CFArrayCreateCopy`]; the capacity is a hint, as in
+/// [`CFArrayCreateMutable`].
+pub unsafe extern "C" fn CFArrayCreateMutableCopy(
+    _allocator: CFAllocatorRef,
+    _capacity: CFIndex,
+    array: CFTypeRef,
+) -> CFTypeRef {
+    let Some(a) = (unsafe { collections::array(array) }) else {
+        return std::ptr::null();
+    };
+    collections::new_array(&a.values.clone(), a.policy, true)
+}
+
+/// `void CFArraySetValueAtIndex(CFMutableArrayRef, CFIndex, const void *)`: at
+/// the count, an append.
+pub unsafe extern "C" fn CFArraySetValueAtIndex(
+    array: CFTypeRef,
+    index: CFIndex,
+    value: CFTypeRef,
+) {
+    let Some(a) = (unsafe { collections::array(array) }) else {
+        return;
+    };
+    let Ok(at) = usize::try_from(index) else {
+        return;
+    };
+    if !a.mutable || at > a.values.len() {
+        return;
+    }
+    let value = a.policy.retain(value);
+    if at == a.values.len() {
+        a.values.push(value);
+    } else {
+        let old = std::mem::replace(&mut a.values[at], value);
+        a.policy.release(old);
+    }
+}
+
 pub unsafe extern "C" fn CFArrayInsertValueAtIndex(
     array: CFTypeRef,
     index: CFIndex,
@@ -5007,6 +5077,28 @@ mod tests {
             assert_eq!(found, expected, "{a:?} {b:?} {options:#x}");
             let swapped = compare_units(&units(b), &units(a), options);
             assert_eq!(swapped, expected.reverse(), "{b:?} {a:?} {options:#x}");
+        }
+    }
+
+    #[test]
+    fn a_mutable_array_copy_finds_and_replaces_equal_values() {
+        crate::bootstrap();
+        let text = |t: &str| crate::string::from_bytes(t.as_bytes(), false);
+        let values = [text("a"), text("b"), text("a")];
+        // SAFETY: live arrays and strings throughout.
+        unsafe {
+            let original = collections::new_array(&values, Policy::from_type_callbacks(), false);
+            let copy = CFArrayCreateMutableCopy(std::ptr::null(), 0, original);
+            assert_eq!(CFArrayGetFirstIndexOfValue(copy, 0, 3, text("a")), 0);
+            assert_eq!(CFArrayGetFirstIndexOfValue(copy, 1, 2, text("a")), 2);
+            assert_eq!(CFArrayGetFirstIndexOfValue(copy, 0, 3, text("z")), -1);
+            CFArraySetValueAtIndex(copy, 0, text("q"));
+            CFArraySetValueAtIndex(copy, 3, text("n"));
+            CFArraySetValueAtIndex(copy, 9, text("past the end"));
+            assert_eq!(CFArrayGetCount(copy), 4);
+            assert_eq!(CFArrayGetFirstIndexOfValue(copy, 0, 4, text("q")), 0);
+            assert_eq!(CFArrayGetFirstIndexOfValue(copy, 0, 4, text("n")), 3);
+            assert_eq!(CFArrayGetFirstIndexOfValue(original, 0, 3, text("q")), -1);
         }
     }
 

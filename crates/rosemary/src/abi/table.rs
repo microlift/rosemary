@@ -5260,6 +5260,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFUUIDCreateFromString", P, P, P),
     sig!("CFURLCopyPathExtension", P, P),
     sig!("CFArrayContainsValue", BOOL, P, I64, I64, P),
+    sig!("CFArrayGetFirstIndexOfValue", I64, P, I64, I64, P),
+    sig!("CFArraySetValueAtIndex", V, P, I64, P),
     sig!("CFArrayCreateMutableCopy", P, P, I64, P),
     sig!("CFDataCreateMutable", P, P, I64),
     sig!("CFDictionaryGetKeysAndValues", V, P, P, P),
