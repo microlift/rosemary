@@ -1134,6 +1134,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `CFPropertyListCreateData(allocator, list, CFPropertyListFormat,
     // CFOptionFlags, CFErrorRef *)`.
     sig!("CFPropertyListCreateData", P, P, P, I64, U64, P),
+    sig!("CFPropertyListCreateXMLData", P, P, P),
+    sig!("CFURLWriteDataAndPropertiesToResource", BOOL, P, P, P, P),
     sig!("CFPreferencesCopyValue", P, P, P, P, P),
     sig!("CFPreferencesCopyKeyList", P, P, P, P),
     sig!("CFPreferencesCopyMultiple", P, P, P, P, P),

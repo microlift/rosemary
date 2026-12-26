@@ -750,6 +750,52 @@ pub unsafe extern "C" fn CFURLCreateDataAndPropertiesFromResource(
     1
 }
 
+/// `Boolean CFURLWriteDataAndPropertiesToResource(CFURLRef, CFDataRef,
+/// CFDictionaryRef properties, SInt32 *errorCode)`
+///
+/// FIXME (ACCURACY): the properties - a file's mode, owner and modification
+/// time - are not applied, and a write that asks for any reports an error.
+///
+/// # Safety
+///
+/// `url`, `data` and `properties` are null or objects of their types; `error`
+/// is null or writable.
+pub unsafe extern "C" fn CFURLWriteDataAndPropertiesToResource(
+    url: CFTypeRef,
+    data: CFTypeRef,
+    properties: CFTypeRef,
+    error: *mut i32,
+) -> Boolean {
+    /// `kCFURLUnknownError`, `kCFURLUnknownSchemeError` and
+    /// `kCFURLUnknownPropertyKeyError`.
+    const UNKNOWN: i32 = -10;
+    const UNKNOWN_SCHEME: i32 = -11;
+    const UNKNOWN_PROPERTY_KEY: i32 = -17;
+    // SAFETY: null or objects of their types, per the caller.
+    let (path, bytes, properties) = unsafe {
+        (
+            crate::url::as_url(url).and_then(|u| u.file_path()),
+            crate::collections::data(data),
+            crate::collections::dictionary(properties),
+        )
+    };
+    let code = match (path, bytes) {
+        (None, _) => UNKNOWN_SCHEME,
+        (Some(path), Some(bytes))
+            if std::fs::write(prefix::ns::host_path(&path), &*bytes).is_err() =>
+        {
+            UNKNOWN
+        }
+        _ if properties.is_some_and(|wanted| !wanted.is_empty()) => UNKNOWN_PROPERTY_KEY,
+        _ => 0,
+    };
+    if !error.is_null() {
+        // SAFETY: writable, per the caller.
+        unsafe { error.write(code) };
+    }
+    Boolean::from(code == 0)
+}
+
 /// `CFURLRef CFURLCreateWithBytes(CFAllocatorRef, const UInt8 *, CFIndex,
 /// CFStringEncoding, CFURLRef baseURL)`
 ///
@@ -1063,6 +1109,7 @@ exports::exports! {
         "CFURLCreateFromFileSystemRepresentation" => CFURLCreateFromFileSystemRepresentation,
         "CFURLCreateFromFileSystemRepresentationRelativeToBase" => CFURLCreateFromFileSystemRepresentationRelativeToBase,
         "CFURLCreateDataAndPropertiesFromResource" => CFURLCreateDataAndPropertiesFromResource,
+        "CFURLWriteDataAndPropertiesToResource" => CFURLWriteDataAndPropertiesToResource,
         "CFURLCreateWithBytes" => CFURLCreateWithBytes,
         "CFURLEnumeratorCreateForMountedVolumes" => CFURLEnumeratorCreateForMountedVolumes,
         "CFURLEnumeratorCreateForDirectoryURL" => CFURLEnumeratorCreateForDirectoryURL,
