@@ -374,6 +374,14 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
     add(&["NSIntegralRectWithOptions"], vec![rect(), rect(), S(I64)]);
     add(&["NSIntersectionRange"], vec![range(), range(), range()]);
     add(
+        &["CGContextDrawLinearGradient"],
+        vec![S(V), S(P), S(P), point(), point(), S(U32)],
+    );
+    add(
+        &["CGContextDrawRadialGradient"],
+        vec![S(V), S(P), S(P), point(), S(F64), point(), S(F64), S(U32)],
+    );
+    add(
         &["CFStringFind"],
         vec![structure(&[I64; 2]), S(P), S(P), S(U64)],
     );
@@ -1440,6 +1448,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `CGFloat` is `double` on both architectures, so the CTM translation is
     // two ordinary vector arguments.
     sig!("CGContextRelease", V, P),
+    sig!("CGGradientCreateWithColorComponents", P, P, P, P, U64),
+    sig!("CGGradientCreateWithColors", P, P, P, P),
+    sig!("CGGradientRelease", V, P),
+    sig!("CGGradientRetain", P, P),
     sig!("sandbox_init", I32, P, U64, P),
     sig!("sandbox_init_with_parameters", I32, P, U64, P, P),
     sig!("sandbox_free_error", V, P),

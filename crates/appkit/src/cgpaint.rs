@@ -1,5 +1,5 @@
-//! The Quartz objects that paint rather than draw: `CGPattern`, `CGFunction`
-//! and `CGShading`, and `CGLayer`, an offscreen a context draws into and
+//! The Quartz objects that paint rather than draw: `CGPattern`, `CGFunction`,
+//! `CGShading` and `CGGradient`, and `CGLayer`, an offscreen a context draws into and
 //! composites from.
 
 #![allow(non_snake_case)]
@@ -73,6 +73,13 @@ struct Shading {
 }
 
 #[repr(C)]
+struct Gradient {
+    isa: *const c_void,
+    /// Straight R, G, B, A stops, in order.
+    stops: *mut Vec<(f32, [f64; 4])>,
+}
+
+#[repr(C)]
 struct Layer {
     isa: *const c_void,
     context: CFTypeRef,
@@ -97,6 +104,12 @@ pub fn install() {
     shading.replace_method(
         objc::sel::get("dealloc"),
         shading_dealloc as *const c_void,
+        c"v16@0:8",
+    );
+    let gradient = corefoundation::base::register(c"CGGradient", None, size_of::<Gradient>(), true);
+    gradient.replace_method(
+        objc::sel::get("dealloc"),
+        gradient_dealloc as *const c_void,
         c"v16@0:8",
     );
     let layer = corefoundation::base::register(c"__CGLayer", None, size_of::<Layer>(), true);
@@ -154,6 +167,17 @@ unsafe extern "C" fn shading_dealloc(receiver: objc::object::Id, _sel: objc::sel
         let shading = &mut *(receiver as *mut Shading);
         if !shading.function.is_null() {
             corefoundation::api::CFRelease(shading.function);
+        }
+        objc::arc::finalize(receiver);
+    }
+}
+
+unsafe extern "C" fn gradient_dealloc(receiver: objc::object::Id, _sel: objc::sel::Sel) {
+    // SAFETY: `-dealloc` of a `CGGradient`, whose stops came from a box.
+    unsafe {
+        let gradient = &mut *(receiver as *mut Gradient);
+        if !gradient.stops.is_null() {
+            drop(Box::from_raw(gradient.stops));
         }
         objc::arc::finalize(receiver);
     }
@@ -500,6 +524,172 @@ pub(crate) fn shading_paint(shading: CFTypeRef) -> Option<crate::quartz::Shading
     })
 }
 
+/// Where `count` stops are, given the program's locations: evenly spread when
+/// it gave none.
+///
+/// # Safety
+///
+/// `locations` is null or `count` readable values.
+unsafe fn stop_locations(locations: *const f64, count: usize) -> Vec<f64> {
+    match locations.is_null() {
+        true => (0..count)
+            .map(|i| i as f64 / (count - 1).max(1) as f64)
+            .collect(),
+        // SAFETY: the caller's contract.
+        false => unsafe { std::slice::from_raw_parts(locations, count) }.to_vec(),
+    }
+}
+
+fn make_gradient(locations: Vec<f64>, colors: Vec<[f64; 4]>) -> CFTypeRef {
+    let mut stops: Vec<(f32, [f64; 4])> = locations
+        .into_iter()
+        .map(|at| at as f32)
+        .zip(colors)
+        .collect();
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let gradient = allocate::<Gradient>(c"CGGradient");
+    // SAFETY: a fresh allocation.
+    unsafe { (*gradient).stops = Box::into_raw(Box::new(stops)) };
+    gradient as CFTypeRef
+}
+
+/// `CGGradientRef CGGradientCreateWithColorComponents(CGColorSpaceRef, const
+/// CGFloat *components, const CGFloat *locations, size_t count)`: each colour
+/// is the space's components and an alpha.
+pub unsafe extern "C" fn CGGradientCreateWithColorComponents(
+    space: CFTypeRef,
+    components: *const f64,
+    locations: *const f64,
+    count: usize,
+) -> CFTypeRef {
+    let Some(width) = crate::graphics::space_components(space) else {
+        return std::ptr::null();
+    };
+    if components.is_null() || count == 0 {
+        return std::ptr::null();
+    }
+    // SAFETY: the caller's `count` colours of the space's components and alpha.
+    let values = unsafe { std::slice::from_raw_parts(components, count * (width + 1)) };
+    let colors: Option<Vec<[f64; 4]>> = values
+        .chunks_exact(width + 1)
+        .map(|c| match *c {
+            [gray, alpha] => Some([gray, gray, gray, alpha]),
+            [r, g, b, alpha] => Some([r, g, b, alpha]),
+            _ => None,
+        })
+        .collect();
+    match colors {
+        // SAFETY: null or `count` locations, by the caller.
+        Some(colors) => make_gradient(unsafe { stop_locations(locations, count) }, colors),
+        None => std::ptr::null(),
+    }
+}
+
+/// `CGGradientRef CGGradientCreateWithColors(CGColorSpaceRef, CFArrayRef
+/// colors, const CGFloat *locations)`
+pub unsafe extern "C" fn CGGradientCreateWithColors(
+    _space: CFTypeRef,
+    colors: CFTypeRef,
+    locations: *const f64,
+) -> CFTypeRef {
+    // SAFETY: null or an array of this runtime's.
+    let Some(colors) = (unsafe { corefoundation::collections::array(colors) }) else {
+        return std::ptr::null();
+    };
+    let colors: Option<Vec<[f64; 4]>> = colors
+        .values
+        .iter()
+        .map(|color| {
+            // SAFETY: null, or four components of a colour of this runtime's.
+            unsafe {
+                crate::cgcontext::CGColorGetComponents(*color)
+                    .cast::<[f64; 4]>()
+                    .as_ref()
+            }
+            .copied()
+        })
+        .collect();
+    match colors {
+        Some(colors) if !colors.is_empty() => {
+            // SAFETY: null or one location for each colour, by the caller.
+            let at = unsafe { stop_locations(locations, colors.len()) };
+            make_gradient(at, colors)
+        }
+        _ => std::ptr::null(),
+    }
+}
+
+pub unsafe extern "C" fn CGGradientRelease(gradient: CFTypeRef) {
+    if !gradient.is_null() {
+        // SAFETY: a reference the caller owns.
+        unsafe { corefoundation::api::CFRelease(gradient) };
+    }
+}
+
+pub unsafe extern "C" fn CGGradientRetain(gradient: CFTypeRef) -> CFTypeRef {
+    retain(gradient)
+}
+
+/// `kCGGradientDrawsBeforeStartLocation` and `...AfterEndLocation`.
+const DRAWS_BEFORE_START: u32 = 1 << 0;
+const DRAWS_AFTER_END: u32 = 1 << 1;
+
+fn draw_gradient(
+    context: CFTypeRef,
+    gradient: CFTypeRef,
+    radial: Option<(f64, f64)>,
+    start: NSPoint,
+    end: NSPoint,
+    options: u32,
+) {
+    let Some(gradient) = object_of::<Gradient>(gradient, c"CGGradient") else {
+        return;
+    };
+    // SAFETY: the stops this gradient was created with.
+    let stops = unsafe { &*gradient.stops }.clone();
+    crate::quartz::draw_shading(
+        context,
+        crate::quartz::Shading {
+            radial,
+            start: (start.x, start.y),
+            end: (end.x, end.y),
+            extend: (
+                options & DRAWS_BEFORE_START != 0,
+                options & DRAWS_AFTER_END != 0,
+            ),
+            stops,
+        },
+    );
+}
+
+/// `void CGContextDrawLinearGradient(CGContextRef, CGGradientRef, CGPoint
+/// start, CGPoint end, CGGradientDrawingOptions)`
+pub unsafe extern "C" fn CGContextDrawLinearGradient(
+    context: CFTypeRef,
+    gradient: CFTypeRef,
+    start: NSPoint,
+    end: NSPoint,
+    options: u32,
+) {
+    draw_gradient(context, gradient, None, start, end, options);
+}
+
+/// `void CGContextDrawRadialGradient(CGContextRef, CGGradientRef, CGPoint
+/// startCenter, CGFloat startRadius, CGPoint endCenter, CGFloat endRadius,
+/// CGGradientDrawingOptions)`
+pub unsafe extern "C" fn CGContextDrawRadialGradient(
+    context: CFTypeRef,
+    gradient: CFTypeRef,
+    start: NSPoint,
+    start_radius: f64,
+    end: NSPoint,
+    end_radius: f64,
+    options: u32,
+) {
+    let radii = Some((start_radius, end_radius));
+    draw_gradient(context, gradient, radii, start, end, options);
+}
+
 /// `CGLayerRef CGLayerCreateWithContext(CGContextRef, CGSize, CFDictionaryRef)`
 ///
 /// An offscreen at the context's device resolution, so a layer drawn back at
@@ -618,6 +808,12 @@ exports::exports! {
         "CGShadingCreateRadial" => CGShadingCreateRadial,
         "CGShadingRelease" => CGShadingRelease,
         "CGShadingRetain" => CGShadingRetain,
+        "CGGradientCreateWithColorComponents" => CGGradientCreateWithColorComponents,
+        "CGGradientCreateWithColors" => CGGradientCreateWithColors,
+        "CGGradientRelease" => CGGradientRelease,
+        "CGGradientRetain" => CGGradientRetain,
+        "CGContextDrawLinearGradient" => CGContextDrawLinearGradient,
+        "CGContextDrawRadialGradient" => CGContextDrawRadialGradient,
         "CGLayerCreateWithContext" => CGLayerCreateWithContext,
         "CGLayerGetContext" => CGLayerGetContext,
         "CGLayerGetSize" => CGLayerGetSize,
