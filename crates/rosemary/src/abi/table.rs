@@ -5339,6 +5339,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("SecItemExport", I32, P, U32, U32, P, P),
     cbsig!([2], "DARegisterDiskAppearedCallback", V, P, P, P, P),
     cbsig!([2], "DARegisterDiskDisappearedCallback", V, P, P, P, P),
+    cbsig!([1], "DAUnregisterCallback", V, P, P, P),
     cbsig!(
         [3],
         "DARegisterDiskDescriptionChangedCallback",
