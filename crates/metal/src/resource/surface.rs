@@ -1,8 +1,9 @@
 //! Textures over an `IOSurface`: `-newTextureWithDescriptor:iosurface:plane:`.
 //!
 //! On a Mac the surface's memory is the texture's. A Vulkan image cannot alias
-//! shared memory on every host, so the textures of one surface share an image
-//! kept in step with it where Metal programs already synchronize:
+//! shared memory on every host, so the textures of one surface (or of one plane
+//! of a planar surface) share an image kept in step with it where Metal programs
+//! already synchronize:
 //!
 //! - a command buffer that uses the image copies the surface in when it is
 //!   committed, if someone else has written the surface since;
@@ -19,9 +20,10 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use corefoundation::api::{CFRelease, CFRetain};
 use corefoundation::base::CFTypeRef;
 use iosurface::{
-    IOSurfaceGetBaseAddress, IOSurfaceGetBytesPerElement, IOSurfaceGetBytesPerRow,
-    IOSurfaceGetElementHeight, IOSurfaceGetElementWidth, IOSurfaceGetHeight, IOSurfaceGetID,
-    IOSurfaceGetSeed, IOSurfaceGetWidth, IOSurfaceLock, IOSurfaceUnlock,
+    IOSurfaceGetBaseAddressOfPlane, IOSurfaceGetBytesPerElementOfPlane,
+    IOSurfaceGetBytesPerRowOfPlane, IOSurfaceGetElementHeightOfPlane,
+    IOSurfaceGetElementWidthOfPlane, IOSurfaceGetHeightOfPlane, IOSurfaceGetPlaneCount,
+    IOSurfaceGetSeed, IOSurfaceGetWidthOfPlane, IOSurfaceLock, IOSurfaceUnlock, MAX_PLANES,
 };
 
 use super::*;
@@ -30,7 +32,12 @@ use crate::constants::MTL_TEXTURE_TYPE_2D;
 /// `kIOSurfaceLockReadOnly`.
 const LOCK_READ_ONLY: u32 = 1;
 
-/// The image every texture of one surface on one device is a view of.
+/// The surface's seed when each plane's image last held its contents. The
+/// planes share one seed, so they share this: what one writes back must not
+/// make the others, which may be ahead of the surface, look out of date.
+type Seen = Arc<Mutex<[Option<u32>; MAX_PLANES]>>;
+
+/// The image every texture of one surface's plane on one device is a view of.
 pub(crate) struct SurfaceImage {
     gpu: &'static Gpu,
     pub(super) image: GpuImage,
@@ -38,24 +45,30 @@ pub(crate) struct SurfaceImage {
     usage: u64,
     /// Retained.
     surface: usize,
-    id: u32,
+    /// Zero for a surface that is not planar.
+    plane: usize,
     bytes_per_row: usize,
-    /// The surface's seed when the image last held its contents.
-    seen: Mutex<Option<u32>>,
+    seen: Seen,
 }
 
-type Images = HashMap<(usize, u32), Weak<SurfaceImage>>;
+/// By device, surface and plane. A process has one object for a surface, and
+/// an image keeps its surface's address from being reused.
+type Images = HashMap<(usize, usize, usize), (Weak<SurfaceImage>, Seen)>;
 
 static IMAGES: LazyLock<Mutex<Images>> = LazyLock::new(Mutex::default);
 
 impl Drop for SurfaceImage {
     fn drop(&mut self) {
-        let key = (std::ptr::from_ref(self.gpu) as usize, self.id);
+        let key = (
+            std::ptr::from_ref(self.gpu) as usize,
+            self.surface,
+            self.plane,
+        );
         let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
         // Another image may have taken the place of this one already.
         if images
             .get(&key)
-            .is_some_and(|image| image.strong_count() == 0)
+            .is_some_and(|(image, _)| image.strong_count() == 0)
         {
             images.remove(&key);
         }
@@ -74,10 +87,11 @@ impl SurfaceImage {
         self.surface as CFTypeRef
     }
 
-    /// The image of `surface`, made for the first texture of it.
+    /// The image of `surface`'s `plane`, made for the first texture of it.
     fn of(
         gpu: &'static Gpu,
         surface: CFTypeRef,
+        plane: usize,
         descriptor: &TextureDescriptor,
     ) -> Result<Arc<Self>, String> {
         let mut description = texture::image_description(descriptor).ok_or_else(|| {
@@ -86,18 +100,17 @@ impl SurfaceImage {
                 descriptor.pixel_format
             )
         })?;
-        // SAFETY: the caller checked that this is a surface.
-        let (element, width, height, bytes_per_row, id) = unsafe {
+        // SAFETY: the caller checked that this is a surface with such a plane.
+        let (element, width, height, bytes_per_row) = unsafe {
             (
                 [
-                    IOSurfaceGetBytesPerElement(surface),
-                    IOSurfaceGetElementWidth(surface),
-                    IOSurfaceGetElementHeight(surface),
+                    IOSurfaceGetBytesPerElementOfPlane(surface, plane),
+                    IOSurfaceGetElementWidthOfPlane(surface, plane),
+                    IOSurfaceGetElementHeightOfPlane(surface, plane),
                 ],
-                IOSurfaceGetWidth(surface),
-                IOSurfaceGetHeight(surface),
-                IOSurfaceGetBytesPerRow(surface),
-                IOSurfaceGetID(surface),
+                IOSurfaceGetWidthOfPlane(surface, plane),
+                IOSurfaceGetHeightOfPlane(surface, plane),
+                IOSurfaceGetBytesPerRowOfPlane(surface, plane),
             )
         };
         let texel = gpu::texel_size(description.format) as usize;
@@ -121,9 +134,10 @@ impl SurfaceImage {
         {
             return Err("a surface has one plain two-dimensional level".to_owned());
         }
-        let key = (std::ptr::from_ref(gpu) as usize, id);
+        let device = std::ptr::from_ref(gpu) as usize;
+        let key = (device, surface as usize, plane);
         let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(image) = images.get(&key).and_then(Weak::upgrade) {
+        if let Some(image) = images.get(&key).and_then(|(image, _)| image.upgrade()) {
             drop(images);
             return match descriptor.usage & !image.usage {
                 0 => Ok(image),
@@ -150,17 +164,21 @@ impl SurfaceImage {
                 break;
             }
         }
+        let seen = (0..MAX_PLANES)
+            .find_map(|other| Some(images.get(&(device, surface as usize, other))?.1.clone()))
+            .unwrap_or_default();
+        seen.lock().unwrap_or_else(|e| e.into_inner())[plane] = None;
         let image = Arc::new(Self {
             gpu,
             image: made?,
             usage: description.usage,
             // SAFETY: a live surface; released when the image goes.
             surface: unsafe { CFRetain(surface) } as usize,
-            id,
+            plane,
             bytes_per_row,
-            seen: Mutex::new(None),
+            seen,
         });
-        images.insert(key, Arc::downgrade(&image));
+        images.insert(key, (Arc::downgrade(&image), image.seen.clone()));
         Ok(image)
     }
 
@@ -177,7 +195,7 @@ impl SurfaceImage {
     pub(crate) fn refresh(&self) -> Result<(), String> {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a surface this image retains.
-        if *seen == Some(unsafe { IOSurfaceGetSeed(self.surface()) }) {
+        if seen[self.plane] == Some(unsafe { IOSurfaceGetSeed(self.surface()) }) {
             return Ok(());
         }
         let (width, height) = self.size();
@@ -201,7 +219,7 @@ impl SurfaceImage {
             };
             Ok(())
         })?;
-        *seen = Some(seed);
+        seen[self.plane] = Some(seed);
         Ok(())
     }
 
@@ -252,7 +270,8 @@ impl SurfaceImage {
         let row = width * self.texel();
         // SAFETY: the copy completed into `row * height` coherent bytes.
         let pixels = unsafe { std::slice::from_raw_parts(staging.contents, row * height) };
-        *seen = Some(self.write([0, 0], [width, height], pixels, row));
+        let seed = self.store(&mut seen, [0, 0], [width, height], pixels, row);
+        seen[self.plane] = Some(seed);
     }
 
     /// `(surface address, bytes a row)` of the region's row `y`.
@@ -274,7 +293,7 @@ impl SurfaceImage {
         // SAFETY: a surface this image retains, mapped while it lives.
         unsafe {
             IOSurfaceLock(self.surface(), LOCK_READ_ONLY, &mut seed);
-            let base = IOSurfaceGetBaseAddress(self.surface()).cast::<u8>();
+            let base = IOSurfaceGetBaseAddressOfPlane(self.surface(), self.plane).cast::<u8>();
             for (y, row) in to.chunks_mut(stride).take(size[1]).enumerate() {
                 std::ptr::copy_nonoverlapping(
                     self.row(base, origin, y),
@@ -288,9 +307,17 @@ impl SurfaceImage {
     }
 
     /// Copy rows `stride` apart into a region of the surface, which the
-    /// caller checked is inside it. Answers the seed after the write.
-    pub(super) fn write(
+    /// caller checked is inside it.
+    pub(super) fn write(&self, origin: [usize; 2], size: [usize; 2], from: &[u8], stride: usize) {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        self.store(&mut seen, origin, size, from, stride);
+    }
+
+    /// As [`Self::write`]. Answers the seed after the write, which the other
+    /// planes' images have seen if they had seen the one before it.
+    fn store(
         &self,
+        seen: &mut [Option<u32>; MAX_PLANES],
         origin: [usize; 2],
         size: [usize; 2],
         from: &[u8],
@@ -301,7 +328,7 @@ impl SurfaceImage {
         // SAFETY: as in `read`.
         unsafe {
             IOSurfaceLock(self.surface(), 0, std::ptr::null_mut());
-            let base = IOSurfaceGetBaseAddress(self.surface()).cast::<u8>();
+            let base = IOSurfaceGetBaseAddressOfPlane(self.surface(), self.plane).cast::<u8>();
             for (y, row) in from.chunks(stride).take(size[1]).enumerate() {
                 std::ptr::copy_nonoverlapping(
                     row[..length].as_ptr(),
@@ -310,6 +337,11 @@ impl SurfaceImage {
                 );
             }
             IOSurfaceUnlock(self.surface(), 0, &mut seed);
+        }
+        for (plane, seen) in seen.iter_mut().enumerate() {
+            if plane != self.plane && *seen == Some(seed.wrapping_sub(1)) {
+                *seen = Some(seed);
+            }
         }
         seed
     }
@@ -343,13 +375,18 @@ pub(crate) unsafe extern "C" fn new_surface_texture(
     let Some(gpu) = crate::gpu_of(receiver) else {
         return std::ptr::null_mut();
     };
-    if descriptor.is_null() || !iosurface::is_surface(surface) || plane != 0 {
+    // SAFETY: only asks what a surface answers; anything else has no planes.
+    let planes = match iosurface::is_surface(surface) {
+        true => unsafe { IOSurfaceGetPlaneCount(surface) }.max(1),
+        false => 0,
+    };
+    if descriptor.is_null() || plane >= planes as u64 {
         gpu::trace(format!("{WHAT} refused plane {plane} of {surface:p}"));
         return std::ptr::null_mut();
     }
     // SAFETY: `MTLTextureDescriptor` is this crate's class.
     let descriptor = *unsafe { object::body::<TextureDescriptor>(descriptor) };
-    let made = SurfaceImage::of(gpu, surface, &descriptor).and_then(|shared| {
+    let made = SurfaceImage::of(gpu, surface, plane as usize, &descriptor).and_then(|shared| {
         let view = gpu.create_texture_view(
             &shared.image,
             gpu::pixel_format(descriptor.pixel_format),
@@ -368,6 +405,11 @@ pub(crate) unsafe extern "C" fn new_surface_texture(
             std::ptr::null_mut()
         }
     }
+}
+
+/// `-[MTLTexture iosurfacePlane]`: zero for a texture no surface is under.
+pub(super) unsafe extern "C" fn texture_surface_plane(receiver: Id, _sel: Sel) -> u64 {
+    of_texture(receiver).map_or(0, |image| image.plane as u64)
 }
 
 /// `-[MTLTexture iosurface]`.
