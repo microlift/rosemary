@@ -2945,6 +2945,8 @@ fn order_front(receiver: Id, make_key: bool) {
     }
     window_of(receiver).shown = 1;
     window_of(receiver).ordered = ORDERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    // The host may give it the focus later, which the focus event says.
+    coreservices::process::set_in_front(has_host_focus());
     trace!(
         "{receiver:p} shown at sdl {:?} size {:?}",
         sdl3::video::window_position(sdl),
