@@ -20,6 +20,12 @@ mod status {
     pub const BAD_INDEX: i32 = -25131;
 }
 
+/// `PasteboardFlavorFlags`.
+mod flavor_flags {
+    /// `kPasteboardFlavorSystemTranslated`: made from another flavour on request.
+    pub const SYSTEM_TRANSLATED: u32 = 0x0000_0100;
+}
+
 /// `PasteboardSyncFlags`.
 mod sync_flags {
     /// Something outside this process changed the board since the last sync.
@@ -32,7 +38,7 @@ mod sync_flags {
 const ITEM: usize = 1;
 
 /// `kPasteboardClipboard`, the name a caller passes for the system clipboard.
-const CLIPBOARD_NAME: &str = "com.apple.pasteboard.clipboard";
+pub(crate) const CLIPBOARD_NAME: &str = "com.apple.pasteboard.clipboard";
 
 /// One `PasteboardRef` the guest holds.
 struct Pasteboard {
@@ -326,10 +332,11 @@ pub unsafe extern "C" fn PasteboardPutItemFlavor(
 /// `OSStatus PasteboardGetItemFlavorFlags(PasteboardRef, PasteboardItemID,
 /// CFStringRef, PasteboardFlavorFlags *outFlags)`
 ///
-/// Zero flags - no promise, not sender-only, not translated - for a flavour the
-/// board holds, and `badPasteboardFlavorErr` for one it does not. The flags are
-/// what a caller checks to decide whether reading the data is free; here it
-/// always is, because the data is already in memory.
+/// No flags - no promise, not sender-only - for a flavour the board holds,
+/// `kPasteboardFlavorSystemTranslated` for a text flavour made from the one it
+/// holds, and `badPasteboardFlavorErr` for one it does not answer for. The
+/// flags are what a caller checks to decide whether reading the data is free;
+/// here it always is, because the data is already in memory.
 ///
 /// # Safety
 ///
@@ -349,12 +356,18 @@ pub unsafe extern "C" fn PasteboardGetItemFlavorFlags(
     let Some(flavor) = (unsafe { text(flavor) }) else {
         return status::PARAM_ERR;
     };
-    if !crate::pasteboard::flavors(&board.board).contains(&flavor) {
+    let Some(translated) = crate::pasteboard::is_translated(&board.board, &flavor) else {
         return status::BAD_FLAVOR;
-    }
+    };
     if !out.is_null() {
         // SAFETY: the caller states `out` is writable.
-        unsafe { *out = 0 };
+        unsafe {
+            *out = if translated {
+                flavor_flags::SYSTEM_TRANSLATED
+            } else {
+                0
+            }
+        };
     }
     status::NO_ERR
 }
@@ -487,7 +500,7 @@ mod tests {
                 status::NO_ERR
             );
             let listed = corefoundation::collections::array(flavors).expect("an array of flavours");
-            assert_eq!(listed.values.len(), 1);
+            assert_eq!(text(listed.values[0]), text(flavor));
             corefoundation::api::CFRelease(flavors);
 
             let mut out: CFTypeRef = std::ptr::null();
@@ -558,5 +571,52 @@ mod tests {
         unsafe { PasteboardCreate(std::ptr::null(), &raw mut handle) };
         let board = board_of(handle).expect("the handle just created");
         assert_eq!(board.board, crate::pasteboard::CLIPBOARD);
+    }
+
+    #[test]
+    fn a_translated_text_flavour_is_flagged_system_translated() {
+        let pb = private_board("translated");
+        let flags_of = |flavor: &str| {
+            let mut flags = 0u32;
+            // SAFETY: a live handle, a string this test made and a live out-parameter.
+            let rc =
+                unsafe { PasteboardGetItemFlavorFlags(pb, ITEM, string(flavor), &raw mut flags) };
+            assert_eq!(rc, status::NO_ERR, "{flavor}");
+            flags
+        };
+        // SAFETY: a live handle and objects this test made.
+        unsafe {
+            assert_eq!(PasteboardClear(pb), status::NO_ERR);
+            let data = corefoundation::collections::new_data(b"hello".to_vec());
+            let flavor = string("public.utf8-plain-text");
+            assert_eq!(
+                PasteboardPutItemFlavor(pb, ITEM, flavor, data, 0),
+                status::NO_ERR
+            );
+            corefoundation::api::CFRelease(data);
+        }
+        assert_eq!(flags_of("public.utf8-plain-text"), 0);
+        assert_eq!(
+            flags_of("public.utf16-plain-text"),
+            flavor_flags::SYSTEM_TRANSLATED
+        );
+
+        let utf16 = "hello".encode_utf16().flat_map(u16::to_ne_bytes).collect();
+        // SAFETY: as above, and a live out-parameter.
+        unsafe {
+            assert_eq!(PasteboardClear(pb), status::NO_ERR);
+            let data = corefoundation::collections::new_data(utf16);
+            PasteboardPutItemFlavor(pb, ITEM, string("public.utf16-plain-text"), data, 0);
+            corefoundation::api::CFRelease(data);
+            let mut out: CFTypeRef = std::ptr::null();
+            let utf8 = string("public.utf8-plain-text");
+            assert_eq!(
+                PasteboardCopyItemFlavorData(pb, ITEM, utf8, &raw mut out),
+                status::NO_ERR
+            );
+            let bytes = corefoundation::collections::data(out).expect("the translated text");
+            assert_eq!(bytes.as_slice(), b"hello");
+            corefoundation::api::CFRelease(out);
+        }
     }
 }
