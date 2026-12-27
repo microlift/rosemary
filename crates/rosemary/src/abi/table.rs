@@ -4975,6 +4975,19 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("_os_log_fault_impl", V, P, P, U8, P, P, U32),
     sig!("os_log_create", P, P, P),
     sig!("os_log_type_enabled", BOOL, P, U8),
+    sig!("os_signpost_enabled", BOOL, P),
+    sig!(
+        "_os_signpost_emit_with_name_impl",
+        V,
+        P,
+        P,
+        U8,
+        U64,
+        P,
+        P,
+        P,
+        U32
+    ),
     sig!("os_release", V, P),
     //
     // The exception-port family is **not** here - it is in [`crate::signal`],

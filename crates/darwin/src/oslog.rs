@@ -481,6 +481,27 @@ unsafe extern "C" fn os_activity_scope_enter(_activity: *mut c_void, state: *mut
 
 unsafe extern "C" fn os_activity_scope_leave(_state: *mut u64) {}
 
+/// `bool os_signpost_enabled(os_log_t)`: only while something records them,
+/// which nothing here does.
+extern "C" fn os_signpost_enabled(_log: *const c_void) -> bool {
+    false
+}
+
+/// `void _os_signpost_emit_with_name_impl(void *dso, os_log_t, os_signpost_type_t,
+/// os_signpost_id_t, const char *name, const char *format, uint8_t *buf,
+/// uint32_t size)`
+extern "C" fn _os_signpost_emit_with_name_impl(
+    _dso: *const c_void,
+    _log: *const c_void,
+    _kind: u8,
+    _id: u64,
+    _name: *const c_char,
+    _format: *const c_char,
+    _buffer: *const u8,
+    _size: u32,
+) {
+}
+
 exports::exports! {
     functions in crate::library::SYSTEM_TRACE {
         "os_log_create" => os_log_create,
@@ -496,6 +517,8 @@ exports::exports! {
         "_os_log_fault_impl" => _os_log_impl,
         "_os_activity_create" => _os_activity_create,
         "os_activity_scope_enter" => os_activity_scope_enter,
+        "os_signpost_enabled" => os_signpost_enabled,
+        "_os_signpost_emit_with_name_impl" => _os_signpost_emit_with_name_impl,
         "os_activity_scope_leave" => os_activity_scope_leave,
     }
     functions in crate::library::DISPATCH {
