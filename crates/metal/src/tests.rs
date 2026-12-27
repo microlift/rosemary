@@ -4910,6 +4910,53 @@ fn visibility_results_add_each_offsets_runs_in_a_pass() {
     assert_eq!(result_at(results, 2), UNTOUCHED);
 }
 
+#[test]
+fn visibility_results_keep_their_offsets_across_query_pools() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(fixture) = covering_draw(device) else {
+        return;
+    };
+
+    const POOL: usize = gpu::OCCLUSION_QUERIES as usize;
+    const LAST: usize = 2 * POOL;
+    const UNTOUCHED: u64 = 0xabab_abab_abab_abab;
+    let mut words: Vec<_> = (1..=LAST).collect();
+    // After sorting, consecutive query indices straddle two different pools.
+    words.swap(POOL - 1, LAST - 1);
+    // The third pool's queries 0 and 2 end up adjacent, with 1 elsewhere.
+    words.extend([LAST, 1, LAST]);
+
+    let results = results_buffer(device, LAST + 2, UNTOUCHED);
+    let pass = fixture.pass(results);
+    let mut expected = [0; LAST + 2];
+    expected[0] = UNTOUCHED;
+    expected[LAST + 1] = UNTOUCHED;
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let render = render_encoder(command, pass);
+        fixture.bind(render);
+        for (index, word) in words.into_iter().enumerate() {
+            set_visibility_mode(render, VISIBILITY_COUNTING, (word * 8) as u64);
+            // Different counts expose copies from the wrong query.
+            let draws = 1 + index as u64 % 3;
+            for _ in 0..draws {
+                draw(render, 3);
+            }
+            expected[word] += draws * COVERING_SIZE * COVERING_SIZE;
+        }
+        send_void(render, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+    }
+    for (word, count) in expected.into_iter().enumerate() {
+        assert_eq!(result_at(results, word), count, "visibility word {word}");
+    }
+}
+
 /// `MTLVisibilityResultTypeAccumulate` adds to the count already in the
 /// buffer rather than starting from zero.
 #[test]
