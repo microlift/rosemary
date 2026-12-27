@@ -107,9 +107,7 @@ struct TaskThreadTimesInfo {
 ///
 /// The footprint is the field callers actually want and it is at offset 144,
 /// so every member before it has to be present and in the right place even
-/// though most of them stay zero. The structure continues past this point in
-/// the real header; a caller with room for more is told the count ends here, and
-/// gets zeroes past it.
+/// though most of them stay zero. Only the returned prefix is written.
 #[repr(C, packed(4))]
 #[derive(Clone, Copy, Default)]
 struct TaskVmInfo {
@@ -365,13 +363,6 @@ pub unsafe extern "C" fn task_info(
                 TASK_VM_INFO_REV0_COUNT..TASK_VM_INFO_REV1_COUNT => TASK_VM_INFO_REV0_COUNT,
                 TASK_VM_INFO_REV1_COUNT.. => TASK_VM_INFO_REV1_COUNT,
             };
-            let available = asked as usize * size_of::<u32>();
-            // Anything past this structure is zeroed rather than left as the
-            // caller found it. A buffer the caller never cleared is the
-            // `machdep.cpu.brand_string` trap: the guest reads its own stack
-            // back as a measurement and the failure surfaces elsewhere.
-            // SAFETY: the caller states the buffer holds `available` bytes.
-            unsafe { std::ptr::write_bytes(out.cast::<u8>(), 0, available) };
             let info = TaskVmInfo {
                 virtual_size,
                 region_count: usage.regions as i32,
@@ -826,12 +817,16 @@ mod tests {
         );
     }
 
-    /// A caller built before `phys_footprint` was added has no room for it, and
-    /// nothing may be written past the words it said it has.
     #[test]
-    fn the_vm_flavour_answers_an_old_count_with_the_old_prefix() {
+    fn the_vm_flavour_leaves_words_beyond_the_returned_revision_untouched() {
         const UNTOUCHED: u8 = 0xa5;
-        for (asked, answered) in [(35, None), (36, Some(36)), (37, Some(36)), (38, Some(38))] {
+        for (asked, answered) in [
+            (35, None),
+            (36, Some(36)),
+            (37, Some(36)),
+            (38, Some(38)),
+            (39, Some(38)),
+        ] {
             let mut info = [UNTOUCHED; 256];
             let mut count = asked;
             // SAFETY: a buffer longer than the count says, and a live count.
@@ -847,7 +842,7 @@ mod tests {
                 Some(words) => {
                     assert_eq!((rc, count), (KERN_SUCCESS, words), "asked {asked}");
                     assert!(word(&info, 16) > 0, "resident memory, asked {asked}");
-                    asked as usize * size_of::<u32>()
+                    words as usize * size_of::<u32>()
                 }
                 None => {
                     assert_eq!((rc, count), (KERN_INVALID_ARGUMENT, asked));
