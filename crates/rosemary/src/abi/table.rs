@@ -4132,6 +4132,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // between here and the JIT entry are abandoned rather than unwound.
     sig!("pthread_exit", V, P),
     sig!("pthread_get_qos_class_np", I32, U64, P, P),
+    sig!("pthread_override_qos_class_start_np", P, U64, U32, I32),
+    sig!("pthread_override_qos_class_end_np", I32, P),
+    sig!("pthread_stack_frame_decode_np", U64, P, P),
     sig!("pthread_get_stackaddr_np", P, U64),
     sig!("pthread_get_stacksize_np", U64, U64),
     sig!("pthread_getname_np", I32, U64, P, U64),

@@ -1023,6 +1023,68 @@ pub unsafe extern "C" fn get_qos_class_np(thread: u64, class: u64, relative: u64
     0
 }
 
+/// What a `pthread_override_t` points at.
+struct QosOverride {
+    signature: u32,
+}
+
+/// Libpthread's own, `_PTHREAD_OVERRIDE_SIGNATURE`.
+const OVERRIDE_SIGNATURE: u32 = 0x6f766572;
+
+/// `pthread_override_t pthread_override_qos_class_start_np(pthread_t, qos_class_t, int)`
+///
+/// An override only ever raises a thread, which no host allows without
+/// privilege, so what is kept is the object `end` takes back.
+extern "C" fn override_qos_class_start_np(
+    _thread: u64,
+    class: u32,
+    relative: i32,
+) -> *mut QosOverride {
+    if !valid_qos(class, relative) {
+        crate::errno::set(libc::EINVAL);
+        return std::ptr::null_mut();
+    }
+    let signature = OVERRIDE_SIGNATURE;
+    Box::into_raw(Box::new(QosOverride { signature }))
+}
+
+/// `int pthread_override_qos_class_end_np(pthread_override_t)`
+///
+/// # Safety
+///
+/// `object` came from `pthread_override_qos_class_start_np`, or is null.
+unsafe extern "C" fn override_qos_class_end_np(object: *mut QosOverride) -> i32 {
+    // SAFETY: null or one of ours, per the caller.
+    match unsafe { object.as_mut() } {
+        Some(live) if live.signature == OVERRIDE_SIGNATURE => {
+            live.signature = 0;
+            // SAFETY: the box `start` leaked, given up once.
+            drop(unsafe { Box::from_raw(object) });
+            0
+        }
+        _ => err::EINVAL,
+    }
+}
+
+/// `uintptr_t pthread_stack_frame_decode_np(uintptr_t frame_addr, uintptr_t *return_addr)`
+///
+/// # Safety
+///
+/// `frame` addresses a frame record, the caller's frame pointer and then the
+/// return address; `return_address` is null or writable.
+unsafe extern "C" fn stack_frame_decode_np(
+    frame: *const [usize; 2],
+    return_address: *mut usize,
+) -> usize {
+    // SAFETY: a frame record, per the caller.
+    let [caller, address] = unsafe { *frame };
+    if !return_address.is_null() {
+        // SAFETY: writable, per the caller.
+        unsafe { return_address.write(address) };
+    }
+    caller
+}
+
 unsafe fn write_qos(class: u64, relative: u64, qos: u32, priority: i32) {
     if class != 0 {
         unsafe { (class as *mut u32).write_unaligned(qos) };
@@ -1530,6 +1592,9 @@ exports::exports! {
         "pthread_yield_np" => yield_np,
         "pthread_set_qos_class_self_np" => set_qos_class_self_np,
         "pthread_get_qos_class_np" => get_qos_class_np,
+        "pthread_override_qos_class_start_np" => override_qos_class_start_np,
+        "pthread_override_qos_class_end_np" => override_qos_class_end_np,
+        "pthread_stack_frame_decode_np" => stack_frame_decode_np,
         "pthread_setcancelstate" => setcancelstate,
         "pthread_setcanceltype" => setcanceltype,
 
