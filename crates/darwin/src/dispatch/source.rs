@@ -7,6 +7,7 @@
 //! freed address would be read.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -300,10 +301,18 @@ unsafe extern "C" fn deliver(context: *mut c_void) {
     unsafe { object::release(handle) };
 }
 
+// A kqueue has one EVFILT_PROC registration per pid. The id distinguishes
+// events already in flight from a later watch on the same pid.
+struct ProcessWatch {
+    id: u64,
+    subscribers: Vec<u64>,
+}
+
 struct Monitor {
     kq: c_int,
-    /// Armed sources by id, each holding a reference.
+    /// Read, write and signal sources by id, each holding a reference.
     sources: Mutex<HashMap<u64, u64>>,
+    processes: Mutex<HashMap<u64, ProcessWatch>>,
     next: AtomicU64,
 }
 
@@ -317,6 +326,7 @@ fn monitor() -> &'static Monitor {
         let monitor = Monitor {
             kq,
             sources: Mutex::new(HashMap::new()),
+            processes: Mutex::default(),
             next: AtomicU64::new(WAKE + 1),
         };
         monitor.submit(&Kevent {
@@ -363,7 +373,6 @@ impl Monitor {
             Type::Read => Some(EVFILT_READ),
             Type::Write => Some(EVFILT_WRITE),
             Type::Signal => Some(EVFILT_SIGNAL),
-            Type::Proc => Some(EVFILT_PROC),
             _ => None,
         }
     }
@@ -382,8 +391,92 @@ impl Monitor {
         self.wake();
     }
 
+    fn watch_process(&self, s: &Source) -> Option<u64> {
+        // Only exit watches can share the one-shot registration.
+        if s.mask != u64::from(NOTE_EXIT) {
+            return None;
+        }
+        let mut processes = self.processes.lock().unwrap_or_else(|e| e.into_inner());
+        let watch = match processes.entry(s.handle) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let id = self.next.fetch_add(1, Ordering::Relaxed);
+                if !self.submit(&Kevent {
+                    ident: s.handle as usize,
+                    filter: EVFILT_PROC,
+                    flags: EV_ADD,
+                    fflags: NOTE_EXIT,
+                    udata: id as usize,
+                    ..Kevent::default()
+                }) {
+                    if crate::errno::get() != libc::ESRCH {
+                        return None;
+                    }
+                    // A process gone before resume still owes one exit.
+                    drop(processes);
+                    s.merge(NOTE_EXIT.into());
+                    return Some(id);
+                }
+                self.wake();
+                entry.insert(ProcessWatch {
+                    id,
+                    subscribers: Vec::new(),
+                })
+            }
+        };
+        object::retain(s.self_handle());
+        watch.subscribers.push(s.self_handle());
+        Some(watch.id)
+    }
+
+    fn unwatch_process(&self, s: &Source, id: u64) {
+        let mut processes = self.processes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(watch) = processes.get_mut(&s.handle).filter(|watch| watch.id == id) else {
+            return;
+        };
+        let Some(index) = watch.subscribers.iter().position(|&h| h == s.self_handle()) else {
+            return;
+        };
+        let handle = watch.subscribers.swap_remove(index);
+        if watch.subscribers.is_empty() {
+            processes.remove(&s.handle);
+            self.submit(&Kevent {
+                ident: s.handle as usize,
+                filter: EVFILT_PROC,
+                flags: EV_DELETE,
+                ..Kevent::default()
+            });
+        }
+        drop(processes);
+        // SAFETY: the subscription owned this reference.
+        unsafe { object::release(handle) };
+    }
+
+    fn process_exited(&self, event: &Kevent) {
+        let mut processes = self.processes.lock().unwrap_or_else(|e| e.into_inner());
+        let pid = event.ident as u64;
+        let watch = match processes.entry(pid) {
+            Entry::Occupied(entry) if entry.get().id == event.udata as u64 => entry.remove(),
+            _ => return,
+        };
+        drop(processes);
+        // EVFILT_PROC is one-shot. Transfer its references to this delivery.
+        for handle in watch.subscribers {
+            // SAFETY: watch_process retained each subscriber.
+            unsafe {
+                if let Some(s) = source(handle) {
+                    s.merge(event.fflags.into());
+                }
+                object::release(handle);
+            }
+        }
+    }
+
     /// Start watching `s`, answering with its id.
     fn arm(&self, s: &Source) -> Option<u64> {
+        if s.kind == Type::Proc {
+            return self.watch_process(s);
+        }
         let filter = Self::filter(s.kind)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let handle = s.self_handle();
@@ -393,28 +486,17 @@ impl Monitor {
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, handle);
         let flags = match filter {
-            EVFILT_SIGNAL | EVFILT_PROC => EV_ADD,
+            EVFILT_SIGNAL => EV_ADD,
             _ => EV_ADD | EV_DISPATCH,
-        };
-        let fflags = match s.kind {
-            Type::Proc => s.mask as u32,
-            _ => 0,
         };
         let added = self.submit(&Kevent {
             ident: s.handle as usize,
             filter,
             flags,
-            fflags,
             udata: id as usize,
             ..Kevent::default()
         });
         if !added {
-            // The kqueue has no process that exited before it was asked.
-            // libdispatch reports that exit itself, so it is not missed.
-            if fflags & NOTE_EXIT != 0 && crate::errno::get() == libc::ESRCH {
-                s.merge(NOTE_EXIT.into());
-                return Some(id);
-            }
             self.disarm(s, id);
             return None;
         }
@@ -423,6 +505,10 @@ impl Monitor {
     }
 
     fn disarm(&self, s: &Source, id: u64) {
+        if s.kind == Type::Proc {
+            self.unwatch_process(s, id);
+            return;
+        }
         if let Some(filter) = Self::filter(s.kind) {
             self.submit(&Kevent {
                 ident: s.handle as usize,
@@ -467,6 +553,10 @@ fn run_monitor(kq: c_int) {
             if event.filter == EVFILT_USER {
                 continue;
             }
+            if event.filter == EVFILT_PROC {
+                monitor().process_exited(event);
+                continue;
+            }
             let id = event.udata as u64;
             let monitor = monitor();
             let handle = {
@@ -485,7 +575,6 @@ fn run_monitor(kq: c_int) {
                 // Zero readable bytes at end of file is still an event.
                 let value = match s.kind {
                     Type::Signal => event.data.max(1) as u64,
-                    Type::Proc => event.fflags.into(),
                     _ => (event.data as u64).max(1),
                 };
                 s.merge(value);
@@ -872,7 +961,6 @@ mod tests {
     }
 
     /// A child that exits once its standard input closes.
-    #[cfg(not(target_os = "macos"))]
     fn child() -> std::process::Child {
         std::process::Command::new("sh")
             .args(["-c", "read _; exit 0"])
@@ -881,7 +969,6 @@ mod tests {
             .expect("a shell")
     }
 
-    #[cfg(not(target_os = "macos"))]
     unsafe extern "C" fn on_exit(context: *mut c_void) {
         // SAFETY: the counter `exit_source` was given, which outlives it.
         let exits = unsafe { &*(context as *const AtomicU64) };
@@ -889,7 +976,6 @@ mod tests {
     }
 
     /// A resumed source for `pid`'s exit, counting its events in `exits`.
-    #[cfg(not(target_os = "macos"))]
     unsafe fn exit_source(pid: u32, exits: &AtomicU64, queue: u64) -> u64 {
         // SAFETY: entry points called as a guest would.
         unsafe {
@@ -903,7 +989,6 @@ mod tests {
 
     /// The source reports the exit and leaves the child to its parent.
     #[test]
-    #[cfg(not(target_os = "macos"))]
     fn a_process_source_fires_when_its_process_exits() {
         let queue = queue::create_serial("process source test");
         let exits = AtomicU64::new(0);
@@ -924,9 +1009,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn process_sources_share_exit_delivery_and_cancel_independently() {
+        static FIRST: AtomicU64 = AtomicU64::new(0);
+        static SECOND: AtomicU64 = AtomicU64::new(0);
+        static REMOVED: AtomicU64 = AtomicU64::new(0);
+        let queue = queue::create_serial("shared process watch");
+        let mut child = child();
+        // SAFETY: the counters outlive all deliveries.
+        unsafe {
+            let first = exit_source(child.id(), &FIRST, queue);
+            let second = exit_source(child.id(), &SECOND, queue);
+            let cancelled = exit_source(child.id(), &REMOVED, queue);
+            cancel(cancelled);
+            object::release(cancelled);
+            assert!(child.wait().expect("child exit").success());
+            wait_for(|| FIRST.load(Ordering::Acquire) == 1 && SECOND.load(Ordering::Acquire) == 1);
+            assert_eq!(REMOVED.load(Ordering::Acquire), 0);
+            for s in [first, second] {
+                assert_eq!(get_data(s), u64::from(NOTE_EXIT));
+                cancel(s);
+                object::release(s);
+            }
+            object::release(queue);
+        }
+    }
+
     /// An exit before the source was resumed is reported too, and once.
     #[test]
-    #[cfg(not(target_os = "macos"))]
     fn a_process_source_fires_for_a_process_that_already_exited() {
         let queue = queue::create_serial("exited process source test");
         let exits = AtomicU64::new(0);
