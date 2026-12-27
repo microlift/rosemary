@@ -301,6 +301,30 @@ impl Drop for SpinGuard<'_> {
     }
 }
 
+/// While this is alive its thread is not suspended; a `thread_suspend` waits.
+/// For a lock that the thread controlling a suspended one has to take.
+pub(super) struct KeepRunning {
+    mask: libc::sigset_t,
+    /// The mask is this thread's.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl KeepRunning {
+    pub(super) fn new() -> KeepRunning {
+        KeepRunning {
+            mask: block_private_signals(),
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for KeepRunning {
+    fn drop(&mut self) {
+        // SAFETY: the mask `new` saved on this thread.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.mask, std::ptr::null_mut()) };
+    }
+}
+
 /// Block the park signal and the service signal on this thread, returning the
 /// mask to restore. Async-signal-safe.
 fn block_private_signals() -> libc::sigset_t {
@@ -1350,6 +1374,33 @@ mod tests {
         let rc = unsafe { thread_get_state(name, 4, words.as_mut_ptr(), &mut count) };
         assert_eq!(rc, KERN_SUCCESS);
         assert!(!suspended(name));
+        STOP.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+    }
+
+    /// A thread is never stopped holding the port names, which its controller
+    /// needs to resume it.
+    #[test]
+    fn a_thread_using_port_names_can_be_suspended() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tx.send(crate::pthread::id() as i32).unwrap();
+            while !STOP.load(Ordering::Relaxed) {
+                space::with(|_| std::thread::sleep(std::time::Duration::from_micros(200)));
+            }
+        });
+        let name = space::insert_thread(crate::process::host_self(), rx.recv().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..100 {
+                assert_eq!(thread_suspend(name), KERN_SUCCESS);
+                assert_eq!(thread_resume(name), KERN_SUCCESS);
+            }
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the controller waits for a lock its target holds");
         STOP.store(true, Ordering::Relaxed);
         worker.join().unwrap();
     }

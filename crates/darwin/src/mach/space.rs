@@ -1,6 +1,7 @@
 use libc::os::fd::OwnedFd;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::kern::*;
 use super::wire::{Address, Receiver};
@@ -125,7 +126,7 @@ impl Right {
     }
 }
 
-struct Space {
+pub(super) struct Space {
     names: HashMap<Name, Right>,
     next: Name,
 }
@@ -148,8 +149,46 @@ fn space() -> &'static RwLock<Space> {
     })
 }
 
-fn with<R>(f: impl FnOnce(&mut Space) -> R) -> R {
-    let mut guard = space().write().unwrap_or_else(|e| e.into_inner());
+/// A guard on the names. Its thread cannot be suspended meanwhile: whoever
+/// suspended it needs the names to read its state and to resume it.
+struct Held<G> {
+    // Dropped in this order: the lock goes before the thread can be stopped.
+    guard: G,
+    _running: super::thread::KeepRunning,
+}
+
+impl<G: Deref<Target = Space>> Deref for Held<G> {
+    type Target = Space;
+
+    fn deref(&self) -> &Space {
+        &self.guard
+    }
+}
+
+impl<G: DerefMut<Target = Space>> DerefMut for Held<G> {
+    fn deref_mut(&mut self) -> &mut Space {
+        &mut self.guard
+    }
+}
+
+fn read() -> Held<RwLockReadGuard<'static, Space>> {
+    let running = super::thread::KeepRunning::new();
+    Held {
+        guard: space().read().unwrap_or_else(|e| e.into_inner()),
+        _running: running,
+    }
+}
+
+fn write() -> Held<RwLockWriteGuard<'static, Space>> {
+    let running = super::thread::KeepRunning::new();
+    Held {
+        guard: space().write().unwrap_or_else(|e| e.into_inner()),
+        _running: running,
+    }
+}
+
+pub(super) fn with<R>(f: impl FnOnce(&mut Space) -> R) -> R {
+    let mut guard = write();
     f(&mut guard)
 }
 
@@ -168,7 +207,7 @@ pub fn insert(right: Right) -> Name {
 /// A send-once right is *not* consumed here: a message that fails to send has
 /// not used it, so [`super::msg`] consumes it only once the datagram is away.
 pub fn destination(name: Name) -> Result<(Address, bool), i32> {
-    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    let guard = read();
     match guard.names.get(&name) {
         Some(Right::Send { address, .. }) => Ok((*address, false)),
         Some(Right::SendOnce { address }) => Ok((*address, true)),
@@ -182,7 +221,7 @@ pub fn destination(name: Name) -> Result<(Address, bool), i32> {
 
 /// The receive right `name` refers to.
 pub fn receiver(name: Name) -> Option<Arc<Receiver>> {
-    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    let guard = read();
     match guard.names.get(&name) {
         Some(Right::Receive { port, .. }) => Some(port.clone()),
         _ => None,
@@ -191,13 +230,13 @@ pub fn receiver(name: Name) -> Option<Arc<Receiver>> {
 
 /// Look at whatever `name` refers to, without copying it out.
 pub fn with_right<R>(name: Name, f: impl FnOnce(&Right) -> R) -> Option<R> {
-    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    let guard = read();
     guard.names.get(&name).map(f)
 }
 
 /// The members of a port set, or `None` if `name` is not one.
 pub fn members(name: Name) -> Option<Vec<Name>> {
-    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    let guard = read();
     match guard.names.get(&name) {
         Some(Right::Set(members)) => Some(members.clone()),
         _ => None,
@@ -207,7 +246,7 @@ pub fn members(name: Name) -> Option<Vec<Name>> {
 /// The address a right names, whatever kind it is - for a descriptor that has
 /// to be encoded without regard to what the caller is doing with it.
 pub fn address_of(name: Name) -> Option<Address> {
-    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    let guard = read();
     match guard.names.get(&name) {
         Some(Right::Receive { port, .. }) => Some(port.address()),
         Some(Right::Send { address, .. }) | Some(Right::SendOnce { address }) => Some(*address),
@@ -349,7 +388,7 @@ pub fn task_of(name: Name) -> Option<(i32, u64)> {
         let image = crate::process::describe(pid).map_or(0, |p| p.image);
         return Some((pid, image));
     }
-    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    let guard = read();
     match guard.names.get(&name) {
         Some(Right::Task { pid, image, .. }) => Some((*pid, *image)),
         _ => None,
@@ -372,7 +411,7 @@ pub fn target(name: Name) -> Result<Target, i32> {
     if name == TASK_SELF {
         return Ok(Target::Local);
     }
-    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    let guard = read();
     match guard.names.get(&name) {
         Some(Right::Task { pid, image, .. }) => match crate::process::host_pid(*pid) == own_pid() {
             true => Ok(Target::Local),
@@ -458,7 +497,7 @@ pub fn task_pid(name: Name) -> Option<i32> {
     if name == TASK_SELF {
         return Some(own_pid());
     }
-    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    let guard = read();
     match guard.names.get(&name) {
         Some(Right::Task { pid, .. }) => Some(*pid),
         _ => None,
@@ -470,7 +509,7 @@ pub fn task_pid(name: Name) -> Option<i32> {
 /// Other hosts use a kernel thread id as the borrowed pthread port name.
 pub fn thread_of(name: Name) -> Option<(i32, i32)> {
     {
-        let guard = space().read().unwrap_or_else(|e| e.into_inner());
+        let guard = read();
         match guard.names.get(&name) {
             Some(Right::Thread { pid, tid, .. }) => return Some((*pid, *tid)),
             Some(_) => return None,
@@ -484,11 +523,7 @@ pub fn thread_of(name: Name) -> Option<(i32, i32)> {
 
 /// How many names the space holds, for `mach_port_space_basic_info`.
 pub fn count() -> usize {
-    space()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .names
-        .len()
+    read().names.len()
 }
 
 /// Add a send-once right, which is never shared with an existing name.
@@ -847,7 +882,7 @@ pub unsafe extern "C" fn mach_port_get_refs(
     if task != TASK_SELF {
         return KERN_INVALID_TASK;
     }
-    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    let guard = read();
     let Some(held) = guard.names.get(&name) else {
         return KERN_INVALID_NAME;
     };
@@ -1006,7 +1041,7 @@ pub unsafe extern "C" fn mach_port_type(task: Name, name: Name, out: *mut u32) -
     if task != TASK_SELF {
         return KERN_INVALID_TASK;
     }
-    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    let guard = read();
     let Some(held) = guard.names.get(&name) else {
         return KERN_INVALID_NAME;
     };
@@ -1102,7 +1137,7 @@ pub extern "C" fn mach_port_set_attributes(
         }
         Ok(None) => {}
     }
-    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    let guard = read();
     match guard.names.contains_key(&name) {
         true => KERN_SUCCESS,
         false => KERN_INVALID_NAME,
