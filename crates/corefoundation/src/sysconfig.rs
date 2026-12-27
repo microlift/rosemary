@@ -417,6 +417,21 @@ pub unsafe extern "C" fn SCDynamicStoreCreate(
     store as CFTypeRef
 }
 
+/// `SCDynamicStoreRef SCDynamicStoreCreateWithOptions(CFAllocatorRef, CFStringRef, CFDictionaryRef, SCDynamicStoreCallBack, SCDynamicStoreContext *)`
+///
+/// Same handle as [`SCDynamicStoreCreate`]: session-scoped options such as
+/// `kSCDynamicStoreUseSessionKeys` have no backing `configd` session here.
+pub unsafe extern "C" fn SCDynamicStoreCreateWithOptions(
+    allocator: CFTypeRef,
+    name: CFTypeRef,
+    _store_options: CFTypeRef,
+    callout: *const c_void,
+    context: *mut c_void,
+) -> CFTypeRef {
+    // SAFETY: forwards the caller's arguments to `SCDynamicStoreCreate`.
+    unsafe { SCDynamicStoreCreate(allocator, name, callout, context) }
+}
+
 /// `CFStringRef SCDynamicStoreCopyComputerName(SCDynamicStoreRef, CFStringEncoding *)`
 ///
 /// The host's name without its domain, which is the closest thing it has to
@@ -725,6 +740,7 @@ const PRIMARY_INTERFACE: &str = "PrimaryInterface";
 const KEY_STRINGS: &[(&str, &str)] = &[
     ("_kSCDynamicStoreDomainState", "State:"),
     ("_kSCDynamicStoreDomainSetup", "Setup:"),
+    ("_kSCDynamicStoreUseSessionKeys", "UseSessionKeys"),
     ("_kSCDynamicStorePropNetPrimaryInterface", PRIMARY_INTERFACE),
     ("_kSCDynamicStorePropNetPrimaryService", "PrimaryService"),
     ("_kSCCompAnyRegex", "[^/]+"),
@@ -799,6 +815,7 @@ exports::exports! {
         "SCNetworkReachabilityUnscheduleFromRunLoop" => SCNetworkReachabilityUnscheduleFromRunLoop,
         "SCDynamicStoreCopyProxies" => SCDynamicStoreCopyProxies,
         "SCDynamicStoreCreate" => SCDynamicStoreCreate,
+        "SCDynamicStoreCreateWithOptions" => SCDynamicStoreCreateWithOptions,
         "SCDynamicStoreCopyComputerName" => SCDynamicStoreCopyComputerName,
         "SCDynamicStoreCopyConsoleUser" => SCDynamicStoreCopyConsoleUser,
         "SCDynamicStoreKeyCreateNetworkGlobalEntity" => SCDynamicStoreKeyCreateNetworkGlobalEntity,
@@ -1030,6 +1047,30 @@ mod tests {
             assert!(!names_this_machine(
                 std::ptr::from_ref(&darwin_sockaddr_in([0, 0, 0, 0])).cast()
             ));
+        }
+    }
+
+    #[test]
+    fn dynamic_store_create_with_options_and_session_keys_symbol() {
+        let symbols = data_symbols();
+        let (_, addr) = symbols
+            .iter()
+            .find(|(name, _)| name == "_kSCDynamicStoreUseSessionKeys")
+            .expect("_kSCDynamicStoreUseSessionKeys must be exported");
+        // SAFETY: `global_cell` stores a `CFStringRef` at `addr`.
+        unsafe {
+            let key = *(*addr as *const CFTypeRef);
+            assert_eq!(text_of(key).as_deref(), Some(b"UseSessionKeys".as_slice()));
+            let store = SCDynamicStoreCreateWithOptions(
+                std::ptr::null(),
+                key,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            );
+            assert!(!store.is_null());
+            assert!(SCDynamicStoreCopyProxies(store).is_null());
+            crate::api::CFRelease(store);
         }
     }
 }

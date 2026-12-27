@@ -290,6 +290,9 @@ pub(crate) struct RenderPipeline {
     /// The pass shape this pipeline was declared against, without resolves;
     /// `variant` adds those from the key and asks the cache for the pass.
     pass: RenderPassKey,
+    /// The variant made with the pipeline. Most draws use it, so keep it
+    /// here and only allocate the map for other variants.
+    precompiled: Option<(RenderVariantKey, vk::Pipeline)>,
     variants: Mutex<crate::hash::FastMap<RenderVariantKey, vk::Pipeline>>,
     /// `ROSEMARY_METAL_PROFILE`: what its draws are totalled under.
     pub profile_label: Option<std::sync::Arc<str>>,
@@ -443,7 +446,7 @@ impl RenderPipeline {
         let mut resources = vertex.resources.clone();
         resources.extend(fragment.resources.iter().cloned());
         let inline_samplers = inline_samplers(gpu, &resources);
-        let pipeline = Self {
+        let mut pipeline = Self {
             gpu,
             vertex_module,
             fragment_module,
@@ -472,6 +475,7 @@ impl RenderPipeline {
             alpha_to_one: descriptor.alpha_to_one,
             rasterization: descriptor.rasterization,
             pass,
+            precompiled: None,
             variants: Mutex::new(Default::default()),
             profile_label: crate::profile::pipeline_label(&[vertex, fragment]),
         };
@@ -496,14 +500,21 @@ impl RenderPipeline {
                 resolve_mask: 0,
                 depth_resolve: None,
             };
-            if let Err(reason) = pipeline.variant(&pipeline.pipeline_key(&expected)) {
-                gpu::trace(format!("render pipeline creation failed: {reason}"));
+            let key = pipeline.pipeline_key(&expected);
+            match pipeline.compile(&key) {
+                Ok(handle) => pipeline.precompiled = Some((key, handle)),
+                Err(reason) => gpu::trace(format!("render pipeline creation failed: {reason}")),
             }
         }
         Ok(pipeline)
     }
 
     pub fn variant(&self, key: &RenderVariantKey) -> Result<vk::Pipeline, String> {
+        if let Some((expected, pipeline)) = &self.precompiled
+            && key == expected
+        {
+            return Ok(*pipeline);
+        }
         // Compiled without the lock held: a driver can take tens of
         // milliseconds, and other encoders drawing with this state must not
         // wait on a variant they do not need.
@@ -515,6 +526,20 @@ impl RenderPipeline {
         {
             return Ok(*pipeline);
         }
+        let pipeline = self.compile(key)?;
+        let mut cache = self.variants.lock().expect("render pipeline cache");
+        match cache.entry(*key) {
+            std::collections::hash_map::Entry::Occupied(made) => {
+                // Another thread compiled it first; this one was never recorded.
+                // SAFETY: a pipeline of this device's which nothing refers to.
+                unsafe { self.gpu.device.destroy_pipeline(pipeline, None) };
+                Ok(*made.get())
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => Ok(*slot.insert(pipeline)),
+        }
+    }
+
+    fn compile(&self, key: &RenderVariantKey) -> Result<vk::Pipeline, String> {
         let pass = if self.gpu.dynamic_rendering {
             vk::RenderPass::null()
         } else {
@@ -646,16 +671,7 @@ impl RenderPipeline {
         })
         .map_err(|(_, error)| format!("vkCreateGraphicsPipelines failed with {error:?}"))?[0];
         self.gpu.pipeline_created();
-        let mut cache = self.variants.lock().expect("render pipeline cache");
-        match cache.entry(*key) {
-            std::collections::hash_map::Entry::Occupied(made) => {
-                // Another thread compiled it first; this one was never recorded.
-                // SAFETY: a pipeline of this device's which nothing refers to.
-                unsafe { self.gpu.device.destroy_pipeline(pipeline, None) };
-                Ok(*made.get())
-            }
-            std::collections::hash_map::Entry::Vacant(slot) => Ok(*slot.insert(pipeline)),
-        }
+        Ok(pipeline)
     }
 
     /// The render pass a pipeline drawn under `key` is made against, where
@@ -730,7 +746,8 @@ impl RenderPipeline {
     /// How many Vulkan pipelines this one has compiled.
     #[cfg(test)]
     pub fn variant_count(&self) -> usize {
-        self.variants.lock().expect("render pipeline cache").len()
+        usize::from(self.precompiled.is_some())
+            + self.variants.lock().expect("render pipeline cache").len()
     }
 
     pub fn supports_base_instance(&self, base_instance: u64) -> bool {
@@ -812,7 +829,8 @@ pub(super) unsafe extern "C" fn render_pipeline_dealloc(receiver: Id, _sel: Sel)
     let state = unsafe { object::body::<RenderPipeline>(receiver) };
     if !crate::resource::leaking() {
         let variants = std::mem::take(&mut *state.variants.lock().expect("render pipeline cache"));
-        destroy_variants(state.gpu, variants.into_values());
+        let precompiled = state.precompiled.take().map(|(_, pipeline)| pipeline);
+        destroy_variants(state.gpu, variants.into_values().chain(precompiled));
         state.layouts.destroy(state.gpu);
         for module in [
             std::mem::replace(&mut state.vertex_module, vk::ShaderModule::null()),

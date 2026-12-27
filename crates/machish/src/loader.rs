@@ -188,7 +188,7 @@ impl<S: MachSpec + 'static> Loader<S> {
     ) -> Result<LinkReport> {
         let collected = self.collect(root.into(), root_path, source, providers)?;
         let mapped = self.map_all(&collected, mem)?;
-        self.bind_all(&collected, &mapped, mem, providers)
+        self.bind_all(&collected, mapped, mem, providers)
     }
 
     /// Walk the dependency graph breadth-first, fetching bytes.
@@ -356,12 +356,12 @@ impl<S: MachSpec + 'static> Loader<S> {
     fn bind_all<M: AddressSpace>(
         &self,
         collected: &[Collected],
-        mapped: &[Mapped<'_, S>],
+        mut mapped: Vec<Mapped<'_, S>>,
         mem: &mut M,
         providers: &[&dyn SymbolProvider],
     ) -> Result<LinkReport> {
         let mut namespace = Namespace::new();
-        for (c, m) in collected.iter().zip(mapped) {
+        for (c, m) in collected.iter().zip(&mut mapped) {
             namespace.push(NamespaceImage {
                 // Prefer the image's own `LC_ID_DYLIB`, but fall back to the
                 // name its dependent used.
@@ -372,7 +372,7 @@ impl<S: MachSpec + 'static> Loader<S> {
                     .or_else(|| c.requested_as.first().cloned()),
                 path: m.path.clone(),
                 aliases: c.requested_as.clone(),
-                exports: m.exports.clone(),
+                exports: core::mem::take(&mut m.exports),
                 slide: m.slide,
                 dependencies: m
                     .obj
@@ -396,12 +396,13 @@ impl<S: MachSpec + 'static> Loader<S> {
         let mut chain: Vec<&dyn SymbolProvider> = alloc::vec![&within];
         chain.extend_from_slice(providers);
 
-        // The main executable is `mapped[0]` by construction, and is what
-        // `BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE` refers to.
-        let main = mapped.first().map(|m| (&m.exports, m.slide));
+        // The namespace owns the export tables in mapping order, with the
+        // main executable first for `BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE`.
+        let images = namespace.images();
+        let main = images.first().map(|image| (&image.exports, image.slide));
 
         let mut report = LinkReport::default();
-        for m in mapped {
+        for (m, image) in mapped.iter().zip(images) {
             let (encoding, mut fixups) = decode_image(&m.obj)?;
             // Extensions see the decoded stream before anything is resolved,
             // which is the only point at which rewriting an import is still
@@ -412,7 +413,7 @@ impl<S: MachSpec + 'static> Loader<S> {
             let outcome = Binder {
                 slide: m.slide,
                 providers: &chain,
-                self_exports: Some(&m.exports),
+                self_exports: Some(&image.exports),
                 main_executable: main,
             }
             .apply(&fixups, mem, &stubs)?;

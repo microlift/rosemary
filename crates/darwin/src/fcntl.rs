@@ -25,6 +25,7 @@ pub mod cmd {
     pub const F_THAW_FS: i32 = 54;
     pub const F_GLOBAL_NOCACHE: i32 = 55;
     pub const F_DUPFD_CLOEXEC: i32 = 67;
+    pub const F_BARRIERFSYNC: i32 = 85;
 }
 
 pub fn takes_third_argument(cmd: i32) -> bool {
@@ -37,6 +38,7 @@ pub fn takes_third_argument(cmd: i32) -> bool {
             | cmd::F_GETFL
             | cmd::F_GETOWN
             | cmd::F_FULLFSYNC
+            | cmd::F_BARRIERFSYNC
             | cmd::F_FREEZE_FS
             | cmd::F_THAW_FS
     )
@@ -358,6 +360,12 @@ pub mod entry {
         if command == cmd::F_PREALLOCATE {
             // SAFETY: `F_PREALLOCATE` defines its third argument as `fstore_t *`.
             return unsafe { preallocate(fd, arg as *mut Fstore) };
+        }
+        if command == cmd::F_FULLFSYNC || command == cmd::F_BARRIERFSYNC {
+            // Darwin's `F_FULLFSYNC` / `F_BARRIERFSYNC` flush file data to
+            // stable storage; on Linux/FreeBSD `fsync(2)` is the equivalent.
+            // SAFETY: `fd` is the caller's file descriptor.
+            return unsafe { libc::fsync(fd) };
         }
         let Some(host_command) = to_host(command) else {
             crate::errno::set(libc::EINVAL);
@@ -809,9 +817,29 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn f_fullfsync_and_f_barrierfsync_sync_regular_files() {
+        use std::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join(format!(
+            "rosemary-fullfsync-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let file = std::fs::File::create(&path).expect("temp file");
+        // SAFETY: a live regular-file descriptor.
+        unsafe {
+            assert_eq!(entry::fcntl(file.as_raw_fd(), cmd::F_FULLFSYNC, 0), 0);
+            assert_eq!(entry::fcntl(file.as_raw_fd(), cmd::F_BARRIERFSYNC, 0), 0);
+        }
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn the_commands_that_take_no_third_argument_are_darwin_s() {
         assert!(!takes_third_argument(cmd::F_GETFD));
         assert!(!takes_third_argument(cmd::F_FULLFSYNC));
+        assert!(!takes_third_argument(cmd::F_BARRIERFSYNC));
         assert!(takes_third_argument(cmd::F_SETFD));
         assert!(takes_third_argument(cmd::F_DUPFD));
     }

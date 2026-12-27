@@ -29,12 +29,12 @@ pub fn parse_trie(bytes: &[u8], image_base: Word) -> Result<Vec<Export>> {
     }
 
     let mut visited = BTreeSet::new();
-    // (node offset, accumulated name, depth). Depth is carried per-entry
-    // because a stack walk visits siblings out of order, so the stack's own
-    // length is not the depth of the node being processed.
-    let mut stack: Vec<(usize, String, usize)> = alloc::vec![(0usize, String::new(), 0usize)];
+    // A depth-first walk finishes a subtree before the next sibling, so
+    // the parent's prefix is still in `name` when we get back to it.
+    let mut name = String::new();
+    let mut stack = alloc::vec![(0, 0, "", 0)];
 
-    while let Some((node, prefix, depth)) = stack.pop() {
+    while let Some((node, prefix_len, suffix, depth)) = stack.pop() {
         if depth > MAX_TRIE_DEPTH {
             return Err(Error::TooDeep("export trie"));
         }
@@ -44,6 +44,8 @@ pub fn parse_trie(bytes: &[u8], image_base: Word) -> Result<Vec<Export>> {
             return Err(Error::TooDeep("export trie cycle"));
         }
 
+        name.truncate(prefix_len);
+        name.push_str(suffix);
         let mut cur = Cursor::at(view, node);
         let terminal_size = cur.uleb128()?;
         let terminal_size = usize::try_from(terminal_size).map_err(|_| Error::Truncated {
@@ -61,7 +63,7 @@ pub fn parse_trie(bytes: &[u8], image_base: Word) -> Result<Vec<Export>> {
             })?;
 
         if terminal_size != 0
-            && let Some(export) = parse_terminal(&mut cur, &prefix, image_base)?
+            && let Some(export) = parse_terminal(&mut cur, &name, image_base)?
         {
             if out.len() >= MAX_EXPORTS {
                 return Err(Error::TooDeep("export count"));
@@ -82,10 +84,7 @@ pub fn parse_trie(bytes: &[u8], image_base: Word) -> Result<Vec<Export>> {
                     what: "export child",
                 });
             }
-            let mut name = String::with_capacity(prefix.len() + suffix.len());
-            name.push_str(&prefix);
-            name.push_str(suffix);
-            stack.push((child, name, depth + 1));
+            stack.push((child, name.len(), suffix, depth + 1));
         }
     }
 
@@ -216,6 +215,19 @@ mod tests {
         assert_eq!(exports[0].vmaddr, 0x1_0000_1234);
         assert_eq!(exports[0].value, ExportValue::Direct);
         assert_eq!(exports[0].address(0x1000), Some(0x1_0000_2234));
+    }
+
+    #[test]
+    fn siblings_share_only_their_parent_prefix() {
+        let mut trie = node(&[], &[("_", 5)]);
+        trie.extend(node(&[], &[("a", 13), ("b", 17)]));
+        trie.extend(node(&[0, 1], &[]));
+        trie.extend(node(&[0, 2], &[("c", 24)]));
+        trie.extend(node(&[0, 3], &[]));
+
+        let exports = parse_trie(&trie, 0).unwrap();
+        let names: Vec<_> = exports.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["_b", "_bc", "_a"]);
     }
 
     #[test]

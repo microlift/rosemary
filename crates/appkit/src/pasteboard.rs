@@ -45,6 +45,9 @@ struct Board {
     entries: Vec<Entry>,
     /// Every later item `-writeObjects:` wrote.
     more_items: Vec<Vec<Entry>>,
+    /// The desktop clipboard's text as of the last sync or push, so that only a
+    /// change made since then counts as another application's copy.
+    desktop_text: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -72,6 +75,7 @@ fn make_board() -> Board {
         change_count: 0,
         entries: Vec::new(),
         more_items: Vec::new(),
+        desktop_text: None,
     }
 }
 
@@ -90,6 +94,9 @@ fn is_general(all: &Boards, receiver: Id) -> bool {
 /// Pull a text change made by another desktop application into the general
 /// board before answering a read. SDL is the authority for that one board;
 /// named boards remain process-local AppKit objects.
+// FIXME (ACCURACY): old text that reappears after our clear (a clipboard
+// manager refilling it, or Wayland while we lack focus) reads as a new copy,
+// and on Wayland the same text copied again elsewhere is missed.
 fn sync_system_text(board: &mut Board) {
     if sdl3::clipboard::has_text() != Some(true) {
         return;
@@ -97,20 +104,75 @@ fn sync_system_text(board: &mut Board) {
     let Some(text) = sdl3::clipboard::text() else {
         return;
     };
-    let existing = board
-        .entries
-        .iter()
-        .find(|entry| entry.ty == STRING.as_bytes())
-        .and_then(|entry| entry.data.as_ref());
-    if existing == Some(&text) {
+    if board.desktop_text.as_ref() == Some(&text) {
         return;
     }
-    let entry = entry_mut(board, STRING.as_bytes());
+    clear(board);
+    board.entries.push(Entry {
+        ty: STRING.as_bytes().to_vec(),
+        data: Some(text.clone()),
+        property_list: 0,
+    });
+    board.desktop_text = Some(text);
+}
+
+/// Copy text out to the desktop, and remember what the desktop then holds: after
+/// a refused push, or an emptied clipboard that keeps its old text, that is not
+/// what was pushed, and it is not a new copy from elsewhere. Text it took is not
+/// read back, since a copy made elsewhere by then would pass for this one.
+fn push_system_text(board: &mut Board, text: &[u8]) {
+    let took_text = sdl3::clipboard::set_text(text) && !text.is_empty();
+    board.desktop_text = if took_text {
+        Some(text.to_vec())
+    } else {
+        sdl3::clipboard::text()
+    };
+}
+
+// Import older desktop changes before adding a flavour, or the next read
+// could mistake them for a new copy and discard the local write.
+fn board_for_update(all: &mut Boards, receiver: Id) -> Option<&mut Board> {
+    let general = is_general(all, receiver);
+    let board = board_mut(all, receiver)?;
+    if general {
+        sync_system_text(board);
+    }
+    Some(board)
+}
+
+/// Store one flavour's bytes, replacing whatever that flavour held. Plain text
+/// on the general board goes out to the desktop as well, so another
+/// application can paste it.
+fn write_entry(receiver: Id, ty: &[u8], bytes: Vec<u8>) -> bool {
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let general = is_general(&all, receiver);
+    let Some(board) = board_for_update(&mut all, receiver) else {
+        return false;
+    };
+    let system_text = (general && ty == STRING.as_bytes()).then(|| bytes.clone());
+    let entry = entry_mut(board, ty);
     objc::arc::release(entry.property_list as Id);
     entry.property_list = 0;
-    entry.data = Some(text);
+    entry.data = Some(bytes);
     board.more_items.clear();
     board.change_count += 1;
+    if let Some(text) = system_text {
+        push_system_text(board, &text);
+    }
+    true
+}
+
+/// Empty a board, and the desktop clipboard with the general one.
+fn clear_board(receiver: Id) -> isize {
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let general = is_general(&all, receiver);
+    board_mut(&mut all, receiver).map_or(0, |board| {
+        let count = clear(board);
+        if general {
+            push_system_text(board, b"");
+        }
+        count
+    })
 }
 
 /// The current plain text from the desktop-backed general pasteboard.
@@ -200,35 +262,12 @@ pub(crate) fn flavor_data(name: &[u8], ty: &[u8]) -> Option<Vec<u8>> {
 
 /// Write one flavour, replacing whatever that flavour held.
 pub(crate) fn put_flavor(name: &[u8], ty: &[u8], bytes: Vec<u8>) {
-    let general = name == CLIPBOARD;
-    let receiver = named(name);
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(board) = board_mut(&mut all, receiver) else {
-        return;
-    };
-    let entry = entry_mut(board, ty);
-    objc::arc::release(entry.property_list as Id);
-    entry.property_list = 0;
-    entry.data = Some(bytes.clone());
-    board.more_items.clear();
-    board.change_count += 1;
-    // Out to the desktop as well, so another application can paste it - the same
-    // thing `-setData:forType:` does for the same board and the same flavour.
-    if general && ty == STRING.as_bytes() {
-        let _ = sdl3::clipboard::set_text(&bytes);
-    }
+    write_entry(named(name), ty, bytes);
 }
 
 /// Empty a named board, and return its new change count.
 pub(crate) fn clear_named(name: &[u8]) -> isize {
-    let general = name == CLIPBOARD;
-    let receiver = named(name);
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let count = board_mut(&mut all, receiver).map_or(0, clear);
-    if general {
-        let _ = sdl3::clipboard::set_text(b"");
-    }
-    count
+    clear_board(named(name))
 }
 
 /// A named board's change count, after taking in anything the desktop changed.
@@ -372,13 +411,7 @@ fn clear(board: &mut Board) -> isize {
 }
 
 unsafe extern "C" fn clear_contents(receiver: Id, _sel: Sel) -> isize {
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let general = is_general(&all, receiver);
-    let count = board_mut(&mut all, receiver).map_or(0, clear);
-    if general {
-        let _ = sdl3::clipboard::set_text(b"");
-    }
-    count
+    clear_board(receiver)
 }
 
 unsafe extern "C" fn declare_types(receiver: Id, _sel: Sel, types: Id, _owner: Id) -> isize {
@@ -392,12 +425,17 @@ unsafe extern "C" fn declare_types(receiver: Id, _sel: Sel, types: Id, _owner: I
         })
         .unwrap_or_default();
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let general = is_general(&all, receiver);
     let Some(board) = board_mut(&mut all, receiver) else {
         return 0;
     };
     clear(board);
     for ty in requested {
         entry_mut(board, &ty);
+    }
+    // The old contents are no longer this board's, here or on the desktop.
+    if general {
+        push_system_text(board, b"");
     }
     board.change_count
 }
@@ -413,7 +451,7 @@ unsafe extern "C" fn add_types(receiver: Id, _sel: Sel, types: Id, _owner: Id) -
         })
         .unwrap_or_default();
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(board) = board_mut(&mut all, receiver) else {
+    let Some(board) = board_for_update(&mut all, receiver) else {
         return 0;
     };
     for ty in requested {
@@ -427,22 +465,7 @@ unsafe extern "C" fn set_data(receiver: Id, _sel: Sel, data: Id, ty: Id) -> u8 {
     let ty = type_bytes(ty);
     let data = unsafe { collections::data(data as CFTypeRef) }.map(|bytes| bytes.clone());
     let Some(data) = data else { return 0 };
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let general = is_general(&all, receiver);
-    let system_text = (general && ty == STRING.as_bytes()).then(|| data.clone());
-    let Some(board) = board_mut(&mut all, receiver) else {
-        return 0;
-    };
-    let entry = entry_mut(board, &ty);
-    objc::arc::release(entry.property_list as Id);
-    entry.property_list = 0;
-    entry.data = Some(data);
-    board.more_items.clear();
-    board.change_count += 1;
-    if let Some(text) = system_text {
-        let _ = sdl3::clipboard::set_text(&text);
-    }
-    1
+    write_entry(receiver, &ty, data) as u8
 }
 
 unsafe extern "C" fn data_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
@@ -464,24 +487,7 @@ unsafe extern "C" fn data_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
 }
 
 unsafe extern "C" fn set_string(receiver: Id, _sel: Sel, string: Id, ty: Id) -> u8 {
-    let value = type_bytes(string);
-    let ty = type_bytes(ty);
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let general = is_general(&all, receiver);
-    let system_text = (general && ty == STRING.as_bytes()).then(|| value.clone());
-    let Some(board) = board_mut(&mut all, receiver) else {
-        return 0;
-    };
-    let entry = entry_mut(board, &ty);
-    objc::arc::release(entry.property_list as Id);
-    entry.property_list = 0;
-    entry.data = Some(value);
-    board.more_items.clear();
-    board.change_count += 1;
-    if let Some(text) = system_text {
-        let _ = sdl3::clipboard::set_text(&text);
-    }
-    1
+    write_entry(receiver, &type_bytes(ty), type_bytes(string)) as u8
 }
 
 unsafe extern "C" fn string_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
@@ -509,7 +515,7 @@ unsafe extern "C" fn set_property_list(receiver: Id, _sel: Sel, value: Id, ty: I
     }
     let ty = type_bytes(ty);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(board) = board_mut(&mut all, receiver) else {
+    let Some(board) = board_for_update(&mut all, receiver) else {
         return 0;
     };
     let entry = entry_mut(board, &ty);
@@ -524,6 +530,11 @@ unsafe extern "C" fn set_property_list(receiver: Id, _sel: Sel, value: Id, ty: I
 unsafe extern "C" fn property_list_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
     let ty = type_bytes(ty);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    if is_general(&all, receiver)
+        && let Some(board) = board_mut(&mut all, receiver)
+    {
+        sync_system_text(board);
+    }
     board_mut(&mut all, receiver)
         .and_then(|board| board.entries.iter().find(|entry| entry.ty == ty))
         .map_or(std::ptr::null_mut(), |entry| {
@@ -544,9 +555,13 @@ unsafe extern "C" fn available_type_from_array(receiver: Id, _sel: Sel, types: I
         })
         .unwrap_or_default();
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let general = is_general(&all, receiver);
     let Some(board) = board_mut(&mut all, receiver) else {
         return std::ptr::null_mut();
     };
+    if general {
+        sync_system_text(board);
+    }
     let Some(ty) = requested
         .into_iter()
         .find(|ty| board.entries.iter().any(|entry| entry.ty == *ty))
@@ -644,14 +659,14 @@ unsafe extern "C" fn write_objects(receiver: Id, _sel: Sel, objects: Id) -> u8 {
             .and_then(|entry| entry.data.clone())
             .unwrap_or_default()
     });
+    if let Some(text) = system_text {
+        push_system_text(board, &text);
+    }
     drop(all);
     for (index, object) in objects.into_iter().enumerate() {
         if is_item(object) {
             bind_item(object, receiver, change_count, index);
         }
-    }
-    if let Some(text) = system_text {
-        let _ = sdl3::clipboard::set_text(&text);
     }
     1
 }
@@ -1045,6 +1060,160 @@ mod tests {
             unsafe { foundation::string::bytes(read) },
             b"second copy elsewhere"
         );
+    }
+
+    /// The general board with the desktop clipboard behind it, or `None` where
+    /// SDL has no video to hold a clipboard.
+    fn desktop_backed_general_board() -> Option<Id> {
+        crate::bootstrap();
+        if !sdl3::may_pump() || !sdl3::video::init_video() {
+            return None;
+        }
+        // SAFETY: `+generalPasteboard` is `id (Class, SEL)`.
+        Some(unsafe {
+            general_pasteboard(std::ptr::null_mut(), objc::sel::get("generalPasteboard"))
+        })
+    }
+
+    #[test]
+    fn older_desktop_text_does_not_erase_a_new_local_flavour() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(_board) = desktop_backed_general_board() else {
+            return;
+        };
+        assert!(sdl3::clipboard::set_text(b"earlier"));
+        let markup = b"<b>new</b>".to_vec();
+        put_flavor(CLIPBOARD, HTML.as_bytes(), markup.clone());
+        assert_eq!(flavor_data(CLIPBOARD, HTML.as_bytes()), Some(markup));
+        assert!(sdl3::clipboard::set_text(b"later"));
+        assert_eq!(flavor_data(CLIPBOARD, HTML.as_bytes()), None);
+    }
+
+    #[test]
+    fn a_property_list_survives_an_earlier_desktop_copy() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(board) = desktop_backed_general_board() else {
+            return;
+        };
+        assert!(sdl3::clipboard::set_text(b"earlier"));
+        let ty = foundation::string::from_str("custom");
+        let value = foundation::string::from_str("new");
+        // SAFETY: a live general board and strings with the declared prototypes.
+        unsafe {
+            assert_eq!(
+                set_property_list(board, objc::sel::get("setPropertyList:forType:"), value, ty),
+                1
+            );
+            assert_eq!(
+                property_list_for_type(board, objc::sel::get("propertyListForType:"), ty),
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_made_elsewhere_replaces_every_flavour() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(board) = desktop_backed_general_board() else {
+            return;
+        };
+        let html = corefoundation::string::from_bytes(HTML.as_bytes(), false) as Id;
+        let markup = collections::new_data(b"<b>ours</b>".to_vec()) as Id;
+        let ty = corefoundation::string::from_bytes(STRING.as_bytes(), false) as Id;
+        // SAFETY: the board methods' signatures, on the general board.
+        unsafe {
+            clear_contents(board, objc::sel::get("clearContents"));
+            set_data(board, objc::sel::get("setData:forType:"), markup, html);
+            assert!(sdl3::clipboard::set_text(b"theirs"));
+            let read = string_for_type(board, objc::sel::get("stringForType:"), ty);
+            assert_eq!(foundation::string::bytes(read), b"theirs");
+            assert!(data_for_type(board, objc::sel::get("dataForType:"), html).is_null());
+        }
+    }
+
+    #[test]
+    fn the_available_type_is_that_of_a_copy_made_elsewhere() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(board) = desktop_backed_general_board() else {
+            return;
+        };
+        let [html, text] =
+            [HTML, STRING].map(|ty| corefoundation::string::from_bytes(ty.as_bytes(), false));
+        let types = collections::new_array(&[html, text], Policy::from_type_callbacks(), false);
+        let markup = collections::new_data(b"<b>ours</b>".to_vec()) as Id;
+        // SAFETY: the board methods' signatures, on the general board.
+        unsafe {
+            set_data(
+                board,
+                objc::sel::get("setData:forType:"),
+                markup,
+                html as Id,
+            );
+            assert!(sdl3::clipboard::set_text(b"theirs"));
+            let available = objc::sel::get("availableTypeFromArray:");
+            let found = available_type_from_array(board, available, types as Id);
+            assert_eq!(foundation::string::bytes(found), STRING.as_bytes());
+        }
+    }
+
+    /// A copy the desktop cannot take leaves the old desktop text there, which
+    /// must not then read as a newer copy from elsewhere.
+    #[test]
+    fn text_the_desktop_refuses_stays_on_the_board() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(board) = desktop_backed_general_board() else {
+            return;
+        };
+        assert!(sdl3::clipboard::set_text(b"older copy elsewhere"));
+        let ty = corefoundation::string::from_bytes(STRING.as_bytes(), false) as Id;
+        // An interior NUL, which `SDL_SetClipboardText` cannot carry.
+        let text = corefoundation::string::from_bytes(b"one\0two", false) as Id;
+        // SAFETY: the board methods' signatures, on the general board.
+        unsafe {
+            assert_eq!(
+                set_string(board, objc::sel::get("setString:forType:"), text, ty),
+                1
+            );
+            assert_eq!(
+                sdl3::clipboard::text().as_deref(),
+                Some(&b"older copy elsewhere"[..])
+            );
+            let read = string_for_type(board, objc::sel::get("stringForType:"), ty);
+            assert_eq!(foundation::string::bytes(read), b"one\0two");
+        }
+    }
+
+    #[test]
+    fn declaring_types_empties_the_desktop_clipboard() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(board) = desktop_backed_general_board() else {
+            return;
+        };
+        assert!(sdl3::clipboard::set_text(b"copied elsewhere"));
+        let ty = corefoundation::string::from_bytes(STRING.as_bytes(), false);
+        let types = collections::new_array(&[ty], Policy::from_type_callbacks(), false) as Id;
+        // SAFETY: `-declareTypes:owner:`'s signature, on the general board.
+        unsafe {
+            declare_types(
+                board,
+                objc::sel::get("declareTypes:owner:"),
+                types,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(sdl3::clipboard::has_text(), Some(false));
     }
 
     #[test]
