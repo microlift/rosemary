@@ -115,23 +115,21 @@ pub unsafe extern "C" fn feed(
     let Some(unit) = crate::unit_for(userdata) else {
         return;
     };
-    // The unit's lock is not held across the guest's callback, which may stop
-    // or dispose the unit. What keeps a guest from freeing what it is being
-    // asked to fill is SDL's device lock: SDL holds it for all of this call, and
-    // stopping and disposing both wait for it.
-    let input = || {
+    let _scope = crate::stream::CallbackScope::enter();
+    // A callback may uninitialize itself. Keep its stream discoverable by a
+    // concurrent stop until this callback leaves the guest.
+    let (format, silent, _playback) = {
         let unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-        (unit.running && Stream::is(&unit.stream, stream)).then_some((
+        if !unit.running || !Stream::is(&unit.stream, stream) {
+            return;
+        }
+        (
             unit.format,
-            unit.callback,
-            unit.source,
-            unit.rendered,
-        ))
+            unit.callback.is_none() && unit.source == 0,
+            unit.stream.clone(),
+        )
     };
-    let Some((format, callback, source, _)) = input() else {
-        return;
-    };
-    if callback.is_none() && source == 0 {
+    if silent {
         feed_silence(stream, additional as usize);
         return;
     }
@@ -139,7 +137,6 @@ pub unsafe extern "C" fn feed(
     // the device, and the render callback is guest code that reads its allocator's
     // thread identity and its thread-locals off it.
     let _darwin = darwin::tls::DarwinThread::enter();
-    let _scope = crate::stream::CallbackScope::enter();
 
     let frame_bytes = match format.non_interleaved() {
         true => format.bytes_per_frame() * format.channels_per_frame as usize,
@@ -155,8 +152,12 @@ pub unsafe extern "C" fn feed(
     let mut scratch = vec![0u8; limit * frame_bytes];
     while wanted > 0 {
         // Again for every slice: the last one's callback may have stopped it.
-        let Some((_, callback, source, mut position)) = input() else {
-            return;
+        let (callback, source, mut position) = {
+            let unit = unit.lock().unwrap_or_else(|e| e.into_inner());
+            if !unit.running || !Stream::is(&unit.stream, stream) {
+                return;
+            }
+            (unit.callback, unit.source, unit.rendered)
         };
         let frames = (wanted / frame_bytes).clamp(1, limit);
         let filled = &mut scratch[..frames * frame_bytes];

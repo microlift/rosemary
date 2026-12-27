@@ -73,7 +73,7 @@ unsafe extern "C" fn record(
     let _darwin = darwin::tls::DarwinThread::enter();
     let _scope = crate::stream::CallbackScope::enter();
     loop {
-        let (callback, frames, now) = {
+        let (callback, frames, now, _recording) = {
             // `try_lock`, because a render on another thread holds the lock
             // across a guest callback. Whatever is left stays in the stream
             // until the next call.
@@ -113,7 +113,7 @@ unsafe extern "C" fn record(
                 ..TimeStamp::default()
             };
             unit.recorded += frames as u64;
-            (callback, frames, now)
+            (callback, frames, now, unit.capture.clone())
         };
         let mut action = 0u32;
         // SAFETY: a host-callable pointer this runtime was handed, called

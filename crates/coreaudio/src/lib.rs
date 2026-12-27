@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 mod capture;
 mod converter;
@@ -178,6 +178,8 @@ pub struct Unit {
     callback: Option<render::Callback>,
     /// SDL's stream, once `AudioUnitInitialize` has opened the device.
     stream: Option<Arc<Stream>>,
+    /// Detached streams still held by a callback or another stop.
+    draining: Vec<Weak<Stream>>,
     running: bool,
     /// Frames pulled so far, which is the `mSampleTime` a guest integrates.
     rendered: u64,
@@ -313,6 +315,7 @@ pub unsafe extern "C" fn AudioComponentInstanceNew(
         format: Format::default(),
         callback: None,
         stream: None,
+        draining: Vec::new(),
         running: false,
         rendered: 0,
         playback: true,
@@ -351,25 +354,29 @@ pub unsafe extern "C" fn AudioComponentInstanceDispose(handle: *mut c_void) -> i
         return foreign::status(c"AudioComponentInstanceDispose", handle)
             .unwrap_or(INVALID_COMPONENT);
     };
-    close(&unit);
+    pause_streams(&unit, true);
     SUCCESS
 }
 
-/// Close both of a unit's streams.
-///
-/// No call into SDL that waits for a stream's callback may hold the unit's
-/// lock: SDL runs the callback with its device locked, and the callback takes
-/// the unit's lock.
-///
-/// Pausing is what waits for a callback in flight: a start or a stop on another
-/// thread may still share the stream, which is destroyed with its last user.
-fn close(unit: &Mutex<Unit>) {
-    let streams = {
+/// SDL waits for callbacks that take the unit lock. Pause outside it, keeping
+/// detached streams visible to concurrent callers until the callbacks return.
+fn pause_streams(unit: &Mutex<Unit>, close: bool) {
+    let (streams, draining) = {
         let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
         unit.running = false;
-        [unit.stream.take(), unit.capture.take()]
+        let draining: Vec<_> = unit.draining.iter().filter_map(Weak::upgrade).collect();
+        let streams = if close {
+            let streams = [unit.stream.take(), unit.capture.take()];
+            unit.draining.retain(|stream| stream.strong_count() != 0);
+            unit.draining
+                .extend(streams.iter().flatten().map(Arc::downgrade));
+            streams
+        } else {
+            [unit.stream.clone(), unit.capture.clone()]
+        };
+        (streams, draining)
     };
-    for stream in streams.into_iter().flatten() {
+    for stream in streams.into_iter().flatten().chain(draining) {
         stream.pause();
     }
 }
@@ -424,7 +431,7 @@ pub unsafe extern "C" fn AudioUnitUninitialize(handle: *mut c_void) -> i32 {
     let Some(unit) = unit_for(handle) else {
         return foreign::status(c"AudioUnitUninitialize", handle).unwrap_or(INVALID_COMPONENT);
     };
-    close(&unit);
+    pause_streams(&unit, true);
     SUCCESS
 }
 
@@ -446,7 +453,7 @@ pub unsafe extern "C" fn AudioOutputUnitStart(handle: *mut c_void) -> i32 {
     }
     unit.running = true;
     let streams = [unit.stream.clone(), unit.capture.clone()];
-    // Outside the lock, for the reason `close` gives.
+    // Outside the lock, for the reason `pause_streams` gives.
     drop(unit);
     for stream in streams.into_iter().flatten() {
         stream.resume();
@@ -460,16 +467,7 @@ pub unsafe extern "C" fn AudioOutputUnitStop(handle: *mut c_void) -> i32 {
     let Some(unit) = unit_for(handle) else {
         return foreign::status(c"AudioOutputUnitStop", handle).unwrap_or(INVALID_COMPONENT);
     };
-    let streams = {
-        let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-        unit.running = false;
-        [unit.stream.clone(), unit.capture.clone()]
-    };
-    // Outside the lock, for the reason `close` gives. Pausing waits for a
-    // callback in flight, so none is running once this returns.
-    for stream in streams.into_iter().flatten() {
-        stream.pause();
-    }
+    pause_streams(&unit, false);
     SUCCESS
 }
 

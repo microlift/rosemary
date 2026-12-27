@@ -8,7 +8,8 @@ use std::time::Duration;
 use coreaudio::property::AudioUnitSetProperty;
 use coreaudio::{
     AudioComponentFindNext, AudioComponentInstanceDispose, AudioComponentInstanceNew,
-    AudioOutputUnitStart, AudioOutputUnitStop, AudioUnitInitialize, ComponentDescription,
+    AudioOutputUnitStart, AudioOutputUnitStop, AudioUnitInitialize, AudioUnitUninitialize,
+    ComponentDescription,
 };
 
 const SUCCESS: i32 = 0;
@@ -110,11 +111,16 @@ unsafe extern "C" fn hold_the_device(
     _frames: u32,
     _list: *mut c_void,
 ) -> i32 {
+    wait_for_stop();
+    SUCCESS
+}
+
+fn wait_for_stop() {
     if !INSIDE.swap(true, Ordering::SeqCst) {
         wait_until(|| STOPPING.load(Ordering::SeqCst));
         std::thread::sleep(PERIODS);
+        RETURNED.store(true, Ordering::SeqCst);
     }
-    SUCCESS
 }
 
 /// SDL reaches a unit's callback with the device locked while another thread is
@@ -174,6 +180,69 @@ fn stopping_and_disposing_wait_for_a_callback_in_flight() {
             let before = calls();
             std::thread::sleep(2 * PERIODS);
             assert_eq!(calls(), before, "called after it was ended");
+        }
+    });
+}
+
+#[test]
+fn dispose_waits_for_a_callback_during_uninitialize() {
+    on_silent_device(|| {
+        const ENABLE_IO: u32 = 2003;
+        const OUTPUT_SCOPE: u32 = 2;
+        let unit = output_unit(hold_the_device);
+        // SAFETY: the unit stays live until both threads have entered teardown.
+        unsafe {
+            assert_eq!(AudioOutputUnitStart(unit), SUCCESS);
+            wait_until(|| INSIDE.load(Ordering::SeqCst));
+            let raw = unit as usize;
+            let closing = std::thread::spawn(move || AudioUnitUninitialize(raw as *mut c_void));
+            // EnableIO becomes writable once uninitialize detaches the stream.
+            let enabled = 1u32;
+            wait_until(|| {
+                AudioUnitSetProperty(
+                    unit,
+                    ENABLE_IO,
+                    OUTPUT_SCOPE,
+                    0,
+                    (&raw const enabled).cast(),
+                    size_of_val(&enabled) as u32,
+                ) == SUCCESS
+            });
+            STOPPING.store(true, Ordering::SeqCst);
+            assert_eq!(AudioComponentInstanceDispose(unit), SUCCESS);
+            let finished = RETURNED.load(Ordering::SeqCst);
+            assert_eq!(closing.join().unwrap(), SUCCESS);
+            assert!(finished, "dispose returned during the callback");
+        }
+    });
+}
+
+unsafe extern "C" fn uninitialize_itself(
+    unit: *mut c_void,
+    _flags: *mut u32,
+    _time: *const c_void,
+    _bus: u32,
+    _frames: u32,
+    _list: *mut c_void,
+) -> i32 {
+    // SAFETY: the unit the callback was installed on.
+    let status = unsafe { AudioUnitUninitialize(unit) };
+    wait_for_stop();
+    status
+}
+
+#[test]
+fn stop_waits_for_a_callback_that_uninitialized_itself() {
+    on_silent_device(|| {
+        let unit = output_unit(uninitialize_itself);
+        // SAFETY: a live unit, disposed after the callback returns.
+        unsafe {
+            assert_eq!(AudioOutputUnitStart(unit), SUCCESS);
+            wait_until(|| INSIDE.load(Ordering::SeqCst));
+            STOPPING.store(true, Ordering::SeqCst);
+            assert_eq!(AudioOutputUnitStop(unit), SUCCESS);
+            assert!(RETURNED.load(Ordering::SeqCst), "still in the callback");
+            assert_eq!(AudioComponentInstanceDispose(unit), SUCCESS);
         }
     });
 }

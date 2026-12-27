@@ -1169,7 +1169,7 @@ unsafe fn stop(registration: &Mutex<Proc>) {
             .stream,
         std::ptr::null_mut(),
     );
-    // Outside the lock, for the reason `crate::close` gives.
+    // Outside the lock, for the reason `crate::pause_streams` gives.
     if !stream.is_null() {
         // SAFETY: the caller's obligation; the handle came from
         // `AudioDeviceStart`.
