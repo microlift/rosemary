@@ -48,6 +48,7 @@ pub mod dirent;
 pub mod dispatch;
 pub mod distnote;
 pub mod divergent;
+mod dnsinfo;
 pub mod dslocal;
 pub mod env;
 pub mod err;
@@ -512,6 +513,8 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
     getopt::MODULE,
 ];
 
+static DNSINFO_MODULES: &[exports::Module] = &[dnsinfo::MODULE];
+
 static ROSEMARY_EXTENSION_MODULES: &[exports::Module] = &[crate::rosemary::MODULE];
 
 #[cfg(target_os = "macos")]
@@ -530,9 +533,15 @@ fn modules() -> impl Iterator<Item = &'static exports::Module> {
     } else {
         &[]
     };
+    let dnsinfo = if libc_backend::using_builtin() && dnsinfo::needed() {
+        DNSINFO_MODULES
+    } else {
+        &[]
+    };
     [
         DEFAULT_MODULES,
         builtin,
+        dnsinfo,
         NONPORTABLE_MODULES,
         rosemary_extensions,
     ]
