@@ -905,6 +905,20 @@ unsafe extern "C" fn relative_string(receiver: Id, sel: Sel) -> Id {
     }
 }
 
+/// `-dataRepresentation`: `-relativeString`'s bytes.
+unsafe extern "C" fn data_representation(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: the receiver is an `NSURL`.
+    let Some(url) =
+        (unsafe { corefoundation::url::as_url(receiver as corefoundation::base::CFTypeRef) })
+    else {
+        return std::ptr::null_mut();
+    };
+    let text = url.relative.as_ref().unwrap_or(&url.text);
+    let data = corefoundation::collections::new_data(text.clone().into_bytes());
+    // SAFETY: the data just made, whose reference the pool takes.
+    unsafe { corefoundation::api::CFAutorelease(data) as Id }
+}
+
 /// `-baseURL`: the URL a relative one was resolved against, else nil.
 unsafe extern "C" fn base_url(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: the receiver is an `NSURL`.
@@ -1211,6 +1225,7 @@ pub(crate) fn install() {
         "path" => path, c"@16@0:8";
         "relativePath" => relative_path, c"@16@0:8";
         "relativeString" => relative_string, c"@16@0:8";
+        "dataRepresentation" => data_representation, c"@16@0:8";
         "baseURL" => base_url, c"@16@0:8";
         "standardizedURL" => standardized_url, c"@16@0:8";
         "filePathURL" => file_path_url, c"@16@0:8";
