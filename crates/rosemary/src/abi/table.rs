@@ -4334,6 +4334,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("setpassent", I32, I32),
     sig!("mkdtempat_np", P, I32, P),
     sig!("getauid", I32, P),
+    sig!("change_fdguard_np", I32, I32, P, U32, P, U32, P),
+    sig!("guarded_close_np", I32, I32, P),
     sig!("setaudit_addr", I32, P, U32),
     // Variadic, but `darwin::audit` reads none of the format's arguments, so
     // only the named ones are carried.

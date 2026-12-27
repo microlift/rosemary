@@ -65,6 +65,7 @@ pub mod fts;
 #[cfg(any(target_os = "linux", windows))]
 pub mod getopt;
 pub mod glob;
+mod guarded;
 pub mod heap;
 pub mod humanize;
 pub mod icu;
@@ -449,6 +450,7 @@ static SHARED_MODULES: &[exports::Module] = &[
     xattr::MODULE,
     passwd::MODULE,
     audit::MODULE,
+    guarded::MODULE,
     dirent::MODULE,
     libproc::MODULE,
     fts::MODULE,
