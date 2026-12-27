@@ -1,7 +1,29 @@
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, VaList, c_char, c_int, c_void};
 
-extern "C" fn abort_report_np(_: *const c_char) -> ! {
-    todo!()
+crate::variadic! {
+    /// `void abort_report_np(const char *format, ...)`
+    ///
+    /// # Safety
+    ///
+    /// `format` is null or a format that the arguments match.
+    pub fn abort_report_np(format: *const c_char) => vabort_report_np;
+}
+
+/// [`abort_report_np`]'s arguments as a `va_list`. The message is what a crash
+/// report would show, which here is stderr.
+unsafe extern "C" fn vabort_report_np(format: *const c_char, args: VaList) {
+    let mut message: *mut c_char = std::ptr::null_mut();
+    // SAFETY: a live `char *` slot, and the caller's format and arguments.
+    if !format.is_null()
+        && unsafe { crate::sprintf::rosemary_vasprintf(&raw mut message, format, args) } >= 0
+        && !message.is_null()
+    {
+        // SAFETY: a NUL-terminated rendering.
+        let message = unsafe { CStr::from_ptr(message) };
+        eprintln!("rosemary: abort: {}", message.to_string_lossy());
+    }
+    // SAFETY: ends the process.
+    unsafe { libc::abort() }
 }
 
 unsafe extern "C" {
