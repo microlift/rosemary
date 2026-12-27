@@ -28,6 +28,8 @@ pub struct Window {
     /// `NSWindowCollectionBehavior`, which a program reads back to decide
     /// whether it may go full screen.
     collection_behavior: usize,
+    /// `NSWindowAnimationBehavior`, how the window is ordered in and out.
+    animation_behavior: isize,
     /// Weak: a responder freed while it has focus must not leave this dangling.
     first_responder: Id,
     /// `-initialFirstResponder`, a nib outlet and so weak, not retained: made
@@ -622,6 +624,7 @@ fn rehome_popup_descendants(old: sdl3::Window, replacement: sdl3::Window) {
         // the original popup's teardown hook removes the old registration.
         note_api(new, api);
         window_of(object).sdl = new;
+        sdl3::video::set_animation_behavior(new, window_of(object).animation_behavior);
         // Rebind before SDL recursively destroys the old popup. Never try
         // to move a context that belongs to another rendering thread.
         crate::opengl::popup_rehomed(child, new);
@@ -2063,6 +2066,7 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
         crate::icon::apply(new);
     }
     window.sdl = new;
+    sdl3::video::set_animation_behavior(new, window.animation_behavior);
     note_api(new, api);
     {
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3814,6 +3818,20 @@ unsafe extern "C" fn set_collection_behavior(receiver: Id, _sel: Sel, behavior: 
     window_of(receiver).collection_behavior = behavior;
 }
 
+unsafe extern "C" fn animation_behavior(receiver: Id, _sel: Sel) -> isize {
+    window_of(receiver).animation_behavior
+}
+
+/// Any value is kept, known or not, as AppKit does.
+///
+/// FIXME (ACCURACY): only a macOS host animates by it. Elsewhere the
+/// compositor chooses how a window appears and leaves.
+unsafe extern "C" fn set_animation_behavior(receiver: Id, _sel: Sel, behavior: isize) {
+    let window = window_of(receiver);
+    window.animation_behavior = behavior;
+    sdl3::video::set_animation_behavior(window.sdl, behavior);
+}
+
 unsafe extern "C" fn first_responder(receiver: Id, _sel: Sel) -> Id {
     let window = window_of(receiver);
     match window.first_responder.is_null() {
@@ -5117,7 +5135,8 @@ pub(crate) fn install() {
         "titlebarSeparatorStyle" => crate::props::get_integer, c"q16@0:8";
         "setTitlebarSeparatorStyle:" => crate::props::set_integer, c"v24@0:8q16";
         "setTabbingMode:" => ignored_integer, c"v24@0:8q16";
-        "setAnimationBehavior:" => ignored_integer, c"v24@0:8q16";
+        "animationBehavior" => animation_behavior, c"q16@0:8";
+        "setAnimationBehavior:" => set_animation_behavior, c"v24@0:8q16";
         "setHasShadow:" => ignored_flag, c"v20@0:8c16";
         "setOneShot:" => ignored_flag, c"v20@0:8c16";
         // The window is always presented in the host's colour space; SDL 1.2 sets sRGB.
@@ -5652,6 +5671,29 @@ mod tests {
             assert_eq!(alpha_value(window, get), 1.0);
             set_alpha_value(window, set, -1.0);
             assert_eq!(alpha_value(window, get), 0.0);
+        }
+        objc::arc::release(window);
+    }
+
+    #[test]
+    fn a_window_reports_the_animation_behavior_it_was_set() {
+        const DEFAULT: isize = 0;
+        const NONE: isize = 2;
+        const ALERT_PANEL: isize = 5;
+        const UNKNOWN: isize = -1;
+        crate::bootstrap();
+        let window =
+            objc::object::create_instance(objc::class::lookup(c"NSPanel").expect("NSPanel"), 0);
+        let get = objc::sel::get("animationBehavior");
+        let set = objc::sel::get("setAnimationBehavior:");
+        // SAFETY: `-animationBehavior` is `NSInteger (id, SEL)` and
+        // `-setAnimationBehavior:` its setter, on a window this test made.
+        unsafe {
+            assert_eq!(objc::msg_send!(window, get; isize), DEFAULT);
+            for behavior in [NONE, ALERT_PANEL, UNKNOWN, DEFAULT] {
+                objc::msg_send!(window, set, behavior => isize; ());
+                assert_eq!(objc::msg_send!(window, get; isize), behavior);
+            }
         }
         objc::arc::release(window);
     }

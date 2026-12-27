@@ -6397,6 +6397,15 @@ pub mod video {
         }
     }
 
+    /// Have the host animate `window` in and out by `behavior`, an
+    /// `NSWindowAnimationBehavior`. Does nothing where the host is not AppKit.
+    pub fn set_animation_behavior(window: Window, behavior: isize) {
+        #[cfg(target_os = "macos")]
+        crate::cocoa::set_animation_behavior(window, behavior);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (window, behavior);
+    }
+
     /// `SDL_SystemTheme`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum SystemTheme {
