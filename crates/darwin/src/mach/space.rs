@@ -1232,8 +1232,10 @@ fn request_dead_name(
 }
 
 fn announce_undelivered_notifications(id: i32) {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    static SAID: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&id) {
+        said.push(id);
         eprintln!(
             "rosemary: mach_port_request_notification {id:#o} accepted but never delivered - \
              nothing here watches this kind of port event, so a caller waiting for it waits \
