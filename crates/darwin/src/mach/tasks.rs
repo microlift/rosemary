@@ -425,33 +425,101 @@ pub unsafe extern "C" fn mach_port_space_basic_info(task: Name, out: *mut c_void
 /// `kern_return_t task_policy_get(task_policy_get_t, task_policy_flavor_t,
 /// task_policy_t, mach_msg_type_number_t *, boolean_t *)`
 ///
-/// Refused: the policies are QoS and importance state no host keeps, and a
-/// caller reads their absence the way it reads a failure.
-pub extern "C" fn task_policy_get(
-    _task: Name,
-    _flavor: u32,
-    _info: *mut c_void,
-    _count: *mut u32,
-    _default: *mut u32,
+/// `TASK_CATEGORY_POLICY`, a task's role, and `TASK_SUPPRESSION_POLICY` are what
+/// the task was given. The rest are refused: they are QoS and importance state
+/// no host keeps, and a caller reads their absence the way it reads a failure.
+///
+/// FIXME (ACCURACY): a policy is known only in the process that set it.
+///
+/// # Safety
+///
+/// `info` is `*count` writable words, and the last two are writable.
+pub unsafe extern "C" fn task_policy_get(
+    task: Name,
+    flavor: u32,
+    info: *mut c_void,
+    count: *mut u32,
+    default: *mut u32,
 ) -> i32 {
-    KERN_INVALID_ARGUMENT
+    let Some(words) = kept_policy_words(flavor) else {
+        return KERN_INVALID_ARGUMENT;
+    };
+    if info.is_null() || count.is_null() || default.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    if let Err(code) = space::target(task) {
+        return code;
+    }
+    let pid = space::task_pid(task);
+    // SAFETY: the caller's counts and structure, as documented.
+    unsafe {
+        if (*count as usize) < words {
+            return KERN_INVALID_ARGUMENT;
+        }
+        let set = match *default != 0 {
+            true => None,
+            false => pid.and_then(|pid| policies().get(&(pid, flavor)).cloned()),
+        };
+        // Zero is `TASK_UNSPECIFIED`, and nothing suppressed.
+        let policy = set.unwrap_or_else(|| vec![0; words]);
+        core::ptr::copy_nonoverlapping(policy.as_ptr().cast::<u8>(), info.cast(), words * 4);
+        count.write(words as u32);
+    }
+    KERN_SUCCESS
+}
+
+/// `task_policy_flavor_t`, from `<mach/task_policy.h>`.
+const TASK_CATEGORY_POLICY: u32 = 1;
+const TASK_SUPPRESSION_POLICY: u32 = 3;
+
+/// How many words the structure of a flavour kept for [`task_policy_get`] has.
+fn kept_policy_words(flavor: u32) -> Option<usize> {
+    match flavor {
+        TASK_CATEGORY_POLICY => Some(1),
+        TASK_SUPPRESSION_POLICY => Some(16),
+        _ => None,
+    }
+}
+
+type Policies = std::collections::BTreeMap<(i32, u32), Vec<i32>>;
+
+/// What [`task_policy_set`] gave each process, by pid and flavour.
+fn policies() -> std::sync::MutexGuard<'static, Policies> {
+    static POLICIES: std::sync::Mutex<Policies> = std::sync::Mutex::new(Policies::new());
+    POLICIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `kern_return_t task_policy_set(task_policy_set_t, task_policy_flavor_t,
 /// task_policy_t, mach_msg_type_number_t)`
 ///
-/// Accepted for any task there is, and dropped, as `thread_policy_set` is:
-/// every flavour is a hint to a scheduler that may ignore it.
-pub extern "C" fn task_policy_set(
+/// Accepted for any task there is, and not acted on, as `thread_policy_set`
+/// is: every flavour is a hint to a scheduler that may ignore it. What
+/// [`task_policy_get`] reports is kept for it.
+///
+/// # Safety
+///
+/// `info` is `count` readable words.
+pub unsafe extern "C" fn task_policy_set(
     task: Name,
-    _flavor: u32,
-    _info: *const c_void,
-    _count: u32,
+    flavor: u32,
+    info: *const c_void,
+    count: u32,
 ) -> i32 {
-    match space::target(task) {
-        Ok(_) => KERN_SUCCESS,
-        Err(code) => code,
+    if let Err(code) = space::target(task) {
+        return code;
     }
+    if let Some(words) = kept_policy_words(flavor) {
+        if info.is_null() || (count as usize) < words {
+            return KERN_INVALID_ARGUMENT;
+        }
+        if let Some(pid) = space::task_pid(task) {
+            let info = info.cast::<i32>();
+            // SAFETY: at least that many readable words, per the caller.
+            let policy = (0..words).map(|at| unsafe { info.add(at).read_unaligned() });
+            policies().insert((pid, flavor), policy.collect());
+        }
+    }
+    KERN_SUCCESS
 }
 
 /// `kern_return_t task_create_identity_token(task_t, task_id_token_t *)`
