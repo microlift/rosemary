@@ -315,7 +315,7 @@ unsafe fn set(
                         if crate::stream::sdl_spec(&format).is_none() {
                             return FORMAT_NOT_SUPPORTED;
                         }
-                        if !unit.capture.is_null() {
+                        if unit.capture.is_some() {
                             return CANNOT_DO_IN_CURRENT_CONTEXT;
                         }
                         unit.capture_format = Some(format);
@@ -366,7 +366,7 @@ unsafe fn set(
             }
             // A format set after the device is open would have the guest's
             // callback filling one format while SDL converted another.
-            if !unit.stream.is_null() {
+            if unit.stream.is_some() {
                 return CANNOT_DO_IN_CURRENT_CONTEXT;
             }
             unit.format = format;
@@ -416,7 +416,7 @@ unsafe fn set(
                 return INVALID_PROPERTY_VALUE;
             }
             let enabled = unsafe { *(data as *const u32) } != 0;
-            if !unit.stream.is_null() || !unit.capture.is_null() {
+            if unit.stream.is_some() || unit.capture.is_some() {
                 return CANNOT_DO_IN_CURRENT_CONTEXT;
             }
             match scope {

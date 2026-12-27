@@ -28,7 +28,7 @@ pub fn trace(what: std::fmt::Arguments<'_>, status: i32) {
     trace::say(what, status);
 }
 
-use stream::{Format, sdl_spec};
+use stream::{Format, Stream, sdl_spec};
 
 /// `AudioComponentDescription`, which is five four-byte fields.
 #[repr(C)]
@@ -177,7 +177,7 @@ pub struct Unit {
     /// `kAudioUnitProperty_SetRenderCallback` gave them.
     callback: Option<render::Callback>,
     /// SDL's stream, once `AudioUnitInitialize` has opened the device.
-    stream: sdl3::AudioStream,
+    stream: Option<Arc<Stream>>,
     running: bool,
     /// Frames pulled so far, which is the `mSampleTime` a guest integrates.
     rendered: u64,
@@ -199,16 +199,15 @@ pub struct Unit {
     /// `kAudioOutputUnitProperty_SetInputCallback`.
     pub(crate) input_callback: Option<render::Callback>,
     /// The recording stream, and the last slice it recorded.
-    pub(crate) capture: sdl3::AudioStream,
+    pub(crate) capture: Option<Arc<Stream>>,
     pub(crate) captured: Vec<u8>,
     pub(crate) recorded: u64,
     /// Buffers for an element 1 render whose list brought none.
     pub(crate) lent: Vec<u8>,
 }
 
-// SAFETY: `stream` is SDL's own handle, used only through `sdl3::audio`, and the
-// callback is a host-callable pointer this runtime was handed. Both are behind
-// the mutex below.
+// SAFETY: the callback is a host-callable pointer this runtime was handed, and
+// is behind the mutex below.
 unsafe impl Send for Unit {}
 
 /// Every instance handed out, by the handle the guest holds - the address of
@@ -313,7 +312,7 @@ pub unsafe extern "C" fn AudioComponentInstanceNew(
         phase: 0.0,
         format: Format::default(),
         callback: None,
-        stream: std::ptr::null_mut(),
+        stream: None,
         running: false,
         rendered: 0,
         playback: true,
@@ -321,7 +320,7 @@ pub unsafe extern "C" fn AudioComponentInstanceNew(
         device: hal::OUTPUT_DEVICE,
         capture_format: None,
         input_callback: None,
-        capture: std::ptr::null_mut(),
+        capture: None,
         captured: Vec::new(),
         recorded: 0,
         lent: Vec::new(),
@@ -352,26 +351,27 @@ pub unsafe extern "C" fn AudioComponentInstanceDispose(handle: *mut c_void) -> i
         return foreign::status(c"AudioComponentInstanceDispose", handle)
             .unwrap_or(INVALID_COMPONENT);
     };
-    // SAFETY: `close` owns the streams and leaves none behind.
-    unsafe { close(&unit) };
+    close(&unit);
     SUCCESS
 }
 
-/// Close both of a unit's streams. The recording stream is destroyed after the
-/// lock is released, as [`capture::destroy`] requires.
+/// Close both of a unit's streams.
 ///
-/// # Safety
+/// No call into SDL that waits for a stream's callback may hold the unit's
+/// lock: SDL runs the callback with its device locked, and the callback takes
+/// the unit's lock.
 ///
-/// As [`stream::close`].
-unsafe fn close(unit: &Mutex<Unit>) {
-    let capture = {
+/// Pausing is what waits for a callback in flight: a start or a stop on another
+/// thread may still share the stream, which is destroyed with its last user.
+fn close(unit: &Mutex<Unit>) {
+    let streams = {
         let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: the caller's obligation.
-        unsafe { stream::close(&mut unit) };
-        std::mem::replace(&mut unit.capture, std::ptr::null_mut())
+        unit.running = false;
+        [unit.stream.take(), unit.capture.take()]
     };
-    // SAFETY: taken out of the unit, with its lock released.
-    unsafe { capture::destroy(capture) };
+    for stream in streams.into_iter().flatten() {
+        stream.pause();
+    }
 }
 
 /// `OSStatus AudioUnitInitialize(AudioUnit)`: open the device.
@@ -389,7 +389,7 @@ pub unsafe extern "C" fn AudioUnitInitialize(handle: *mut c_void) -> i32 {
     if unit.kind != Kind::Output {
         return SUCCESS;
     }
-    if !unit.stream.is_null() || !unit.capture.is_null() {
+    if unit.stream.is_some() || unit.capture.is_some() {
         return SUCCESS;
     }
     if !unit.playback {
@@ -424,8 +424,7 @@ pub unsafe extern "C" fn AudioUnitUninitialize(handle: *mut c_void) -> i32 {
     let Some(unit) = unit_for(handle) else {
         return foreign::status(c"AudioUnitUninitialize", handle).unwrap_or(INVALID_COMPONENT);
     };
-    // SAFETY: as `AudioComponentInstanceDispose`.
-    unsafe { close(&unit) };
+    close(&unit);
     SUCCESS
 }
 
@@ -442,15 +441,15 @@ pub unsafe extern "C" fn AudioOutputUnitStart(handle: *mut c_void) -> i32 {
         unit.running = true;
         return SUCCESS;
     }
-    if unit.stream.is_null() && unit.capture.is_null() {
+    if unit.stream.is_none() && unit.capture.is_none() {
         return UNINITIALIZED;
     }
     unit.running = true;
-    for stream in [unit.stream, unit.capture] {
-        if !stream.is_null() {
-            // SAFETY: a stream this crate opened.
-            unsafe { sdl3::audio::resume(stream) };
-        }
+    let streams = [unit.stream.clone(), unit.capture.clone()];
+    // Outside the lock, for the reason `close` gives.
+    drop(unit);
+    for stream in streams.into_iter().flatten() {
+        stream.resume();
     }
     trace::say(format_args!("start"), SUCCESS);
     SUCCESS
@@ -461,19 +460,15 @@ pub unsafe extern "C" fn AudioOutputUnitStop(handle: *mut c_void) -> i32 {
     let Some(unit) = unit_for(handle) else {
         return foreign::status(c"AudioOutputUnitStop", handle).unwrap_or(INVALID_COMPONENT);
     };
-    let capture = {
+    let streams = {
         let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-        if !unit.stream.is_null() {
-            // SAFETY: a stream this crate opened.
-            unsafe { sdl3::audio::pause(unit.stream) };
-        }
         unit.running = false;
-        unit.capture
+        [unit.stream.clone(), unit.capture.clone()]
     };
-    // Outside the lock, for the reason `close` gives.
-    if !capture.is_null() {
-        // SAFETY: a stream this crate opened.
-        unsafe { sdl3::audio::pause(capture) };
+    // Outside the lock, for the reason `close` gives. Pausing waits for a
+    // callback in flight, so none is running once this returns.
+    for stream in streams.into_iter().flatten() {
+        stream.pause();
     }
     SUCCESS
 }
@@ -553,7 +548,7 @@ pub unsafe extern "C" fn AudioUnitRender(
         // SAFETY: the caller's obligation, as this function's.
         return unsafe { render::render_into_list(handle as usize, format, frames as usize, list) };
     }
-    if bus == capture::ELEMENT && !unit.capture.is_null() {
+    if bus == capture::ELEMENT && unit.capture.is_some() {
         // SAFETY: the caller's obligation, as this function's.
         return unsafe { capture::render(&mut unit, frames, list) };
     }

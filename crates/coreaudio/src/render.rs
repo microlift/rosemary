@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use static_init::dynamic;
 
 use crate::status::SUCCESS;
-use crate::stream::Format;
+use crate::stream::{Format, Stream};
 
 /// `AURenderCallback`.
 pub type Proc = unsafe extern "C" fn(
@@ -115,14 +115,22 @@ pub unsafe extern "C" fn feed(
     let Some(unit) = crate::unit_for(userdata) else {
         return;
     };
-    // The lock is held across the guest's callback deliberately: `AudioUnitStop`
-    // and `AudioComponentInstanceDispose` take it too, so a guest cannot free
-    // what it is being asked to fill.
-    let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-    if !unit.running {
+    // The unit's lock is not held across the guest's callback, which may stop
+    // or dispose the unit. What keeps a guest from freeing what it is being
+    // asked to fill is SDL's device lock: SDL holds it for all of this call, and
+    // stopping and disposing both wait for it.
+    let input = || {
+        let unit = unit.lock().unwrap_or_else(|e| e.into_inner());
+        (unit.running && Stream::is(&unit.stream, stream)).then_some((
+            unit.format,
+            unit.callback,
+            unit.source,
+            unit.rendered,
+        ))
+    };
+    let Some((format, callback, source, _)) = input() else {
         return;
-    }
-    let (format, callback, source) = (unit.format, unit.callback, unit.source);
+    };
     if callback.is_none() && source == 0 {
         feed_silence(stream, additional as usize);
         return;
@@ -131,6 +139,7 @@ pub unsafe extern "C" fn feed(
     // the device, and the render callback is guest code that reads its allocator's
     // thread identity and its thread-locals off it.
     let _darwin = darwin::tls::DarwinThread::enter();
+    let _scope = crate::stream::CallbackScope::enter();
 
     let frame_bytes = match format.non_interleaved() {
         true => format.bytes_per_frame() * format.channels_per_frame as usize,
@@ -145,6 +154,10 @@ pub unsafe extern "C" fn feed(
     let mut wanted = additional as usize;
     let mut scratch = vec![0u8; limit * frame_bytes];
     while wanted > 0 {
+        // Again for every slice: the last one's callback may have stopped it.
+        let Some((_, callback, source, mut position)) = input() else {
+            return;
+        };
         let frames = (wanted / frame_bytes).clamp(1, limit);
         let filled = &mut scratch[..frames * frame_bytes];
         filled.fill(0);
@@ -152,11 +165,12 @@ pub unsafe extern "C" fn feed(
         // installs a callback instead. The connection wins, as CoreAudio's does.
         let rendered = match source {
             0 => match callback {
-                Some(callback) => pull(&mut unit.rendered, callback, format, frames, filled),
+                Some(callback) => pull(&mut position, callback, format, frames, filled),
                 None => false,
             },
             source => render_from_unit(source, format, frames, filled, 0),
         };
+        unit.lock().unwrap_or_else(|e| e.into_inner()).rendered = position;
         if !rendered {
             // Silence for this slice, and carry on: returning here would leave
             // the rest of what the device asked for unwritten, which is an

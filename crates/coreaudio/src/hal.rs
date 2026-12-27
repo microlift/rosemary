@@ -1108,7 +1108,7 @@ pub unsafe extern "C" fn AudioDeviceDestroyIOProcID(object: ObjectId, id: *mut c
         Err(status) => return status,
     };
     // SAFETY: `stop` owns the stream and leaves none behind.
-    unsafe { stop(&mut registration.lock().unwrap_or_else(|e| e.into_inner())) };
+    unsafe { stop(&registration) };
     PROCS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1154,20 +1154,27 @@ pub unsafe extern "C" fn AudioDeviceStop(object: ObjectId, id: *mut c_void) -> i
     };
     // SAFETY: SDL's destroy waits for its own callback, which is the only other
     // caller.
-    unsafe { stop(&mut registration.lock().unwrap_or_else(|e| e.into_inner())) };
+    unsafe { stop(&registration) };
     SUCCESS
 }
 
 /// # Safety
 ///
 /// No other thread may be inside this proc's stream.
-unsafe fn stop(registration: &mut Proc) {
-    if registration.stream.is_null() {
-        return;
+unsafe fn stop(registration: &Mutex<Proc>) {
+    let stream = std::mem::replace(
+        &mut registration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stream,
+        std::ptr::null_mut(),
+    );
+    // Outside the lock, for the reason `crate::close` gives.
+    if !stream.is_null() {
+        // SAFETY: the caller's obligation; the handle came from
+        // `AudioDeviceStart`.
+        unsafe { sdl3::audio::destroy(stream) };
     }
-    // SAFETY: the caller's obligation; the handle came from `AudioDeviceStart`.
-    unsafe { sdl3::audio::destroy(registration.stream) };
-    registration.stream = std::ptr::null_mut();
 }
 
 fn empty_list() -> AudioBufferList {
@@ -1226,11 +1233,10 @@ unsafe extern "C" fn drive(
     let Some(registration) = proc_for(userdata) else {
         return;
     };
-    // Held across the guest's call for the reason `render::feed` holds its own:
-    // `AudioDeviceStop` takes it too, so a guest cannot free what it is being
-    // asked to fill.
+    // Held across the guest's call: `AudioDeviceStop` takes it too, so a guest
+    // cannot free what it is being asked to fill.
     let mut registration = registration.lock().unwrap_or_else(|e| e.into_inner());
-    if registration.stream.is_null() {
+    if registration.stream != stream {
         return;
     }
     // On SDL's thread, as in `render::feed`.
@@ -1295,7 +1301,7 @@ unsafe extern "C" fn capture(
     let mut registration = registration.lock().unwrap_or_else(|e| e.into_inner());
     // On SDL's thread, as in `drive`.
     let _darwin = darwin::tls::DarwinThread::enter();
-    if registration.stream.is_null() {
+    if registration.stream != stream {
         return;
     }
     let device = registration.device;
