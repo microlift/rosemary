@@ -99,7 +99,7 @@ pub(super) fn set(value: u64) -> bool {
 
 fn ioctl_set(fd: RawFd, value: u64) -> c_int {
     // SAFETY: the module reads one `u64` through the pointer.
-    unsafe { libc::ioctl(fd, abi::IOC_SET_TPIDRRO, &value as *const u64) }
+    unsafe { libc::ioctl(fd, abi::IOC_SET_TPIDRRO as _, &value as *const u64) }
 }
 
 fn read() -> u64 {
@@ -114,7 +114,7 @@ fn read() -> u64 {
 fn ioctl_get<T: Default>(fd: RawFd, request: c_ulong) -> io::Result<T> {
     let mut out = T::default();
     // SAFETY: `request` writes one `T` through the pointer.
-    match unsafe { libc::ioctl(fd, request, &mut out as *mut T) } {
+    match unsafe { libc::ioctl(fd, request as _, &mut out as *mut T) } {
         0 => Ok(out),
         _ => Err(io::Error::last_os_error()),
     }
