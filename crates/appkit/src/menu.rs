@@ -1411,6 +1411,11 @@ fn view_menu(root: Id) -> Id {
 /// `NSFullScreenMenuItemEverywhere` set to NO is the user's way of keeping
 /// AppKit's item out; unset means AppKit adds it.
 fn full_screen_item_refused() -> bool {
+    default_is_no("NSFullScreenMenuItemEverywhere")
+}
+
+/// Whether the user default `key` is set, and to NO.
+pub(crate) fn default_is_no(key: &str) -> bool {
     let Some(class) = objc::class::lookup(c"NSUserDefaults") else {
         return false;
     };
@@ -1418,7 +1423,7 @@ fn full_screen_item_refused() -> bool {
     if defaults.is_null() {
         return false;
     }
-    let key = foundation::string::from_str("NSFullScreenMenuItemEverywhere");
+    let key = foundation::string::from_str(key);
     // SAFETY: `-objectForKey:` is `id (id, SEL, id)` and `-boolForKey:` is
     // `BOOL (id, SEL, id)`.
     let (set, on) = unsafe {

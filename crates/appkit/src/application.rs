@@ -314,12 +314,16 @@ unsafe extern "C" fn finish_launching(receiver: Id, _sel: Sel) {
         DID_BECOME_ACTIVE,
     ] {
         if name == DID_FINISH_LAUNCHING {
-            // SAFETY: an application, and a delegate the program set.
-            unsafe { open_launch_urls(receiver, delegate) };
+            // A program that reads its own command line turns this off.
+            let opens = !crate::menu::default_is_no("NSTreatUnknownArgumentsAsOpen");
+            if opens {
+                // SAFETY: an application, and a delegate the program set.
+                unsafe { open_launch_urls(receiver, delegate) };
+            }
             // A launch with documents opens them instead of announcing a bare
             // launch, which is what would make an untitled document.
             // SAFETY: as above.
-            if !unsafe { open_launch_files(receiver, delegate) } {
+            if !opens || !unsafe { open_launch_files(receiver, delegate) } {
                 foundation::appleevent::raise(
                     foundation::appleevent::CORE_EVENT_CLASS,
                     foundation::appleevent::OPEN_APPLICATION,
