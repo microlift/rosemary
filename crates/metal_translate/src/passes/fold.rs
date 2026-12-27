@@ -397,7 +397,7 @@ fn convert(op: ConvertOp, value: &Operand, ty: &Type) -> Option<Operand> {
 ///
 /// The block stops being a predecessor of the target it no longer reaches,
 /// so that target's phis lose their input from it. A target nothing else
-/// reaches is left for `remove-unreachable-blocks`.
+/// reaches is removed: what its instructions use no longer dominates them.
 fn fold_branches(function: &mut Function) -> bool {
     let mut dropped: BTreeSet<(BlockId, BlockId)> = BTreeSet::new();
     let mut changed = false;
@@ -428,6 +428,9 @@ fn fold_branches(function: &mut Function) -> bool {
                 incomings.retain(|(from, _)| !dropped.contains(&(*from, block.id)));
             }
         }
+    }
+    if changed {
+        super::cfg::run(function);
     }
     changed
 }
