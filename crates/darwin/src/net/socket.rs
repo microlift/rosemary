@@ -385,6 +385,23 @@ unsafe extern "C" fn recv(fd: i32, buf: *mut c_void, len: usize, flags: i32) -> 
     unsafe { libc::recv(fd, buf, len, flags_to_host(flags)) }
 }
 
+/// Both return registers of a Darwin system call. The second is zero for one
+/// that returns an `ssize_t`, and Chromium takes anything else in it after a
+/// `sendto` for a network change.
+///
+/// FIXME (ACCURACY): the emulated backend's signatures carry only the first.
+#[repr(C)]
+struct SyscallReturn {
+    value: isize,
+    second: usize,
+}
+
+impl From<isize> for SyscallReturn {
+    fn from(value: isize) -> SyscallReturn {
+        SyscallReturn { value, second: 0 }
+    }
+}
+
 /// `ssize_t sendto(int, const void *, size_t, int, const struct sockaddr *, socklen_t)`
 ///
 /// # Safety
@@ -398,23 +415,23 @@ unsafe extern "C" fn sendto(
     flags: i32,
     address: *const c_void,
     addrlen: u32,
-) -> isize {
+) -> SyscallReturn {
     let host_flags = sending_flags(fd, flags);
     if address.is_null() {
         // SAFETY: a connected socket, which is what a null address means.
         let sent = unsafe { libc::sendto(fd, buf, len, host_flags, core::ptr::null(), 0) };
-        return half_close_if_asked(fd, flags, sent, len);
+        return half_close_if_asked(fd, flags, sent, len).into();
     }
     let host = match unsafe { addr::to_host(address, addrlen) } {
         Ok(host) => host,
         Err(errno) => {
             crate::errno::set(errno);
-            return -1;
+            return (-1).into();
         }
     };
     // SAFETY: the caller's buffer and an address this function owns.
     let sent = unsafe { libc::sendto(fd, buf, len, host_flags, host.as_ptr(), host.len()) };
-    half_close_if_asked(fd, flags, sent, len)
+    half_close_if_asked(fd, flags, sent, len).into()
 }
 
 /// `ssize_t recvfrom(int, void *, size_t, int, struct sockaddr *, socklen_t *)`
@@ -1727,7 +1744,7 @@ mod tests {
 
         // SAFETY: one readable byte and a sixteen-byte address of that length.
         assert_eq!(
-            unsafe { sendto(tx, c"x".as_ptr().cast(), 1, 0, bound.as_ptr().cast(), 16) },
+            unsafe { sendto(tx, c"x".as_ptr().cast(), 1, 0, bound.as_ptr().cast(), 16) }.value,
             1
         );
 
@@ -1944,7 +1961,11 @@ mod tests {
                 );
                 let sent = match api {
                     "send" => send(fd, data, buffer.len(), flags),
-                    "sendto" => sendto(fd, data, buffer.len(), flags, core::ptr::null(), 0),
+                    "sendto" => {
+                        let sent = sendto(fd, data, buffer.len(), flags, core::ptr::null(), 0);
+                        assert_eq!(sent.second, 0);
+                        sent.value
+                    }
                     _ => {
                         let mut iov = [libc::iovec {
                             iov_base: buffer.as_mut_ptr().cast(),
