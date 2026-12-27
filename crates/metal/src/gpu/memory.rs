@@ -29,7 +29,7 @@ pub enum Fill {
 }
 
 impl Gpu {
-    pub(super) fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
+    pub(crate) fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.memory.memory_type_count).find(|index| {
             bits & (1 << index) != 0
                 && self.memory.memory_types[*index as usize]

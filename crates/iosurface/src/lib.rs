@@ -316,8 +316,10 @@ impl State {
     fn gpu_memory(&self) -> Option<GpuMemory> {
         packed_layout(self).ok()?;
         let dma_buf = starnix::memory::dma_buf(&self.object, self.mapped as u64).ok()?;
-        let header_len = self.shared().header as usize;
-        let header = map(&self.object, header_len)?;
+        let pages = Arc::new(Pages {
+            at: map(&self.object, self.mapped)?,
+            len: self.mapped,
+        });
         Some(GpuMemory {
             dma_buf,
             offset: self.shared().header + self.offset as u64,
@@ -325,8 +327,7 @@ impl State {
             width: u32::try_from(self.width).ok()?,
             height: u32::try_from(self.height).ok()?,
             pixel_format: self.pixel_format,
-            header: header.cast(),
-            header_len,
+            pages,
         })
     }
 
@@ -1458,19 +1459,37 @@ pub struct GpuMemory {
     pub width: u32,
     pub height: u32,
     pub pixel_format: u32,
-    /// The header, mapped apart from the surface's own mapping, which goes
-    /// with the surface while a device may still be reading.
-    header: *const Shared,
-    header_len: usize,
+    /// The whole memory object too, for a device which imports host memory.
+    pub pages: Arc<Pages>,
 }
 
-// SAFETY: the header is a mapping this value owns, used only through atomics.
-unsafe impl Send for GpuMemory {}
-unsafe impl Sync for GpuMemory {}
+/// A surface's memory object mapped apart from the surface's own mapping,
+/// which goes with the surface while a device may still be reading.
+pub struct Pages {
+    at: *mut u8,
+    len: usize,
+}
 
-impl Drop for GpuMemory {
+// SAFETY: a mapping this value owns; this process touches only its header,
+// through atomics.
+unsafe impl Send for Pages {}
+unsafe impl Sync for Pages {}
+
+impl Pages {
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.at
+    }
+
+    /// The mapping's length: whole host pages.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for Pages {
     fn drop(&mut self) {
-        unmap(self.header.cast_mut().cast(), self.header_len);
+        unmap(self.at, self.len);
     }
 }
 
@@ -1478,8 +1497,8 @@ impl GpuMemory {
     /// Keep CPU writers out while a device reads the pixels, or `None` while
     /// one holds the surface locked.
     pub fn read(&self) -> Option<GpuRead<'_>> {
-        // SAFETY: the header mapping lives as long as `self`.
-        let shared = unsafe { &*self.header };
+        // SAFETY: the mapping starts with the header and outlives `self`.
+        let shared = unsafe { &*self.pages.as_ptr().cast::<Shared>() };
         // Counted before writers are checked, as a writer counts itself
         // before checking readers, so one of the two always sees the other.
         shared.gpu_readers.fetch_add(1, Ordering::SeqCst);

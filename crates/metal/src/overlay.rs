@@ -687,6 +687,8 @@ struct SurfaceBuffer {
     memory_of: Weak<iosurface::GpuMemory>,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
+    /// What `memory` is imported from, mapped until it is freed.
+    _pages: Arc<iosurface::Pages>,
 }
 
 // SAFETY: Vulkan handles, used under `SURFACE_BUFFERS`.
@@ -735,6 +737,36 @@ pub(crate) fn surface_buffer(
     }) {
         return Ok(found.buffer);
     }
+    let (buffer, memory) = import_surface_memory(gpu, surface)?;
+    buffers.push(SurfaceBuffer {
+        gpu,
+        memory_of: Arc::downgrade(surface),
+        buffer,
+        memory,
+        _pages: Arc::clone(&surface.pages),
+    });
+    Ok(buffer)
+}
+
+/// The CPU writes these pages through its caches, so only memory the device
+/// keeps coherent with them will do. A dma-buf import does not have to be:
+/// NVIDIA's reads stale cache lines. Host memory imported as such is.
+fn import_surface_memory(
+    gpu: &'static Gpu,
+    surface: &iosurface::GpuMemory,
+) -> Result<(vk::Buffer, vk::DeviceMemory), ImportMakeError> {
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+    let pages = &surface.pages;
+    // SAFETY: the caller keeps the pages mapped for as long as the import.
+    match unsafe { gpu.import_host_memory(pages.as_ptr(), pages.len() as u64, usage) } {
+        Ok(imported) => {
+            #[cfg(test)]
+            TEST_MEMORY_IMPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(imported);
+        }
+        // RADV, for one, refuses shared mappings.
+        Err(reason) => gpu::trace(format!("surface host import failed: {reason}")),
+    }
     let support = gpu
         .dmabuf
         .as_ref()
@@ -744,7 +776,7 @@ pub(crate) fn surface_buffer(
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let info = vk::BufferCreateInfo::default()
         .size(size)
-        .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+        .usage(usage)
         .push_next(&mut external);
     let device = &gpu.device;
     // SAFETY: a well-formed create info on this live device.
@@ -756,27 +788,28 @@ pub(crate) fn surface_buffer(
     });
     // SAFETY: the buffer was just created by this device.
     let requirements = unsafe { device.get_buffer_memory_requirements(*buffer) };
-    let memory = import_memory(gpu, support, surface.dma_buf.as_fd(), requirements, None)?;
+    // FIXME (ACCURACY): the pages change hands without the foreign queue
+    // ownership transfer Vulkan asks for; coherent memory is relied on instead.
+    let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE
+        | vk::MemoryPropertyFlags::HOST_COHERENT
+        | vk::MemoryPropertyFlags::HOST_CACHED;
+    let fd = surface.dma_buf.as_fd();
+    let memory = import_memory(gpu, support, fd, requirements, coherent, None)?;
     // SAFETY: a fresh, unbound buffer and memory from this device.
     unsafe { device.bind_buffer_memory(*buffer, *memory, 0) }
         .map_err(|error| vk_import_error("vkBindBufferMemory for a dma-buf", error))?;
-    let buffer = buffer.take();
-    buffers.push(SurfaceBuffer {
-        gpu,
-        memory_of: Arc::downgrade(surface),
-        buffer,
-        memory: memory.take(),
-    });
-    Ok(buffer)
+    Ok((buffer.take(), memory.take()))
 }
 
-/// `fd`'s memory imported for an object which needs `requirements`, and
-/// which it is dedicated to when that is an image.
+/// `fd`'s memory imported as a type with the `wanted` properties for an
+/// object which needs `requirements`, and which it is dedicated to when that
+/// is an image.
 fn import_memory(
     gpu: &'static Gpu,
     support: &gpu::DmabufImport,
     fd: BorrowedFd<'_>,
     requirements: vk::MemoryRequirements,
+    wanted: vk::MemoryPropertyFlags,
     dedicated_to: Option<vk::Image>,
 ) -> Result<gpu::Guard<vk::DeviceMemory, impl FnOnce(vk::DeviceMemory) + use<>>, ImportMakeError> {
     // The import takes a descriptor of its own, which it owns on success.
@@ -794,11 +827,9 @@ fn import_memory(
     }
     .map_err(|error| vk_import_error("vkGetMemoryFdPropertiesKHR", error))?;
     let types = requirements.memory_type_bits & accepted.memory_type_bits;
-    if types == 0 {
-        return Err(ImportMakeError::unsupported(
-            "no memory type both the dma-buf and what it backs allow",
-        ));
-    }
+    let memory_type = gpu.memory_type(types, wanted).ok_or_else(|| {
+        ImportMakeError::unsupported("no memory type both the dma-buf and what it backs allow")
+    })?;
     let mut import = vk::ImportMemoryFdInfoKHR::default()
         .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
         .fd(fd.as_raw_fd());
@@ -806,7 +837,7 @@ fn import_memory(
         dedicated_to.map(|image| vk::MemoryDedicatedAllocateInfo::default().image(image));
     let mut allocate = vk::MemoryAllocateInfo::default()
         .allocation_size(requirements.size)
-        .memory_type_index(types.trailing_zeros())
+        .memory_type_index(memory_type)
         .push_next(&mut import);
     if let Some(dedicated) = dedicated.as_mut() {
         allocate = allocate.push_next(dedicated);
@@ -999,7 +1030,14 @@ fn make(gpu: &'static Gpu, picture: &Arc<Dmabuf>) -> Result<Imported, ImportMake
     });
     // SAFETY: the image was just created by this device.
     let requirements = unsafe { device.get_image_memory_requirements(*image) };
-    let memory = import_memory(gpu, support, first.fd.as_fd(), requirements, Some(*image))?;
+    let memory = import_memory(
+        gpu,
+        support,
+        first.fd.as_fd(),
+        requirements,
+        vk::MemoryPropertyFlags::empty(),
+        Some(*image),
+    )?;
     // SAFETY: fresh, unbound image and memory from this device.
     unsafe { device.bind_image_memory(*image, *memory, 0) }
         .map_err(|error| vk_import_error("vkBindImageMemory for a dma-buf", error))?;
@@ -2372,6 +2410,77 @@ fn build_shader(scene: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_surface_buffer_shows_every_cpu_rewrite() {
+        const SIDE: usize = 512;
+        const REWRITES: u8 = 16;
+        if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none() {
+            return;
+        }
+        let gpu = crate::vulkan::adapters().unwrap()[0].gpu().unwrap();
+        use corefoundation::callbacks::Policy;
+        use corefoundation::collections::{Number, new_dictionary, new_number};
+        let entry = |name: &str, value: i64| {
+            let key = corefoundation::base::interned_name(name) as usize;
+            (key as _, new_number(Number::Integer(value)))
+        };
+        let properties = new_dictionary(
+            &[
+                entry("IOSurfaceWidth", SIDE as i64),
+                entry("IOSurfaceHeight", SIDE as i64),
+                entry("IOSurfaceBytesPerElement", 4),
+                entry(
+                    "IOSurfacePixelFormat",
+                    i64::from(iosurface::PIXEL_FORMAT_BGRA),
+                ),
+            ],
+            Policy::from_key_callbacks(),
+            Policy::from_type_callbacks(),
+            false,
+        );
+        // SAFETY: a dictionary of the properties a surface takes.
+        let surface = unsafe { iosurface::IOSurfaceCreate(properties) };
+        let Some(memory) = iosurface::gpu_picture(surface, Some) else {
+            eprintln!("skipped: this host cannot share surface memory with a device");
+            return;
+        };
+        let buffer = match surface_buffer(gpu, &memory) {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                eprintln!("skipped: {}", error.reason);
+                return;
+            }
+        };
+        let size = memory.bytes_per_row * SIDE as u64;
+        let shown = gpu.create_buffer(size).unwrap();
+        for shade in 1..=REWRITES {
+            // SAFETY: the surface is locked while its `size` bytes are written,
+            // and `shown` holds as many, which the finished copy wrote.
+            let stale = unsafe {
+                iosurface::IOSurfaceLock(surface, 0, std::ptr::null_mut());
+                iosurface::IOSurfaceGetBaseAddress(surface)
+                    .cast::<u8>()
+                    .write_bytes(shade, size as usize);
+                iosurface::IOSurfaceUnlock(surface, 0, std::ptr::null_mut());
+                let region = vk::BufferCopy::default()
+                    .src_offset(memory.offset)
+                    .size(size);
+                gpu.one_shot(|device, cb| {
+                    device.cmd_copy_buffer(cb, buffer, shown.buffer, &[region])
+                })
+                .unwrap();
+                std::slice::from_raw_parts(shown.contents, size as usize)
+                    .iter()
+                    .filter(|&&byte| byte != shade)
+                    .count()
+            };
+            assert_eq!(stale, 0, "stale bytes after rewrite {shade}");
+        }
+        gpu.destroy_buffer(shown);
+        // SAFETY: the test's own surface.
+        unsafe { corefoundation::api::CFRelease(surface) };
+    }
 
     #[test]
     fn overlay_modules_pass_spirv_validation_when_available() {

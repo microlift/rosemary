@@ -2664,9 +2664,6 @@ fn stage_surface_native_source(
     // image: the import of it goes with the surface.
     let owned = (Arc::clone(&lease), Arc::clone(memory));
     gpu.one_shot_owned(owned, |device, cb, (lease, _)| unsafe {
-        // FIXME (ACCURACY): this reuses a cached dma-buf VkBuffer across CPU
-        // writes without a foreign queue ownership barrier or DMA_BUF_IOCTL_SYNC,
-        // which non-coherent GPUs or caches may need to see updated pages.
         device.cmd_copy_buffer_to_image(
             cb,
             buffer,

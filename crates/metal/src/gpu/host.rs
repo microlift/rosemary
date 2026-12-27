@@ -243,10 +243,38 @@ impl Gpu {
     }
 
     fn import(&self, pages: &HostPages, start: u64, end: u64) -> Result<Import, String> {
+        // SAFETY: inside the mapping, which lives as long as `pages`, whose
+        // imports go before it does.
+        let (buffer, memory) = unsafe {
+            let pointer = pages.base.add(start as usize);
+            self.import_host_memory(pointer, end - start, BUFFER_USAGE)?
+        };
+        self.host_imported.fetch_add(end - start, Ordering::Relaxed);
+        Ok(Import {
+            buffer,
+            memory,
+            start,
+            end,
+        })
+    }
+
+    /// A buffer of `size` bytes of host memory at `pointer`, and the memory it
+    /// is bound to. The device sees what the host wrote before a submission.
+    ///
+    /// # Safety
+    ///
+    /// The memory stays mapped until the caller has freed both.
+    pub(crate) unsafe fn import_host_memory(
+        &self,
+        pointer: *mut u8,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
         let host = self.host_import.as_ref().ok_or("no host memory import")?;
-        let size = end - start;
-        // SAFETY: inside the mapping, which lives as long as `pages`.
-        let pointer = unsafe { pages.base.add(start as usize) };
+        if !(pointer as u64).is_multiple_of(host.alignment) || !size.is_multiple_of(host.alignment)
+        {
+            return Err("host memory not aligned for import".into());
+        }
         let mut pointer_properties = vk::MemoryHostPointerPropertiesEXT::default();
         // SAFETY: an aligned pointer into a live mapping. ash 0.38 has no
         // wrapper for this entry point.
@@ -263,7 +291,7 @@ impl Gpu {
         let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(HANDLE);
         let info = vk::BufferCreateInfo::default()
             .size(size)
-            .usage(BUFFER_USAGE)
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .push_next(&mut external);
         // SAFETY: a well-formed create info on this live device.
@@ -308,13 +336,7 @@ impl Gpu {
         // SAFETY: a fresh, unbound buffer and memory exactly its size.
         unsafe { self.device.bind_buffer_memory(*buffer, *memory, 0) }
             .map_err(|error| format!("vkBindBufferMemory failed with {error:?}"))?;
-        self.host_imported.fetch_add(size, Ordering::Relaxed);
-        Ok(Import {
-            buffer: buffer.take(),
-            memory: memory.take(),
-            start,
-            end,
-        })
+        Ok((buffer.take(), memory.take()))
     }
 
     /// Release every import of `pages` and unmap them. The caller must have
