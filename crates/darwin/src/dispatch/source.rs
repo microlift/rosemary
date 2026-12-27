@@ -19,6 +19,7 @@ use crate::kqueue::Kevent;
 
 const EVFILT_READ: i16 = -1;
 const EVFILT_WRITE: i16 = -2;
+const EVFILT_PROC: i16 = -5;
 const EVFILT_SIGNAL: i16 = -6;
 const EVFILT_USER: i16 = -10;
 
@@ -29,6 +30,8 @@ const EV_CLEAR: u16 = 0x0020;
 const EV_DISPATCH: u16 = 0x0080;
 
 const NOTE_TRIGGER: u32 = 0x0100_0000;
+/// `DISPATCH_PROC_EXIT`, the one process note the kqueue reports.
+const NOTE_EXIT: u32 = 0x8000_0000;
 
 /// The `_dispatch_source_type_*` a guest passes, which are compared by address.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,9 +45,10 @@ enum Type {
     Signal,
     Vnode,
     Timer,
+    Proc,
 }
 
-const TYPES: [Type; 8] = [
+const TYPES: [Type; 9] = [
     Type::DataAdd,
     Type::DataOr,
     Type::DataReplace,
@@ -53,10 +57,11 @@ const TYPES: [Type; 8] = [
     Type::Signal,
     Type::Vnode,
     Type::Timer,
+    Type::Proc,
 ];
 
 /// One word per type; only the addresses matter.
-static TYPE_OBJECTS: [u64; 8] = [0; 8];
+static TYPE_OBJECTS: [u64; 9] = [0; 9];
 
 fn type_object(t: Type) -> u64 {
     &TYPE_OBJECTS[t as usize] as *const u64 as u64
@@ -89,6 +94,9 @@ pub fn type_vnode() -> u64 {
 }
 pub fn type_timer() -> u64 {
     type_object(Type::Timer)
+}
+pub fn type_proc() -> u64 {
+    type_object(Type::Proc)
 }
 
 enum Handler {
@@ -204,7 +212,7 @@ impl Source {
         let mut state = self.lock();
         state.pending = match self.kind {
             Type::DataAdd | Type::Signal | Type::Timer => state.pending.wrapping_add(value),
-            Type::DataOr | Type::Vnode => state.pending | value,
+            Type::DataOr | Type::Vnode | Type::Proc => state.pending | value,
             // Readiness reports the current amount, not a sum.
             Type::DataReplace | Type::Read | Type::Write => value,
         };
@@ -355,6 +363,7 @@ impl Monitor {
             Type::Read => Some(EVFILT_READ),
             Type::Write => Some(EVFILT_WRITE),
             Type::Signal => Some(EVFILT_SIGNAL),
+            Type::Proc => Some(EVFILT_PROC),
             _ => None,
         }
     }
@@ -384,17 +393,28 @@ impl Monitor {
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, handle);
         let flags = match filter {
-            EVFILT_SIGNAL => EV_ADD,
+            EVFILT_SIGNAL | EVFILT_PROC => EV_ADD,
             _ => EV_ADD | EV_DISPATCH,
+        };
+        let fflags = match s.kind {
+            Type::Proc => s.mask as u32,
+            _ => 0,
         };
         let added = self.submit(&Kevent {
             ident: s.handle as usize,
             filter,
             flags,
+            fflags,
             udata: id as usize,
             ..Kevent::default()
         });
         if !added {
+            // The kqueue has no process that exited before it was asked.
+            // libdispatch reports that exit itself, so it is not missed.
+            if fflags & NOTE_EXIT != 0 && crate::errno::get() == libc::ESRCH {
+                s.merge(NOTE_EXIT.into());
+                return Some(id);
+            }
             self.disarm(s, id);
             return None;
         }
@@ -465,6 +485,7 @@ fn run_monitor(kq: c_int) {
                 // Zero readable bytes at end of file is still an event.
                 let value = match s.kind {
                     Type::Signal => event.data.max(1) as u64,
+                    Type::Proc => event.fflags.into(),
                     _ => (event.data as u64).max(1),
                 };
                 s.merge(value);
@@ -844,6 +865,82 @@ mod tests {
             set_timer(s, time::time(time::NOW, 5_000_000), 5_000_000, 0);
             resume(s);
             wait_for(|| TICKS.load(Ordering::Acquire) >= 3);
+            cancel(s);
+            object::release(s);
+            object::release(queue);
+        }
+    }
+
+    /// A child that exits once its standard input closes.
+    #[cfg(not(target_os = "macos"))]
+    fn child() -> std::process::Child {
+        std::process::Command::new("sh")
+            .args(["-c", "read _; exit 0"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("a shell")
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    unsafe extern "C" fn on_exit(context: *mut c_void) {
+        // SAFETY: the counter `exit_source` was given, which outlives it.
+        let exits = unsafe { &*(context as *const AtomicU64) };
+        exits.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A resumed source for `pid`'s exit, counting its events in `exits`.
+    #[cfg(not(target_os = "macos"))]
+    unsafe fn exit_source(pid: u32, exits: &AtomicU64, queue: u64) -> u64 {
+        // SAFETY: entry points called as a guest would.
+        unsafe {
+            let s = create(type_proc(), pid.into(), NOTE_EXIT.into(), queue);
+            object::set_context(s, exits as *const AtomicU64 as *mut c_void);
+            set_event_handler_f(s, on_exit as *const () as u64);
+            resume(s);
+            s
+        }
+    }
+
+    /// The source reports the exit and leaves the child to its parent.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_process_source_fires_when_its_process_exits() {
+        let queue = queue::create_serial("process source test");
+        let exits = AtomicU64::new(0);
+        let mut child = child();
+        // SAFETY: `exits` outlives the source, which is cancelled below.
+        let s = unsafe { exit_source(child.id(), &exits, queue) };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(exits.load(Ordering::Acquire), 0, "the child is running");
+        drop(child.stdin.take());
+        wait_for(|| exits.load(Ordering::Acquire) == 1);
+        // SAFETY: entry points called as a guest would.
+        unsafe {
+            assert_eq!(get_data(s), u64::from(NOTE_EXIT));
+            assert!(child.wait().expect("still to be reaped").success());
+            cancel(s);
+            object::release(s);
+            object::release(queue);
+        }
+    }
+
+    /// An exit before the source was resumed is reported too, and once.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_process_source_fires_for_a_process_that_already_exited() {
+        let queue = queue::create_serial("exited process source test");
+        let exits = AtomicU64::new(0);
+        let mut child = child();
+        child.wait().expect("the child");
+        // SAFETY: `exits` outlives the source, which is cancelled below.
+        unsafe {
+            let s = exit_source(child.id(), &exits, queue);
+            wait_for(|| exits.load(Ordering::Acquire) == 1);
+            assert_eq!(get_data(s), u64::from(NOTE_EXIT));
+            suspend(s);
+            resume(s);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(exits.load(Ordering::Acquire), 1);
             cancel(s);
             object::release(s);
             object::release(queue);
