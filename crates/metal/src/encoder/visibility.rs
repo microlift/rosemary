@@ -283,17 +283,30 @@ fn record_resolve(
     // query has ended, and every handle belongs to this device.
     unsafe {
         device.update_descriptor_sets(&writes, &[]);
-        for (at, segment) in segments.iter().enumerate() {
+        let mut at = 0;
+        while at < segments.len() {
+            let first = segments[at];
+            let mut count = 1;
+            while at + count < segments.len() {
+                let next = segments[at + count];
+                if next.pool != first.pool
+                    || next.query.checked_sub(first.query) != Some(count as u32)
+                {
+                    break;
+                }
+                count += 1;
+            }
             device.cmd_copy_query_pool_results(
                 command_buffer,
-                segment.pool,
-                segment.query,
-                1,
+                first.pool,
+                first.query,
+                count as u32,
                 results,
                 results_offset + at as u64 * RESULT_SIZE,
                 RESULT_SIZE,
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             );
+            at += count;
         }
         let copied = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
