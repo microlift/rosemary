@@ -120,9 +120,7 @@ fn read_flavor(entries: &[Entry], ty: &[u8]) -> Option<Vec<u8>> {
     encode_text(ty, &plain_text(entries)?)
 }
 
-/// The flavours an item stores, then the text flavours it can translate to:
-/// the UTIs only, which is what `-[NSPasteboardItem types]` and
-/// `PasteboardCopyItemFlavors` report.
+/// Carbon also advertises conversions to UTF-16.
 fn listed_flavors(entries: &[Entry]) -> Vec<Vec<u8>> {
     let mut listed: Vec<Vec<u8>> = entries.iter().map(|entry| entry.ty.clone()).collect();
     if plain_text(entries).is_some_and(|text| std::str::from_utf8(&text).is_ok()) {
@@ -133,6 +131,46 @@ fn listed_flavors(entries: &[Entry]) -> Vec<Vec<u8>> {
         }
     }
     listed
+}
+
+// NSPasteboard includes the old names alongside the UTIs. Its items only list UTIs.
+const TEXT_ALIASES: [(&str, &str); 3] = [
+    (STRING, LEGACY_STRING),
+    (UTF16_STRING, "CorePasteboardFlavorType 0x75747874"),
+    (UTF16_EXTERNAL_STRING, "CorePasteboardFlavorType 0x75743136"),
+];
+
+fn board_uti(name: Id) -> Vec<u8> {
+    let ty = type_bytes(name);
+    TEXT_ALIASES
+        .iter()
+        .find(|(_, alias)| alias.as_bytes() == ty)
+        .map_or(ty, |(uti, _)| uti.as_bytes().to_vec())
+}
+
+fn item_utis(entries: &[Entry]) -> Vec<Vec<u8>> {
+    let mut types: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.ty != LEGACY_STRING.as_bytes())
+        .map(|entry| entry.ty.clone())
+        .collect();
+    // AppKit offers UTF-8 for convertible text, but only stored UTF-16 variants.
+    if !types.iter().any(|ty| ty == STRING.as_bytes()) && plain_text(entries).is_some() {
+        types.push(STRING.as_bytes().to_vec());
+    }
+    types
+}
+
+fn board_types(entries: &[Entry]) -> Vec<Vec<u8>> {
+    let mut types = Vec::new();
+    for ty in item_utis(entries) {
+        let alias = TEXT_ALIASES.iter().find(|(uti, _)| uti.as_bytes() == ty);
+        types.push(ty);
+        if let Some((_, name)) = alias {
+            types.push(name.as_bytes().to_vec());
+        }
+    }
+    types
 }
 
 #[derive(Default)]
@@ -525,7 +563,7 @@ unsafe extern "C" fn types(receiver: Id, _sel: Sel) -> Id {
         sync_system_text(board);
     }
     let values: Vec<Vec<u8>> = board_mut(&mut all, receiver)
-        .map(|board| listed_flavors(&board.entries))
+        .map(|board| board_types(&board.entries))
         .unwrap_or_default();
     strings(values)
 }
@@ -560,7 +598,7 @@ unsafe extern "C" fn declare_types(receiver: Id, _sel: Sel, types: Id, _owner: I
             array
                 .values
                 .iter()
-                .map(|value| type_bytes(*value as Id))
+                .map(|value| board_uti(*value as Id))
                 .collect::<Vec<Vec<u8>>>()
         })
         .unwrap_or_default();
@@ -586,7 +624,7 @@ unsafe extern "C" fn add_types(receiver: Id, _sel: Sel, types: Id, _owner: Id) -
             array
                 .values
                 .iter()
-                .map(|value| type_bytes(*value as Id))
+                .map(|value| board_uti(*value as Id))
                 .collect::<Vec<Vec<u8>>>()
         })
         .unwrap_or_default();
@@ -602,14 +640,14 @@ unsafe extern "C" fn add_types(receiver: Id, _sel: Sel, types: Id, _owner: Id) -
 }
 
 unsafe extern "C" fn set_data(receiver: Id, _sel: Sel, data: Id, ty: Id) -> u8 {
-    let ty = type_bytes(ty);
+    let ty = board_uti(ty);
     let data = unsafe { collections::data(data as CFTypeRef) }.map(|bytes| bytes.clone());
     let Some(data) = data else { return 0 };
     write_entry(receiver, &ty, data) as u8
 }
 
 unsafe extern "C" fn data_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
-    let ty = type_bytes(ty);
+    let ty = board_uti(ty);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     if is_general(&all, receiver)
         && let Some(board) = board_mut(&mut all, receiver)
@@ -626,12 +664,12 @@ unsafe extern "C" fn data_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
 }
 
 unsafe extern "C" fn set_string(receiver: Id, _sel: Sel, string: Id, ty: Id) -> u8 {
-    let ty = type_bytes(ty);
+    let ty = board_uti(ty);
     write_entry(receiver, &ty, string_bytes(&ty, string)) as u8
 }
 
 unsafe extern "C" fn string_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
-    let ty = type_bytes(ty);
+    let ty = board_uti(ty);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     if is_general(&all, receiver)
         && let Some(board) = board_mut(&mut all, receiver)
@@ -652,7 +690,7 @@ unsafe extern "C" fn set_property_list(receiver: Id, _sel: Sel, value: Id, ty: I
     if value.is_null() {
         return 0;
     }
-    let ty = type_bytes(ty);
+    let ty = board_uti(ty);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     let Some(board) = board_for_update(&mut all, receiver) else {
         return 0;
@@ -667,7 +705,7 @@ unsafe extern "C" fn set_property_list(receiver: Id, _sel: Sel, value: Id, ty: I
 }
 
 unsafe extern "C" fn property_list_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
-    let ty = type_bytes(ty);
+    let ty = board_uti(ty);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     if is_general(&all, receiver)
         && let Some(board) = board_mut(&mut all, receiver)
@@ -701,7 +739,7 @@ unsafe extern "C" fn available_type_from_array(receiver: Id, _sel: Sel, types: I
     if general {
         sync_system_text(board);
     }
-    let listed = listed_flavors(&board.entries);
+    let listed = board_types(&board.entries);
     let Some(ty) = requested.into_iter().find(|ty| listed.contains(ty)) else {
         return std::ptr::null_mut();
     };
@@ -1020,7 +1058,7 @@ unsafe extern "C" fn item_set_property_list(receiver: Id, _sel: Sel, value: Id, 
 }
 
 unsafe extern "C" fn item_types(receiver: Id, _sel: Sel) -> Id {
-    strings(listed_flavors(&current_flavors(receiver)))
+    strings(item_utis(&current_flavors(receiver)))
 }
 
 fn item_data(receiver: Id, ty: &[u8]) -> Option<Vec<u8>> {
@@ -1065,7 +1103,7 @@ unsafe extern "C" fn item_available_type_from_array(receiver: Id, _sel: Sel, typ
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let listed = listed_flavors(&current_flavors(receiver));
+    let listed = item_utis(&current_flavors(receiver));
     let Some(ty) = requested.into_iter().find(|ty| listed.contains(ty)) else {
         return std::ptr::null_mut();
     };
@@ -1357,8 +1395,47 @@ mod tests {
             .collect();
         assert_eq!(
             listed,
-            [STRING, UTF16_STRING, UTF16_EXTERNAL_STRING].map(|ty| ty.as_bytes().to_vec())
+            [STRING, LEGACY_STRING].map(|ty| ty.as_bytes().to_vec())
         );
+    }
+
+    #[test]
+    fn utf8_offers_the_legacy_board_type_but_no_synthetic_utf16() {
+        crate::bootstrap();
+        let board = named(b"pasteboard-utf8-choices");
+        let selection = |choices: &[&str]| {
+            let types = strings(choices.iter().map(|ty| ty.as_bytes().to_vec()));
+            // SAFETY: a named board and an array of strings.
+            let found = unsafe {
+                available_type_from_array(board, objc::sel::get("availableTypeFromArray:"), types)
+            };
+            type_bytes(found)
+        };
+        let ty = corefoundation::string::from_bytes(LEGACY_STRING.as_bytes(), false) as Id;
+        let text = corefoundation::string::from_bytes(b"Hi", false) as Id;
+        // SAFETY: a named board, a string and its legacy type.
+        assert_eq!(
+            unsafe { set_string(board, objc::sel::get("setString:forType:"), text, ty) },
+            1
+        );
+        assert_eq!(flavors(b"pasteboard-utf8-choices")[0], STRING.as_bytes());
+        assert_eq!(
+            selection(&[UTF16_STRING, UTF16_EXTERNAL_STRING, STRING]),
+            STRING.as_bytes()
+        );
+        assert_eq!(selection(&[LEGACY_STRING]), LEGACY_STRING.as_bytes());
+    }
+
+    #[test]
+    fn items_list_stored_utf16_and_its_utf8_translation_without_board_aliases() {
+        for ty in [UTF16_STRING, UTF16_EXTERNAL_STRING] {
+            let entry = Entry {
+                ty: ty.as_bytes().to_vec(),
+                data: encode_text(ty.as_bytes(), b"Hi"),
+                ..Entry::default()
+            };
+            assert_eq!(item_utis(&[entry]), [ty.as_bytes(), STRING.as_bytes()]);
+        }
     }
 
     #[test]
