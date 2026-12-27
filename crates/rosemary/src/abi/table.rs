@@ -2542,6 +2542,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("__signbitd", I32, F64),
     sig!("__fpclassifyf", I32, F32),
     sig!("__fpclassifyd", I32, F64),
+    sig!("__math_errhandling", I32),
     sig!("__maskrune", I32, I32, U64),
     sig!("__maskrune_l", I32, I32, U64, P),
     sig!("__memcpy_chk", P, P, P, U64, U64),

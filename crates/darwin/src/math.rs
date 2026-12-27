@@ -216,6 +216,15 @@ pub const PLAIN: &[&str] = &[
     "__signbitd",
 ];
 
+/// `<math.h>`'s `MATH_ERREXCEPT`.
+const MATH_ERREXCEPT: i32 = 2;
+
+/// `int __math_errhandling(void)`: Darwin's math functions raise exceptions
+/// and leave `errno` alone.
+extern "C" fn math_errhandling() -> i32 {
+    MATH_ERREXCEPT
+}
+
 exports::exports! {
     functions in crate::library::SYSTEM_M {
         "__sincosf_stret" => sincosf_stret_abi,
@@ -234,6 +243,7 @@ exports::exports! {
         "__signbitd" => classify::signbitd,
         "__fpclassifyf" => classify::fpclassifyf,
         "__fpclassifyd" => classify::fpclassifyd,
+        "__math_errhandling" => math_errhandling,
     }
     functions in crate::library::COMPILER_RT {
         "__divdc3" => divdc3_abi,
