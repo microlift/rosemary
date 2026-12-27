@@ -155,6 +155,15 @@ fn boot_time() -> Option<libc::timeval> {
     sysctl::by_name::<libc::timeval>(c"kern.boottime")
 }
 
+/// [`Footprint::phys_footprint`], as far as `kinfo_proc` tells.
+// FIXME (ACCURACY): clean file pages are charged and swapped-out memory is not,
+// because `ki_rssize` is one total. `KERN_PROC_VMMAP` counts resident pages per
+// mapping, but names a private file mapping's dirty pages after the file, and is
+// the walk `REGION_COUNT_REUSE_ENV` exists to avoid.
+fn footprint_from(resident_size: u64) -> u64 {
+    resident_size
+}
+
 pub fn footprint(pid: i32) -> Option<Footprint> {
     let proc = kinfo_proc(pid)?;
     let resident_size = (proc.ki_rssize.max(0) as u64).saturating_mul(page_size());
@@ -162,7 +171,7 @@ pub fn footprint(pid: i32) -> Option<Footprint> {
         virtual_size: proc.ki_size as u64,
         resident_size,
         resident_peak: (proc.ki_rusage.ru_maxrss.max(0) as u64 * 1024).max(resident_size),
-        shared_size: 0,
+        phys_footprint: footprint_from(resident_size),
     })
 }
 
@@ -180,9 +189,7 @@ pub fn usage(pid: i32) -> Option<Usage> {
         virtual_size: proc.ki_size as u64,
         resident_size,
         resident_peak: (usage.ru_maxrss.max(0) as u64 * 1024).max(resident_size),
-        // Neither the share of resident memory nor bytes moved is counted;
-        // `ru_inblock` and `ru_oublock` are operations, not bytes.
-        shared_size: 0,
+        phys_footprint: footprint_from(resident_size),
         user_ns: timeval_ns(usage.ru_utime),
         system_ns: timeval_ns(usage.ru_stime),
         minor_faults: usage.ru_minflt.max(0) as u64,
@@ -195,6 +202,8 @@ pub fn usage(pid: i32) -> Option<Usage> {
             .filter(|thread| thread.state == State::Running)
             .count() as u32,
         regions,
+        // Bytes moved are not counted; `ru_inblock` and `ru_oublock` are
+        // operations, not bytes.
         read_bytes: 0,
         write_bytes: 0,
         start_ns,

@@ -14,7 +14,7 @@ use crate::process::{
     Thread, Usage,
 };
 use crate::socket::Peer;
-use crate::system::{CpuTicks, Memory, Swap, page_size};
+use crate::system::{CpuTicks, Memory, Swap};
 
 /// `/proc/<pid>/stat` from the state onwards, split on whitespace.
 ///
@@ -139,34 +139,33 @@ pub fn process(pid: i32) -> Option<Process> {
     })
 }
 
-/// The sizes `statm` gives, with the peak from `status`.
-fn footprint_from(statm: &str, status: &str) -> Footprint {
-    let mut pages = statm
-        .split_whitespace()
-        .map(|word| word.parse::<u64>().unwrap_or(0));
-    let page = page_size();
-    let virtual_size = pages.next().unwrap_or(0) * page;
-    let resident_size = pages.next().unwrap_or(0) * page;
-    let shared_size = pages.next().unwrap_or(0) * page;
+/// The sizes in `status`, which are in KiB.
+///
+/// XNU charges a task for its anonymous memory whether it is private, shared or
+/// compressed, and for its page tables, but not for file pages, so `RssFile` is
+/// what stays out.
+// FIXME (ACCURACY): `VmSwap` leaves out swapped-out shared memory, which only
+// `smaps_rollup` counts, by walking every page table.
+fn footprint_from(status: &str) -> Footprint {
+    let bytes = |key| status_number(status, key) * 1024;
+    let resident_size = bytes("VmRSS:");
     Footprint {
-        virtual_size,
+        virtual_size: bytes("VmSize:"),
         resident_size,
-        resident_peak: (status_number(status, "VmHWM:") * 1024).max(resident_size),
-        shared_size,
+        resident_peak: bytes("VmHWM:").max(resident_size),
+        phys_footprint: bytes("RssAnon:") + bytes("RssShmem:") + bytes("VmSwap:") + bytes("VmPTE:"),
     }
 }
 
 pub fn footprint(pid: i32) -> Option<Footprint> {
-    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    Some(footprint_from(&statm, &status))
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    Some(footprint_from(&status))
 }
 
 pub fn usage(pid: i32) -> Option<Usage> {
     let stat = Stat::read(&format!("/proc/{pid}/stat"))?;
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).unwrap_or_default();
-    let footprint = footprint_from(&statm, &status);
+    let footprint = footprint_from(&status);
     // Unreadable for a process that changed credentials, which leaves the
     // counters at zero rather than refusing the whole answer.
     let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
@@ -178,7 +177,7 @@ pub fn usage(pid: i32) -> Option<Usage> {
         virtual_size: footprint.virtual_size,
         resident_size: footprint.resident_size,
         resident_peak: footprint.resident_peak,
-        shared_size: footprint.shared_size,
+        phys_footprint: footprint.phys_footprint,
         user_ns: ticks_to_ns(stat.num(14)),
         system_ns: ticks_to_ns(stat.num(15)),
         minor_faults: stat.num(10).max(0) as u64,
@@ -673,4 +672,112 @@ pub fn enter_total_store_order() -> bool {
     // SAFETY: as above.
     let model = unsafe { libc::prctl(PR_GET_MEM_MODEL, UNUSED, UNUSED, UNUSED, UNUSED) };
     set == 0 && model as libc::c_ulong == PR_SET_MEM_MODEL_TSO
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsRawFd;
+
+    use super::*;
+
+    /// A `status` with a different figure in every field, so that a sum which
+    /// takes a wrong one cannot come out right.
+    const STATUS: &str = "\
+Name:\tguest
+VmPeak:\t    9000 kB
+VmSize:\t    8000 kB
+VmHWM:\t    1200 kB
+VmRSS:\t    1110 kB
+RssAnon:\t     600 kB
+RssFile:\t     500 kB
+RssShmem:\t      10 kB
+VmPTE:\t      40 kB
+VmSwap:\t       0 kB
+HugetlbPages:\t       0 kB
+";
+
+    #[test]
+    fn file_pages_are_resident_and_not_charged() {
+        assert_eq!(
+            footprint_from(STATUS),
+            Footprint {
+                virtual_size: 8000 * 1024,
+                resident_size: 1110 * 1024,
+                resident_peak: 1200 * 1024,
+                phys_footprint: 650 * 1024,
+            }
+        );
+        let more_files = STATUS
+            .replace("1110 kB", "2110 kB")
+            .replace(" 500 kB", "1500 kB");
+        let more = footprint_from(&more_files);
+        assert_eq!(more.resident_size, 2110 * 1024);
+        assert_eq!(more.phys_footprint, 650 * 1024);
+    }
+
+    #[test]
+    fn swapping_memory_out_moves_it_from_resident_and_leaves_the_charge() {
+        let swapped = STATUS
+            .replace("1110 kB", "810 kB")
+            .replace(" 600 kB", " 300 kB")
+            .replace("VmSwap:\t       0 kB", "VmSwap:\t     300 kB");
+        let (before, after) = (footprint_from(STATUS), footprint_from(&swapped));
+        assert_eq!(after.resident_size, before.resident_size - 300 * 1024);
+        assert_eq!(after.phys_footprint, before.phys_footprint);
+    }
+
+    /// A zombie's `status` has none of the memory fields.
+    #[test]
+    fn a_status_without_memory_fields_reads_zero() {
+        assert_eq!(
+            footprint_from("Name:\tgone\nState:\tZ (zombie)\n"),
+            Footprint::default()
+        );
+    }
+
+    /// The kernel's own figures: a touched shared object is charged, and the
+    /// clean pages of a file are not.
+    #[test]
+    fn a_shared_object_is_charged_and_a_clean_file_is_not() {
+        const LEN: usize = 64 << 20;
+        /// Other tests allocate and free meanwhile, by far less than this.
+        const MARGIN: u64 = LEN as u64 / 4;
+
+        let charged_for = |fd: RawFd| {
+            let before = footprint(crate::process::me()).unwrap();
+            // SAFETY: a new mapping of `LEN` bytes of a live descriptor.
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    LEN,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED | libc::MAP_POPULATE,
+                    fd,
+                    0,
+                )
+            };
+            assert_ne!(base, libc::MAP_FAILED);
+            let after = footprint(crate::process::me()).unwrap();
+            // SAFETY: the mapping just made, which nothing refers to.
+            unsafe { libc::munmap(base, LEN) };
+            assert!(
+                after.resident_size > before.resident_size + LEN as u64 - MARGIN,
+                "the mapping is resident"
+            );
+            after.phys_footprint.saturating_sub(before.phys_footprint)
+        };
+
+        let object = crate::memory::object(LEN as u64).unwrap();
+        assert!(charged_for(object.as_raw_fd()) > LEN as u64 - MARGIN);
+
+        // Beside the test binary, because the temporary directory may be a
+        // tmpfs, whose files are shared memory to the kernel.
+        let path = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("starnix-footprint-{}", std::process::id()));
+        std::fs::write(&path, vec![1u8; LEN]).unwrap();
+        let file = std::fs::File::open(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(charged_for(file.unwrap().as_raw_fd()) < MARGIN);
+    }
 }

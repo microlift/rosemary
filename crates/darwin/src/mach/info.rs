@@ -108,8 +108,8 @@ struct TaskThreadTimesInfo {
 /// The footprint is the field callers actually want and it is at offset 144,
 /// so every member before it has to be present and in the right place even
 /// though most of them stay zero. The structure continues past this point in
-/// the real header; a caller with room for more gets zeroes, which is the same
-/// answer as "this host does not count that".
+/// the real header; a caller with room for more is told the count ends here, and
+/// gets zeroes past it.
 #[repr(C, packed(4))]
 #[derive(Clone, Copy, Default)]
 struct TaskVmInfo {
@@ -135,7 +135,13 @@ struct TaskVmInfo {
     phys_footprint: u64,
 }
 
+/// `TASK_VM_INFO_REV0_COUNT`: the structure before `phys_footprint` was added.
+const TASK_VM_INFO_REV0_COUNT: u32 = 36;
+/// `TASK_VM_INFO_REV1_COUNT`: the structure as far as [`TaskVmInfo`] goes.
+const TASK_VM_INFO_REV1_COUNT: u32 = 38;
+
 const _: () = {
+    assert!(size_of::<TaskVmInfo>() == TASK_VM_INFO_REV1_COUNT as usize * size_of::<u32>());
     assert!(size_of::<TaskBasicInfo64>() == 40);
     assert!(size_of::<MachTaskBasicInfo>() == 48);
     assert!(size_of::<TaskThreadTimesInfo>() == 16);
@@ -210,7 +216,7 @@ fn own_sizes(regions: bool) -> Option<Usage> {
         virtual_size: footprint.virtual_size,
         resident_size: footprint.resident_size,
         resident_peak: footprint.resident_peak,
-        shared_size: footprint.shared_size,
+        phys_footprint: footprint.phys_footprint,
         regions: if regions { region_count() } else { 0 },
         ..Usage::default()
     })
@@ -221,16 +227,6 @@ fn region_count() -> u32 {
     let _host = crate::syscall::ScopedHostSyscallContext::new();
 
     starnix::process::region_count(starnix::process::me()).unwrap_or(0)
-}
-
-/// Resident memory the task does not share with another, which is the
-/// closest thing here to Mach's `phys_footprint`.
-///
-/// macOS charges a process for its private pages and not for shared or
-/// file-backed ones, and an engine budgets against that figure: reporting the
-/// whole resident size instead tells it that it is out of memory.
-fn private_memory(usage: &Usage) -> u64 {
-    usage.resident_size.saturating_sub(usage.shared_size)
 }
 
 /// Copy `value` into the caller's buffer and say how many words it holds.
@@ -360,10 +356,16 @@ pub unsafe extern "C" fn task_info(
             )
         },
         TASK_VM_INFO | TASK_VM_INFO_PURGEABLE => {
-            let available = unsafe { *count } as usize * size_of::<u32>();
-            if available < size_of::<TaskVmInfo>() {
-                return KERN_INVALID_ARGUMENT;
-            }
+            // SAFETY: the caller states `count` is readable.
+            let asked = unsafe { *count };
+            // The structure grew over time, and a caller built against an older
+            // header is answered with as much of it as that header had.
+            let words = match asked {
+                ..TASK_VM_INFO_REV0_COUNT => return KERN_INVALID_ARGUMENT,
+                TASK_VM_INFO_REV0_COUNT..TASK_VM_INFO_REV1_COUNT => TASK_VM_INFO_REV0_COUNT,
+                TASK_VM_INFO_REV1_COUNT.. => TASK_VM_INFO_REV1_COUNT,
+            };
+            let available = asked as usize * size_of::<u32>();
             // Anything past this structure is zeroed rather than left as the
             // caller found it. A buffer the caller never cleared is the
             // `machdep.cpu.brand_string` trap: the guest reads its own stack
@@ -376,11 +378,19 @@ pub unsafe extern "C" fn task_info(
                 page_size: page_size() as i32,
                 resident_size,
                 resident_size_peak: usage.resident_peak.max(resident_size),
-                phys_footprint: private_memory(&usage),
+                phys_footprint: usage.phys_footprint,
                 ..TaskVmInfo::default()
             };
-            // SAFETY: as above, and the buffer is at least this long.
-            unsafe { out.cast::<TaskVmInfo>().write_unaligned(info) };
+            // SAFETY: `words` is no more than the buffer holds or `info` is long,
+            // and `count` is writable.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const info).cast::<u8>(),
+                    out.cast::<u8>(),
+                    words as usize * size_of::<u32>(),
+                );
+                *count = words;
+            }
             KERN_SUCCESS
         }
         _ => KERN_INVALID_ARGUMENT,
@@ -808,16 +818,47 @@ mod tests {
             )
         };
         assert_eq!(rc, KERN_SUCCESS);
-        let footprint = word(&info, 144);
-        assert!(footprint > 0, "some memory is this process's own");
-        assert!(
-            footprint <= word(&info, 16),
-            "and no more than the resident"
-        );
+        assert_eq!(count, TASK_VM_INFO_REV1_COUNT, "the words it filled");
+        assert!(word(&info, 144) > 0, "some memory is this process's own");
         assert_eq!(
             u32::from_le_bytes(info[12..16].try_into().expect("four bytes")) as u64,
             page_size()
         );
+    }
+
+    /// A caller built before `phys_footprint` was added has no room for it, and
+    /// nothing may be written past the words it said it has.
+    #[test]
+    fn the_vm_flavour_answers_an_old_count_with_the_old_prefix() {
+        const UNTOUCHED: u8 = 0xa5;
+        for (asked, answered) in [(35, None), (36, Some(36)), (37, Some(36)), (38, Some(38))] {
+            let mut info = [UNTOUCHED; 256];
+            let mut count = asked;
+            // SAFETY: a buffer longer than the count says, and a live count.
+            let rc = unsafe {
+                task_info(
+                    TASK_SELF,
+                    TASK_VM_INFO,
+                    info.as_mut_ptr().cast(),
+                    &raw mut count,
+                )
+            };
+            let end = match answered {
+                Some(words) => {
+                    assert_eq!((rc, count), (KERN_SUCCESS, words), "asked {asked}");
+                    assert!(word(&info, 16) > 0, "resident memory, asked {asked}");
+                    asked as usize * size_of::<u32>()
+                }
+                None => {
+                    assert_eq!((rc, count), (KERN_INVALID_ARGUMENT, asked));
+                    0
+                }
+            };
+            assert!(
+                info[end..].iter().all(|&byte| byte == UNTOUCHED),
+                "asked {asked}"
+            );
+        }
     }
 
     #[test]
