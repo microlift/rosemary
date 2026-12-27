@@ -369,18 +369,9 @@ pub fn region_count(pid: i32) -> Option<u32> {
     Some(regions_of(pid).len() as u32)
 }
 
-pub fn footprint(pid: i32) -> Option<Footprint> {
-    let task: libc::proc_taskinfo = pidinfo(pid, libc::PROC_PIDTASKINFO, 0)?;
-    Some(Footprint {
-        virtual_size: task.pti_virtual_size,
-        resident_size: task.pti_resident_size,
-        resident_peak: task.pti_resident_size,
-        shared_size: 0,
-    })
-}
-
-pub fn usage(pid: i32) -> Option<Usage> {
-    let task: libc::proc_taskinfo = pidinfo(pid, libc::PROC_PIDTASKINFO, 0)?;
+/// The figures `proc_pid_rusage` gives, among them the kernel's own
+/// `phys_footprint` of the process.
+fn rusage(pid: i32) -> Option<libc::rusage_info_v2> {
     // SAFETY: plain data, valid when zeroed.
     let mut rusage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
     // SAFETY: `rusage` is the structure the flavour asks for.
@@ -391,9 +382,22 @@ pub fn usage(pid: i32) -> Option<Usage> {
             (&raw mut rusage).cast::<libc::rusage_info_t>(),
         )
     };
-    if rc != 0 {
-        return None;
-    }
+    (rc == 0).then_some(rusage)
+}
+
+pub fn footprint(pid: i32) -> Option<Footprint> {
+    let task: libc::proc_taskinfo = pidinfo(pid, libc::PROC_PIDTASKINFO, 0)?;
+    Some(Footprint {
+        virtual_size: task.pti_virtual_size,
+        resident_size: task.pti_resident_size,
+        resident_peak: task.pti_resident_size,
+        phys_footprint: rusage(pid)?.ri_phys_footprint,
+    })
+}
+
+pub fn usage(pid: i32) -> Option<Usage> {
+    let task: libc::proc_taskinfo = pidinfo(pid, libc::PROC_PIDTASKINFO, 0)?;
+    let rusage = rusage(pid)?;
     let faults = task.pti_faults.max(0) as u64;
     let pageins = task.pti_pageins.max(0) as u64;
     Some(Usage {
@@ -401,7 +405,7 @@ pub fn usage(pid: i32) -> Option<Usage> {
         resident_size: task.pti_resident_size,
         // Not in this flavour of `rusage_info`.
         resident_peak: task.pti_resident_size,
-        shared_size: 0,
+        phys_footprint: rusage.ri_phys_footprint,
         user_ns: abstime_ns(rusage.ri_user_time),
         system_ns: abstime_ns(rusage.ri_system_time),
         minor_faults: faults.saturating_sub(pageins),
