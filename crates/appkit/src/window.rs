@@ -5182,6 +5182,8 @@ pub(crate) fn install() {
         "isMiniaturized" => is_miniaturized, c"c16@0:8";
         "setIsMiniaturized:" => set_is_miniaturized, c"v20@0:8c16";
         "isZoomed" => is_zoomed, c"c16@0:8";
+        // As NSView's: no live-resize session is ever started here.
+        "inLiveResize" => no, c"c16@0:8";
         "center" => ignored, c"v16@0:8";
         "display" => display_window, c"v16@0:8";
         "displayIfNeeded" => ignored, c"v16@0:8";
