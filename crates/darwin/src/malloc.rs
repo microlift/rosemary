@@ -1680,7 +1680,7 @@ fn report(message: &str) {
     // SAFETY: a static C string.
     let name = unsafe { std::ffi::CStr::from_ptr(crate::progname::getprogname()) };
     // SAFETY: plain queries.
-    let (pid, thread) = unsafe { (libc::getpid(), libc::pthread_self()) };
+    let (pid, thread) = unsafe { (libc::getpid(), libc::pthread_self() as usize) };
     write_fd(
         2,
         &format!(
