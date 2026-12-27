@@ -904,8 +904,8 @@ const QUEUE_FULL: i32 = -1;
 
 /// [`send`], waiting for room at the destination as long as the caller would.
 ///
-/// A host with a send that waits for a full queue never gets here; XNU's
-/// datagram sockets refuse at once and have nothing to wait on.
+/// Linux waits in the send itself when there is no timeout. XNU's datagram
+/// sockets refuse at once and have nothing to wait on.
 ///
 /// # Safety
 ///
@@ -916,9 +916,13 @@ unsafe fn send_waiting(msg: *const u8, send_size: u32, option: i32, timeout: u32
         true => timeout.min(i32::MAX as u32) as i32,
         false => -1,
     });
+    let full = match option & SEND_TIMEOUT != 0 {
+        true => wire::Full::Refuse,
+        false => wire::Full::Wait,
+    };
     loop {
         // SAFETY: the caller's obligation.
-        match unsafe { send(msg, send_size) } {
+        match unsafe { send(msg, send_size, full) } {
             QUEUE_FULL if deadline.remaining_ms() == 0 => return MACH_SEND_TIMED_OUT,
             QUEUE_FULL => std::thread::sleep(POLL),
             result => return result,
@@ -929,7 +933,7 @@ unsafe fn send_waiting(msg: *const u8, send_size: u32, option: i32, timeout: u32
 /// # Safety
 ///
 /// `msg` addresses a `mach_msg_header_t` and `send_size` readable bytes.
-unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
+unsafe fn send(msg: *const u8, send_size: u32, full: wire::Full) -> i32 {
     let size = send_size as usize;
     if !(HEADER..=MAX_INLINE).contains(&size) {
         return MACH_SEND_TOO_LARGE;
@@ -1135,7 +1139,7 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
         return failure(pending, MACH_SEND_TOO_LARGE);
     }
 
-    match wire::send(destination, &wire_bytes, &fds) {
+    match wire::send_unless(destination, &wire_bytes, &fds, full) {
         Ok(()) => {
             let mut kept = sockets;
             for held in pending {
@@ -1898,6 +1902,60 @@ mod tests {
             )
         };
         name
+    }
+
+    /// Send to `port` without waiting until it has no room, and say what the
+    /// last send answered.
+    fn fill(port: Name) -> i32 {
+        const ENOUGH: usize = 1 << 16;
+        let mut sent = message(0, port, MACH_PORT_NULL, 1, &[0; 1024]);
+        for _ in 0..ENOUGH {
+            // SAFETY: `sent` is a whole message of the size in its header.
+            let rc = unsafe {
+                mach_msg(
+                    sent.as_mut_ptr().cast(),
+                    SEND_MSG | SEND_TIMEOUT,
+                    sent.len() as u32,
+                    0,
+                    MACH_PORT_NULL,
+                    0,
+                    MACH_PORT_NULL,
+                )
+            };
+            if rc != MACH_MSG_SUCCESS {
+                return rc;
+            }
+        }
+        MACH_MSG_SUCCESS
+    }
+
+    #[test]
+    fn a_send_to_a_full_port_times_out() {
+        assert_eq!(fill(allocate_receive()), MACH_SEND_TIMED_OUT);
+    }
+
+    #[test]
+    fn a_full_port_does_not_hold_up_sends_to_another() {
+        assert_eq!(fill(allocate_receive()), MACH_SEND_TIMED_OUT);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut sent = message(0, allocate_receive(), MACH_PORT_NULL, 1, b"eight!!\0");
+            // SAFETY: `sent` is a whole message of the size in its header.
+            let rc = unsafe {
+                mach_msg(
+                    sent.as_mut_ptr().cast(),
+                    SEND_MSG,
+                    sent.len() as u32,
+                    0,
+                    MACH_PORT_NULL,
+                    0,
+                    MACH_PORT_NULL,
+                )
+            };
+            let _ = done.send(rc);
+        });
+        let sent = finished.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(sent, Ok(MACH_MSG_SUCCESS));
     }
 
     #[test]

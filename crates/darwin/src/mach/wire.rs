@@ -1,6 +1,7 @@
 use libc::os::error::ErrorExt;
+use libc::os::fd::OwnedFd;
 use std::ffi::c_int;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A port's address: the socket name is derived from it and nothing
 /// else, so this is the whole of a send right's contents.
@@ -718,12 +719,60 @@ fn stated_pid() -> [u8; STATED_PID] {
     unsafe { libc::getpid() }.to_ne_bytes()
 }
 
+/// What a send does about a destination with no room for its message.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Full {
+    /// Wait for room, on a host whose sockets can.
+    Wait,
+    /// Fail with `EAGAIN` or `ENOBUFS`.
+    Refuse,
+}
+
+/// A sending socket for `destination` alone.
+///
+/// A datagram nobody has read is charged to the socket that sent it, so one
+/// port nobody drains can fill the shared socket, and Mach blocks only the
+/// senders to that port.
+fn sender_for(destination: Address) -> std::io::Result<Arc<OwnedFd>> {
+    use libc::os::fd::FromRawFd;
+    /// Past this the least recently used goes. What it sent stays queued.
+    const KEPT: usize = 64;
+    static SENDERS: Mutex<Vec<(Address, Arc<OwnedFd>)>> = Mutex::new(Vec::new());
+
+    let mut senders = SENDERS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = match senders.iter().position(|(to, _)| *to == destination) {
+        Some(at) => senders.remove(at),
+        None => {
+            if senders.len() >= KEPT {
+                senders.remove(0);
+            }
+            // SAFETY: a socket just made, which nothing else owns.
+            let made = unsafe { OwnedFd::from_raw_fd(socket()?) };
+            (destination, Arc::new(made))
+        }
+    };
+    let sender = entry.1.clone();
+    senders.push(entry);
+    Ok(sender)
+}
+
 /// Send `bytes` to `destination`, moving `fds` with it.
 ///
 /// The descriptors are *not* closed here: a caller that moved a right closes its
 /// own copy once the send has succeeded, and one that failed still holds the
 /// right it was asked to move.
 pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Result<()> {
+    send_unless(destination, bytes, fds, Full::Wait)
+}
+
+/// [`send`], with `full` saying what to do when there is no room.
+pub fn send_unless(
+    destination: Address,
+    bytes: &[u8],
+    fds: &[c_int],
+    full: Full,
+) -> std::io::Result<()> {
+    use libc::os::fd::AsRawFd;
     /// One sending socket for the whole process.
     ///
     /// Unbound: a reply travels to a port named inside the message, never back
@@ -778,16 +827,25 @@ pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Resul
         }
     }
 
+    let mut own: Option<Arc<OwnedFd>> = None;
     loop {
+        let (from, flags) = match &own {
+            None => (sender, libc::MSG_DONTWAIT),
+            Some(own) if full == Full::Refuse => (own.as_raw_fd(), libc::MSG_DONTWAIT),
+            Some(own) => (own.as_raw_fd(), 0),
+        };
         // SAFETY: `msg` describes `bytes` and the control block above, both
         // still live.
-        let sent = unsafe { libc::sendmsg(sender, &msg, 0) };
+        let sent = unsafe { libc::sendmsg(from, &msg, flags) };
         if sent >= 0 {
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
         match error.errno() {
             Some(libc::EINTR) => continue,
+            // Which of the shared socket and the destination is full is not
+            // said, and only the destination's fullness is the caller's.
+            Some(libc::EAGAIN) if own.is_none() => own = Some(sender_for(destination)?),
             // Not this datagram's: XNU connects the shared socket to each
             // destination for the length of a send, and one closing meanwhile
             // leaves its reset pending for whichever send comes next.
