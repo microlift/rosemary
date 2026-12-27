@@ -3,7 +3,8 @@
 pub mod memory;
 pub mod signal;
 
-use std::io;
+use std::fs;
+use std::io::{self, BufReader, Read};
 use std::os::fd::{BorrowedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -16,34 +17,375 @@ use crate::process::{
 use crate::socket::Peer;
 use crate::system::{CpuTicks, Memory, Swap, page_size};
 
-/// `/proc/<pid>/stat` from the state onwards, split on whitespace.
-///
-/// The command name sits in parentheses before the state and may itself hold
-/// spaces and parentheses, so the split starts after the *last* `)`.
+/// Parsed fields from `/proc/<pid>/stat`.
+//
+/// man 5 proc_pid_stat:
+/// <https://www.man7.org/linux/man-pages//man5/proc_pid_stat.5.html>
 struct Stat {
-    fields: Vec<String>,
+    pub state: State,
+    pub ppid: i32,
+    pub pgrp: i32,
+    pub session: i32,
+    pub tty_nr: i32,
+    pub tpgid: i32,
+    pub minflt: u64,
+    pub majflt: u64,
+    pub utime: u64,
+    pub stime: u64,
+    pub nice: i64,
+    pub num_threads: i64,
+    pub starttime: u64,
 }
 
 impl Stat {
-    fn read(path: &str) -> Option<Stat> {
-        let text = std::fs::read_to_string(path).ok()?;
-        let rest = &text[text.rfind(')')? + 1..];
-        Some(Stat {
-            fields: rest.split_whitespace().map(str::to_owned).collect(),
+    fn read(path: &str) -> io::Result<Stat> {
+        // 4KB leaves a lot of room for growth. According to the docs, /proc/pid/stat last changed
+        // over a decade ago so it's unlikely this size is too small.
+        //
+        let mut buf = [0u8; 4096];
+        let mut len = 0;
+
+        let mut file = BufReader::new(fs::File::open(path)?);
+        loop {
+            match file.read(&mut buf[len..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    len += n;
+                    if len == buf.len() {
+                        return Err(io::Error::other(
+                            "INVARIANT: proc_pid_stat buffer is too small",
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        // The command name sits in parentheses before the state and may itself hold
+        // spaces and parentheses, so the split starts after the *last* `)`.
+        let comm_end = buf[..len]
+            .iter()
+            .rposition(|&b| b == b')')
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing comm"))?;
+        let stat_line = str::from_utf8(&buf[comm_end + 1..len]).map_err(|_| {
+            io::Error::other("INVARIANT: proc_pid_stat should be all ASCII after comm")
+        })?;
+
+        // Parse required fields. I walk the iterator instead of using `nth` because it's easier to
+        // reason about. `nth` moves the iterator which means keeping an offset to find the right
+        // field. The iterator doesn't allocate and returns &str. This method is also nice in case
+        // we need more fields in the future. They're already here and easy to use.
+        let mut fields = stat_line.split_ascii_whitespace();
+
+        // (3) state
+        let state_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing state"))?;
+        let state = State::from_letter(
+            state_raw
+                .as_bytes()
+                .first()
+                .copied()
+                .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat state is empty"))?,
+        );
+
+        // (4) ppid
+        let ppid_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing ppid"))?;
+        let ppid = ppid_raw
+            .parse()
+            .map_err(|_| io::Error::other("INVARIANT: proc_pid_stat ppid is not an i32"))?;
+
+        // (5) pgrp
+        let pgrp_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing pgrp"))?;
+        let pgrp = pgrp_raw
+            .parse()
+            .map_err(|_| io::Error::other("INVARIANT: proc_pid_stat pgrp is not an i32"))?;
+
+        // (6) session
+        let session_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing session"))?;
+        let session = session_raw
+            .parse()
+            .map_err(|_| io::Error::other("INVARIANT: proc_pid_stat session is not an i32"))?;
+
+        // (7) tty_nr
+        let tty_nr_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing tty_nr"))?;
+        let tty_nr = tty_nr_raw
+            .parse()
+            .map_err(|_| io::Error::other("INVARIANT: proc_pid_stat tty_nr is not an i32"))?;
+
+        // (8) tpgid
+        let tpgid_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing tpgid"))?;
+        let tpgid = tpgid_raw
+            .parse()
+            .map_err(|_| io::Error::other("INVARIANT: proc_pid_stat tpgid is not an i32"))?;
+
+        // (9) flags
+        let _flags_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing flags"))?;
+
+        // (10) minflt
+        let minflt_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing minflt"))?;
+        let minflt = minflt_raw
+            .parse()
+            .map_err(|_| io::Error::other("INVARIANT: proc_pid_stat minflt is not a u64"))?;
+
+        // (11) cminflt
+        let _cminflt_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing cminflt"))?;
+
+        // (12) majflt
+        let majflt_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing majflt"))?;
+        let majflt = majflt_raw
+            .parse()
+            .map_err(|_| io::Error::other("INVARIANT: proc_pid_stat majflt is not a u64"))?;
+
+        // (13) cmajflt
+        let _cmajflt_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing cmajflt"))?;
+
+        // (14) utime
+        let utime_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing utime"))?;
+        let utime = utime_raw
+            .parse()
+            .map_err(|_| io::Error::other("INVARIANT: proc_pid_stat utime is not a u64"))?;
+
+        // (15) stime
+        let stime_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing stime"))?;
+        let stime = stime_raw
+            .parse()
+            .map_err(|_| io::Error::other("INVARIANT: proc_pid_stat stime is not a u64"))?;
+
+        // (16) cutime
+        let _cutime_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing cutime"))?;
+
+        // (17) cstime
+        let _cstime_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing cstime"))?;
+
+        // (18) priority
+        let _priority_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing priority"))?;
+
+        // (19) nice
+        let nice_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing nice"))?;
+        let nice = nice_raw
+            .parse()
+            .map_err(|_| io::Error::other("INVARIANT: proc_pid_stat nice is not an i64"))?;
+
+        // (20) num_threads
+        let num_threads_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing num_threads"))?;
+        let num_threads = num_threads_raw
+            .parse()
+            .map_err(|_| io::Error::other("INVARIANT: proc_pid_stat num_threads is not an i64"))?;
+
+        // (21) itrealvalue
+        let _itrealvalue_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing itrealvalue"))?;
+
+        // (22) starttime
+        let starttime_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing starttime"))?;
+        let starttime = starttime_raw
+            .parse()
+            .map_err(|_| io::Error::other("INVARIANT: proc_pid_stat starttime is not a u64"))?;
+
+        // (23) vsize
+        let _vsize_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing vsize"))?;
+
+        // (24) rss
+        let _rss_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing rss"))?;
+
+        // (25) rsslim
+        let _rsslim_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing rsslim"))?;
+
+        // (26) startcode
+        let _startcode_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing startcode"))?;
+
+        // (27) endcode
+        let _endcode_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing endcode"))?;
+
+        // (28) startstack
+        let _startstack_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing startstack"))?;
+
+        // (29) kstkesp
+        let _kstkesp_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing kstkesp"))?;
+
+        // (30) kstkeip
+        let _kstkeip_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing kstkeip"))?;
+
+        // (31) signal
+        let _signal_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing signal"))?;
+
+        // (32) blocked
+        let _blocked_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing blocked"))?;
+
+        // (33) sigignore
+        let _sigignore_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing sigignore"))?;
+
+        // (34) sigcatch
+        let _sigcatch_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing sigcatch"))?;
+
+        // (35) wchan
+        let _wchan_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing wchan"))?;
+
+        // (36) nswap
+        let _nswap_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing nswap"))?;
+
+        // (37) cnswap
+        let _cnswap_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing cnswap"))?;
+
+        // (38) exit_signal
+        let _exit_signal_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing exit_signal"))?;
+
+        // (39) processor
+        let _processor_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing processor"))?;
+
+        // (40) rt_priority
+        let _rt_priority_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing rt_priority"))?;
+
+        // (41) policy
+        let _policy_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing policy"))?;
+
+        // (42) delayacct_blkio_ticks
+        let _delayacct_blkio_ticks_raw = fields.next().ok_or_else(|| {
+            io::Error::other("INVARIANT: proc_pid_stat is missing delayacct_blkio_ticks")
+        })?;
+
+        // (43) guest_time
+        let _guest_time_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing guest_time"))?;
+
+        // (44) cguest_time
+        let _cguest_time_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing cguest_time"))?;
+
+        // (45) start_data
+        let _start_data_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing start_data"))?;
+
+        // (46) end_data
+        let _end_data_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing end_data"))?;
+
+        // (47) start_brk
+        let _start_brk_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing start_brk"))?;
+
+        // (48) arg_start
+        let _arg_start_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing arg_start"))?;
+
+        // (49) arg_end
+        let _arg_end_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing arg_end"))?;
+
+        // (50) env_start
+        let _env_start_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing env_start"))?;
+
+        // (51) env_end
+        let _env_end_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing env_end"))?;
+
+        // (52) exit_code
+        let _exit_code_raw = fields
+            .next()
+            .ok_or_else(|| io::Error::other("INVARIANT: proc_pid_stat is missing exit_code"))?;
+
+        Ok(Stat {
+            state,
+            ppid,
+            pgrp,
+            session,
+            tty_nr,
+            tpgid,
+            minflt,
+            majflt,
+            utime,
+            stime,
+            nice,
+            num_threads,
+            starttime,
         })
-    }
-
-    /// Field `n` as `proc(5)` numbers them, from one.
-    fn field(&self, n: usize) -> &str {
-        self.fields.get(n - 3).map_or("", String::as_str)
-    }
-
-    fn num(&self, n: usize) -> i64 {
-        self.field(n).parse().unwrap_or(0)
-    }
-
-    fn state(&self) -> State {
-        State::from_letter(self.field(3).bytes().next().unwrap_or(b'S'))
     }
 }
 
@@ -53,8 +395,8 @@ fn ticks_per_second() -> u64 {
     *TICKS.get_or_init(|| (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).max(1) as u64)
 }
 
-fn ticks_to_ns(ticks: i64) -> u64 {
-    (ticks.max(0) as u64).saturating_mul(1_000_000_000) / ticks_per_second()
+fn ticks_to_ns(ticks: u64) -> u64 {
+    ticks.saturating_mul(1_000_000_000) / ticks_per_second()
 }
 
 /// The wall-clock time the machine booted, in seconds.
@@ -89,19 +431,19 @@ fn status_number(status: &str, key: &str) -> u64 {
 }
 
 pub fn identity(pid: i32) -> Option<Identity> {
-    let stat = Stat::read(&format!("/proc/{pid}/stat"))?;
+    let stat = Stat::read(&format!("/proc/{pid}/stat")).ok()?;
     let exe = std::fs::metadata(format!("/proc/{pid}/exe"))
         .map(|meta| (meta.dev(), meta.ino()))
         // A zombie has no executable any more, and is still the same process.
         .unwrap_or((0, 0));
     Some(Identity {
-        start: stat.num(22) as u64,
+        start: stat.starttime,
         exe,
     })
 }
 
 pub fn process(pid: i32) -> Option<Process> {
-    let stat = Stat::read(&format!("/proc/{pid}/stat"))?;
+    let stat = Stat::read(&format!("/proc/{pid}/stat")).ok()?;
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     let id = |key: &str, at: usize| -> u32 {
         status_words(&status, key)
@@ -109,31 +451,28 @@ pub fn process(pid: i32) -> Option<Process> {
             .and_then(|word| word.parse().ok())
             .unwrap_or(0)
     };
-    let tty = stat.num(7);
+    let tty = stat.tty_nr;
     let (tty_major, tty_minor) = match tty {
         0 => (-1, -1),
-        nr => (
-            ((nr >> 8) & 0xfff) as i32,
-            ((nr & 0xff) | ((nr >> 12) & 0xfff00)) as i32,
-        ),
+        nr => (((nr >> 8) & 0xfff), ((nr & 0xff) | ((nr >> 12) & 0xfff00))),
     };
-    let ticks = stat.num(22).max(0) as u64;
+    let ticks = stat.starttime;
     let per_second = ticks_per_second();
     Some(Process {
-        ppid: stat.num(4) as i32,
-        pgid: stat.num(5) as i32,
-        sid: stat.num(6) as i32,
+        ppid: stat.ppid,
+        pgid: stat.pgrp,
+        sid: stat.session,
         tty_major,
         tty_minor,
-        tpgid: stat.num(8) as i32,
+        tpgid: stat.tpgid,
         uid: id("Uid:", 0),
         euid: id("Uid:", 1),
         suid: id("Uid:", 2),
         gid: id("Gid:", 0),
         egid: id("Gid:", 1),
         sgid: id("Gid:", 2),
-        state: stat.state(),
-        nice: stat.num(19) as i32,
+        state: stat.state,
+        nice: stat.nice as i32,
         start_sec: boot_time() + (ticks / per_second) as i64,
         start_usec: ((ticks % per_second) * 1_000_000 / per_second) as i32,
     })
@@ -163,7 +502,7 @@ pub fn footprint(pid: i32) -> Option<Footprint> {
 }
 
 pub fn usage(pid: i32) -> Option<Usage> {
-    let stat = Stat::read(&format!("/proc/{pid}/stat"))?;
+    let stat = Stat::read(&format!("/proc/{pid}/stat")).ok()?;
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).unwrap_or_default();
     let footprint = footprint_from(&statm, &status);
@@ -179,13 +518,13 @@ pub fn usage(pid: i32) -> Option<Usage> {
         resident_size: footprint.resident_size,
         resident_peak: footprint.resident_peak,
         shared_size: footprint.shared_size,
-        user_ns: ticks_to_ns(stat.num(14)),
-        system_ns: ticks_to_ns(stat.num(15)),
-        minor_faults: stat.num(10).max(0) as u64,
-        major_faults: stat.num(12).max(0) as u64,
+        user_ns: ticks_to_ns(stat.utime),
+        system_ns: ticks_to_ns(stat.stime),
+        minor_faults: stat.minflt,
+        major_faults: stat.majflt,
         voluntary_switches: status_number(&status, "voluntary_ctxt_switches:"),
         involuntary_switches: status_number(&status, "nonvoluntary_ctxt_switches:"),
-        threads: (threads.len() as u32).max(stat.num(20).max(0) as u32),
+        threads: (threads.len() as u32).max(stat.num_threads.max(0) as u32),
         running_threads: threads
             .iter()
             .filter(|thread| thread.state == State::Running)
@@ -193,23 +532,23 @@ pub fn usage(pid: i32) -> Option<Usage> {
         regions,
         read_bytes: io_number("read_bytes:"),
         write_bytes: io_number("write_bytes:"),
-        start_ns: ticks_to_ns(stat.num(22)),
+        start_ns: ticks_to_ns(stat.starttime),
     })
 }
 
 pub fn thread(pid: i32, tid: i32) -> Option<Thread> {
     let base = format!("/proc/{pid}/task/{tid}");
-    let stat = Stat::read(&format!("{base}/stat"))?;
+    let stat = Stat::read(&format!("{base}/stat")).ok()?;
     let name = std::fs::read_to_string(format!("{base}/comm"))
         .map(|name| name.trim_end_matches('\n').to_owned())
         .unwrap_or_default();
     Some(Thread {
         tid,
         name,
-        user_ns: ticks_to_ns(stat.num(14)),
-        system_ns: ticks_to_ns(stat.num(15)),
-        state: stat.state(),
-        nice: stat.num(19) as i32,
+        user_ns: ticks_to_ns(stat.utime),
+        system_ns: ticks_to_ns(stat.stime),
+        state: stat.state,
+        nice: stat.nice as i32,
     })
 }
 
@@ -673,4 +1012,47 @@ pub fn enter_total_store_order() -> bool {
     // SAFETY: as above.
     let model = unsafe { libc::prctl(PR_GET_MEM_MODEL, UNUSED, UNUSED, UNUSED, UNUSED) };
     set == 0 && model as libc::c_ulong == PR_SET_MEM_MODEL_TSO
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Stat, State};
+
+    #[test]
+    fn proc_pid_stat_reads_self_fields() {
+        let stat = Stat::read("/proc/self/stat").unwrap();
+        // SAFETY: these calls only inspect the current process.
+        assert_eq!(stat.ppid, unsafe { libc::getppid() });
+        assert_eq!(stat.pgrp, unsafe { libc::getpgrp() });
+        assert_eq!(stat.session, unsafe { libc::getsid(0) });
+        assert!(matches!(stat.state, State::Running | State::Sleeping));
+        assert!(stat.num_threads >= 1);
+        assert!(stat.starttime > 0);
+        assert!((-20..=19).contains(&stat.nice));
+    }
+
+    #[test]
+    fn proc_tid_stat_reads_a_thread() {
+        let pid = crate::process::me();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("stat-tid".into())
+            .spawn(move || {
+                let tid = rustix::thread::gettid().as_raw_nonzero().get();
+                tid_tx.send(tid).unwrap();
+                release_rx.recv().unwrap();
+            })
+            .unwrap();
+        let tid = tid_rx.recv().unwrap();
+        let stat = Stat::read(&format!("/proc/self/task/{tid}/stat")).unwrap();
+        let thread = super::thread(pid, tid).unwrap();
+
+        assert_eq!(thread.tid, tid);
+        assert_eq!(thread.name, "stat-tid");
+        assert!(stat.starttime > 0);
+        assert_eq!(thread.nice, stat.nice as i32);
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+    }
 }
