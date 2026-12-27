@@ -2251,14 +2251,11 @@ mod tests {
     #[test]
     #[ignore = "requires WebKitGTK and a private compositor; run alone"]
     fn load_request_sends_custom_headers_to_http_server() {
-        // Studio creates web views on a 256 KiB fiber. Run the whole
-        // request on one thread so GTK keeps its thread affinity.
-        std::thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(check_request_headers)
-            .unwrap()
-            .join()
-            .unwrap();
+        let thread = std::thread::Builder::new();
+        // Match the app fiber size only where WebKit can switch stacks.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let thread = thread.stack_size(256 * 1024);
+        thread.spawn(check_request_headers).unwrap().join().unwrap();
     }
 
     fn check_request_headers() {

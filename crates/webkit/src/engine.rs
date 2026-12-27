@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -138,18 +138,19 @@ fn start() -> Result<Engine, String> {
 
 /// WebKit and GTK can both probe graphics drivers on a small app fiber.
 pub(crate) fn with_large_stack<T>(f: impl FnOnce() -> T) -> std::io::Result<T> {
-    #[cfg(target_os = "linux")]
+    // musl lacks the ucontext functions needed to switch stacks.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if !pthread_stack_has_room() {
         return with_stack(f);
     }
     Ok(f())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 /// Match the host main thread's usual stack allowance.
 const HOST_STACK_SIZE: usize = 8 * 1024 * 1024;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 struct StackMapping {
     base: *mut libc::c_void,
     len: usize,
@@ -157,7 +158,7 @@ struct StackMapping {
     stack_len: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 impl StackMapping {
     fn new() -> std::io::Result<Self> {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -198,7 +199,7 @@ impl StackMapping {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 impl Drop for StackMapping {
     fn drop(&mut self) {
         // SAFETY: this value owns the mapping.
@@ -206,18 +207,18 @@ impl Drop for StackMapping {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 struct StackTask {
     invoke: unsafe fn(*mut libc::c_void),
     context: *mut libc::c_void,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 thread_local! {
     static STACK_TASK: Cell<*mut StackTask> = const { Cell::new(std::ptr::null_mut()) };
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 extern "C" fn run_stack_task() {
     let task = STACK_TASK.with(Cell::get);
     if task.is_null() {
@@ -227,13 +228,13 @@ extern "C" fn run_stack_task() {
     unsafe { ((*task).invoke)((*task).context) };
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 struct StackCall<'a, T> {
     f: Option<Box<dyn FnOnce() -> T + 'a>>,
     result: std::mem::MaybeUninit<Result<T, Box<dyn std::any::Any + Send>>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 unsafe fn invoke_stack_call<T>(context: *mut libc::c_void) {
     // SAFETY: `context` points to the live `StackCall` in `with_stack`.
     let call = unsafe { &mut *context.cast::<StackCall<'_, T>>() };
@@ -242,7 +243,7 @@ unsafe fn invoke_stack_call<T>(context: *mut libc::c_void) {
         .write(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn with_stack<T>(f: impl FnOnce() -> T) -> std::io::Result<T> {
     use std::mem::MaybeUninit;
 
@@ -285,7 +286,7 @@ fn with_stack<T>(f: impl FnOnce() -> T) -> std::io::Result<T> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn pthread_stack_has_room() -> bool {
     use std::mem::MaybeUninit;
 
@@ -418,7 +419,7 @@ fn pump() {
     objc::arc::pool_pop(pool);
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
 mod stack_tests {
     use super::*;
 
