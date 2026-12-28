@@ -3,8 +3,7 @@
 pub mod memory;
 pub mod signal;
 
-use std::fs;
-use std::io::{self, BufReader, Read};
+use std::io::{self, Read};
 use std::os::fd::{BorrowedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -39,13 +38,10 @@ struct Stat {
 
 impl Stat {
     fn read(path: &str) -> io::Result<Stat> {
-        // 4KB leaves a lot of room for growth. According to the docs, /proc/pid/stat last changed
-        // over a decade ago so it's unlikely this size is too small.
-        //
+        // Read directly into the stack buffer. BufReader allocates its own.
+        let mut file = std::fs::File::open(path)?;
         let mut buf = [0u8; 4096];
         let mut len = 0;
-
-        let mut file = BufReader::new(fs::File::open(path)?);
         loop {
             match file.read(&mut buf[len..]) {
                 Ok(0) => break,
