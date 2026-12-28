@@ -254,63 +254,47 @@ fn record_resolve(
         }
         previous = Some(segment.offset);
     }
-    let entries = plan.len() as u32;
-    let plan: Vec<u8> = plan
-        .iter()
-        .flatten()
-        .flat_map(|word| word.to_ne_bytes())
-        .collect();
     let results_size = segments.len() as u64 * RESULT_SIZE;
-    if results_size.max(plan.len() as u64) > gpu::UPLOAD_CHUNK {
-        return Err(format!("{} queries in one pass", segments.len()));
-    }
-    // Not zeroed: a query copy below writes every result.
-    let (results, results_offset, _) = command
-        .reserve(results_size)
-        .ok_or("no upload space for the query results")?;
-    let (plan_buffer, plan_offset) = command
-        .upload(&plan)
-        .ok_or("no upload space for the summation plan")?;
-    let set = command
-        .allocate_set(summation.set_layout)
-        .ok_or("no descriptor set for the summation")?;
+    // Not zeroed: a query copy below writes every result. Results past one
+    // upload chunk need dedicated staging, retained until the work retires.
+    let (results, results_offset) = if results_size <= gpu::UPLOAD_CHUNK {
+        let (results, results_offset, _) = command
+            .reserve(results_size)
+            .ok_or("no upload space for the query results")?;
+        (results, results_offset)
+    } else {
+        let staging = gpu.create_staging_buffer(results_size)?;
+        let found = (staging.buffer, 0);
+        command.staging.push(staging);
+        found
+    };
     // SAFETY: a buffer of this crate's, retained when the pass began.
     let visibility = unsafe { object::body::<Buffer>(target.buffer) }.device_buffer();
 
-    let infos = [
-        [vk::DescriptorBufferInfo::default()
-            .buffer(results)
-            .offset(results_offset)
-            .range(results_size)],
-        [vk::DescriptorBufferInfo::default()
-            .buffer(plan_buffer)
-            .offset(plan_offset)
-            .range(plan.len() as u64)],
-        [vk::DescriptorBufferInfo::default()
-            .buffer(visibility)
-            .offset(base)
-            .range(end - base)],
-    ];
-    let writes: Vec<_> = infos
-        .iter()
-        .enumerate()
-        .map(|(binding, info)| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(binding as u32)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(info)
-        })
-        .collect();
-    let constants: Vec<u8> = [entries, u32::from(target.accumulate)]
-        .iter()
-        .flat_map(|word| word.to_ne_bytes())
-        .collect();
+    // One plan entry is three words, so one upload chunk holds at most
+    // `UPLOAD_CHUNK / 12` offsets. Prepare every upload and descriptor set
+    // before recording, so a failed allocation cannot resolve only part of
+    // the offsets and leave the rest silently stale.
+    let mut dispatches = Vec::new();
+    for chunk in plan.chunks((gpu::UPLOAD_CHUNK / 12) as usize) {
+        let plan_bytes: Vec<u8> = chunk
+            .iter()
+            .flatten()
+            .flat_map(|word| word.to_ne_bytes())
+            .collect();
+        let (plan_buffer, plan_offset) = command
+            .upload(&plan_bytes)
+            .ok_or("no upload space for the summation plan")?;
+        let set = command
+            .allocate_set(summation.set_layout)
+            .ok_or("no descriptor set for the summation")?;
+        dispatches.push((set, plan_buffer, plan_offset, chunk.len() as u32));
+    }
+
     let command_buffer = command.command_buffer;
     // SAFETY: recording into this command buffer outside any pass; every
     // query has ended, and every handle belongs to this device.
     unsafe {
-        device.update_descriptor_sets(&writes, &[]);
         let mut at = 0;
         while at < segments.len() {
             let first = segments[at];
@@ -348,27 +332,61 @@ fn record_resolve(
             &[],
             &[],
         );
-        device.cmd_bind_pipeline(
-            command_buffer,
-            vk::PipelineBindPoint::COMPUTE,
-            summation.pipeline,
-        );
-        device.cmd_bind_descriptor_sets(
-            command_buffer,
-            vk::PipelineBindPoint::COMPUTE,
-            summation.layout,
-            0,
-            &[set],
-            &[],
-        );
-        device.cmd_push_constants(
-            command_buffer,
-            summation.layout,
-            vk::ShaderStageFlags::COMPUTE,
-            0,
-            &constants,
-        );
-        device.cmd_dispatch(command_buffer, entries.div_ceil(GROUP), 1, 1);
+        // Each dispatch writes its own disjoint destinations, so they need
+        // no barriers between them.
+        for (set, plan_buffer, plan_offset, entries) in dispatches {
+            let infos = [
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(results)
+                    .offset(results_offset)
+                    .range(results_size)],
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(plan_buffer)
+                    .offset(plan_offset)
+                    .range(u64::from(entries) * 12)],
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(visibility)
+                    .offset(base)
+                    .range(end - base)],
+            ];
+            let writes: Vec<_> = infos
+                .iter()
+                .enumerate()
+                .map(|(binding, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(info)
+                })
+                .collect();
+            let constants: Vec<u8> = [entries, u32::from(target.accumulate)]
+                .iter()
+                .flat_map(|word| word.to_ne_bytes())
+                .collect();
+            device.update_descriptor_sets(&writes, &[]);
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                summation.pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                summation.layout,
+                0,
+                &[set],
+                &[],
+            );
+            device.cmd_push_constants(
+                command_buffer,
+                summation.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &constants,
+            );
+            device.cmd_dispatch(command_buffer, entries.div_ceil(GROUP), 1, 1);
+        }
     }
     Ok(())
 }

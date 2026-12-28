@@ -6864,3 +6864,104 @@ fn the_pipeline_cache_saves_after_enough_new_pipelines_without_exiting() {
     }
     assert!(gpu.reopened_pipeline_cache_bytes(None).is_some());
 }
+
+/// One distinct offset per query, at and past the upload-chunk capacity of
+/// the summation plan and of the query results buffer.
+#[test]
+fn visibility_results_span_upload_chunk_boundaries() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(fixture) = covering_draw(device) else {
+        return;
+    };
+    const UNTOUCHED: u64 = 0xabab_abab_abab_abab;
+    let entries_per_chunk = (gpu::UPLOAD_CHUNK / 12) as usize;
+    assert_eq!(entries_per_chunk, 21845);
+    let results_per_chunk = (gpu::UPLOAD_CHUNK / 8) as usize;
+    assert_eq!(results_per_chunk, 32768);
+    let expected = COVERING_SIZE * COVERING_SIZE;
+    for words in [
+        entries_per_chunk - 1,
+        entries_per_chunk,
+        entries_per_chunk + 1,
+        results_per_chunk,
+        results_per_chunk + 1,
+        2 * entries_per_chunk + 1,
+    ] {
+        let results = results_buffer(device, words, UNTOUCHED);
+        let pass = fixture.pass(results);
+        // SAFETY: objects this test made, sent the selectors they implement.
+        unsafe {
+            let command = send(fixture.queue, "commandBuffer");
+            let render = render_encoder(command, pass);
+            fixture.bind(render);
+            for at in 0..words {
+                set_visibility_mode(render, VISIBILITY_COUNTING, (at * 8) as u64);
+                draw(render, 3);
+            }
+            set_visibility_mode(render, VISIBILITY_DISABLED, 0);
+            send_void(render, "endEncoding");
+            send_void(command, "commit");
+            send_void(command, "waitUntilCompleted");
+        }
+        let wrong = (0..words)
+            .filter(|&at| result_at(results, at) != expected)
+            .count();
+        assert_eq!(wrong, 0, "{words} offsets left unwritten");
+    }
+}
+
+/// Multiple plan chunks with varying query counts per offset, accumulating
+/// into results that already hold a value, and leaving untouched words alone.
+#[test]
+fn visibility_results_chunked_plan_sums_and_accumulates() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(fixture) = covering_draw(device) else {
+        return;
+    };
+    const UNTOUCHED: u64 = 0xabab_abab_abab_abab;
+    let words = 2 * (gpu::UPLOAD_CHUNK / 12) as usize + 5;
+    let results = results_buffer(device, words + 1, UNTOUCHED);
+    let pass = fixture.pass(results);
+    // SAFETY: a pass this test made, sent the selector it implements.
+    unsafe {
+        let sel = objc::sel::get("setVisibilityResultType:");
+        let method = objc::object::class_of(pass)
+            .and_then(|class| class.method(sel))
+            .expect("the selector is registered");
+        let call: unsafe extern "C" fn(Id, Sel, u64) = std::mem::transmute(method.implementation());
+        call(pass, sel, 1); // MTLVisibilityResultTypeAccumulate
+    }
+    let fill = COVERING_SIZE * COVERING_SIZE;
+    let mut expected = vec![UNTOUCHED; words + 1];
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let render = render_encoder(command, pass);
+        fixture.bind(render);
+        // Revisit offsets in separate runs so each sums one to three queries.
+        for round in 0..3 {
+            for at in (0..words).filter(|at| at % 3 >= round) {
+                set_visibility_mode(render, VISIBILITY_COUNTING, (at * 8) as u64);
+                // Vary the counts so a copy from the wrong query is observable.
+                let draws = 1 + (at / 3 + round) % 2;
+                for _ in 0..draws {
+                    draw(render, 3);
+                }
+                expected[at] = expected[at].wrapping_add(fill * draws as u64);
+            }
+        }
+        set_visibility_mode(render, VISIBILITY_DISABLED, 0);
+        send_void(render, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+    }
+    for (at, count) in expected.into_iter().enumerate() {
+        assert_eq!(result_at(results, at), count, "visibility word {at}");
+    }
+}
