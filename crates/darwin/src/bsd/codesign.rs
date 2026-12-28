@@ -54,6 +54,8 @@ exports::exports! {
     functions in crate::library::SYSTEM_KERNEL {
         "csops" => csops,
         "__mac_syscall" => mac_syscall,
+        // libsystem_kernel's older name for the same trap.
+        "__sandbox_ms" => mac_syscall,
     }
 }
 

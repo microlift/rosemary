@@ -537,7 +537,11 @@ enum Pending {
     Moved(Name),
     /// A receive right already out of the space, with the descriptors to send:
     /// the port, and its listener or `-1`.
-    Receive { moved: wire::Moved, address: u64 },
+    Receive {
+        name: Name,
+        moved: wire::Moved,
+        address: u64,
+    },
     /// Out-of-line memory, or a port array, the sender asked to give up.
     Deallocate { address: u64, size: u64 },
     /// A memory entry, kept alive while its object's descriptor is in flight,
@@ -562,10 +566,14 @@ impl Pending {
             | Pending::Deallocate { .. }
             | Pending::Memory { .. }
             | Pending::File { .. } => {}
-            Pending::Receive { moved, address } => {
+            Pending::Receive {
+                name,
+                moved,
+                address,
+            } => {
                 // SAFETY: the descriptors taken out of the space above, never
                 // handed to anything else.
-                space::insert_receive(unsafe {
+                let port = unsafe {
                     Receiver::adopt(
                         moved.fd,
                         moved.senders,
@@ -573,7 +581,8 @@ impl Pending {
                         moved.complete,
                         address,
                     )
-                });
+                };
+                space::restore_receive(name, port);
             }
         }
     }
@@ -673,7 +682,11 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>), 
                     address,
                     ..Reference::NONE
                 },
-                Some(Pending::Receive { moved, address }),
+                Some(Pending::Receive {
+                    name,
+                    moved,
+                    address,
+                }),
             ))
         }
         // `MAKE_SEND` needs a receive right, which no task or thread has.
@@ -907,10 +920,13 @@ const QUEUE_FULL: i32 = -1;
 /// Linux waits in the send itself when there is no timeout. XNU's datagram
 /// sockets refuse at once and have nothing to wait on.
 ///
+/// A send that gives up has already taken the message in, so its rights and
+/// memory are handed back through the buffer ([`pseudo_receive`]).
+///
 /// # Safety
 ///
-/// As [`send`].
-unsafe fn send_waiting(msg: *const u8, send_size: u32, option: i32, timeout: u32) -> i32 {
+/// As [`send`], and `msg` is writable.
+unsafe fn send_waiting(msg: *mut u8, send_size: u32, option: i32, timeout: u32) -> i32 {
     const POLL: std::time::Duration = std::time::Duration::from_millis(1);
     let deadline = wire::Deadline::after(match option & SEND_TIMEOUT != 0 {
         true => timeout.min(i32::MAX as u32) as i32,
@@ -923,10 +939,153 @@ unsafe fn send_waiting(msg: *const u8, send_size: u32, option: i32, timeout: u32
     loop {
         // SAFETY: the caller's obligation.
         match unsafe { send(msg, send_size, full) } {
-            QUEUE_FULL if deadline.remaining_ms() == 0 => return MACH_SEND_TIMED_OUT,
+            QUEUE_FULL if deadline.remaining_ms() == 0 => {
+                // SAFETY: the caller's obligation.
+                return MACH_SEND_TIMED_OUT | unsafe { pseudo_receive(msg, send_size as usize) };
+            }
             QUEUE_FULL => std::thread::sleep(POLL),
             result => return result,
         }
+    }
+}
+
+/// The name and disposition a right the kernel took from this task comes back
+/// with, as `ipc_kmsg_copyout_object` answers them. A copied or made right is
+/// one more than the task had.
+fn hand_back(name: Name, disposition: u32) -> (Name, u32) {
+    match disposition {
+        COPY_SEND => {
+            space::mach_port_mod_refs(space::TASK_SELF, name, space::RIGHT_SEND, 1);
+        }
+        MAKE_SEND => {
+            space::mach_port_insert_right(space::TASK_SELF, name, name, MAKE_SEND);
+        }
+        MAKE_SEND_ONCE => {
+            if let Some(address) = space::address_of(name) {
+                return (space::insert_send_once(address), MOVE_SEND_ONCE);
+            }
+        }
+        _ => {}
+    }
+    (name, arrives_as(disposition))
+}
+
+/// Give a message that was taken in but never queued back to its sender, as
+/// `ipc_kmsg_copyout_pseudo` does: the buffer then holds the message as if it
+/// had been received, except that its two ports keep their places. Senders
+/// free their own copy of the memory and send the buffer again.
+///
+/// Answers the `MACH_MSG_VM_*` bits for memory that could not be placed.
+///
+/// # Safety
+///
+/// `msg` addresses `size` readable and writable bytes that [`send`] has just
+/// accepted as a message.
+unsafe fn pseudo_receive(msg: *mut u8, size: usize) -> i32 {
+    // SAFETY: the caller's message, of the size it stated.
+    let bytes = unsafe { read_message(msg, size) };
+    let bits = word(&bytes, 0);
+    let (remote, remote_disposition) =
+        hand_back(word(&bytes, REMOTE_PORT_AT), bits & BITS_PORTS_MASK);
+    let (local, local_disposition) = hand_back(
+        word(&bytes, LOCAL_PORT_AT),
+        (bits >> BITS_LOCAL_SHIFT) & BITS_PORTS_MASK,
+    );
+    let ports = BITS_PORTS_MASK | BITS_PORTS_MASK << BITS_LOCAL_SHIFT;
+    let returned = (bits & !ports) | remote_disposition | local_disposition << BITS_LOCAL_SHIFT;
+
+    let mut unplaced = 0;
+    let mut place = |contents: &[u8]| {
+        ool::place(contents).unwrap_or_else(|code| {
+            unplaced |= copyout_failure(code);
+            0
+        })
+    };
+    let count = match bits & BITS_COMPLEX {
+        0 => 0,
+        _ => word(&bytes, HEADER),
+    };
+    let mut descriptors = Vec::new();
+    let mut at = HEADER + BODY;
+    for _ in 0..count {
+        let Ok((descriptor, len)) = Descriptor::parse(&bytes, at) else {
+            break;
+        };
+        at += len;
+        // Memory the sender gave up is not moved: it left and came back.
+        let back = match descriptor {
+            Descriptor::Port { name, disposition } => {
+                let (name, disposition) = hand_back(name, disposition);
+                Descriptor::Port { name, disposition }
+            }
+            Descriptor::Ports {
+                address,
+                count,
+                disposition,
+                deallocate,
+            } => {
+                let mut names = vec![0u8; count as usize * size_of::<Name>()];
+                let _ = local::read(address, &mut names);
+                for name in names.chunks_exact_mut(size_of::<Name>()) {
+                    let (back, _) = hand_back(word(name, 0), disposition);
+                    name.copy_from_slice(&back.to_le_bytes());
+                }
+                let placed = place(&names);
+                if deallocate {
+                    // SAFETY: memory the sender said it was done with.
+                    unsafe {
+                        super::vm::vm_deallocate(space::TASK_SELF, address, names.len() as u64)
+                    };
+                }
+                Descriptor::Ports {
+                    address: placed,
+                    count,
+                    disposition: arrives_as(disposition),
+                    deallocate: true,
+                }
+            }
+            Descriptor::Memory {
+                address,
+                size,
+                copy,
+                deallocate: false,
+                volatile,
+            } => {
+                let mut contents = vec![0u8; size as usize];
+                let _ = local::read(address, &mut contents);
+                let address = place(&contents);
+                Descriptor::Memory {
+                    address,
+                    size: if address == 0 { 0 } else { size },
+                    copy,
+                    deallocate: copy == VIRTUAL_COPY,
+                    volatile,
+                }
+            }
+            given_up => given_up,
+        };
+        back.write(&mut descriptors);
+    }
+    // SAFETY: the header and the descriptors `parse` found within `size`, each
+    // written over the one it was read from, which is as long.
+    unsafe {
+        write_word(msg, 0, returned);
+        write_word(msg, REMOTE_PORT_AT, remote);
+        write_word(msg, LOCAL_PORT_AT, local);
+        core::ptr::copy_nonoverlapping(
+            descriptors.as_ptr(),
+            msg.add(HEADER + BODY),
+            descriptors.len(),
+        );
+    }
+    unplaced
+}
+
+/// The `MACH_MSG_VM_*` bit that says why out-of-line memory was not placed.
+fn copyout_failure(code: i32) -> i32 {
+    match code {
+        KERN_RESOURCE_SHORTAGE => MACH_MSG_VM_KERNEL,
+        _ => MACH_MSG_VM_SPACE,
     }
 }
 
@@ -1155,8 +1314,8 @@ unsafe fn send(msg: *const u8, send_size: u32, full: wire::Full) -> i32 {
             }
             // A send-once right is spent by the message that used it, and the
             // destination's own right is released when it was moved.
-            if let Ok((_, once)) = space::destination(remote_name)
-                && once
+            if bits & BITS_PORTS_MASK == MOVE_SEND
+                || matches!(space::destination(remote_name), Ok((_, true)))
             {
                 super::space::mach_port_deallocate(space::TASK_SELF, remote_name);
             }
@@ -1464,10 +1623,7 @@ unsafe fn receive(
     let mut unplaced = 0;
     let mut place = |bytes: &[u8]| {
         ool::place(bytes).unwrap_or_else(|code| {
-            unplaced |= match code {
-                KERN_RESOURCE_SHORTAGE => MACH_MSG_VM_KERNEL,
-                _ => MACH_MSG_VM_SPACE,
-            };
+            unplaced |= copyout_failure(code);
             0
         })
     };
@@ -1592,8 +1748,9 @@ unsafe fn write_header(msg: *mut u8, bits: u32, size: u32, remote: Name, local: 
     }
 }
 
-/// Where `msgh_size` and `msgh_local_port` sit in a `mach_msg_header_t`.
+/// Where these fields sit in a `mach_msg_header_t`.
 const SIZE_AT: usize = 4;
+const REMOTE_PORT_AT: usize = 8;
 const LOCAL_PORT_AT: usize = 12;
 
 /// `mach_msg_return_t mach_msg_send(mach_msg_header_t *)`: [`mach_msg`]'s send
@@ -1932,6 +2089,113 @@ mod tests {
     #[test]
     fn a_send_to_a_full_port_times_out() {
         assert_eq!(fill(allocate_receive()), MACH_SEND_TIMED_OUT);
+    }
+
+    /// Send or receive the message in `buf` without waiting.
+    fn try_msg(buf: &mut [u8], option: i32, size: usize, port: Name) -> i32 {
+        let (send, receive) = match option {
+            SEND_MSG => (size as u32, 0),
+            _ => (0, size as u32),
+        };
+        // SAFETY: `buf` holds `size` bytes.
+        unsafe {
+            mach_msg(
+                buf.as_mut_ptr().cast(),
+                option | SEND_TIMEOUT | RCV_TIMEOUT,
+                send,
+                receive,
+                port,
+                0,
+                MACH_PORT_NULL,
+            )
+        }
+    }
+
+    fn drain(port: Name) {
+        while try_msg(&mut [0; 2048], RCV_MSG, 2048, port) == MACH_MSG_SUCCESS {}
+    }
+
+    /// A one-descriptor message to `port`, and its size.
+    fn with_descriptor(port: Name, descriptor: Descriptor) -> Vec<u8> {
+        let mut body = 1u32.to_le_bytes().to_vec();
+        descriptor.write(&mut body);
+        message(BITS_COMPLEX | COPY_SEND, port, MACH_PORT_NULL, 7, &body)
+    }
+
+    #[test]
+    fn a_timed_out_send_hands_its_memory_back_at_a_new_address() {
+        let port = allocate_receive();
+        space::mach_port_insert_right(space::TASK_SELF, port, port, MAKE_SEND);
+        assert_eq!(fill(port), MACH_SEND_TIMED_OUT);
+
+        let mut contents = *b"out of line";
+        let address = contents.as_mut_ptr() as u64;
+        let mut sent = with_descriptor(
+            port,
+            Descriptor::Memory {
+                address,
+                size: contents.len() as u32,
+                copy: VIRTUAL_COPY,
+                deallocate: false,
+                volatile: false,
+            },
+        );
+        // `write` marks a virtual copy as the receiver's to deallocate.
+        sent[HEADER + BODY + descriptor::DEALLOCATE_AT] = 0;
+        let size = sent.len();
+        assert_eq!(try_msg(&mut sent, SEND_MSG, size, 0), MACH_SEND_TIMED_OUT);
+        assert_eq!(word(&sent, 0), BITS_COMPLEX | MOVE_SEND);
+        assert_eq!(word(&sent, REMOTE_PORT_AT), port);
+        contents.fill(0);
+        drain(port);
+
+        assert_eq!(try_msg(&mut sent, SEND_MSG, size, 0), MACH_MSG_SUCCESS);
+        let mut got = vec![0u8; 256];
+        assert_eq!(try_msg(&mut got, RCV_MSG, 256, port), MACH_MSG_SUCCESS);
+        let Ok((Descriptor::Memory { address, size, .. }, _)) =
+            Descriptor::parse(&got, HEADER + BODY)
+        else {
+            panic!("no memory arrived");
+        };
+        let mut arrived = vec![0u8; size as usize];
+        local::read(address, &mut arrived).unwrap();
+        assert_eq!(arrived, b"out of line");
+        space::destroy(port);
+    }
+
+    #[test]
+    fn a_timed_out_send_hands_a_receive_right_back_under_its_name() {
+        let port = allocate_receive();
+        assert_eq!(fill(port), MACH_SEND_TIMED_OUT);
+        let moved = allocate_receive();
+        let mut sent = with_descriptor(
+            port,
+            Descriptor::Port {
+                name: moved,
+                disposition: MOVE_RECEIVE,
+            },
+        );
+        let size = sent.len();
+        assert_eq!(try_msg(&mut sent, SEND_MSG, size, 0), MACH_SEND_TIMED_OUT);
+        assert!(space::receiver(moved).is_some());
+        drain(port);
+        assert_eq!(try_msg(&mut sent, SEND_MSG, size, 0), MACH_MSG_SUCCESS);
+        assert!(space::receiver(moved).is_none());
+        space::destroy(port);
+    }
+
+    #[test]
+    fn a_moved_destination_gives_up_its_reference() {
+        let port = allocate_receive();
+        space::mach_port_insert_right(space::TASK_SELF, port, port, MAKE_SEND);
+        let mut sent = message(MOVE_SEND, port, MACH_PORT_NULL, 7, b"four");
+        let size = sent.len();
+        assert_eq!(try_msg(&mut sent, SEND_MSG, size, 0), MACH_MSG_SUCCESS);
+        let mut refs = 0;
+        // SAFETY: a live local for the out-parameter.
+        unsafe { space::mach_port_get_refs(space::TASK_SELF, port, space::RIGHT_SEND, &mut refs) };
+        assert_eq!(refs, 0);
+        space::destroy(port);
     }
 
     #[test]

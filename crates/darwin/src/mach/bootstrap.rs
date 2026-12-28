@@ -60,6 +60,22 @@ fn registered(service: &str) -> Result<Address, i32> {
         .ok_or(BOOTSTRAP_UNKNOWN_SERVICE)
 }
 
+/// Whether a live process has registered `service`.
+pub fn is_registered(service: &str) -> bool {
+    registered(service).is_ok()
+}
+
+/// Answers for a service nobody has registered, if it stands in for one.
+pub type StandIn = fn(&str) -> Option<Address>;
+
+static STAND_IN: std::sync::OnceLock<StandIn> = std::sync::OnceLock::new();
+
+/// Have this process's own lookups ask `stand_in` for a service that is not
+/// registered. Nothing is published, so the real server can still check in.
+pub fn set_stand_in(stand_in: StandIn) {
+    let _ = STAND_IN.set(stand_in);
+}
+
 fn record(service: &str, address: Address) -> Result<(), i32> {
     let path = entry(service).ok_or(BOOTSTRAP_NO_MEMORY)?;
     std::fs::write(path, format!("{address:016x}"))
@@ -157,7 +173,15 @@ pub unsafe extern "C" fn bootstrap_look_up(
     };
     let address = match registered(&service) {
         Ok(address) => address,
-        Err(result) => return result,
+        Err(result) => {
+            let stand_in = STAND_IN
+                .get()
+                .filter(|_| result == BOOTSTRAP_UNKNOWN_SERVICE);
+            match stand_in.and_then(|answer| answer(&service)) {
+                Some(address) => address,
+                None => return result,
+            }
+        }
     };
     // SAFETY: the caller's `mach_port_t`.
     unsafe { out.write(space::insert_send(address)) };
@@ -309,6 +333,35 @@ mod tests {
         let rc = unsafe { bootstrap_look_up(BOOTSTRAP, service.as_ptr(), &mut port) };
         assert_eq!(rc, BOOTSTRAP_UNKNOWN_SERVICE);
         assert_eq!(port, MACH_PORT_NULL);
+    }
+
+    #[test]
+    fn a_stand_in_answers_only_while_the_service_is_unregistered() {
+        static STANDS_IN: std::sync::OnceLock<(String, Address)> = std::sync::OnceLock::new();
+        let service = unique("com.rosemary.test.standin");
+        let name = service.to_str().unwrap().to_owned();
+        STANDS_IN.set((name, wire::fresh_address())).unwrap();
+        set_stand_in(|asked| {
+            let (service, address) = STANDS_IN.get()?;
+            (asked == service).then_some(*address)
+        });
+        let look_up = || {
+            let mut port = MACH_PORT_NULL;
+            // SAFETY: a NUL-terminated name and a live local for the port.
+            unsafe { bootstrap_look_up(BOOTSTRAP, service.as_ptr(), &mut port) };
+            space::address_of(port)
+        };
+        assert_eq!(look_up(), Some(STANDS_IN.get().unwrap().1));
+
+        let mut server = MACH_PORT_NULL;
+        // SAFETY: as above.
+        let rc = unsafe { bootstrap_check_in(BOOTSTRAP, service.as_ptr(), &mut server) };
+        assert_eq!(rc, BOOTSTRAP_SUCCESS);
+        assert_eq!(look_up(), space::address_of(server));
+
+        space::destroy(server);
+        // SAFETY: withdrawing the registration this test made.
+        unsafe { bootstrap_register(BOOTSTRAP, service.as_ptr(), MACH_PORT_NULL) };
     }
 
     /// The failure a directory of files has and a live server would not: a

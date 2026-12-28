@@ -263,10 +263,12 @@ pub const NAMES: &[(&str, &str)] = &[
         "ioctl",
         "BSD ioctl requests need translation before reaching the host",
     ),
+    (
+        "semctl",
+        "the command numbers and struct semid_ds differ; see darwin::sysvsem",
+    ),
     // Variadic or `va_list`-taking. The runtime above denies every variadic its
     // signature table names as well; these are the ones it cannot tell apart.
-    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
-    ("semctl", VARIADIC),
     #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
     ("syscall", VARIADIC),
     #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]

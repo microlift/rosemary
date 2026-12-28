@@ -210,6 +210,25 @@ mod thread_ids {
         threads().get(&thread).map(|entry| entry.id)
     }
 
+    /// The host handle of the running thread the kernel calls `tid`.
+    #[cfg(not(target_os = "macos"))]
+    pub fn find(tid: u32) -> Option<u64> {
+        let threads = threads();
+        let mut found = threads.iter().filter(|(_, thread)| thread.id == tid);
+        found.next().map(|(&host, _)| host)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn find(tid: u32) -> Option<u64> {
+        let hosts: Vec<u64> = threads().keys().copied().collect();
+        hosts.into_iter().find(|&host| {
+            let mut theirs = 0u64;
+            // SAFETY: a registered thread and a live out-parameter.
+            let rc = unsafe { super::threadid_np(host, (&raw mut theirs) as usize as u64) };
+            rc == 0 && theirs == u64::from(tid)
+        })
+    }
+
     pub fn notify_cancel(host: u64) {
         let Some(thread) = threads().get(&host).cloned() else {
             return;
@@ -925,6 +944,19 @@ pub unsafe extern "C" fn mach_thread_np(thread: u64) -> u32 {
     }
 }
 
+/// `pthread_t pthread_from_mach_thread_np(mach_port_t)`, null for a port that
+/// is not a thread of this process.
+pub extern "C" fn from_mach_thread_np(port: u32) -> u64 {
+    register_current();
+    let Some((pid, tid)) = crate::mach::space::thread_of(port) else {
+        return 0;
+    };
+    if pid != crate::process::host_self() {
+        return 0;
+    }
+    thread_ids::find(tid as u32).map_or(0, handle::for_host)
+}
+
 /// `int pthread_yield_np(void)`, Darwin's spelling of `sched_yield`.
 pub unsafe extern "C" fn yield_np() -> i32 {
     unsafe { libc::sched_yield() }
@@ -1589,6 +1621,7 @@ exports::exports! {
         #[cfg(not(target_os = "macos"))]
         "pthread_cpu_number_np" => cpu_number_np,
         "pthread_mach_thread_np" => mach_thread_np,
+        "pthread_from_mach_thread_np" => from_mach_thread_np,
         "pthread_yield_np" => yield_np,
         "pthread_set_qos_class_self_np" => set_qos_class_self_np,
         "pthread_get_qos_class_np" => get_qos_class_np,
@@ -2205,6 +2238,8 @@ mod tests {
             assert_eq!(threadid_np(thread, &mut tid as *mut _ as u64), 0);
             assert_ne!(tid, 0);
             assert_eq!(u64::from(mach_thread_np(thread)), tid);
+            assert_eq!(from_mach_thread_np(mach_thread_np(thread)), thread);
+            assert_eq!(from_mach_thread_np(crate::mach::space::MACH_PORT_NULL), 0);
             GO.store(true, Ordering::Release);
             assert_eq!(join(thread, 0), 0);
         }

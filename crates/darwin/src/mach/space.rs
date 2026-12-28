@@ -539,6 +539,19 @@ pub fn insert_receive(port: Receiver) -> Name {
     })
 }
 
+/// Undo [`move_receive`]: the port goes back under the name it had, beside any
+/// send rights left there.
+pub fn restore_receive(name: Name, port: Receiver) {
+    with(|space| {
+        let send_refs = match space.names.get(&name) {
+            Some(Right::Send { refs, .. }) => *refs,
+            _ => 0,
+        };
+        let port = Arc::new(port);
+        space.names.insert(name, Right::Receive { port, send_refs });
+    });
+}
+
 /// Drop one user reference to `name`, removing it when the last one goes.
 ///
 /// This is `mach_port_deallocate`'s whole behaviour and the tail of several
