@@ -239,9 +239,24 @@ mod tests {
     #[test]
     fn a_record_only_unit_calls_its_input_callback() {
         let device = crate::hal::default_input();
-        if device == 0 {
+        if device != 0 {
+            check_capture(device, false);
+        }
+    }
+
+    #[test]
+    fn a_duplex_unit_can_retry_with_an_explicit_input_after_initialization_fails() {
+        if !sdl3::isolated::run_here_with_env(&[
+            ("SDL_AUDIO_DRIVER", "dummy"),
+            ("ROSEMARY_AUDIO_INPUT", "missing input"),
+        ]) {
             return;
         }
+        assert_eq!(crate::hal::default_input(), 0);
+        check_capture(crate::hal::INPUT_DEVICE, true);
+    }
+
+    fn check_capture(device: u32, duplex: bool) {
         let (on, off) = (1u32, 0u32);
         let mono = Format {
             format_flags: crate::stream::flags::IS_FLOAT | crate::stream::flags::IS_PACKED,
@@ -260,7 +275,15 @@ mod tests {
                 crate::property::AudioUnitSetProperty(handle, id, scope, element, data, size)
             };
             assert_eq!(set(ENABLE_IO, 1, 1, (&raw const on).cast(), 4), SUCCESS);
-            assert_eq!(set(ENABLE_IO, 2, 0, (&raw const off).cast(), 4), SUCCESS);
+            if duplex {
+                assert_eq!(
+                    crate::AudioUnitInitialize(handle),
+                    CANNOT_DO_IN_CURRENT_CONTEXT
+                );
+                assert_eq!(crate::AudioOutputUnitStart(handle), UNINITIALIZED);
+            } else {
+                assert_eq!(set(ENABLE_IO, 2, 0, (&raw const off).cast(), 4), SUCCESS);
+            }
             assert_eq!(
                 set(CURRENT_DEVICE, 0, 0, (&raw const device).cast(), 4),
                 SUCCESS

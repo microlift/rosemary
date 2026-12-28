@@ -422,6 +422,12 @@ pub unsafe extern "C" fn AudioUnitInitialize(handle: *mut c_void) -> i32 {
     );
     if status == SUCCESS && unit.recording {
         status = capture::open(&mut unit, handle);
+        if status != SUCCESS {
+            // A retry must reopen both streams. Destroy SDL streams outside the lock.
+            let playback = unit.stream.take();
+            drop(unit);
+            drop(playback);
+        }
     }
     status
 }
