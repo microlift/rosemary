@@ -14,7 +14,7 @@ use crate::pasteboard_manager::CLIPBOARD_NAME;
 /// `NSGeneralPboard`'s value, so `+generalPasteboard` and
 /// `+pasteboardWithName:NSGeneralPboard` are one board, as on a Mac.
 const GENERAL: &str = "Apple CFPasteboard general";
-const STRING: &str = "public.utf8-plain-text";
+pub(crate) const STRING: &str = "public.utf8-plain-text";
 /// `NSStringPboardType`, the name [`STRING`] had before UTIs.
 const LEGACY_STRING: &str = "NSStringPboardType";
 /// UTF-16 in native byte order, with an optional byte-order mark.
@@ -120,11 +120,30 @@ fn read_flavor(entries: &[Entry], ty: &[u8]) -> Option<Vec<u8>> {
     encode_text(ty, &plain_text(entries)?)
 }
 
-/// Carbon also advertises conversions to UTF-16.
-fn listed_flavors(entries: &[Entry]) -> Vec<Vec<u8>> {
-    let mut listed: Vec<Vec<u8>> = entries.iter().map(|entry| entry.ty.clone()).collect();
+pub(crate) enum FlavorSource {
+    Stored,
+    Promised,
+    Translated,
+    PendingTranslation,
+}
+
+const TEXT_CONVERSIONS: [&str; 3] = [STRING, UTF16_STRING, UTF16_EXTERNAL_STRING];
+
+fn text_conversion(entries: &[Entry], promises: &[Promise]) -> Option<FlavorSource> {
     if plain_text(entries).is_some_and(|text| std::str::from_utf8(&text).is_ok()) {
-        for ty in [STRING, UTF16_STRING, UTF16_EXTERNAL_STRING] {
+        return Some(FlavorSource::Translated);
+    }
+    promises
+        .iter()
+        .any(|(source, _)| is_text(source))
+        .then_some(FlavorSource::PendingTranslation)
+}
+
+/// Carbon also advertises conversions to UTF-16.
+fn listed_flavors(entries: &[Entry], promises: &[Promise]) -> Vec<Vec<u8>> {
+    let mut listed: Vec<Vec<u8>> = entries.iter().map(|entry| entry.ty.clone()).collect();
+    if text_conversion(entries, promises).is_some() {
+        for ty in TEXT_CONVERSIONS {
             if !listed.iter().any(|have| have == ty.as_bytes()) {
                 listed.push(ty.as_bytes().to_vec());
             }
@@ -173,6 +192,10 @@ fn board_types(entries: &[Entry]) -> Vec<Vec<u8>> {
     types
 }
 
+/// A flavour promised through the Pasteboard Manager, with the `PasteboardRef`
+/// and item identifier that promised it.
+pub(crate) type Promise = (Vec<u8>, (usize, usize));
+
 #[derive(Default)]
 struct Entry {
     ty: Vec<u8>,
@@ -207,6 +230,8 @@ struct Board {
     /// The desktop clipboard's text as of the last sync or push, so that only a
     /// change made since then counts as another application's copy.
     desktop_text: Option<Vec<u8>>,
+    /// The first item's promised flavours.
+    promises: Vec<Promise>,
 }
 
 #[derive(Default)]
@@ -235,6 +260,7 @@ fn make_board() -> Board {
         entries: Vec::new(),
         more_items: Vec::new(),
         desktop_text: None,
+        promises: Vec::new(),
     }
 }
 
@@ -302,6 +328,9 @@ fn board_for_update(all: &mut Boards, receiver: Id) -> Option<&mut Board> {
 /// Store one flavour's bytes, replacing whatever that flavour held. Plain text
 /// on the general board goes out to the desktop as well, so another
 /// application can paste it.
+///
+/// Bytes for a promised flavour fulfil the promise: they are contents already
+/// on the board, so the change count stays.
 fn write_entry(receiver: Id, ty: &[u8], bytes: Vec<u8>) -> bool {
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     let general = is_general(&all, receiver);
@@ -312,11 +341,20 @@ fn write_entry(receiver: Id, ty: &[u8], bytes: Vec<u8>) -> bool {
     objc::arc::release(entry.property_list as Id);
     entry.property_list = 0;
     entry.data = Some(bytes);
-    board.more_items.clear();
-    board.change_count += 1;
+    let outstanding = board.promises.len();
+    board.promises.retain(|(promised, _)| promised != ty);
+    let fulfils = board.promises.len() != outstanding;
+    if !fulfils {
+        board.more_items.clear();
+        board.change_count += 1;
+    }
     let system_text =
         (general && is_text(ty)).then(|| plain_text(&board.entries).unwrap_or_default());
-    if let Some(text) = system_text {
+    // Pushing a kept promise's text twice could replace a newer copy made
+    // elsewhere, such as an image, which a sync does not see.
+    if let Some(text) = system_text
+        && !(fulfils && board.desktop_text.as_ref() == Some(&text))
+    {
         push_system_text(board, &text);
     }
     true
@@ -397,12 +435,10 @@ pub(crate) fn flavors(name: &[u8]) -> Vec<Vec<u8>> {
     if general {
         sync_system_text(board);
     }
-    listed_flavors(&board.entries)
+    listed_flavors(&board.entries, &board.promises)
 }
 
-/// Whether a named board answers for a flavour only by translating another,
-/// or `None` for a flavour it does not answer for.
-pub(crate) fn is_translated(name: &[u8], ty: &[u8]) -> Option<bool> {
+pub(crate) fn flavor_source(name: &[u8], ty: &[u8]) -> Option<FlavorSource> {
     let general = name == CLIPBOARD;
     let receiver = named(name);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
@@ -410,9 +446,16 @@ pub(crate) fn is_translated(name: &[u8], ty: &[u8]) -> Option<bool> {
     if general {
         sync_system_text(board);
     }
-    let held = board.entries.iter().any(|entry| entry.ty == ty);
-    let listed = listed_flavors(&board.entries).iter().any(|have| have == ty);
-    listed.then_some(!held)
+    if board.promises.iter().any(|(promised, _)| promised == ty) {
+        return Some(FlavorSource::Promised);
+    }
+    if board.entries.iter().any(|entry| entry.ty == ty) {
+        return Some(FlavorSource::Stored);
+    }
+    if !TEXT_CONVERSIONS.iter().any(|name| name.as_bytes() == ty) {
+        return None;
+    }
+    text_conversion(&board.entries, &board.promises)
 }
 
 /// One flavour's bytes, or `None` for a flavour the board does not hold.
@@ -430,6 +473,75 @@ pub(crate) fn flavor_data(name: &[u8], ty: &[u8]) -> Option<Vec<u8>> {
 /// Write one flavour, replacing whatever that flavour held.
 pub(crate) fn put_flavor(name: &[u8], ty: &[u8], bytes: Vec<u8>) {
     write_entry(named(name), ty, bytes);
+}
+
+/// Promise one flavour of a named board's first item, to be written once the
+/// promiser's keeper is asked for it.
+// FIXME (ACCURACY): every item's promises land on the one item a board has, so
+// the last promise of a flavour wins: copying several files pastes the last.
+pub(crate) fn promise_flavor(name: &[u8], ty: &[u8], promiser: (usize, usize)) {
+    let receiver = named(name);
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(board) = board_for_update(&mut all, receiver) else {
+        return;
+    };
+    let entry = entry_mut(board, ty);
+    objc::arc::release(entry.property_list as Id);
+    entry.property_list = 0;
+    entry.data = None;
+    board.promises.retain(|(promised, _)| promised != ty);
+    board.promises.push((ty.to_vec(), promiser));
+    board.more_items.clear();
+    board.change_count += 1;
+}
+
+/// The outstanding promise a read of `ty` needs kept first. A text flavour the
+/// board can only translate is made from a promised text flavour.
+pub(crate) fn promise_for(name: &[u8], ty: &[u8]) -> Option<Promise> {
+    let general = name == CLIPBOARD;
+    let receiver = named(name);
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let board = board_mut(&mut all, receiver)?;
+    if general {
+        sync_system_text(board);
+    }
+    let translates = is_text(ty) && plain_text(&board.entries).is_none();
+    let promises = &board.promises;
+    promises
+        .iter()
+        .find(|(promised, _)| promised == ty)
+        .or_else(|| {
+            promises
+                .iter()
+                .find(|(promised, _)| translates && is_text(promised))
+        })
+        .cloned()
+}
+
+/// Every outstanding promise, on any board.
+pub(crate) fn promises() -> Vec<Promise> {
+    let all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    all.boards
+        .iter()
+        .flat_map(|(_, board)| board.promises.iter().cloned())
+        .collect()
+}
+
+// A reentrant callback can leave new promises outside the resolution snapshot.
+pub(crate) fn withdraw_promises(owner: usize) {
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    for (_, board) in &mut all.boards {
+        board.promises.retain(|(_, (handle, _))| *handle != owner);
+    }
+}
+
+/// Give up a promise, so that its keeper is not asked for it again.
+pub(crate) fn drop_promise(name: &[u8], promise: &Promise) {
+    let receiver = named(name);
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(board) = board_mut(&mut all, receiver) {
+        board.promises.retain(|pending| pending != promise);
+    }
 }
 
 /// Empty a named board, and return its new change count.
@@ -588,6 +700,7 @@ unsafe extern "C" fn change_count(receiver: Id, _sel: Sel) -> isize {
 
 fn clear(board: &mut Board) -> isize {
     board.entries.clear();
+    board.promises.clear();
     board.more_items.clear();
     board.change_count += 1;
     board.change_count
@@ -704,6 +817,7 @@ unsafe extern "C" fn set_property_list(receiver: Id, _sel: Sel, value: Id, ty: I
     objc::arc::release(entry.property_list as Id);
     entry.property_list = objc::arc::retain(value) as usize;
     entry.data = None;
+    board.promises.retain(|(promised, _)| *promised != ty);
     board.more_items.clear();
     board.change_count += 1;
     1
@@ -1311,6 +1425,19 @@ mod tests {
     }
 
     #[test]
+    fn a_promise_survives_an_earlier_desktop_copy() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        if desktop_backed_general_board().is_none() {
+            return;
+        }
+        assert!(sdl3::clipboard::set_text(b"earlier"));
+        promise_flavor(CLIPBOARD, HTML.as_bytes(), (1, 1));
+        assert!(promise_for(CLIPBOARD, HTML.as_bytes()).is_some());
+    }
+
+    #[test]
     fn a_copy_made_elsewhere_replaces_every_flavour() {
         if !sdl3::isolated::run_here_with_dummy_video() {
             return;
@@ -1508,7 +1635,7 @@ mod tests {
             data: Some(vec![0xFF]),
             property_list: 0,
         };
-        assert_eq!(listed_flavors(&[entry]), [STRING.as_bytes()]);
+        assert_eq!(listed_flavors(&[entry], &[]), [STRING.as_bytes()]);
     }
 
     /// Each text flavour reads back what another was written with, in its

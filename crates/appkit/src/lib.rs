@@ -193,6 +193,7 @@ pub fn bootstrap() {
         darwin::idle::on_idle(opengl::going_idle);
         responder::install();
         pasteboard::install();
+        pasteboard_manager::install();
         nsevent::install();
         monitor::install();
         status::install();
