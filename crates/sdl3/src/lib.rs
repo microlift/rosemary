@@ -6583,7 +6583,7 @@ pub mod audio {
     /// `SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK`.
     const DEFAULT_PLAYBACK: u32 = 0xFFFF_FFFF;
     /// `SDL_AUDIO_DEVICE_DEFAULT_RECORDING`.
-    const DEFAULT_RECORDING: u32 = 0xFFFF_FFFE;
+    pub const DEFAULT_RECORDING: u32 = 0xFFFF_FFFE;
 
     /// Start the audio subsystem, once - see `video::init_video` for why this is
     /// not done at load.
@@ -6643,8 +6643,8 @@ pub mod audio {
         stream
     }
 
-    /// Open a device from [`recording_devices`], converting from whatever it runs at
-    /// to `spec`. Paused, as [`open_playback`]'s is.
+    /// Open [`DEFAULT_RECORDING`] or a device from [`recording_devices`],
+    /// converting to `spec`. Paused, as [`open_playback`]'s is.
     ///
     /// The callback is told when captured bytes have arrived in the stream,
     /// rather than asked for more.

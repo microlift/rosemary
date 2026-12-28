@@ -213,28 +213,44 @@ impl Inputs {
     fn new(
         mut devices: Vec<sdl3::audio::RecordingDevice>,
         host_default: Option<&str>,
+        host_format: Option<sdl3::AudioSpec>,
         preferred: Option<&str>,
     ) -> Self {
-        let by_name = |name: &str| devices.iter().position(|d| d.name == name);
-        let selected = match preferred {
-            Some(name) => by_name(name),
-            None => host_default
-                .and_then(by_name)
-                .or_else(|| (!devices.is_empty()).then_some(0)),
-        };
-        // Never silently substitute a raw microphone for a missing named input.
+        let selected = preferred.or(host_default).and_then(|name| {
+            let mut matches = devices.iter().enumerate().filter(|(_, d)| d.name == name);
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        });
+        let mut sources = Vec::with_capacity(devices.len());
         let default = match selected {
             Some(index) => {
                 devices[..=index].rotate_right(1);
                 INPUT_DEVICE
             }
+            // SDL knows the default even when its name does not identify a single
+            // source. Keep every physical id available for explicit selection.
+            None if preferred.is_none() && !devices.is_empty() => {
+                sources.push(Input {
+                    device: Device::new(
+                        INPUT_DEVICE,
+                        scope::INPUT,
+                        host_format,
+                        None,
+                        "System Default Input",
+                        "rosemary:default-input",
+                    ),
+                    sdl_id: sdl3::audio::DEFAULT_RECORDING,
+                });
+                INPUT_DEVICE
+            }
+            // Never substitute another microphone for an explicit preference.
             None => UNKNOWN_OBJECT,
         };
-        let mut sources: Vec<Input> = Vec::with_capacity(devices.len());
+        let first_physical = sources.len();
         for source in devices {
             // SDL ids change between processes. A saved choice should survive
             // the default changing or another input being added.
-            let ordinal = sources
+            let ordinal = sources[first_physical..]
                 .iter()
                 .filter(|s| s.device.name == source.name)
                 .count();
@@ -269,6 +285,7 @@ fn inputs() -> &'static Inputs {
         Inputs::new(
             sdl3::audio::recording_devices(),
             sdl3::audio::recording_name().as_deref(),
+            sdl3::audio::recording_format(),
             preferred.as_deref(),
         )
     })
@@ -1758,8 +1775,8 @@ mod tests {
     #[test]
     fn the_preferred_input_keeps_its_own_stream_and_format() {
         let devices = || vec![source(22, "Mic", 1), source(26, "Filter", 2)];
-        let host = Inputs::new(devices(), Some("Mic"), None);
-        let pinned = Inputs::new(devices(), Some("Mic"), Some("Filter"));
+        let host = Inputs::new(devices(), Some("Mic"), None, None);
+        let pinned = Inputs::new(devices(), Some("Mic"), None, Some("Filter"));
         let filter = pinned.get(pinned.default).unwrap();
         let mic = pinned.get(INPUT_DEVICE + 1).unwrap();
         assert_eq!((filter.sdl_id, filter.device.channels), (26, 2));
@@ -1772,16 +1789,39 @@ mod tests {
 
     #[test]
     fn a_missing_preference_leaves_other_inputs_selectable_without_a_default() {
-        let inputs = Inputs::new(vec![source(22, "Mic", 1)], Some("Mic"), Some("Filter"));
+        let inputs = Inputs::new(
+            vec![source(22, "Mic", 1)],
+            Some("Mic"),
+            None,
+            Some("Filter"),
+        );
         assert_eq!(inputs.default, 0);
         assert_eq!(inputs.get(INPUT_DEVICE).unwrap().sdl_id, 22);
-        assert_eq!(Inputs::new(vec![], None, None).default, 0);
+        assert_eq!(Inputs::new(vec![], None, None, None).default, 0);
     }
 
     #[test]
-    fn equally_named_inputs_have_distinct_uids() {
-        let inputs = Inputs::new(vec![source(22, "Mic", 1), source(26, "Mic", 1)], None, None);
-        assert_ne!(inputs.sources[0].device.uid, inputs.sources[1].device.uid);
+    fn an_uncertain_host_default_uses_sdl_without_hiding_physical_inputs() {
+        for name in [Some("Mic"), Some("Unlisted"), None] {
+            let devices = vec![source(22, "Mic", 1), source(26, "Mic", 2)];
+            let spec = devices[1].spec;
+            let inputs = Inputs::new(devices, name, spec, None);
+            let default = inputs.get(inputs.default).unwrap();
+            assert_eq!(default.sdl_id, sdl3::audio::DEFAULT_RECORDING);
+            assert_eq!(default.device.channels, 2);
+            let first = inputs.get(INPUT_DEVICE + 1).unwrap();
+            let second = inputs.get(INPUT_DEVICE + 2).unwrap();
+            assert_eq!((first.sdl_id, second.sdl_id), (22, 26));
+            assert_ne!(first.device.uid, second.device.uid);
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_preference_selects_neither_microphone() {
+        let devices = vec![source(22, "Mic", 1), source(26, "Mic", 2)];
+        let inputs = Inputs::new(devices, Some("Mic"), None, Some("Mic"));
+        assert_eq!(inputs.default, UNKNOWN_OBJECT);
+        assert_eq!(inputs.sources.len(), 2);
     }
 
     #[test]
