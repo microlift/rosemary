@@ -2,9 +2,10 @@
 #![allow(non_snake_case)]
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use corefoundation::base::{CFIndex, CFTypeRef};
 
@@ -39,8 +40,8 @@ type PromiseKeeper = unsafe extern "C" fn(*const c_void, usize, CFTypeRef, *mut 
 static CLIPBOARD_PROMISED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    /// Whether this thread is inside a keeper, whose own reads must not ask it again.
-    static KEEPING: Cell<bool> = const { Cell::new(false) };
+    /// A keeper's own reads must not call it recursively.
+    static KEEPING: Cell<usize> = const { Cell::new(0) };
 }
 
 /// `PasteboardSyncFlags`.
@@ -71,21 +72,43 @@ struct Pasteboard {
     owner: Mutex<bool>,
     /// What `PasteboardSetPromiseKeeper` was given: the keeper and its context.
     keeper: Mutex<Option<(PromiseKeeper, usize)>>,
+    /// Final release must wait for a keeper already running on the event thread.
+    callback: Mutex<()>,
 }
 
-/// The handles handed out, by address. Leaked: a `PasteboardRef` is released with
-/// `CFRelease`, and a clipboard lives as long as the program that opened it.
-fn boards() -> &'static Mutex<Vec<(usize, &'static Pasteboard)>> {
-    static BOARDS: Mutex<Vec<(usize, &'static Pasteboard)>> = Mutex::new(Vec::new());
-    &BOARDS
+static HANDLES: Mutex<BTreeMap<usize, Arc<Pasteboard>>> = Mutex::new(BTreeMap::new());
+const HANDLE_CLASS: &std::ffi::CStr = c"RosemaryPasteboardRef";
+
+pub(crate) fn install() {
+    let class = corefoundation::base::register(HANDLE_CLASS, None, size_of::<usize>(), true);
+    crate::define::methods!(class, {
+        "dealloc" => dealloc, c"v16@0:8";
+    });
 }
 
-fn board_of(handle: *const c_void) -> Option<&'static Pasteboard> {
-    let boards = boards().lock().unwrap_or_else(|e| e.into_inner());
-    boards
-        .iter()
-        .find(|(address, _)| *address == handle as usize)
-        .map(|(_, board)| *board)
+fn board_of(handle: *const c_void) -> Option<Arc<Pasteboard>> {
+    HANDLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(handle as usize))
+        .cloned()
+}
+
+unsafe extern "C" fn dealloc(receiver: objc::object::Id, _sel: objc::sel::Sel) {
+    let handle = receiver as usize;
+    if let Some(board) = board_of(receiver.cast()) {
+        // Leave the handle registered while the keeper writes back through it.
+        resolve_promises(handle);
+        let _guard = (KEEPING.get() != handle)
+            .then(|| board.callback.lock().unwrap_or_else(|e| e.into_inner()));
+        *board.keeper.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        crate::pasteboard::withdraw_promises(handle);
+        HANDLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle);
+    }
+    objc::arc::finalize(receiver);
 }
 
 /// The text of a `CFStringRef`.
@@ -121,24 +144,25 @@ pub unsafe extern "C" fn PasteboardCreate(name: CFTypeRef, out: *mut *const c_vo
         true => CLIPBOARD_NAME.to_string(),
         false => spelled,
     };
-    let leaked: &'static Pasteboard = Box::leak(Box::new(Pasteboard {
+    let class = objc::class::lookup(HANDLE_CLASS).expect("registered by AppKit");
+    let handle = objc::object::create_instance(class, 0);
+    if handle.is_null() {
+        return status::PARAM_ERR;
+    }
+    let state = Arc::new(Pasteboard {
         board,
         name,
         seen: Mutex::new(0),
         owner: Mutex::new(false),
         keeper: Mutex::new(None),
-    }));
-    let handle = leaked as *const Pasteboard as *const c_void;
-    // A `PasteboardRef` is a CoreFoundation type a caller may `CFRelease`, and it
-    // is not an object - so the runtime has to be told, or retaining one reads
-    // this struct's first word as an `isa`.
-    corefoundation::base::note_opaque(handle);
-    boards()
+        callback: Mutex::new(()),
+    });
+    HANDLES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((handle as usize, leaked));
+        .insert(handle as usize, state);
     // SAFETY: the caller states `out` is writable.
-    unsafe { *out = handle };
+    unsafe { *out = handle.cast() };
     status::NO_ERR
 }
 
@@ -429,27 +453,39 @@ pub unsafe extern "C" fn PasteboardCopyName(handle: *const c_void, out: *mut CFT
 /// The promise stays while the keeper runs, so the bytes it puts fulfil it
 /// rather than read as a new copy that bumps the change count.
 fn keep_promise(board: &[u8], flavor: &[u8]) -> Option<i32> {
-    if KEEPING.get() {
+    let promise = crate::pasteboard::promise_for(board, flavor)?;
+    call_keeper(&promise, false)
+}
+
+fn call_keeper(promise: &crate::pasteboard::Promise, resolving: bool) -> Option<i32> {
+    if KEEPING.get() != 0 {
         return None;
     }
-    let (promised, (promiser, item)) = crate::pasteboard::promise_for(board, flavor)?;
-    let promiser = promiser as *const c_void;
-    let keeper = board_of(promiser)
-        .and_then(|owner| *owner.keeper.lock().unwrap_or_else(|e| e.into_inner()));
-    let Some((keeper, context)) = keeper else {
-        return Some(status::NO_PROMISE_KEEPER);
+    let (promised, (handle, item)) = promise;
+    let promiser = *handle as *const c_void;
+    let owner = board_of(promiser)?;
+    let _guard = owner.callback.lock().unwrap_or_else(|e| e.into_inner());
+    // A reader or a previous keeper may have replaced this promise.
+    if crate::pasteboard::promise_for(&owner.board, promised).as_ref() != Some(promise) {
+        return None;
+    }
+    let keeper = *owner.keeper.lock().unwrap_or_else(|e| e.into_inner());
+    let rc = if let Some((keeper, context)) = keeper {
+        let name = corefoundation::string::from_bytes(promised, false);
+        KEEPING.set(*handle);
+        // SAFETY: the guest's keeper, with the arguments its promise recorded.
+        let rc = unsafe {
+            darwin::call_as_darwin!(keeper(promiser, *item, name, context as *mut c_void))
+        };
+        KEEPING.set(0);
+        // SAFETY: made above, and the keeper had its own reference if it kept one.
+        unsafe { corefoundation::api::CFRelease(name) };
+        rc
+    } else {
+        status::NO_PROMISE_KEEPER
     };
-    let name = corefoundation::string::from_bytes(&promised, false);
-    KEEPING.set(true);
-    // SAFETY: the guest's keeper, with the arguments its promise recorded.
-    let rc =
-        unsafe { darwin::call_as_darwin!(keeper(promiser, item, name, context as *mut c_void)) };
-    KEEPING.set(false);
-    // SAFETY: made above, and the keeper had its own reference if it kept one.
-    unsafe { corefoundation::api::CFRelease(name) };
-    if rc == status::NO_ERR {
-        // A keeper that answered without the bytes leaves the flavour empty.
-        crate::pasteboard::drop_promise(board, &promised);
+    if resolving || rc == status::NO_ERR {
+        crate::pasteboard::drop_promise(&owner.board, promise);
     }
     Some(rc)
 }
@@ -461,7 +497,7 @@ fn keep_promise(board: &[u8], flavor: &[u8]) -> Option<i32> {
 // promised text only after this, and no other promised flavour.
 fn pump() {
     // A keeper that pumps must leave the promise for the next pump outside it.
-    if !KEEPING.get() && CLIPBOARD_PROMISED.swap(false, Ordering::AcqRel) {
+    if KEEPING.get() == 0 && CLIPBOARD_PROMISED.swap(false, Ordering::AcqRel) {
         keep_promise(
             crate::pasteboard::CLIPBOARD,
             crate::pasteboard::STRING.as_bytes(),
@@ -474,8 +510,6 @@ fn pump() {
 ///
 /// The keeper is asked for a promised flavour when it is first read, or by
 /// [`PasteboardResolvePromises`].
-// FIXME (ACCURACY): `CFRelease` of a `PasteboardRef` neither resolves nor
-// withdraws its promises, so a keeper can be called with a freed context.
 pub unsafe extern "C" fn PasteboardSetPromiseKeeper(
     handle: *const c_void,
     keeper: Option<PromiseKeeper>,
@@ -500,18 +534,18 @@ pub unsafe extern "C" fn PasteboardResolvePromises(handle: *const c_void) -> i32
     if !handle.is_null() && board_of(handle).is_none() {
         return status::PARAM_ERR;
     }
+    resolve_promises(handle as usize)
+}
+
+fn resolve_promises(handle: usize) -> i32 {
     let mut result = status::NO_ERR;
-    for (flavor, (promiser, _)) in crate::pasteboard::promises() {
-        if !handle.is_null() && promiser != handle as usize {
+    for promise @ (_, (promiser, _)) in crate::pasteboard::promises() {
+        if handle != 0 && promiser != handle {
             continue;
         }
-        let Some(board) = board_of(promiser as *const c_void) else {
+        let Some(rc) = call_keeper(&promise, true) else {
             continue;
         };
-        let Some(rc) = keep_promise(&board.board, &flavor) else {
-            continue;
-        };
-        crate::pasteboard::drop_promise(&board.board, &flavor);
         if result == status::NO_ERR {
             result = rc;
         }
@@ -713,6 +747,52 @@ mod tests {
             let bytes = corefoundation::collections::data(out).expect("the translated text");
             assert_eq!(bytes.as_slice(), b"hello");
             corefoundation::api::CFRelease(out);
+        }
+    }
+
+    #[test]
+    fn only_the_last_release_keeps_the_handles_own_promises() {
+        let owner = private_board("release");
+        let observer = private_board("release");
+        let html = string("public.html");
+        let other = string("public.tiff");
+        let payload: &[u8] = b"kept";
+        // SAFETY: both contexts remain live through the last release.
+        unsafe {
+            PasteboardClear(owner);
+            let context = (&raw const payload) as *mut c_void;
+            PasteboardSetPromiseKeeper(owner, Some(putting_keeper), context);
+            PasteboardSetPromiseKeeper(observer, Some(putting_keeper), context);
+            PasteboardPutItemFlavor(owner, 0x1234, html, std::ptr::null(), 0);
+            PasteboardPutItemFlavor(observer, 0x1234, other, std::ptr::null(), 0);
+            corefoundation::api::CFRetain(owner);
+            corefoundation::api::CFRelease(owner);
+            let board = board_of(observer).unwrap();
+            assert!(crate::pasteboard::promise_for(&board.board, b"public.html").is_some());
+            corefoundation::api::CFRelease(owner);
+            assert_eq!(
+                crate::pasteboard::flavor_data(&board.board, b"public.html").as_deref(),
+                Some(payload)
+            );
+            assert!(crate::pasteboard::promise_for(&board.board, b"public.tiff").is_some());
+            corefoundation::api::CFRelease(observer);
+            corefoundation::api::CFRelease(html);
+            corefoundation::api::CFRelease(other);
+        }
+    }
+
+    #[test]
+    fn failed_promises_cannot_call_back_after_release() {
+        let owner = private_board("release-failure");
+        let flavor = string("public.html");
+        let board = board_of(owner).unwrap();
+        // SAFETY: the keeper needs no context.
+        unsafe {
+            PasteboardSetPromiseKeeper(owner, Some(failing_keeper), std::ptr::null_mut());
+            PasteboardPutItemFlavor(owner, ITEM, flavor, std::ptr::null(), 0);
+            corefoundation::api::CFRelease(owner);
+            assert!(crate::pasteboard::promise_for(&board.board, b"public.html").is_none());
+            corefoundation::api::CFRelease(flavor);
         }
     }
 

@@ -503,12 +503,20 @@ pub(crate) fn promises() -> Vec<Promise> {
         .collect()
 }
 
+// A reentrant callback can leave new promises outside the resolution snapshot.
+pub(crate) fn withdraw_promises(owner: usize) {
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    for (_, board) in &mut all.boards {
+        board.promises.retain(|(_, (handle, _))| *handle != owner);
+    }
+}
+
 /// Give up a promise, so that its keeper is not asked for it again.
-pub(crate) fn drop_promise(name: &[u8], ty: &[u8]) {
+pub(crate) fn drop_promise(name: &[u8], promise: &Promise) {
     let receiver = named(name);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(board) = board_mut(&mut all, receiver) {
-        board.promises.retain(|(promised, _)| promised != ty);
+        board.promises.retain(|pending| pending != promise);
     }
 }
 
