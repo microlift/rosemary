@@ -744,6 +744,10 @@ pub fn folds_case(directory: &CStr) -> bool {
     path.is_some_and(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
 }
 
+pub fn full_path(_: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }

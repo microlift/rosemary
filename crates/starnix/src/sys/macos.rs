@@ -903,6 +903,39 @@ pub fn folds_case(directory: &CStr) -> bool {
     unsafe { libc::pathconf(directory.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
 }
 
+/// The kernel's own name for the file at `path`, which takes no more than leave
+/// to look at it.
+pub fn full_path(path: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct Answer {
+        length: u32,
+        name: libc::attrreference_t,
+        text: [u8; libc::PATH_MAX as usize],
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: plain data, for which zero is a value.
+    let (mut wanted, mut answer): (libc::attrlist, Answer) = unsafe { std::mem::zeroed() };
+    wanted.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    wanted.commonattr = libc::ATTR_CMN_FULLPATH;
+    // SAFETY: a NUL-terminated path, and two live locals of the sizes given.
+    let rc = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&raw mut wanted).cast(),
+            (&raw mut answer).cast(),
+            size_of::<Answer>(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let text = CStr::from_bytes_until_nul(&answer.text).map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok(std::ffi::OsStr::from_bytes(text.to_bytes()).into())
+}
+
 // `F_PREALLOCATE` counts from the end of the file, not from an offset.
 pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())

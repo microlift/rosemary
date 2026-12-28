@@ -663,6 +663,10 @@ pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
 }
 
+pub fn full_path(_: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub fn reflink(source: &std::path::Path, dest: &std::path::Path) -> io::Result<()> {
     use libc::os::fd::AsRawFd;
     // `_IOW(0x94, 9, int)`, from <linux/fs.h>.

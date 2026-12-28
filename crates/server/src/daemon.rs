@@ -93,8 +93,8 @@ struct Shared {
     /// Work queued for guests. When both locks are held, this one is taken
     /// first: a mailbox asks the registry whether its guest still lives.
     mailboxes: Mailboxes,
-    /// Open connections that are not launchd's or its descendants'. A
-    /// connection counts until it checks in as one of those.
+    /// Open connections that are not launchd's or its services'. A connection
+    /// counts until it checks in as one of those.
     users: Mutex<usize>,
     /// When the last user connection closed, while none is open.
     idle_since: Mutex<Option<Instant>>,
@@ -425,7 +425,7 @@ fn wait_readable(listener: &UnixListener, timeout: Duration) {
 #[derive(Default)]
 struct Connection {
     checked_in: Option<i32>,
-    /// The peer is launchd or one of its descendants.
+    /// The peer is launchd or one of its services.
     system: bool,
     /// The host pid whose work this connection fetches, once it said `Serve`.
     serving: Option<i32>,

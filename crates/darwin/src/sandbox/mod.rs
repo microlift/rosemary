@@ -90,6 +90,12 @@ fn translate(
     })
 }
 
+/// Confine this process by `profile`.
+fn enforce(profile: &host::Profile) -> std::io::Result<()> {
+    crate::images::finish_reading();
+    host::apply(profile)
+}
+
 /// Compile `source` and confine this process by it.
 ///
 /// # Safety
@@ -106,7 +112,7 @@ unsafe fn confine(
         return 0;
     }
     let outcome = translate(entry, source, parameters).and_then(|profile| {
-        host::apply(&profile).map_err(|error| format!("{entry}: {error}").into_bytes())
+        enforce(&profile).map_err(|error| format!("{entry}: {error}").into_bytes())
     });
     match outcome {
         Ok(()) => 0,
@@ -507,7 +513,7 @@ pub unsafe extern "C" fn sandbox_apply(profile: *const Profile) -> c_int {
             },
         }
     };
-    match host::apply(&profile) {
+    match enforce(&profile) {
         Ok(()) => 0,
         Err(error) => {
             crate::errno::set(error.errno().unwrap_or(libc::EINVAL));

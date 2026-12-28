@@ -43,12 +43,14 @@ const HOST_TIME_ZONES: [&str; 2] = ["/private/var/db/timezone", "/usr/share/zone
 const HOST_FONTS: &str = "/Library/Fonts";
 
 /// What the runtime and the host's libraries ask the kernel about the machine as
-/// they start. The page size is one: without it there are no threads.
+/// they start, or to answer a Mach call, which no profile is asked about. The
+/// page size is one: without it there are no threads.
 ///
 /// FIXME (ACCURACY): the guest can read these too, whatever its own rules say.
-const SYSCTLS: [&str; 9] = [
+const SYSCTLS: [&str; 10] = [
     "hw.activecpu",
     "hw.logicalcpu",
+    "hw.memsize",
     "hw.ncpu",
     "hw.pagesize",
     "hw.pagesize_compat",

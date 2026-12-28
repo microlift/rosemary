@@ -41,6 +41,18 @@ pub fn folds_case(directory: &CStr) -> bool {
     sys::folds_case(directory)
 }
 
+/// `path` made absolute with its symlinks followed, also where a sandbox lets
+/// this process look at the file but not read the directories above it, which a
+/// relative path is otherwise resolved through.
+pub fn resolve(path: &Path) -> io::Result<PathBuf> {
+    match libc::os::fs::canonicalize(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            sys::full_path(path).map_err(|_| error)
+        }
+        resolved => resolved,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

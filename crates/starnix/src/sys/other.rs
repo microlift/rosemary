@@ -172,6 +172,10 @@ pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
 }
 
+pub fn full_path(_: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }

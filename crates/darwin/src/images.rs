@@ -23,6 +23,9 @@ pub struct Loader {
     /// The host path of the guest image an address lies in, the main program
     /// included.
     pub image_path: fn(u64) -> Option<String>,
+    /// Read what the loader has put off reading from the files of the images it
+    /// mapped, which a sandbox may be about to close to it.
+    pub finish_reading: fn(),
 }
 
 static LOADER: OnceLock<Loader> = OnceLock::new();
@@ -68,6 +71,14 @@ pub fn open(path: Option<&str>) -> Option<u64> {
 /// The host path of the guest image containing `address`.
 pub fn image_path(address: u64) -> Option<String> {
     (LOADER.get()?.image_path)(address)
+}
+
+/// Read all that the loader will want of its images' files, before this process
+/// gives up leave to.
+pub fn finish_reading() {
+    if let Some(loader) = LOADER.get() {
+        (loader.finish_reading)();
+    }
 }
 
 /// Find `name` in the image `handle` names.

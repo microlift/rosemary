@@ -1340,6 +1340,7 @@ mod tests {
             open: |_| None,
             symbol: |_, _| None,
             image_path: |_| None,
+            finish_reading: || {},
         });
         let layout =
             Layout::provided_framework("/System/Library/Frameworks/RosemaryProbe.framework/")

@@ -110,7 +110,10 @@ pub fn compile(
     parameters: &[(CString, CString)],
     runtime: &Runtime,
 ) -> Result<Profile, Vec<u8>> {
-    let files = Files::new(prefix::ns::table().mappings());
+    let files = Files::new(
+        prefix::ns::table().mappings(),
+        crate::sysinfo::cache_directories(),
+    );
     let mut known = Known::new();
     for _ in 0..MAX_ROUNDS {
         let mut text = prologue(&known, runtime);

@@ -170,6 +170,82 @@ int main(int argc, char **argv) {
 }
 
 #[test]
+fn the_machine_is_described_to_a_confined_program() {
+    check(
+        "sandbox_host_info",
+        r#"
+#include <mach/mach.h>
+static uint64_t memory(void) {
+    host_basic_info_data_t info = {0};
+    mach_msg_type_number_t count = HOST_BASIC_INFO_COUNT;
+    host_info(mach_host_self(), HOST_BASIC_INFO, (host_info_t)&info, &count);
+    return info.max_mem;
+}
+
+int main(void) {
+    uint64_t before = memory();
+    CHECK(before != 0);
+    CHECK(sandbox_init_with_parameters("(version 1) (deny default)", 0, NULL, NULL) == 0);
+    CHECK(memory() == before);
+    return 0;
+}
+"#,
+    );
+}
+
+/// The directories above the image cannot be read, so the C library cannot name
+/// the working directory, and still a path from it leads to the image the program was linked with.
+#[test]
+fn a_relative_path_opens_the_image_already_loaded() {
+    const NAME: &str = "libsandbox_linked.dylib";
+    let source = "int answer(void) { return 42; }";
+    let install = [
+        "-dynamiclib",
+        "-install_name",
+        "@executable_path/libsandbox_linked.dylib",
+    ];
+    let Some(library) = common::build_x86_64(NAME, source, &install) else {
+        skip!("cannot build x86_64 fixtures");
+    };
+    let body = r#"
+#include <dlfcn.h>
+extern int answer(void);
+int main(int argc, char **argv) {
+    char directory[1024], above[1024], *end;
+    CHECK(realpath(argv[0], directory) != NULL);
+    CHECK((end = strrchr(directory, '/')) != NULL);
+    *end = 0;
+    CHECK(chdir(directory) == 0);
+    strcpy(above, directory);
+    *strrchr(above, '/') = 0;
+    const char *profile = "(version 1) (allow default) (deny file-read-data"
+        "(literal (param \"HERE\")) (literal (param \"ABOVE\"))"
+        "(literal (param \"LIBRARY\")))";
+    char library[2048], leaf[2048];
+    snprintf(library, sizeof library, "%s/libsandbox_linked.dylib", directory);
+    snprintf(leaf, sizeof leaf, "../%s/libsandbox_linked.dylib", strrchr(directory, '/') + 1);
+    const char *parameters[] = {"HERE", directory, "ABOVE", above, "LIBRARY", library, NULL};
+    CHECK(sandbox_init_with_parameters(profile, 0, parameters, NULL) == 0);
+    CHECK(opens(library, O_RDONLY) == EPERM);
+    CHECK(realpath(leaf, above) == NULL);
+    void *image = dlopen(leaf, RTLD_NOW);
+    CHECK(image != NULL);
+    CHECK(dlsym(image, "answer") == (void *)answer);
+    Dl_info info;
+    CHECK(dladdr((void *)answer, &info) != 0);
+    CHECK(info.dli_sname != NULL && strcmp(info.dli_sname, "answer") == 0);
+    return 0;
+}
+"#;
+    let source = format!("{COMMON}{body}");
+    let Some(guest) = common::build_x86_64("sandbox_relative", &source, &[&library]) else {
+        skip!("cannot build x86_64 fixtures");
+    };
+    let (status, said) = Prefix::new("sandbox_relative").run(&guest);
+    assert_eq!(status, Some(0), "{said}");
+}
+
+#[test]
 fn a_profile_that_does_not_compile_leaves_the_guest_unconfined() {
     check(
         "sandbox_errors",

@@ -1135,7 +1135,17 @@ pub fn install_image_hooks() {
         },
         symbol: lookup,
         image_path,
+        finish_reading,
     });
+}
+
+/// Parse the exports that are otherwise read from the launch's images when
+/// first asked for: `dyld` has them in memory, whatever a sandbox closes.
+fn finish_reading() {
+    main_exports();
+    for image in PROGRAM_IMAGES.get().into_iter().flatten() {
+        image.parsed();
+    }
 }
 
 /// The host path of the guest image `addr` is in, the main executable included.
@@ -1814,7 +1824,7 @@ fn resolve_path(path: &str) -> Option<String> {
             true => prefix::ns::host_path(&c),
             false => std::path::PathBuf::from(c),
         })
-        .filter_map(|c| libc::os::fs::canonicalize(&c).ok())
+        .filter_map(|c| starnix::fs::resolve(&c).ok())
         .map(|p| p.to_string_lossy().into_owned())
         .next()
 }
@@ -2459,10 +2469,12 @@ pub(crate) fn load_host_frameworks(report: &LinkReport) {
 /// withdraws; a guest `dlopen("libstdc++.so.6")` must not undo it at run time.
 ///
 /// Nor may a path only the prefix gives a meaning to: the host has another file
-/// there, or none.
+/// there, or none. A relative one is a guest's file too, and the host's loader
+/// would map a second copy of it, bound to the host's libraries.
 fn host_may_serve(path: &str) -> bool {
     let named_in_prefix = prefix::ns::current().is_some()
-        && path.starts_with('/')
+        && path.contains('/')
+        && !path.starts_with('@')
         && !machish::install_name::is_system_path(path)
         && !beside_program(path);
     !darwin::strict::enabled()

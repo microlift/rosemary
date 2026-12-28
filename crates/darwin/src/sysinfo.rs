@@ -156,6 +156,22 @@ fn user_dir(name: i32) -> Option<Vec<u8>> {
     }
 }
 
+/// The user's cache directory as the guest knows it and the one that the host's
+/// frameworks use, both without symlinks; none where the host has none.
+pub(crate) fn cache_directories() -> Option<(String, std::path::PathBuf)> {
+    let text = |value: Vec<u8>| String::from_utf8(value).ok();
+    let host = text(host_user_dir(CS_DARWIN_USER_CACHE_DIR)?)?;
+    let host = std::fs::canonicalize(host).ok()?;
+    let guest = match prefix::ns::current() {
+        Some(_) => {
+            let guest = text(user_dir(CS_DARWIN_USER_CACHE_DIR)?)?;
+            format!("/private{}", guest.trim_end_matches('/'))
+        }
+        None => host.to_str()?.to_owned(),
+    };
+    Some((guest, host))
+}
+
 /// `size_t confstr(int name, char *buf, size_t len)`: the length the whole
 /// value needs, NUL included, with as much as fits copied into `buf`.
 unsafe extern "C" fn confstr(name: i32, out: *mut libc::c_char, len: usize) -> usize {

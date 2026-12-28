@@ -87,18 +87,28 @@ pub enum Match {
     Regex,
 }
 
-/// The guest's files on the host.
 /// Sockets of the system that the host's C library, which is the guest's too,
 /// opens where the host has them. A rule for one is for the host's as well.
 const LIBRARY_SOCKETS: [&str; 2] = ["/private/var/run/mDNSResponder", "/private/var/run/syslog"];
 
+/// What the host's Metal, which draws for the guest, keeps in the user's cache
+/// directory. A rule for the guest's is for the host's as well.
+const METAL_CACHES: [&str; 3] = [
+    "com.apple.gpuarchiver",
+    "com.apple.metal",
+    "com.apple.metalfe",
+];
+
+/// The guest's files on the host.
 pub struct Files {
     mounts: Vec<Mapping>,
+    /// The user's cache directory, the guest's and the host's.
+    caches: Option<(String, PathBuf)>,
 }
 
 impl Files {
-    pub fn new(mounts: Vec<Mapping>) -> Files {
-        Files { mounts }
+    pub fn new(mounts: Vec<Mapping>, caches: Option<(String, PathBuf)>) -> Files {
+        Files { mounts, caches }
     }
 
     /// `path` itself. Symlinks in it are not followed, as they are not on a
@@ -142,7 +152,32 @@ impl Files {
                 .filter(|m| m.guest != path && m.guest != mount.guest && under(&m.guest, path))
                 .map(|m| self.contents(m)),
         );
+        filters.extend(self.metal_caches(path));
         Filter::any(filters)
+    }
+
+    /// The host's [`METAL_CACHES`] for those of the guest that are in `path`. A
+    /// program in a bundle has its own on a Mac, in a directory named for the
+    /// bundle; this runtime is in none.
+    fn metal_caches(&self, path: &str) -> Vec<Filter> {
+        let Some((guest, host)) = &self.caches else {
+            return Vec::new();
+        };
+        let at = |rest: &str| Filter::path("subpath", &host.join(rest));
+        if under(guest, path) {
+            return METAL_CACHES.map(at).to_vec();
+        }
+        let inside = path.strip_prefix(guest.as_str());
+        let Some(rest) = inside.and_then(|rest| rest.strip_prefix('/')) else {
+            return Vec::new();
+        };
+        let bundles = rest.split_once('/').map(|(_, rest)| rest);
+        [Some(rest), bundles]
+            .into_iter()
+            .flatten()
+            .filter(|rest| METAL_CACHES.iter().any(|cache| under(rest, cache)))
+            .map(at)
+            .collect()
     }
 
     /// Every path that starts with `text`, which may end inside a name.
@@ -331,7 +366,7 @@ mod tests {
             host: host.into(),
             directory,
         };
-        Files::new(vec![
+        let mounts = vec![
             mount("/", "/p/root", true),
             mount("/dev", "/dev", true),
             mount(
@@ -340,7 +375,9 @@ mod tests {
                 false,
             ),
             mount("/Volumes/Host", "/", true),
-        ])
+        ];
+        let caches = ("/private/var/folders/me/C".into(), "/host/C".into());
+        Files::new(mounts, Some(caches))
     }
 
     fn written(filter: &Filter) -> String {
@@ -406,6 +443,24 @@ mod tests {
         let all = files().subpath("/");
         for path in ["/p/root/x", "/dev/null", "/usr/lib", "/p/root"] {
             assert!(matches(&all, path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_rule_for_metals_caches_is_for_the_hosts_too() {
+        let caches = "/private/var/folders/me/C";
+        for (path, metal, compiler) in [
+            ("", true, true),
+            ("/com.apple.metal", true, false),
+            ("/org.example/com.apple.metalfe", false, true),
+            ("/org.example", false, false),
+            ("ache", false, false),
+        ] {
+            let filter = files().subpath(&format!("{caches}{path}"));
+            let host = |path| matches(&filter, path);
+            assert_eq!(host("/host/C/com.apple.metal/1/x"), metal, "{path}");
+            assert_eq!(host("/host/C/com.apple.metalfe"), compiler, "{path}");
+            assert!(!host("/host/C/org.example"), "{path}");
         }
     }
 
