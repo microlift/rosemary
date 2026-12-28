@@ -5245,6 +5245,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("xpc_equal", BOOL, P, P),
     sig!("xpc_hash", U64, P),
     sig!("xpc_copy_description", P, P),
+    sig!("xpc_create_from_plist", P, P, U64),
     sig!("xpc_null_create", P),
     sig!("xpc_bool_create", P, BOOL),
     sig!("xpc_bool_get_value", BOOL, P),

@@ -7,6 +7,7 @@ pub mod codec;
 pub mod collection;
 pub mod connection;
 pub mod object;
+mod plist;
 
 use std::ffi::{CStr, c_char};
 
@@ -45,6 +46,7 @@ exports::exports! {
         "xpc_equal" => xpc_equal,
         "xpc_hash" => xpc_hash,
         "xpc_copy_description" => xpc_copy_description,
+        "xpc_create_from_plist" => plist::xpc_create_from_plist,
 
         "xpc_null_create" => xpc_null_create,
         "xpc_bool_create" => xpc_bool_create,

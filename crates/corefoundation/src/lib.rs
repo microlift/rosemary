@@ -22,7 +22,7 @@ pub mod foreign;
 mod fsevents;
 mod literal;
 mod messageport;
-pub mod plist;
+pub use darwin::plist;
 pub mod preferences;
 pub mod propertylist;
 pub mod runloop;
