@@ -6944,11 +6944,16 @@ fn visibility_results_chunked_plan_sums_and_accumulates() {
         let command = send(fixture.queue, "commandBuffer");
         let render = render_encoder(command, pass);
         fixture.bind(render);
+        // Revisit offsets in separate runs so each sums one to three queries.
         for round in 0..3 {
-            for at in (round..words).step_by(3) {
+            for at in (0..words).filter(|at| at % 3 >= round) {
                 set_visibility_mode(render, VISIBILITY_COUNTING, (at * 8) as u64);
-                draw(render, 3);
-                expected[at] = expected[at].wrapping_add(fill);
+                // Vary the counts so a copy from the wrong query is observable.
+                let draws = 1 + (at / 3 + round) % 2;
+                for _ in 0..draws {
+                    draw(render, 3);
+                }
+                expected[at] = expected[at].wrapping_add(fill * draws as u64);
             }
         }
         set_visibility_mode(render, VISIBILITY_DISABLED, 0);
