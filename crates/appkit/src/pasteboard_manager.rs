@@ -412,16 +412,15 @@ pub unsafe extern "C" fn PasteboardGetItemFlavorFlags(
     let Some(flavor) = (unsafe { text(flavor) }) else {
         return status::PARAM_ERR;
     };
-    let Some(translated) = crate::pasteboard::is_translated(&board.board, &flavor) else {
-        return status::BAD_FLAVOR;
+    use crate::pasteboard::FlavorSource;
+    // Carbon advertises conversions before the keeper runs, but only the
+    // exact promised type carries the promised flag.
+    let flags = match crate::pasteboard::flavor_source(&board.board, &flavor) {
+        Some(FlavorSource::Promised) => flavor_flags::PROMISED,
+        Some(FlavorSource::Translated) => flavor_flags::SYSTEM_TRANSLATED,
+        Some(FlavorSource::Stored | FlavorSource::PendingTranslation) => 0,
+        None => return status::BAD_FLAVOR,
     };
-    let mut flags = 0;
-    if translated {
-        flags |= flavor_flags::SYSTEM_TRANSLATED;
-    }
-    if crate::pasteboard::promise_for(&board.board, &flavor).is_some() {
-        flags |= flavor_flags::PROMISED;
-    }
     if !out.is_null() {
         // SAFETY: the caller states `out` is writable.
         unsafe { *out = flags };
@@ -863,6 +862,51 @@ mod tests {
             PasteboardGetItemFlavorFlags(pb, ITEM, html, &raw mut flags);
             assert_eq!(flags, 0, "resolving kept the other promise too");
             assert_eq!(PasteboardSynchronize(observer) & sync_flags::MODIFIED, 0);
+        }
+    }
+
+    #[test]
+    fn promised_text_lists_conversions_without_calling_the_keeper() {
+        let owner = private_board("promised-text");
+        let reader = private_board("promised-text");
+        let utf8 = string("public.utf8-plain-text");
+        let utf16 = string("public.utf16-plain-text");
+        let payload: &[u8] = b"abc";
+        // SAFETY: the payload lives through all keeper calls.
+        unsafe {
+            PasteboardClear(owner);
+            PasteboardSetPromiseKeeper(
+                owner,
+                Some(putting_keeper),
+                (&raw const payload) as *mut c_void,
+            );
+            PasteboardPutItemFlavor(owner, 0x1234, utf8, std::ptr::null(), 0);
+            let mut flavors = std::ptr::null();
+            assert_eq!(
+                PasteboardCopyItemFlavors(reader, ITEM, &raw mut flavors),
+                status::NO_ERR
+            );
+            let listed = corefoundation::collections::array(flavors).unwrap();
+            assert!(listed.values.iter().any(|&ty| text(ty) == text(utf16)));
+            let mut flags = 0;
+            for (ty, expected) in [(utf16, 0), (utf8, flavor_flags::PROMISED)] {
+                assert_eq!(
+                    PasteboardGetItemFlavorFlags(reader, ITEM, ty, &raw mut flags),
+                    status::NO_ERR
+                );
+                assert_eq!(flags, expected);
+            }
+            let mut data = std::ptr::null();
+            assert_eq!(
+                PasteboardCopyItemFlavorData(reader, ITEM, utf16, &raw mut data),
+                status::NO_ERR
+            );
+            let expected: Vec<_> = "abc".encode_utf16().flat_map(u16::to_ne_bytes).collect();
+            let bytes = corefoundation::collections::data(data).expect("translated UTF-16");
+            assert_eq!(bytes.as_slice(), expected);
+            for object in [data, flavors, utf16, utf8, reader, owner] {
+                corefoundation::api::CFRelease(object);
+            }
         }
     }
 

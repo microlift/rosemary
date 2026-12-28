@@ -120,11 +120,30 @@ fn read_flavor(entries: &[Entry], ty: &[u8]) -> Option<Vec<u8>> {
     encode_text(ty, &plain_text(entries)?)
 }
 
-/// Carbon also advertises conversions to UTF-16.
-fn listed_flavors(entries: &[Entry]) -> Vec<Vec<u8>> {
-    let mut listed: Vec<Vec<u8>> = entries.iter().map(|entry| entry.ty.clone()).collect();
+pub(crate) enum FlavorSource {
+    Stored,
+    Promised,
+    Translated,
+    PendingTranslation,
+}
+
+const TEXT_CONVERSIONS: [&str; 3] = [STRING, UTF16_STRING, UTF16_EXTERNAL_STRING];
+
+fn text_conversion(entries: &[Entry], promises: &[Promise]) -> Option<FlavorSource> {
     if plain_text(entries).is_some_and(|text| std::str::from_utf8(&text).is_ok()) {
-        for ty in [STRING, UTF16_STRING, UTF16_EXTERNAL_STRING] {
+        return Some(FlavorSource::Translated);
+    }
+    promises
+        .iter()
+        .any(|(source, _)| is_text(source))
+        .then_some(FlavorSource::PendingTranslation)
+}
+
+/// Carbon also advertises conversions to UTF-16.
+fn listed_flavors(entries: &[Entry], promises: &[Promise]) -> Vec<Vec<u8>> {
+    let mut listed: Vec<Vec<u8>> = entries.iter().map(|entry| entry.ty.clone()).collect();
+    if text_conversion(entries, promises).is_some() {
+        for ty in TEXT_CONVERSIONS {
             if !listed.iter().any(|have| have == ty.as_bytes()) {
                 listed.push(ty.as_bytes().to_vec());
             }
@@ -416,12 +435,10 @@ pub(crate) fn flavors(name: &[u8]) -> Vec<Vec<u8>> {
     if general {
         sync_system_text(board);
     }
-    listed_flavors(&board.entries)
+    listed_flavors(&board.entries, &board.promises)
 }
 
-/// Whether a named board answers for a flavour only by translating another,
-/// or `None` for a flavour it does not answer for.
-pub(crate) fn is_translated(name: &[u8], ty: &[u8]) -> Option<bool> {
+pub(crate) fn flavor_source(name: &[u8], ty: &[u8]) -> Option<FlavorSource> {
     let general = name == CLIPBOARD;
     let receiver = named(name);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
@@ -429,9 +446,16 @@ pub(crate) fn is_translated(name: &[u8], ty: &[u8]) -> Option<bool> {
     if general {
         sync_system_text(board);
     }
-    let held = board.entries.iter().any(|entry| entry.ty == ty);
-    let listed = listed_flavors(&board.entries).iter().any(|have| have == ty);
-    listed.then_some(!held)
+    if board.promises.iter().any(|(promised, _)| promised == ty) {
+        return Some(FlavorSource::Promised);
+    }
+    if board.entries.iter().any(|entry| entry.ty == ty) {
+        return Some(FlavorSource::Stored);
+    }
+    if !TEXT_CONVERSIONS.iter().any(|name| name.as_bytes() == ty) {
+        return None;
+    }
+    text_conversion(&board.entries, &board.promises)
 }
 
 /// One flavour's bytes, or `None` for a flavour the board does not hold.
@@ -1611,7 +1635,7 @@ mod tests {
             data: Some(vec![0xFF]),
             property_list: 0,
         };
-        assert_eq!(listed_flavors(&[entry]), [STRING.as_bytes()]);
+        assert_eq!(listed_flavors(&[entry], &[]), [STRING.as_bytes()]);
     }
 
     /// Each text flavour reads back what another was written with, in its
