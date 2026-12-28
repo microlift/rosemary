@@ -269,6 +269,10 @@ without consent: `rosemary run` asks with a dialog or on the terminal, and
 checked against hashes compiled into this build of Rosemary, and kept in a
 cache so that every other prefix, and every repair, works offline.
 
+When a build ships with a newer MiniDarwin release, `rosemary run` offers to
+update prefixes created from an official release, including those selected
+with `ROSEMARY_PREFIX`. Prefixes created with `--spec` are updated manually.
+
 ```sh
 rosemary prefix create                        # shape, then base for this host's architecture
 rosemary prefix create --arch x86_64          # the base for a given guest architecture
