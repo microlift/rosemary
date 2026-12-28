@@ -67,6 +67,14 @@ mod scope {
     pub const OUTPUT: u32 = 2;
 }
 
+fn current_device(unit: &crate::Unit) -> u32 {
+    if unit.recording && !unit.playback && unit.device == crate::hal::OUTPUT_DEVICE {
+        crate::hal::default_input()
+    } else {
+        unit.device
+    }
+}
+
 fn buffer_device(
     unit: &crate::Unit,
     scope: u32,
@@ -81,7 +89,7 @@ fn buffer_device(
     if element != 0 {
         return Err(INVALID_ELEMENT);
     }
-    crate::hal::device(unit.device).ok_or(INVALID_PROPERTY_VALUE)
+    crate::hal::device(current_device(unit)).ok_or(INVALID_PROPERTY_VALUE)
 }
 
 /// The most input elements a mixer may have.
@@ -219,7 +227,7 @@ fn format_of(unit: &crate::Unit, scope: u32, element: u32) -> Format {
         (crate::Kind::Converter, scope::INPUT) => unit.input_format,
         // Element 1 records: its input scope is the device's side.
         (crate::Kind::Output, scope::INPUT) if element == crate::capture::ELEMENT => {
-            crate::hal::input_format().unwrap_or_default()
+            crate::hal::input_format(unit.device).unwrap_or_default()
         }
         (crate::Kind::Output, scope::OUTPUT) if element == crate::capture::ELEMENT => {
             crate::capture::format(unit)
@@ -324,7 +332,7 @@ unsafe fn set(
                         SUCCESS
                     }
                     // The device's own format can be set back, not changed.
-                    scope::INPUT => match crate::hal::input_format() == Some(format) {
+                    scope::INPUT => match crate::hal::input_format(unit.device) == Some(format) {
                         true => SUCCESS,
                         false => FORMAT_NOT_SUPPORTED,
                     },
@@ -469,15 +477,15 @@ unsafe fn set(
                 return INVALID_PROPERTY_VALUE;
             }
             let device = unsafe { *(data as *const u32) };
-            let known = device == crate::hal::OUTPUT_DEVICE
-                || (device == crate::hal::INPUT_DEVICE && crate::hal::has_input());
-            match known {
-                true => {
-                    unit.device = device;
-                    SUCCESS
-                }
-                false => INVALID_PROPERTY_VALUE,
+            if device != crate::hal::OUTPUT_DEVICE && crate::hal::device(device).is_none() {
+                return INVALID_PROPERTY_VALUE;
             }
+            // An initialized recording stream is bound to the source it opened.
+            if unit.capture.is_some() && device != current_device(&unit) {
+                return CANNOT_DO_IN_CURRENT_CONTEXT;
+            }
+            unit.device = device;
+            SUCCESS
         }
         _ => INVALID_PROPERTY,
     }
@@ -570,7 +578,7 @@ pub unsafe extern "C" fn AudioUnitGetProperty(
         }
         // A unit's output scope has the layout of the device it plays through.
         AUDIO_CHANNEL_LAYOUT if unit.kind == crate::Kind::Output && scope == scope::OUTPUT => {
-            let Some(device) = crate::hal::device(unit.device) else {
+            let Some(device) = crate::hal::device(current_device(&unit)) else {
                 return INVALID_PROPERTY_VALUE;
             };
             let layout = crate::hal::preferred_channel_layout(device);
@@ -584,7 +592,7 @@ pub unsafe extern "C" fn AudioUnitGetProperty(
                     Ok(device) => device.buffer_frames(),
                     Err(status) => return status,
                 },
-                (CURRENT_DEVICE, _) => unit.device,
+                (CURRENT_DEVICE, _) => current_device(&unit),
                 (ENABLE_IO, scope::INPUT) => u32::from(unit.recording),
                 (ENABLE_IO, _) => u32::from(unit.playback),
                 (_, scope::INPUT) => u32::from(crate::hal::has_input()),

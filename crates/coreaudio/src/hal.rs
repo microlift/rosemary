@@ -7,8 +7,7 @@ use corefoundation::base::CFTypeRef;
 use crate::render::{AudioBuffer, AudioBufferList, MAX_BUFFERS, TimeStamp};
 use crate::status::SUCCESS;
 
-/// `AudioObjectID`. Apple's are opaque; these are constants, because a program
-/// compares them and passes them back and does nothing else with them.
+/// `AudioObjectID`. Keep guest ids distinct from the host's SDL ids.
 pub type ObjectId = u32;
 
 /// `kAudioObjectUnknown`.
@@ -18,8 +17,7 @@ const SYSTEM_OBJECT: ObjectId = 1;
 /// The playback device. Not 0: `kAudioObjectUnknown` is 0, and a caller checks
 /// for it.
 pub(crate) const OUTPUT_DEVICE: ObjectId = 2;
-/// The recording device, present only when the host has something to record
-/// from.
+/// First recording device. The default comes first when there is one.
 pub(crate) const INPUT_DEVICE: ObjectId = 3;
 
 /// `kAudioHardwareUnknownPropertyError`, `'who?'`.
@@ -123,9 +121,7 @@ struct ValueTranslation {
 
 /// What a device is, as SDL reports it.
 ///
-/// Read once: SDL's default devices do not change under this process, and a
-/// program that asked twice and got two answers would have no way to tell which
-/// one its buffers were sized for.
+/// Keep the same snapshot between a property size query and its data query.
 pub(crate) struct Device {
     id: ObjectId,
     /// The scope this device has its one stream on.
@@ -133,7 +129,7 @@ pub(crate) struct Device {
     sample_rate: f64,
     channels: u32,
     name: String,
-    uid: &'static str,
+    uid: String,
     /// The buffer size an `IOProc` is called with, in frames.
     ///
     /// Settable, because `kAudioDevicePropertyBufferFrameSize` is settable on a
@@ -148,7 +144,7 @@ impl Device {
         spec: Option<sdl3::AudioSpec>,
         name: Option<String>,
         fallback: &str,
-        uid: &'static str,
+        uid: impl Into<String>,
     ) -> Device {
         Device {
             id,
@@ -159,7 +155,7 @@ impl Device {
             sample_rate: spec.map_or(48_000.0, |s| s.freq as f64),
             channels: spec.map_or(2, |s| s.channels.max(1) as u32),
             name: name.unwrap_or_else(|| fallback.to_string()),
-            uid,
+            uid: uid.into(),
             buffer_frames: AtomicU32::new(DEFAULT_FRAMES),
         }
     }
@@ -203,41 +199,131 @@ fn output() -> &'static Device {
     })
 }
 
-/// The recording device, or `None` on a host with nothing to record from - the
-/// answer a Mac without a microphone gives, which callers already handle.
-fn input() -> Option<&'static Device> {
-    static DEVICE: std::sync::OnceLock<Option<Device>> = std::sync::OnceLock::new();
-    DEVICE
-        .get_or_init(|| {
-            sdl3::audio::has_recording_device().then(|| {
-                Device::new(
-                    INPUT_DEVICE,
-                    scope::INPUT,
-                    sdl3::audio::recording_format(),
-                    sdl3::audio::recording_name(),
-                    "Default Input",
-                    "rosemary:default-input",
-                )
-            })
-        })
-        .as_ref()
+struct Input {
+    device: Device,
+    sdl_id: u32,
+}
+
+struct Inputs {
+    sources: Vec<Input>,
+    default: ObjectId,
+}
+
+impl Inputs {
+    fn new(
+        mut devices: Vec<sdl3::audio::RecordingDevice>,
+        host_default: Option<&str>,
+        host_format: Option<sdl3::AudioSpec>,
+        preferred: Option<&str>,
+    ) -> Self {
+        let selected = preferred.or(host_default).and_then(|name| {
+            let mut matches = devices.iter().enumerate().filter(|(_, d)| d.name == name);
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        });
+        let mut sources = Vec::with_capacity(devices.len());
+        let default = match selected {
+            Some(index) => {
+                devices[..=index].rotate_right(1);
+                INPUT_DEVICE
+            }
+            // SDL knows the default even when its name does not identify a single
+            // source. Keep every physical id available for explicit selection.
+            None if preferred.is_none() && !devices.is_empty() => {
+                sources.push(Input {
+                    device: Device::new(
+                        INPUT_DEVICE,
+                        scope::INPUT,
+                        host_format,
+                        None,
+                        "System Default Input",
+                        "rosemary:default-input",
+                    ),
+                    sdl_id: sdl3::audio::DEFAULT_RECORDING,
+                });
+                INPUT_DEVICE
+            }
+            // Never substitute another microphone for an explicit preference.
+            None => UNKNOWN_OBJECT,
+        };
+        let first_physical = sources.len();
+        for source in devices {
+            // SDL ids change between processes. A saved choice should survive
+            // the default changing or another input being added.
+            let ordinal = sources[first_physical..]
+                .iter()
+                .filter(|s| s.device.name == source.name)
+                .count();
+            let uid = format!("rosemary:input:{ordinal}:{}", source.name);
+            let device = Device::new(
+                INPUT_DEVICE + sources.len() as u32,
+                scope::INPUT,
+                source.spec,
+                Some(source.name),
+                "Default Input",
+                uid,
+            );
+            sources.push(Input {
+                device,
+                sdl_id: source.id,
+            });
+        }
+        Self { sources, default }
+    }
+
+    fn get(&self, id: ObjectId) -> Option<&Input> {
+        self.sources.get(id.checked_sub(INPUT_DEVICE)? as usize)
+    }
+}
+
+fn inputs() -> &'static Inputs {
+    static INPUTS: std::sync::OnceLock<Inputs> = std::sync::OnceLock::new();
+    INPUTS.get_or_init(|| {
+        let preferred = std::env::var("ROSEMARY_AUDIO_INPUT")
+            .ok()
+            .filter(|s| !s.is_empty());
+        Inputs::new(
+            sdl3::audio::recording_devices(),
+            sdl3::audio::recording_name().as_deref(),
+            sdl3::audio::recording_format(),
+            preferred.as_deref(),
+        )
+    })
+}
+
+/// A duplex unit still naming the speaker records from the default input.
+fn unit_input(device: ObjectId) -> Option<&'static Input> {
+    let inputs = inputs();
+    inputs.get(if device == OUTPUT_DEVICE {
+        inputs.default
+    } else {
+        device
+    })
 }
 
 pub(crate) fn has_input() -> bool {
-    input().is_some()
+    !inputs().sources.is_empty()
+}
+
+pub(crate) fn default_input() -> ObjectId {
+    inputs().default
+}
+
+pub(crate) fn recording_id(device: ObjectId) -> Option<u32> {
+    unit_input(device).map(|input| input.sdl_id)
 }
 
 /// The recording device's format, in the canonical layout.
-pub(crate) fn input_format() -> Option<crate::stream::Format> {
-    input().map(|device| crate::stream::Format {
-        sample_rate: device.sample_rate,
-        channels_per_frame: device.channels,
+pub(crate) fn input_format(id: ObjectId) -> Option<crate::stream::Format> {
+    unit_input(id).map(|input| crate::stream::Format {
+        sample_rate: input.device.sample_rate,
+        channels_per_frame: input.device.channels,
         ..crate::stream::Format::default()
     })
 }
 
-pub(crate) fn input_buffer_frames() -> u32 {
-    input().map_or(DEFAULT_FRAMES, Device::buffer_frames)
+pub(crate) fn input_buffer_frames(id: ObjectId) -> u32 {
+    unit_input(id).map_or(DEFAULT_FRAMES, |input| input.device.buffer_frames())
 }
 
 // Never perform SDL device discovery from the playback callback.
@@ -248,7 +334,7 @@ pub(crate) fn output_buffer_frames() -> u32 {
 pub(crate) fn device(object: ObjectId) -> Option<&'static Device> {
     match object {
         OUTPUT_DEVICE => Some(output()),
-        INPUT_DEVICE => input(),
+        id if id >= INPUT_DEVICE => inputs().get(id).map(|input| &input.device),
         _ => None,
     }
 }
@@ -508,8 +594,8 @@ fn system_property(selector: u32) -> Option<Vec<u8>> {
     Some(match selector {
         selector::DEVICES => {
             let mut ids = as_bytes(&OUTPUT_DEVICE).to_vec();
-            if let Some(input) = input() {
-                ids.extend_from_slice(as_bytes(&input.id));
+            for input in &inputs().sources {
+                ids.extend_from_slice(as_bytes(&input.device.id));
             }
             ids
         }
@@ -518,7 +604,7 @@ fn system_property(selector: u32) -> Option<Vec<u8>> {
         }
         // `kAudioObjectUnknown` when there is nothing to record from: a caller
         // checks for it before opening an input.
-        selector::DEFAULT_INPUT_DEVICE => as_bytes(&input().map_or(0, |d| d.id)).to_vec(),
+        selector::DEFAULT_INPUT_DEVICE => as_bytes(&default_input()).to_vec(),
         // Only the sizes: [`device_with_uid`] has the caller's string.
         selector::DEVICE_FOR_UID => vec![0; size_of::<ValueTranslation>()],
         selector::TRANSLATE_UID_TO_DEVICE => as_bytes(&UNKNOWN_OBJECT).to_vec(),
@@ -536,7 +622,7 @@ fn device_property(device: &'static Device, address: &Address) -> Option<Vec<u8>
             name
         }
         selector::MANUFACTURER => string_property("SDL"),
-        selector::DEVICE_UID | selector::MODEL_UID => string_property(device.uid),
+        selector::DEVICE_UID | selector::MODEL_UID => string_property(&device.uid),
         // `kAudioDeviceTransportTypeBuiltIn`. A program checks this to decide
         // whether the device may vanish - USB and Bluetooth ones do.
         selector::TRANSPORT_TYPE => as_bytes(&fourcc(b"bltn")).to_vec(),
@@ -616,11 +702,18 @@ unsafe fn device_with_uid(uid: *const c_void, size: u32) -> ObjectId {
     if wanted.is_null() {
         return UNKNOWN_OBJECT;
     }
-    [Some(output()), input()]
-        .into_iter()
-        .flatten()
-        .find(|device| {
-            let uid = corefoundation::string::from_bytes(device.uid.as_bytes(), false);
+    // A guest may have saved the old single-input UID before it could
+    // distinguish recording devices.
+    std::iter::once((output().uid.as_str(), OUTPUT_DEVICE))
+        .chain(
+            inputs()
+                .sources
+                .iter()
+                .map(|i| (i.device.uid.as_str(), i.device.id)),
+        )
+        .chain(std::iter::once(("rosemary:default-input", default_input())))
+        .find(|(name, _)| {
+            let uid = corefoundation::string::from_bytes(name.as_bytes(), false);
             // SAFETY: two live strings, the second made just above.
             unsafe {
                 let same = corefoundation::api::CFEqual(wanted, uid) != 0;
@@ -628,7 +721,7 @@ unsafe fn device_with_uid(uid: *const c_void, size: u32) -> ObjectId {
                 same
             }
         })
-        .map_or(UNKNOWN_OBJECT, |device| device.id)
+        .map_or(UNKNOWN_OBJECT, |(_, id)| id)
 }
 
 /// `OSStatus AudioObjectGetPropertyData(AudioObjectID, const
@@ -1217,8 +1310,10 @@ pub unsafe extern "C" fn AudioDeviceStart(object: ObjectId, id: *mut c_void) -> 
     // a key into a table that outlives the process rather than a borrow.
     let stream = unsafe {
         match device.id {
-            INPUT_DEVICE => sdl3::audio::open_recording(device.spec(), Some(capture), id),
-            _ => sdl3::audio::open_playback(device.spec(), Some(drive), id),
+            OUTPUT_DEVICE => sdl3::audio::open_playback(device.spec(), Some(drive), id),
+            input => recording_id(input).and_then(|source| {
+                sdl3::audio::open_recording(source, device.spec(), Some(capture), id)
+            }),
         }
     };
     let Some(stream) = stream else {
@@ -1665,26 +1760,97 @@ mod tests {
         );
     }
 
-    /// The default input is the recording device when the host has one, and
-    /// `kAudioObjectUnknown` when it does not; either way the device list
-    /// agrees with it.
+    fn source(id: u32, name: &str, channels: i32) -> sdl3::audio::RecordingDevice {
+        sdl3::audio::RecordingDevice {
+            id,
+            name: name.into(),
+            spec: Some(sdl3::AudioSpec {
+                format: sdl3::audio::format::F32,
+                freq: 48_000,
+                channels,
+            }),
+        }
+    }
+
+    #[test]
+    fn the_preferred_input_keeps_its_own_stream_and_format() {
+        let devices = || vec![source(22, "Mic", 1), source(26, "Filter", 2)];
+        let host = Inputs::new(devices(), Some("Mic"), None, None);
+        let pinned = Inputs::new(devices(), Some("Mic"), None, Some("Filter"));
+        let filter = pinned.get(pinned.default).unwrap();
+        let mic = pinned.get(INPUT_DEVICE + 1).unwrap();
+        assert_eq!((filter.sdl_id, filter.device.channels), (26, 2));
+        assert_eq!((mic.sdl_id, mic.device.channels), (22, 1));
+        assert_eq!(host.get(host.default).unwrap().device.uid, mic.device.uid);
+        assert_ne!(mic.device.uid, filter.device.uid);
+        assert!(pinned.get(OUTPUT_DEVICE).is_none());
+        assert!(pinned.get(INPUT_DEVICE + 2).is_none());
+    }
+
+    #[test]
+    fn a_missing_preference_leaves_other_inputs_selectable_without_a_default() {
+        let inputs = Inputs::new(
+            vec![source(22, "Mic", 1)],
+            Some("Mic"),
+            None,
+            Some("Filter"),
+        );
+        assert_eq!(inputs.default, 0);
+        assert_eq!(inputs.get(INPUT_DEVICE).unwrap().sdl_id, 22);
+        assert_eq!(Inputs::new(vec![], None, None, None).default, 0);
+    }
+
+    #[test]
+    fn an_uncertain_host_default_uses_sdl_without_hiding_physical_inputs() {
+        for name in [Some("Mic"), Some("Unlisted"), None] {
+            let devices = vec![source(22, "Mic", 1), source(26, "Mic", 2)];
+            let spec = devices[1].spec;
+            let inputs = Inputs::new(devices, name, spec, None);
+            let default = inputs.get(inputs.default).unwrap();
+            assert_eq!(default.sdl_id, sdl3::audio::DEFAULT_RECORDING);
+            assert_eq!(default.device.channels, 2);
+            let first = inputs.get(INPUT_DEVICE + 1).unwrap();
+            let second = inputs.get(INPUT_DEVICE + 2).unwrap();
+            assert_eq!((first.sdl_id, second.sdl_id), (22, 26));
+            assert_ne!(first.device.uid, second.device.uid);
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_preference_selects_neither_microphone() {
+        let devices = vec![source(22, "Mic", 1), source(26, "Mic", 2)];
+        let inputs = Inputs::new(devices, Some("Mic"), None, Some("Mic"));
+        assert_eq!(inputs.default, UNKNOWN_OBJECT);
+        assert_eq!(inputs.sources.len(), 2);
+    }
+
     #[test]
     fn the_default_input_device_is_listed_when_present() {
         let default =
             ask(SYSTEM_OBJECT, selector::DEFAULT_INPUT_DEVICE, scope::GLOBAL).expect("answered");
         let devices = ask(SYSTEM_OBJECT, selector::DEVICES, scope::GLOBAL).expect("answered");
-        match input() {
+        let (ids, tail) = devices.as_chunks::<4>();
+        assert!(tail.is_empty());
+        assert_eq!(ids.len(), 1 + inputs().sources.len());
+        for (input, id) in inputs().sources.iter().zip(&ids[1..]) {
+            assert_eq!(id, as_bytes(&input.device.id));
+            assert_eq!(recording_id(input.device.id), Some(input.sdl_id));
+            assert_eq!(
+                ask(input.device.id, selector::STREAMS, scope::INPUT),
+                Some(id.to_vec())
+            );
+            assert_eq!(
+                ask(input.device.id, selector::STREAMS, scope::OUTPUT),
+                Some(Vec::new())
+            );
+        }
+        match inputs().get(inputs().default) {
             Some(_) => {
                 assert_eq!(default, as_bytes(&INPUT_DEVICE));
                 assert_eq!(devices[4..8], *as_bytes(&INPUT_DEVICE));
-                assert_eq!(
-                    ask(INPUT_DEVICE, selector::STREAMS, scope::INPUT),
-                    Some(as_bytes(&INPUT_DEVICE).to_vec())
-                );
             }
             None => {
                 assert_eq!(default, as_bytes(&0u32));
-                assert_eq!(devices.len(), 4);
             }
         }
     }
@@ -1789,7 +1955,16 @@ mod tests {
 
     #[test]
     fn a_device_is_found_by_its_uid_and_an_unknown_uid_is_no_device() {
-        for (uid, expected) in [(output().uid, OUTPUT_DEVICE), ("nope", UNKNOWN_OBJECT)] {
+        let fixed = [
+            (output().uid.as_str(), OUTPUT_DEVICE),
+            ("rosemary:default-input", default_input()),
+            ("nope", UNKNOWN_OBJECT),
+        ];
+        let recording = inputs()
+            .sources
+            .iter()
+            .map(|s| (s.device.uid.as_str(), s.device.id));
+        for (uid, expected) in fixed.into_iter().chain(recording) {
             let uid = corefoundation::string::from_bytes(uid.as_bytes(), false);
             let mut found = u32::MAX;
             let mut translation = ValueTranslation {

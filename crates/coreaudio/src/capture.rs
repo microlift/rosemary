@@ -17,27 +17,31 @@ pub(crate) const ELEMENT: u32 = 1;
 /// The format set on element 1's output scope, or the device's.
 pub(crate) fn format(unit: &Unit) -> Format {
     unit.capture_format
-        .or_else(crate::hal::input_format)
+        .or_else(|| crate::hal::input_format(unit.device))
         .unwrap_or_default()
 }
 
-fn slice_frames() -> u32 {
-    crate::hal::input_buffer_frames().clamp(1, crate::render::FRAMES_PER_PULL_MAX)
+fn slice_frames(unit: &Unit) -> u32 {
+    crate::hal::input_buffer_frames(unit.device).clamp(1, crate::render::FRAMES_PER_PULL_MAX)
 }
 
 /// Open the recording device for `unit`, paused.
 pub(crate) fn open(unit: &mut Unit, handle: *mut c_void) -> i32 {
+    let Some(device) = crate::hal::recording_id(unit.device) else {
+        return CANNOT_DO_IN_CURRENT_CONTEXT;
+    };
     let Some(spec) = sdl_spec(&format(unit)) else {
         return FORMAT_NOT_SUPPORTED;
     };
     // Half a slice per device period, so a slice is passed on as soon as it is
     // whole. At SDL's default the PulseAudio backend delivers several slices in
     // one burst, which a guest expecting steady callbacks hears as dropouts.
-    let device_frames = (slice_frames() / 2).max(64);
+    let device_frames = (slice_frames(unit) / 2).max(64);
     // SAFETY: `record` has SDL's callback prototype, and `handle` is a key into
     // a table that outlives the process.
-    let stream =
-        unsafe { sdl3::audio::open_recording_sized(spec, device_frames, Some(record), handle) };
+    let stream = unsafe {
+        sdl3::audio::open_recording_sized(device, spec, device_frames, Some(record), handle)
+    };
     let status = match stream {
         Some(stream) => {
             unit.capture = Some(Stream::new(stream));
@@ -88,7 +92,7 @@ unsafe extern "C" fn record(
             let format = format(&unit);
             let frame_bytes =
                 format.channels_per_frame as usize * format.bits_per_channel as usize / 8;
-            let frames = slice_frames() as usize;
+            let frames = slice_frames(&unit) as usize;
             let bytes = frames * frame_bytes;
             // SAFETY: a stream this crate opened.
             if bytes == 0 || unsafe { sdl3::audio::available(stream) } < bytes {
@@ -234,14 +238,30 @@ mod tests {
     /// Records from the host's default recording device, if it has one.
     #[test]
     fn a_record_only_unit_calls_its_input_callback() {
-        if !crate::hal::has_input() {
+        let device = crate::hal::default_input();
+        if device != 0 {
+            check_capture(device, false);
+        }
+    }
+
+    #[test]
+    fn a_duplex_unit_can_retry_with_an_explicit_input_after_initialization_fails() {
+        if !sdl3::isolated::run_here_with_env(&[
+            ("SDL_AUDIO_DRIVER", "dummy"),
+            ("ROSEMARY_AUDIO_INPUT", "missing input"),
+        ]) {
             return;
         }
-        let (on, off, device) = (1u32, 0u32, crate::hal::INPUT_DEVICE);
+        assert_eq!(crate::hal::default_input(), 0);
+        check_capture(crate::hal::INPUT_DEVICE, true);
+    }
+
+    fn check_capture(device: u32, duplex: bool) {
+        let (on, off) = (1u32, 0u32);
         let mono = Format {
             format_flags: crate::stream::flags::IS_FLOAT | crate::stream::flags::IS_PACKED,
             channels_per_frame: 1,
-            ..crate::hal::input_format().unwrap()
+            ..crate::hal::input_format(device).unwrap()
         };
         let mut handle = std::ptr::null_mut();
         // SAFETY: every structure handed over is live for its call.
@@ -255,7 +275,15 @@ mod tests {
                 crate::property::AudioUnitSetProperty(handle, id, scope, element, data, size)
             };
             assert_eq!(set(ENABLE_IO, 1, 1, (&raw const on).cast(), 4), SUCCESS);
-            assert_eq!(set(ENABLE_IO, 2, 0, (&raw const off).cast(), 4), SUCCESS);
+            if duplex {
+                assert_eq!(
+                    crate::AudioUnitInitialize(handle),
+                    CANNOT_DO_IN_CURRENT_CONTEXT
+                );
+                assert_eq!(crate::AudioOutputUnitStart(handle), UNINITIALIZED);
+            } else {
+                assert_eq!(set(ENABLE_IO, 2, 0, (&raw const off).cast(), 4), SUCCESS);
+            }
             assert_eq!(
                 set(CURRENT_DEVICE, 0, 0, (&raw const device).cast(), 4),
                 SUCCESS
