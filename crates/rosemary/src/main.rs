@@ -478,11 +478,6 @@ fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode
         _ => Backend::Auto,
     };
     let objc_debug = options.objc_debug;
-    // Before anything can ask which prefix this is, including the paths
-    // published below.
-    prefix_cli::settle_prefix();
-    #[cfg(target_os = "macos")]
-    imply_builtin_runtime();
     // The guest's *arguments* are bytes; its own path is not. Refused by
     // name rather than converted, because every later use of it - the
     // bundle layout, `_NSGetExecutablePath`, the fault reports - is text.

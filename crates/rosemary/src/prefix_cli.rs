@@ -196,9 +196,7 @@ pub fn settle_prefix() {
                 eprintln!("rosemary: {}: {e}", directory.display());
             }
             let prefix = Prefix::at(&directory);
-            if named.is_none() {
-                offer_update(&prefix);
-            }
+            offer_update(&prefix);
             check_at_startup(&prefix);
         }
         Err(e) => {
@@ -227,7 +225,7 @@ fn offer_update(prefix: &Prefix) {
     let Ok(chosen) = Chosen::pinned(&base.arch) else {
         return;
     };
-    if !update_needed(&state, chosen.spec.manifest.sha256.as_deref()) {
+    if !update_needed(&state, &chosen.spec) {
         return;
     }
     let from = base.tag.clone().unwrap_or_else(|| {
@@ -283,13 +281,23 @@ fn offer_update(prefix: &Prefix) {
     }
 }
 
-fn update_needed(state: &State, pinned_manifest: Option<&str>) -> bool {
+fn update_needed(state: &State, pinned: &prefix::format::Spec) -> bool {
     let Some(base) = &state.base else {
         return false;
     };
     !state.skip_update_prompts
         && base.trust == Trust::Pinned
-        && pinned_manifest.is_some_and(|sha| sha != base.manifest_sha256)
+        && pinned.release.sequence.is_some_and(|sequence| {
+            base.sequence.is_none_or(|installed| sequence > installed)
+                && state
+                    .accepted_sequence
+                    .is_none_or(|accepted| sequence >= accepted)
+        })
+        && pinned
+            .manifest
+            .sha256
+            .as_deref()
+            .is_some_and(|sha| sha != base.manifest_sha256)
 }
 
 fn ask_update(from: &str, spec: &prefix::format::Spec) -> Option<(bool, bool)> {
@@ -1011,6 +1019,9 @@ mod tests {
 
     #[test]
     fn prompts_only_for_outdated_pinned_bases_with_updates_enabled() {
+        let mut pinned = Chosen::pinned("x86_64").unwrap().spec;
+        pinned.release.sequence = Some(2);
+        pinned.manifest.sha256 = Some("new".into());
         let mut state = State {
             base: Some(Base {
                 project: "minidarwin".into(),
@@ -1026,15 +1037,27 @@ mod tests {
             }),
             ..State::default()
         };
-        assert!(update_needed(&state, Some("new")));
-        assert!(!update_needed(&state, Some("old")));
-        assert!(!update_needed(&state, None));
+        assert!(update_needed(&state, &pinned));
+        for sequence in [0, 1] {
+            pinned.release.sequence = Some(sequence);
+            assert!(!update_needed(&state, &pinned));
+        }
+        pinned.release.sequence = Some(2);
+        state.accepted_sequence = Some(3);
+        assert!(!update_needed(&state, &pinned));
+        state.accepted_sequence = Some(2);
+        assert!(update_needed(&state, &pinned));
+        pinned.manifest.sha256 = Some("old".into());
+        assert!(!update_needed(&state, &pinned));
+        pinned.manifest.sha256 = None;
+        assert!(!update_needed(&state, &pinned));
+        pinned.manifest.sha256 = Some("new".into());
         state.skip_update_prompts = true;
-        assert!(!update_needed(&state, Some("new")));
+        assert!(!update_needed(&state, &pinned));
         state.skip_update_prompts = false;
         state.base.as_mut().unwrap().trust = Trust::User;
-        assert!(!update_needed(&state, Some("new")));
+        assert!(!update_needed(&state, &pinned));
         state.base = None;
-        assert!(!update_needed(&state, Some("new")));
+        assert!(!update_needed(&state, &pinned));
     }
 }
