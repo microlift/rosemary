@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use crate::Unit;
 use crate::render::{AudioBuffer, AudioBufferList, MAX_BUFFERS, TimeStamp};
 use crate::status::*;
-use crate::stream::{Format, sdl_spec};
+use crate::stream::{Format, Stream, sdl_spec};
 
 /// The element an output unit records on.
 pub(crate) const ELEMENT: u32 = 1;
@@ -40,7 +40,7 @@ pub(crate) fn open(unit: &mut Unit, handle: *mut c_void) -> i32 {
         unsafe { sdl3::audio::open_recording_sized(spec, device_frames, Some(record), handle) };
     let status = match stream {
         Some(stream) => {
-            unit.capture = stream;
+            unit.capture = Some(Stream::new(stream));
             unit.recorded = 0;
             SUCCESS
         }
@@ -54,17 +54,6 @@ pub(crate) fn open(unit: &mut Unit, handle: *mut c_void) -> i32 {
         status,
     );
     status
-}
-
-/// # Safety
-///
-/// The unit's lock must not be held: SDL waits for a callback in flight, and
-/// that callback's guest calls `AudioUnitRender`, which takes it.
-pub(crate) unsafe fn destroy(stream: sdl3::AudioStream) {
-    if !stream.is_null() {
-        // SAFETY: the caller's obligation.
-        unsafe { sdl3::audio::destroy(stream) };
-    }
 }
 
 /// SDL has recorded more: hand the guest every whole slice.
@@ -82,17 +71,18 @@ unsafe extern "C" fn record(
         return;
     };
     let _darwin = darwin::tls::DarwinThread::enter();
+    let _scope = crate::stream::CallbackScope::enter();
     loop {
-        let (callback, frames, now) = {
-            // `try_lock`, because stopping or disposing the unit holds the lock
-            // while SDL waits for this callback. Whatever is left stays in the
-            // stream until the next call.
+        let (callback, frames, now, _recording) = {
+            // `try_lock`, because a render on another thread holds the lock
+            // across a guest callback. Whatever is left stays in the stream
+            // until the next call.
             let mut unit = match unit.try_lock() {
                 Ok(unit) => unit,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => return,
             };
-            if !unit.running || unit.capture != stream {
+            if !unit.running || !Stream::is(&unit.capture, stream) {
                 return;
             }
             let format = format(&unit);
@@ -123,7 +113,7 @@ unsafe extern "C" fn record(
                 ..TimeStamp::default()
             };
             unit.recorded += frames as u64;
-            (callback, frames, now)
+            (callback, frames, now, unit.capture.clone())
         };
         let mut action = 0u32;
         // SAFETY: a host-callable pointer this runtime was handed, called

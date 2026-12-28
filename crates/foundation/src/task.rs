@@ -1,5 +1,5 @@
 use std::ffi::{CString, c_int};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use objc::class::Class;
 use objc::object::Id;
@@ -26,7 +26,15 @@ struct Task {
     environment: Option<Vec<(String, String)>>,
     /// Standard input, output and error: a retained pipe or file handle, or nil.
     stdio: [usize; 3],
+    child: Arc<Child>,
+}
+
+/// Shared with the thread that reaps the child, which outlives a task the guest
+/// released first.
+#[derive(Default)]
+struct Child {
     state: Mutex<State>,
+    exited: Condvar,
 }
 
 #[derive(Default)]
@@ -35,6 +43,23 @@ struct State {
     pid: libc::pid_t,
     /// Darwin's wait status, once the child has been reaped.
     status: Option<c_int>,
+}
+
+impl Child {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait for the child `pid` and record its status.
+    fn reap(&self, pid: libc::pid_t) {
+        // FIXME (ACCURACY): a child the guest reaped itself reports success.
+        let status = match darwin::spawn::wait_child(pid, true) {
+            Ok(Some(status)) => status,
+            _ => 0,
+        };
+        self.lock().status = Some(status);
+        self.exited.notify_all();
+    }
 }
 
 impl Drop for Task {
@@ -291,14 +316,19 @@ unsafe extern "C" fn standard_error(receiver: Id, _sel: Sel) -> Id {
 /// instead, and nothing here can raise, so a caller that checks
 /// `-terminationStatus` still sees the failure rather than a success.
 fn launch(task: &mut Task) -> Result<(), c_int> {
-    let mut state = task.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = task.child.lock();
     if state.launched {
         return Ok(());
     }
     state.launched = true;
     let result = spawn(task);
     match result {
-        Ok(pid) => state.pid = pid,
+        Ok(pid) => {
+            state.pid = pid;
+            // The task reaps its child whether or not the guest asks about it.
+            let child = task.child.clone();
+            std::thread::spawn(move || child.reap(pid));
+        }
         Err(error) => {
             eprintln!(
                 "rosemary: foundation: NSTask could not launch {:?}: {}",
@@ -377,40 +407,18 @@ unsafe extern "C" fn launch_and_return_error(receiver: Id, _sel: Sel, error_out:
     }
 }
 
-/// The child's Darwin wait status, reaping it if it has exited. `block`
-/// waits for it to exit first.
-fn reap(task: &Task, block: bool) -> Option<c_int> {
-    loop {
-        let pid = {
-            let state = task.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !state.launched || state.status.is_some() {
-                return state.status;
-            }
-            state.pid
-        };
-        // Waited on outside the lock, so `-isRunning` on another thread is
-        // not held up by `-waitUntilExit` on this one.
-        match darwin::spawn::wait_child(pid, block) {
-            Ok(Some(status)) => {
-                let mut state = task.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.status = Some(status);
-                return Some(status);
-            }
-            Ok(None) => return None,
-            // Another thread reaped it and is about to record the status.
-            Err(_) if block => std::thread::sleep(std::time::Duration::from_millis(5)),
-            Err(_) => {
-                return task.state.lock().unwrap_or_else(|e| e.into_inner()).status;
-            }
-        }
-    }
-}
-
 unsafe extern "C" fn wait_until_exit(receiver: Id, _sel: Sel) {
     // SAFETY: a task.
-    if let Some(task) = unsafe { task_of(receiver) } {
-        reap(task, true);
-    }
+    let Some(task) = (unsafe { task_of(receiver) }) else {
+        return;
+    };
+    let child = &task.child;
+    let _state = child
+        .exited
+        .wait_while(child.lock(), |state| {
+            state.launched && state.status.is_none()
+        })
+        .unwrap_or_else(|e| e.into_inner());
 }
 
 unsafe extern "C" fn is_running(receiver: Id, _sel: Sel) -> i8 {
@@ -418,18 +426,15 @@ unsafe extern "C" fn is_running(receiver: Id, _sel: Sel) -> i8 {
     let Some(task) = (unsafe { task_of(receiver) }) else {
         return 0;
     };
-    let launched = task
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .launched;
-    i8::from(launched && reap(task, false).is_none())
+    let state = task.child.lock();
+    i8::from(state.launched && state.status.is_none())
 }
 
 /// `-terminationStatus`: the exit code, or the signal that ended the child.
 unsafe extern "C" fn termination_status(receiver: Id, _sel: Sel) -> c_int {
     // SAFETY: a task.
-    let Some(status) = (unsafe { task_of(receiver) }).and_then(|task| reap(task, false)) else {
+    let Some(status) = (unsafe { task_of(receiver) }).and_then(|task| task.child.lock().status)
+    else {
         return 0;
     };
     match status & 0x7f {
@@ -440,7 +445,7 @@ unsafe extern "C" fn termination_status(receiver: Id, _sel: Sel) -> c_int {
 
 unsafe extern "C" fn termination_reason(receiver: Id, _sel: Sel) -> i64 {
     // SAFETY: a task.
-    match unsafe { task_of(receiver) }.and_then(|task| reap(task, false)) {
+    match unsafe { task_of(receiver) }.and_then(|task| task.child.lock().status) {
         Some(status) if status & 0x7f != 0 => REASON_UNCAUGHT_SIGNAL,
         _ => REASON_EXIT,
     }
@@ -448,9 +453,7 @@ unsafe extern "C" fn termination_reason(receiver: Id, _sel: Sel) -> i64 {
 
 unsafe extern "C" fn process_identifier(receiver: Id, _sel: Sel) -> c_int {
     // SAFETY: a task.
-    unsafe { task_of(receiver) }.map_or(0, |task| {
-        task.state.lock().unwrap_or_else(|e| e.into_inner()).pid
-    })
+    unsafe { task_of(receiver) }.map_or(0, |task| task.child.lock().pid)
 }
 
 fn signal(receiver: Id, host_signal: c_int) {
@@ -458,7 +461,7 @@ fn signal(receiver: Id, host_signal: c_int) {
     let Some(task) = (unsafe { task_of(receiver) }) else {
         return;
     };
-    let state = task.state.lock().unwrap_or_else(|e| e.into_inner());
+    let state = task.child.lock();
     // Never a reaped child's pid, which may belong to someone else by now.
     if state.pid > 0 && state.status.is_none() {
         // SAFETY: a child of this process.
@@ -587,6 +590,34 @@ mod tests {
         objc::arc::release(path);
         objc::arc::release(arguments);
         objc::arc::release(task);
+        objc::arc::pool_pop(pool);
+    }
+
+    /// A guest may keep only the pid, and leaves the reaping to the task.
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn a_released_task_still_reaps_its_child() {
+        let pool = objc::arc::pool_push();
+        let task = new_task();
+        let path = crate::string::from_str("/bin/sh");
+        let arguments = strings(&["-c", "exit 0"]);
+        // SAFETY: the declared prototypes, on objects this test made.
+        let pid = unsafe {
+            send(task, "setLaunchPath:", path);
+            send(task, "setArguments:", arguments);
+            launch_task(task, objc::sel::get("launch"));
+            process_identifier(task, objc::sel::get("processIdentifier"))
+        };
+        assert!(pid > 0);
+        objc::arc::release(task);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // SAFETY: signal 0 only asks whether the pid, zombie or not, exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(std::time::Instant::now() < deadline, "left a zombie");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        objc::arc::release(path);
+        objc::arc::release(arguments);
         objc::arc::pool_pop(pool);
     }
 

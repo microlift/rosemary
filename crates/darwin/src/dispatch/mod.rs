@@ -199,4 +199,13 @@ mod tests {
         unsafe { once_f(std::ptr::null_mut(), std::ptr::null_mut(), Some(count)) };
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     }
+
+    /// A type a guest cannot import reads as null, which no source has.
+    #[test]
+    fn the_process_source_type_is_published() {
+        let mut published = exports::Recording::default();
+        provide(&mut published);
+        let name = "__dispatch_source_type_proc".to_owned();
+        assert!(published.data.contains(&(name, source::type_proc())));
+    }
 }

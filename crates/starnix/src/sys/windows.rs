@@ -244,8 +244,7 @@ fn footprint_of(process: &Owned) -> Option<Footprint> {
         virtual_size: counters.virtual_size as u64,
         resident_size: resident,
         resident_peak: counters.peak_working_set as u64,
-        // What is resident and not the process's own commitment.
-        shared_size: resident.saturating_sub(counters.pagefile as u64),
+        phys_footprint: counters.pagefile as u64,
     })
 }
 
@@ -277,7 +276,7 @@ pub fn usage(pid: i32) -> Option<Usage> {
         virtual_size: footprint.virtual_size,
         resident_size: footprint.resident_size,
         resident_peak: footprint.resident_peak,
-        shared_size: footprint.shared_size,
+        phys_footprint: footprint.phys_footprint,
         user_ns: times.user * NANOS_PER_UNIT,
         system_ns: times.system * NANOS_PER_UNIT,
         // Windows counts the two kinds of fault as one.

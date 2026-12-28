@@ -470,7 +470,7 @@ pub unsafe extern "C" fn FSCreateFileUnicode(
 ///
 /// FIXME (ACCURACY): a type without a description here, or only an application
 /// declares, is a "Document".
-fn kind_of(path: &std::path::Path, metadata: &std::fs::Metadata) -> String {
+fn kind_of(path: &std::path::Path, metadata: &libc::os::fs::Metadata) -> String {
     use libc::os::fs::MetadataExt;
     let extension = path.extension().and_then(|e| e.to_str());
     if metadata.is_dir() {

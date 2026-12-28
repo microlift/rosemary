@@ -206,14 +206,16 @@ exports::exports! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::IntoRawFd;
     use std::ptr::{null, null_mut};
 
     const ID: GuardId = 0x1234;
     const ATTRIBUTES: u32 = GUARD_CLOSE | GUARD_DUP;
 
     fn descriptor() -> c_int {
-        std::fs::File::open("/dev/null").unwrap().into_raw_fd()
+        // SAFETY: a NUL-terminated device path opened without O_CREAT.
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        assert!(fd >= 0);
+        fd
     }
 
     unsafe fn guard(fd: c_int) -> c_int {

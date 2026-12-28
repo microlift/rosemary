@@ -6,7 +6,7 @@ use crate::task::{Completion, TaskOp, TaskOutcome, Work};
 use crate::wire_struct;
 
 // TODO: make this automatic based on source hashes like `metal_translate`
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// What a process tells the server about itself.
 ///
@@ -209,7 +209,7 @@ wire_struct!(Usage {
     virtual_size,
     resident_size,
     resident_peak,
-    shared_size,
+    phys_footprint,
     user_ns,
     system_ns,
     minor_faults,

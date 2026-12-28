@@ -557,8 +557,8 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     thread::DID_BECOME_SINGLE_THREADED,
     thread::WILL_EXIT,
     // Observed by a program that waits on its tasks and pipes. Nothing posts
-    // them yet: `NSTask` does not watch for exits and `NSFileHandle` has no
-    // background reads.
+    // them yet: `NSTask` collects its child without announcing it and
+    // `NSFileHandle` has no background reads.
     "NSTaskDidTerminateNotification",
     "NSFileHandleReadToEndOfFileCompletionNotification",
     "NSFileHandleConnectionAcceptedNotification",

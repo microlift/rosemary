@@ -820,13 +820,13 @@ mod tests {
     #[test]
     #[cfg(not(target_os = "macos"))]
     fn f_fullfsync_and_f_barrierfsync_sync_regular_files() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::{AsRawFd, OwnedFd};
         let path = std::env::temp_dir().join(format!(
             "rosemary-fullfsync-{}-{:?}.tmp",
             std::process::id(),
             std::thread::current().id()
         ));
-        let file = std::fs::File::create(&path).expect("temp file");
+        let file = OwnedFd::from(std::fs::File::create(&path).expect("temp file"));
         // SAFETY: a live regular-file descriptor.
         unsafe {
             assert_eq!(entry::fcntl(file.as_raw_fd(), cmd::F_FULLFSYNC, 0), 0);

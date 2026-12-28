@@ -76,9 +76,10 @@ pub struct Usage {
     pub virtual_size: u64,
     pub resident_size: u64,
     pub resident_peak: u64,
-    /// Resident memory shared with another process; what is not shared is
-    /// the closest thing to Mach's `phys_footprint`.
-    pub shared_size: u64,
+    /// The memory charged to the process, as Mach's `phys_footprint` counts it:
+    /// what the host cannot get back by dropping clean file pages. It holds
+    /// swapped-out memory too, so it can be larger than `resident_size`.
+    pub phys_footprint: u64,
     pub user_ns: u64,
     pub system_ns: u64,
     pub minor_faults: u64,
@@ -101,8 +102,8 @@ pub struct Footprint {
     pub virtual_size: u64,
     pub resident_size: u64,
     pub resident_peak: u64,
-    /// As [`Usage::shared_size`].
-    pub shared_size: u64,
+    /// As [`Usage::phys_footprint`].
+    pub phys_footprint: u64,
 }
 
 impl From<&Usage> for Footprint {
@@ -111,7 +112,7 @@ impl From<&Usage> for Footprint {
             virtual_size: usage.virtual_size,
             resident_size: usage.resident_size,
             resident_peak: usage.resident_peak,
-            shared_size: usage.shared_size,
+            phys_footprint: usage.phys_footprint,
         }
     }
 }

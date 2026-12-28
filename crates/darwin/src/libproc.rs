@@ -598,7 +598,7 @@ pub unsafe extern "C" fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut
     fields[1] = usage.system_ns;
     fields[4] = usage.major_faults;
     fields[6] = usage.resident_size;
-    fields[7] = usage.resident_size.saturating_sub(usage.shared_size);
+    fields[7] = usage.phys_footprint;
     fields[8] = usage.start_ns;
     fields[16] = usage.read_bytes;
     fields[17] = usage.write_bytes;
