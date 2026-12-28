@@ -28,6 +28,9 @@ pub const TRACE_VAR: &str = "ROSEMARY_STEAM_TRACE";
 /// The name a guest opens the Steam client by, whatever directory it names.
 const GUEST_CLIENT_LEAF: &str = "steamclient.dylib";
 
+/// The bundle identifier of Valve's own client.
+const STEAM_IDENTIFIER: &str = "com.valvesoftware.steam";
+
 /// The symbol the generated dylib leaves undefined, and this module defines.
 const DISPATCH_SYMBOL: &str = "_rosemary_steamclient_dispatch";
 
@@ -149,7 +152,7 @@ struct Bridge {
     table: table::Table,
 }
 
-/// Publish everything a guest needs to find the bridge before it runs.
+/// Prepare everything a guest needs to find the bridge before it runs.
 ///
 /// One thing today: the Mach service `libsteam_api` asks where Steam is. See
 /// [`ipctool`], and `docs/steam.md` for why a name server is involved at all.
@@ -164,6 +167,29 @@ pub fn enabled() -> bool {
         std::env::var(ENABLE_VAR).as_deref(),
         Ok("0") | Ok("off") | Ok("false")
     )
+}
+
+/// Whether the program is part of a macOS Steam client, by a bundle around it.
+///
+/// The bridge stands in for that client, so to the client itself it would look
+/// like another Steam already running.
+fn inside_steam() -> bool {
+    crate::dyld::executable_host_path().is_some_and(|path| belongs_to_steam(Path::new(&path)))
+}
+
+fn belongs_to_steam(executable: &Path) -> bool {
+    executable
+        .ancestors()
+        .any(|dir| crate::bundle::identifier(dir).as_deref() == Some(STEAM_IDENTIFIER))
+}
+
+/// Whether a macOS Steam client runs in this prefix, which then serves games
+/// itself. launchd owns the name on macOS, where this is not asked.
+fn guest_steam_running() -> bool {
+    #[cfg(not(target_os = "macos"))]
+    return darwin::mach::bootstrap::is_registered(ipctool::SERVICE);
+    #[cfg(target_os = "macos")]
+    false
 }
 
 fn tracing() -> bool {
@@ -221,12 +247,16 @@ pub fn guest_dylib() -> Option<&'static Path> {
 ///
 /// Consulted by [`crate::dyld::resolve_path`] before the filesystem search. A
 /// game asks for whichever absolute path its Steam install would have had, and
-/// none of them exist here; what has to open is the generated dylib.
+/// none of them exist here; what has to open is the generated dylib. A macOS
+/// Steam client in the prefix is the exception, and its own dylib opens.
 pub fn redirect(path: &str) -> Option<String> {
     if path.rsplit('/').next().unwrap_or(path) != GUEST_CLIENT_LEAF {
         return None;
     }
     let ours = guest_dylib()?;
+    if inside_steam() || guest_steam_running() {
+        return None;
+    }
     static ANNOUNCED: std::sync::Once = std::sync::Once::new();
     ANNOUNCED.call_once(|| {
         eprintln!(
@@ -581,6 +611,27 @@ fn text(p: *const c_char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_nested_in_the_steam_client_belongs_to_it() {
+        let root = std::env::temp_dir().join(format!("rosemary-steam-{}", std::process::id()));
+        let app = |path: &str, identifier: &str| {
+            let contents = root.join(path).join("Contents");
+            std::fs::create_dir_all(&contents).unwrap();
+            let plist = format!(
+                "<plist><dict><key>CFBundleIdentifier</key><string>{identifier}</string></dict></plist>"
+            );
+            std::fs::write(contents.join("Info.plist"), plist).unwrap();
+            contents.join("MacOS/program")
+        };
+        let client = app("Steam", STEAM_IDENTIFIER);
+        let helper = app("Steam/Contents/Frameworks/Helper.app", "com.example.helper");
+        let game = app("Game.app", "com.example.game");
+        assert!(belongs_to_steam(&client));
+        assert!(belongs_to_steam(&helper));
+        assert!(!belongs_to_steam(&game));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// Only the Steam client's own name is redirected: a guest opening
     /// something else must still get what is on disk.

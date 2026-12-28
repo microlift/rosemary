@@ -1,14 +1,16 @@
 #![cfg(not(target_os = "macos"))]
 
 use std::ffi::CString;
+use std::sync::OnceLock;
 
-use darwin::mach::bootstrap::{BOOTSTRAP_PORT, bootstrap_check_in};
+use darwin::mach::bootstrap::set_stand_in;
 use darwin::mach::kern::{KERN_SUCCESS, MACH_MSG_SUCCESS};
 use darwin::mach::msg::{MOVE_SEND, mach_msg, mach_msg_destroy};
-use darwin::mach::space::{MACH_PORT_NULL, Name};
+use darwin::mach::space::{self, MACH_PORT_NULL, Name};
+use darwin::mach::wire::Address;
 
 /// The name Steam publishes and `CIPCToolMachClient` looks up.
-const SERVICE: &[u8] = b"com.valvesoftware.steam.ipctool\0";
+pub const SERVICE: &str = "com.valvesoftware.steam.ipctool";
 
 /// `mach_msg` options, from `<mach/message.h>`.
 const SEND_MSG: i32 = 0x0000_0001;
@@ -60,36 +62,43 @@ const PATH_BYTES: usize = 512;
 /// bytes and anything bigger is not one of these commands.
 const REQUEST_BUFFER: usize = 256;
 
-/// Publish the service, once, if this install has a bridge to point at.
+/// Answer this process's lookups of the service while no Steam client holds it.
 ///
-/// Called before any guest code runs: `libsteam_api` looks the name up during
-/// `SteamAPI_Init`, and a registration that lands after the lookup is a
-/// registration that did not happen.
+/// Called before any guest code runs, since `libsteam_api` looks the name up
+/// during `SteamAPI_Init`. The name is not registered: it belongs to the real
+/// client, which may be started in the same prefix and has to check in.
 pub fn install() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let Some(dylib) = super::guest_dylib() else {
-            return;
-        };
-        let Some(path) = steam_path(dylib) else {
-            return;
-        };
-        let mut port = MACH_PORT_NULL;
-        // SAFETY: a NUL-terminated service name and a live local for the port.
-        let rc = unsafe { bootstrap_check_in(BOOTSTRAP_PORT, SERVICE.as_ptr().cast(), &mut port) };
-        if rc != KERN_SUCCESS {
-            // eprintln!(
-            //     "rosemary: steam: could not publish the Steam IPC service ({rc}); a guest \
-            //      that asks for Steam will be told it is not running"
-            // );
-            return;
-        }
-        std::thread::Builder::new()
-            .name("rosemary-steam-ipc".into())
-            .spawn(move || serve(port, path))
-            .map(|_| ())
-            .unwrap_or_else(|e| eprintln!("rosemary: steam: no IPC thread: {e}"));
-    });
+    set_stand_in(stand_in);
+}
+
+fn stand_in(service: &str) -> Option<Address> {
+    static ADDRESS: OnceLock<Option<Address>> = OnceLock::new();
+    if service != SERVICE || super::inside_steam() {
+        return None;
+    }
+    *ADDRESS.get_or_init(start)
+}
+
+/// Start the thread that plays the service, and say where it listens.
+fn start() -> Option<Address> {
+    let path = steam_path(super::guest_dylib()?)?;
+    let mut port = MACH_PORT_NULL;
+    // SAFETY: a live local for the port.
+    let rc =
+        unsafe { space::mach_port_allocate(space::TASK_SELF, space::RIGHT_RECEIVE, &mut port) };
+    if rc != KERN_SUCCESS {
+        eprintln!("rosemary: steam: no port for the Steam IPC service ({rc})");
+        return None;
+    }
+    let started = std::thread::Builder::new()
+        .name("rosemary-steam-ipc".into())
+        .spawn(move || serve(port, path));
+    if let Err(e) = started {
+        eprintln!("rosemary: steam: no IPC thread: {e}");
+        space::destroy(port);
+        return None;
+    }
+    space::address_of(port)
 }
 
 /// What to answer the "where is Steam installed" question with.

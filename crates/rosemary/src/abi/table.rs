@@ -3092,6 +3092,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("getattrlistbulk", I32, I32, P, P, U64, U64),
     sig!("csops", I32, I32, U32, P, U64),
     sig!("__mac_syscall", I32, P, I32, P),
+    sig!("__sandbox_ms", I32, P, I32, P),
     //
     // `GLenum`, `GLuint` and `GLbitfield` are `unsigned int`, `GLint` and `GLsizei`
     // are `int`, `GLfloat` is `float`, `GLclampd` is `double`, `GLboolean` is
@@ -4154,6 +4155,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // The thread's Mach port name. One task, one port namespace - see
     // `mach_task_self_` in `shims::runtime`.
     sig!("pthread_mach_thread_np", U32, U64),
+    sig!("pthread_from_mach_thread_np", U64, U32),
     sig!("pthread_main_np", I32),
     sig!("pthread_mutex_destroy", I32, P),
     sig!("pthread_mutex_init", I32, P, P),

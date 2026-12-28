@@ -138,6 +138,13 @@ pub unsafe extern "C" fn sem_open_with_mode(
     let host_name = unsafe { ipcname::host_name(name, ipcname::SEMAPHORE_NAME_MAX) };
     #[cfg(target_os = "macos")]
     let name = ipcname::pointer(&host_name);
+    // SAFETY: the caller's string.
+    #[cfg(not(target_os = "macos"))]
+    let Some(host_name) = (unsafe { darwin::shm::host_name(name) }) else {
+        return DARWIN_SEM_FAILED;
+    };
+    #[cfg(not(target_os = "macos"))]
+    let name = host_name.as_ptr();
     // Decided by the guest's flags; made with the host's.
     let sem = match darwin::fcntl::creates(oflag) {
         // SAFETY: the caller's guarantee, above. The mode is narrowed to the
@@ -552,6 +559,28 @@ mod tests {
             libc::sem_close(again);
             libc::sem_close(sem);
             libc::sem_unlink(name.as_ptr());
+        }
+    }
+
+    /// Darwin's names are flat, so one may hold a separator past the first.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_semaphore_name_may_hold_a_separator() {
+        let name = format!("/rosemary/sem-test-{}", std::process::id());
+        let name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: a live name, and a semaphore this test owns.
+        unsafe {
+            let made = sem_open_with_mode(name.as_ptr(), O_CREAT | O_EXCL, 0o600, 1);
+            assert_ne!(made, DARWIN_SEM_FAILED);
+            let found = sem_open_with_mode(name.as_ptr(), 0, 0, 0);
+            assert_ne!(found, DARWIN_SEM_FAILED);
+            libc::sem_close(found);
+            libc::sem_close(made);
+            assert_eq!(darwin::namedsem::sem_unlink(name.as_ptr()), 0);
+            assert_eq!(
+                sem_open_with_mode(name.as_ptr(), 0, 0, 0),
+                DARWIN_SEM_FAILED
+            );
         }
     }
 

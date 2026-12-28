@@ -88,6 +88,7 @@ pub mod mach;
 pub mod malloc;
 pub mod math;
 pub mod modes;
+pub mod namedsem;
 pub mod net;
 pub mod notify;
 pub mod oslog;
@@ -126,6 +127,7 @@ pub mod sysdir;
 pub mod sysinfo;
 #[cfg(not(target_os = "macos"))]
 mod syslog;
+pub mod sysvsem;
 #[cfg(not(target_os = "macos"))]
 pub mod termios;
 pub mod tls;
@@ -230,8 +232,53 @@ fn host_libsystem_symbol(name: &str) -> Option<u64> {
         };
         (!found.is_null()).then(|| found as usize as u64)
     }
-    #[cfg(not(target_os = "macos"))]
-    host_symbol(name)
+    #[cfg(windows)]
+    {
+        host_symbol(name)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        host_symbol(name).filter(|&found| in_host_c_runtime(found))
+    }
+}
+
+/// The host libraries that hold between them what libSystem does.
+#[cfg(not(any(target_os = "macos", windows)))]
+const HOST_C_RUNTIME: &[&str] = &[
+    "ld",
+    "libc",
+    "libdl",
+    "libgcc_s",
+    "libm",
+    "libmvec",
+    "libpthread",
+    "libresolv",
+    "librt",
+    "libsys",
+    "libthr",
+    "libutil",
+];
+
+/// Whether `address` is in one of [`HOST_C_RUNTIME`]. The default search also
+/// finds libraries the runtime loaded for itself, such as SDL's `libEGL`, and a
+/// guest with its own would be handed the host's.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn in_host_c_runtime(address: u64) -> bool {
+    // SAFETY: all-zero is a valid `Dl_info`, whose fields are pointers.
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: `dladdr` only compares the address, and fills in a live local.
+    let found = unsafe { libc::dladdr(address as usize as *const _, &mut info) };
+    if found == 0 || info.dli_fname.is_null() {
+        return false;
+    }
+    // SAFETY: a string the loader keeps while the library is loaded.
+    let path = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_bytes();
+    let file = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+    // `libm.so.6`, and `libm-2.31.so` where the soname is a link.
+    let stem = file.split(|&b| b == b'.' || b == b'-').next();
+    HOST_C_RUNTIME
+        .iter()
+        .any(|name| stem == Some(name.as_bytes()))
 }
 
 /// Make sure the libraries a guest's imports come out of are loaded before
@@ -496,6 +543,8 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
     callback::MODULE,
     rlimit::MODULE,
     shm::MODULE,
+    namedsem::MODULE,
+    sysvsem::MODULE,
     oslog::MODULE,
     backtrace::MODULE,
     syslog::MODULE,
@@ -809,6 +858,16 @@ mod tests {
             weak_import: false,
         })
         .map(|resolved| resolved.addr)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn only_the_c_library_counts_as_the_host_libsystem() {
+        assert!(in_host_c_runtime(libc::getpid as *const () as usize as u64));
+        // This test's own code is host code too, but no part of libSystem.
+        assert!(!in_host_c_runtime(
+            in_host_c_runtime as *const () as usize as u64
+        ));
     }
 
     #[test]

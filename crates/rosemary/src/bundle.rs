@@ -43,6 +43,13 @@ pub fn executable(path: &Path) -> std::io::Result<PathBuf> {
     Ok(exe)
 }
 
+/// The `CFBundleIdentifier` of the bundle at `path`, if it is one.
+pub fn identifier(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path.join("Contents/Info.plist")).ok()?;
+    let info = foundation::plist::parse(&bytes).ok()?;
+    Some(info.get("CFBundleIdentifier")?.as_str()?.to_string())
+}
+
 /// The bundle a path is the main executable of: `<X>.app` for
 /// `<X>.app/Contents/MacOS/<exe>`.
 pub fn enclosing(exe: &Path) -> Option<PathBuf> {
