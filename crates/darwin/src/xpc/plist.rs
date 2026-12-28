@@ -18,13 +18,21 @@ pub unsafe extern "C" fn xpc_create_from_plist(data: *const u8, length: usize) -
     plist::parse(bytes).ok().and_then(from_plist).unwrap_or(0)
 }
 
+// libxpc uses the C string prefix for both keys and values.
+fn plist_string(mut text: String) -> CString {
+    if let Some(end) = text.find('\0') {
+        text.truncate(end);
+    }
+    CString::new(text).expect("the prefix ends before the first NUL")
+}
+
 fn from_plist(value: Plist) -> Option<Handle> {
     let value = match value {
         Plist::Null => Value::Null,
         Plist::Bool(v) => return Some(bool_object(v)),
         Plist::Integer(v) => Value::Int64(v),
         Plist::Real(v) => Value::Double(v),
-        Plist::String(s) => Value::String(CString::new(s).ok()?),
+        Plist::String(s) => Value::String(plist_string(s)),
         Plist::Data(bytes) => Value::Data(bytes.into()),
         Plist::Date(seconds) => {
             // Plists count seconds from 2001, XPC counts nanoseconds from 1970.
@@ -45,7 +53,7 @@ fn from_plist(value: Plist) -> Option<Handle> {
         Plist::Dictionary(entries) => {
             let dictionary = Dictionary::new();
             for (key, value) in entries {
-                let key = CString::new(key).ok()?;
+                let key = plist_string(key);
                 dictionary.set_owned(&key, from_plist(value)?);
             }
             Value::Dictionary(dictionary)
@@ -139,15 +147,25 @@ mod tests {
     }
 
     #[test]
+    fn binary_strings_end_at_the_first_nul() {
+        let settings =
+            Plist::Dictionary([("host\0suffix".into(), Plist::String("a\0b".into()))].into());
+        let dict = create(&plist::write_binary(&settings));
+        // SAFETY: the dictionary owns the string until released.
+        unsafe {
+            let host = xpc_dictionary_get_string(dict, c"host".as_ptr());
+            assert!(!host.is_null());
+            assert_eq!(CStr::from_ptr(host), c"a");
+            object::release(dict);
+        }
+    }
+
+    #[test]
     fn invalid_or_unrepresentable_plists_return_null() {
         assert_eq!(create(b""), 0);
         assert_eq!(create(b"not a plist"), 0);
         assert_eq!(create(b"bplist00"), 0);
-        for item in [
-            Plist::Uid(1),
-            Plist::String("a\0b".into()),
-            Plist::Date(f64::NAN),
-        ] {
+        for item in [Plist::Uid(1), Plist::Date(f64::NAN)] {
             let array = Plist::Array(vec![Plist::Integer(1), item]);
             assert_eq!(create(&plist::write_binary(&array)), 0);
         }
