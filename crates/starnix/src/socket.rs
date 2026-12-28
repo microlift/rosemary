@@ -45,12 +45,37 @@ pub struct InternetSocket {
     pub remote: SocketAddr,
     /// `None` for UDP.
     pub tcp: Option<TcpState>,
+    /// An opaque identity, the same in every process that holds the socket.
+    pub handle: u64,
+}
+
+/// A Unix-domain socket some process holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnixSocket {
+    /// The host's `SOCK_*`.
+    pub kind: i32,
+    /// As [`InternetSocket::handle`].
+    pub handle: u64,
+    /// The name it is bound to, as `sun_path` holds it: empty for none, and
+    /// starting with a NUL for an abstract one.
+    pub path: Vec<u8>,
+    /// The connected socket's handle, or 0 where there is none or the host does
+    /// not say.
+    pub peer: u64,
+    /// The connected socket's name.
+    pub peer_path: Vec<u8>,
 }
 
 /// The TCP or UDP socket that `fd` is in process `pid`. `None` for any other
 /// descriptor, and on a host that does not say.
 pub fn internet(pid: i32, fd: i32) -> Option<InternetSocket> {
     sys::internet_socket(pid, fd)
+}
+
+/// The Unix-domain socket that `fd` is in process `pid`. `None` as for
+/// [`internet`].
+pub fn unix(pid: i32, fd: i32) -> Option<UnixSocket> {
+    sys::unix_socket(pid, fd)
 }
 
 #[cfg(test)]
@@ -75,6 +100,19 @@ mod tests {
         assert_eq!(socket.local, listener.local_addr().unwrap());
         assert_eq!(socket.remote.port(), 0);
         assert_eq!(socket.tcp, Some(TcpState::Listen));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn a_unix_socket_is_known_by_the_name_it_is_bound_to() {
+        let path = std::env::temp_dir().join(format!("starnix-un-{}", std::process::id()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let socket = unix(crate::process::me(), listener.as_raw_fd()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(socket.path, path.as_os_str().as_encoded_bytes());
+        assert_eq!(socket.kind, libc::SOCK_STREAM);
+        assert_ne!(socket.handle, 0);
+        assert!(internet(crate::process::me(), listener.as_raw_fd()).is_none());
     }
 
     #[test]

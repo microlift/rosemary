@@ -1,10 +1,20 @@
 use libc::os::error::ErrorExt;
-use std::ffi::{c_int, c_void};
+use std::ffi::{CString, c_int, c_void};
+use std::path::Path;
+
+use starnix::files::{NamedFile, Object, OpenDescriptor};
+use starnix::process::DescriptorKind;
+
+use crate::stat::{Stat, Timespec};
 
 const PROC_PIDLISTFDS: c_int = 1;
 const PROC_PIDTASKALLINFO: c_int = 2;
 const PROC_PIDTBSDINFO: c_int = 3;
 const PROC_PIDTASKINFO: c_int = 4;
+const PROC_PIDREGIONINFO: c_int = 7;
+const PROC_PIDREGIONPATHINFO: c_int = 8;
+const PROC_PIDVNODEPATHINFO: c_int = 9;
+const PROC_PIDLISTFILEPORTS: c_int = 14;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -48,7 +58,6 @@ const _: () = {
 
 /// `pid`'s descriptors, as `proc_fdinfo` records.
 fn open_descriptors(pid: i32) -> std::io::Result<Vec<ProcFdInfo>> {
-    use starnix::process::DescriptorKind;
     Ok(starnix::process::descriptors_of(pid)?
         .into_iter()
         .map(|entry| ProcFdInfo {
@@ -116,18 +125,50 @@ struct TcpSockInfo {
     tcpsi_tp: u64,
 }
 
-/// `struct proc_fileinfo` and `struct socket_info`, as `struct socket_fdinfo`
-/// holds them. The protocol part is a union as large as its Unix-domain
-/// member; `other_protocols` is the rest of it.
+/// `SOCK_MAXADDRLEN`.
+const SOCK_MAXADDRLEN: usize = 255;
+
+/// `struct un_sockinfo`, whose addresses are each a `struct sockaddr_un`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct SocketFdInfo {
+struct UnSockInfo {
+    unsi_conn_so: u64,
+    unsi_conn_pcb: u64,
+    unsi_addr: [u8; SOCK_MAXADDRLEN],
+    unsi_caddr: [u8; SOCK_MAXADDRLEN],
+}
+
+/// The protocol part of `struct socket_info`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+union ProtocolInfo {
+    pri_tcp: TcpSockInfo,
+    pri_un: UnSockInfo,
+}
+
+/// `struct proc_fileinfo`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcFileInfo {
     fi_openflags: u32,
     fi_status: u32,
     fi_offset: i64,
     fi_type: i32,
     fi_guardflags: u32,
-    soi_stat: [u64; 17],
+}
+
+/// The kernel's form of the access mode, which `fi_openflags` has.
+const FREAD: u32 = 1;
+const FWRITE: u32 = 2;
+/// A bit of `fi_status`.
+const PROC_FP_CLEXEC: u32 = 2;
+
+/// `struct socket_info`, as `struct socket_fdinfo` holds it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SocketFdInfo {
+    pfi: ProcFileInfo,
+    soi_stat: VinfoStat,
     soi_so: u64,
     soi_pcb: u64,
     soi_type: i32,
@@ -136,8 +177,7 @@ struct SocketFdInfo {
     soi_options_to_buffers: [u32; 17],
     soi_kind: i32,
     rfu_1: u32,
-    pri_tcp: TcpSockInfo,
-    other_protocols: [u64; 51],
+    soi_proto: ProtocolInfo,
 }
 
 const _: () = {
@@ -147,15 +187,21 @@ const _: () = {
     assert!(size_of::<SocketFdInfo>() == 792);
 };
 
-/// `PROC_PIDFDSOCKETINFO`.
+/// Flavours of `proc_pidfdinfo`.
+const PROC_PIDFDVNODEINFO: c_int = 1;
+const PROC_PIDFDVNODEPATHINFO: c_int = 2;
 const PROC_PIDFDSOCKETINFO: c_int = 3;
-/// `SOCKINFO_IN` and `SOCKINFO_TCP`.
+const PROC_PIDFDPIPEINFO: c_int = 6;
+const PROC_PIDFDKQUEUEINFO: c_int = 7;
+/// `SOCKINFO_IN`, `SOCKINFO_TCP` and `SOCKINFO_UN`.
 const SOCKINFO_IN: i32 = 1;
 const SOCKINFO_TCP: i32 = 2;
+const SOCKINFO_UN: i32 = 3;
 /// `INI_IPV4` and `INI_IPV6`.
 const INI_IPV4: u8 = 1;
 const INI_IPV6: u8 = 2;
-/// Darwin's `AF_INET`, `AF_INET6`, `SOCK_STREAM` and `SOCK_DGRAM`.
+/// Darwin's `AF_UNIX`, `AF_INET`, `AF_INET6`, `SOCK_STREAM` and `SOCK_DGRAM`.
+const AF_UNIX: i32 = 1;
 const AF_INET: i32 = 2;
 const AF_INET6: i32 = 30;
 const SOCK_STREAM: i32 = 1;
@@ -164,8 +210,55 @@ const SOCK_DGRAM: i32 = 2;
 const IPPROTO_TCP: i32 = 6;
 const IPPROTO_UDP: i32 = 17;
 
-/// FIXME (ACCURACY): the buffers' sizes, the options and the kernel's own
-/// handles are left zero: no host but macOS says them.
+/// What every socket's record says.
+///
+/// FIXME (ACCURACY): the buffers' sizes, the options, the state and
+/// `PROC_FP_CLEXEC` are left zero: no host but macOS says them.
+fn socket_header(handle: u64) -> SocketFdInfo {
+    // SAFETY: plain data, valid when zeroed.
+    let mut info: SocketFdInfo = unsafe { std::mem::zeroed() };
+    info.pfi.fi_type = FDTYPE_SOCKET as i32;
+    // Every socket is open both ways.
+    info.pfi.fi_openflags = FREAD | FWRITE;
+    // A host has one identity for a socket, where XNU gives two addresses.
+    info.soi_so = handle;
+    info.soi_pcb = handle;
+    info
+}
+
+fn unix_socket_record(socket: &starnix::socket::UnixSocket) -> SocketFdInfo {
+    let mut info = socket_header(socket.handle);
+    info.soi_family = AF_UNIX;
+    // `SOCK_*` has the same values on every host.
+    info.soi_type = socket.kind;
+    info.soi_kind = SOCKINFO_UN;
+    info.soi_proto.pri_un = UnSockInfo {
+        unsi_conn_so: socket.peer,
+        unsi_conn_pcb: socket.peer,
+        unsi_addr: unix_address(&socket.path),
+        unsi_caddr: unix_address(&socket.peer_path),
+    };
+    info
+}
+
+/// A `struct sockaddr_un` naming what the host calls `path`, zeroed for a
+/// socket without a name.
+fn unix_address(path: &[u8]) -> [u8; SOCK_MAXADDRLEN] {
+    /// `sun_len` and `sun_family`.
+    const HEADER: usize = 2;
+    let mut address = [0; SOCK_MAXADDRLEN];
+    if path.is_empty() {
+        return address;
+    }
+    let path = crate::sockpath::to_guest(path).unwrap_or_else(|| path.to_vec());
+    // The last byte stays the terminator.
+    let length = path.len().min(SOCK_MAXADDRLEN - HEADER - 1);
+    address[0] = (HEADER + length) as u8;
+    address[1] = AF_UNIX as u8;
+    address[HEADER..HEADER + length].copy_from_slice(&path[..length]);
+    address
+}
+
 fn socket_record(socket: &starnix::socket::InternetSocket) -> SocketFdInfo {
     use starnix::socket::TcpState;
     use std::net::{IpAddr, SocketAddr};
@@ -175,15 +268,13 @@ fn socket_record(socket: &starnix::socket::InternetSocket) -> SocketFdInfo {
         IpAddr::V6(v6) => v6.octets(),
     };
     let port = |end: SocketAddr| i32::from(end.port().to_be());
-    // SAFETY: plain data, valid when zeroed.
-    let mut info: SocketFdInfo = unsafe { std::mem::zeroed() };
-    info.fi_type = FDTYPE_SOCKET as i32;
+    let mut info = socket_header(socket.handle);
     info.soi_family = if socket.v6 { AF_INET6 } else { AF_INET };
     (info.soi_type, info.soi_protocol, info.soi_kind) = match socket.tcp {
         Some(_) => (SOCK_STREAM, IPPROTO_TCP, SOCKINFO_TCP),
         None => (SOCK_DGRAM, IPPROTO_UDP, SOCKINFO_IN),
     };
-    info.pri_tcp.tcpsi_ini = InSockInfo {
+    let ini = InSockInfo {
         insi_fport: port(socket.remote),
         insi_lport: port(socket.local),
         insi_vflag: if socket.local.is_ipv4() {
@@ -195,9 +286,13 @@ fn socket_record(socket: &starnix::socket::InternetSocket) -> SocketFdInfo {
         insi_laddr: address(socket.local),
         ..InSockInfo::default()
     };
+    let mut tcp = TcpSockInfo {
+        tcpsi_ini: ini,
+        ..TcpSockInfo::default()
+    };
     if let Some(state) = socket.tcp {
         // `TSI_S_*`.
-        info.pri_tcp.tcpsi_state = match state {
+        tcp.tcpsi_state = match state {
             TcpState::Closed => 0,
             TcpState::Listen => 1,
             TcpState::SynSent => 2,
@@ -211,11 +306,294 @@ fn socket_record(socket: &starnix::socket::InternetSocket) -> SocketFdInfo {
             TcpState::TimeWait => 10,
         };
     }
+    info.soi_proto.pri_tcp = tcp;
     info
 }
 
+/// `struct vinfo_stat`: `struct stat` with its device and link count narrower
+/// and its `st_rdev` moved to the end.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VinfoStat {
+    vst_dev: u32,
+    vst_mode: u16,
+    vst_nlink: u16,
+    vst_ino: u64,
+    vst_uid: u32,
+    vst_gid: u32,
+    vst_atime: Timespec,
+    vst_mtime: Timespec,
+    vst_ctime: Timespec,
+    vst_birthtime: Timespec,
+    vst_size: i64,
+    vst_blocks: i64,
+    vst_blksize: i32,
+    vst_flags: u32,
+    vst_gen: u32,
+    vst_rdev: u32,
+    vst_qspare: [i64; 2],
+}
+
+impl From<Stat> for VinfoStat {
+    fn from(stat: Stat) -> VinfoStat {
+        VinfoStat {
+            vst_dev: stat.dev as u32,
+            vst_mode: stat.mode,
+            vst_nlink: stat.nlink,
+            vst_ino: stat.ino,
+            vst_uid: stat.uid,
+            vst_gid: stat.gid,
+            vst_atime: stat.atime,
+            vst_mtime: stat.mtime,
+            vst_ctime: stat.ctime,
+            vst_birthtime: stat.birthtime,
+            vst_size: stat.size,
+            vst_blocks: stat.blocks,
+            vst_blksize: stat.blksize,
+            vst_flags: stat.flags,
+            vst_gen: stat.generation,
+            vst_rdev: stat.rdev as u32,
+            vst_qspare: stat.qspare,
+        }
+    }
+}
+
+/// `MAXPATHLEN`.
+const MAXPATHLEN: usize = 1024;
+
+/// `struct vnode_info_path`, with the `struct vnode_info` it starts with.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VnodeInfoPath {
+    vi_stat: VinfoStat,
+    vi_type: i32,
+    vi_pad: i32,
+    vi_fsid: [i32; 2],
+    vip_path: [u8; MAXPATHLEN],
+}
+
+/// `struct vnode_fdinfowithpath`; `struct vnode_fdinfo` is all but its path.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VnodeFdInfo {
+    pfi: ProcFileInfo,
+    pvip: VnodeInfoPath,
+}
+
+/// `struct pipe_fdinfo`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PipeFdInfo {
+    pfi: ProcFileInfo,
+    pipe_stat: VinfoStat,
+    pipe_handle: u64,
+    pipe_peerhandle: u64,
+    pipe_status: i32,
+    rfu_1: i32,
+}
+
+/// `struct kqueue_fdinfo`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KqueueFdInfo {
+    pfi: ProcFileInfo,
+    kq_stat: VinfoStat,
+    kq_state: u32,
+    rfu_1: u32,
+}
+
+/// `struct proc_vnodepathinfo`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcVnodePathInfo {
+    pvi_cdir: VnodeInfoPath,
+    pvi_rdir: VnodeInfoPath,
+}
+
+/// `struct proc_regioninfo`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcRegionInfo {
+    pri_protection: u32,
+    pri_max_protection: u32,
+    pri_inheritance: u32,
+    pri_flags: u32,
+    pri_offset: u64,
+    pri_behavior: u32,
+    pri_user_wired_count: u32,
+    pri_user_tag: u32,
+    pri_pages_resident: u32,
+    pri_pages_shared_now_private: u32,
+    pri_pages_swapped_out: u32,
+    pri_pages_dirtied: u32,
+    pri_ref_count: u32,
+    pri_shadow_depth: u32,
+    pri_share_mode: u32,
+    pri_private_pages_resident: u32,
+    pri_shared_pages_resident: u32,
+    pri_obj_id: u32,
+    pri_depth: u32,
+    pri_address: u64,
+    pri_size: u64,
+}
+
+/// `struct proc_regionwithpathinfo`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcRegionWithPathInfo {
+    prp_prinfo: ProcRegionInfo,
+    prp_vip: VnodeInfoPath,
+}
+
+const _: () = {
+    assert!(size_of::<VinfoStat>() == 136);
+    assert!(size_of::<VnodeInfoPath>() == 1176);
+    assert!(size_of::<VnodeFdInfo>() == 1200);
+    assert!(size_of::<PipeFdInfo>() == 184);
+    assert!(size_of::<KqueueFdInfo>() == 168);
+    assert!(size_of::<ProcVnodePathInfo>() == 2352);
+    assert!(size_of::<ProcRegionInfo>() == 96);
+    assert!(size_of::<ProcRegionWithPathInfo>() == 1272);
+};
+
+/// `enum vtype` for a file of `mode`.
+fn vnode_type(mode: u16) -> i32 {
+    match libc::mode_t::from(mode) & libc::S_IFMT {
+        libc::S_IFREG => 1,
+        libc::S_IFDIR => 2,
+        libc::S_IFBLK => 3,
+        libc::S_IFCHR => 4,
+        libc::S_IFLNK => 5,
+        libc::S_IFSOCK => 6,
+        libc::S_IFIFO => 7,
+        _ => 0,
+    }
+}
+
+/// `file` as the guest is to see it. A file with no name in the guest's tree
+/// has an empty path, as one whose name XNU has lost does.
+fn vnode_record(stat: &libc::stat, path: Option<&Path>) -> VnodeInfoPath {
+    let host = path.and_then(|path| CString::new(path.as_os_str().as_encoded_bytes()).ok());
+    let stat = match &host {
+        Some(host) => crate::stat::as_seen(stat, crate::stat::Found::Path(host, true)),
+        None => crate::stat::from_host(stat),
+    };
+    let mut record = VnodeInfoPath {
+        vi_stat: stat.into(),
+        vi_type: vnode_type(stat.mode),
+        vi_pad: 0,
+        // FIXME (ACCURACY): the second word is the filesystem's type number,
+        // which hosts do not number alike.
+        vi_fsid: [stat.dev, 0],
+        vip_path: [0; MAXPATHLEN],
+    };
+    if let Some(guest) = host.and_then(|host| crate::stat::guest_path(&host)) {
+        // XNU keeps as much as fits, terminated.
+        let length = guest.as_bytes().len().min(MAXPATHLEN - 1);
+        record.vip_path[..length].copy_from_slice(&guest.as_bytes()[..length]);
+    }
+    record
+}
+
+/// The record that stands for no vnode.
+const NO_VNODE: VnodeInfoPath = VnodeInfoPath {
+    // SAFETY: plain data, valid when zeroed.
+    vi_stat: unsafe { std::mem::zeroed() },
+    vi_type: 0,
+    vi_pad: 0,
+    vi_fsid: [0; 2],
+    vip_path: [0; MAXPATHLEN],
+};
+
+/// FIXME (ACCURACY): `PROC_FP_SHARED` is never set, and guards are not
+/// reported.
+fn file_record(open: &OpenDescriptor, kind: u32) -> ProcFileInfo {
+    let access = |granted, bit| if granted { bit } else { 0 };
+    ProcFileInfo {
+        fi_openflags: crate::fcntl::flags_to_guest(open.flags) as u32
+            | access(open.read, FREAD)
+            | access(open.write, FWRITE),
+        fi_status: access(open.close_on_exec, PROC_FP_CLEXEC),
+        fi_offset: open.offset,
+        fi_type: kind as i32,
+        fi_guardflags: 0,
+    }
+}
+
+/// `PROC_PIDVNODEPATHINFO`.
+fn directories_record(pid: i32) -> std::io::Result<ProcVnodePathInfo> {
+    let directories = starnix::files::directories(pid)?;
+    let record = |file: &NamedFile| vnode_record(&file.stat, file.path.as_deref());
+    Ok(ProcVnodePathInfo {
+        pvi_cdir: record(&directories.working),
+        pvi_rdir: directories.root.as_ref().map_or(NO_VNODE, record),
+    })
+}
+
+/// `PROC_PIDREGIONPATHINFO`, for the region at or after `address`.
+///
+/// FIXME (ACCURACY): the maximum protection is given as the current one, and
+/// the page counts and the VM object's facts are left zero: hosts other than
+/// macOS do not say them.
+fn region_record(pid: i32, address: u64) -> std::io::Result<ProcRegionWithPathInfo> {
+    const VM_PROT_READ: u32 = 1;
+    const VM_PROT_WRITE: u32 = 2;
+    const VM_PROT_EXECUTE: u32 = 4;
+    const SM_PRIVATE: u32 = 2;
+    const SM_SHARED: u32 = 4;
+    let mapping = starnix::files::mapping(pid, address)?
+        // XNU's answer past the last region.
+        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let region = mapping.region;
+    let access = |granted, bit| if granted { bit } else { 0 };
+    let protection = access(region.read, VM_PROT_READ)
+        | access(region.write, VM_PROT_WRITE)
+        | access(region.execute, VM_PROT_EXECUTE);
+    Ok(ProcRegionWithPathInfo {
+        prp_prinfo: ProcRegionInfo {
+            pri_protection: protection,
+            pri_max_protection: protection,
+            pri_offset: region.offset,
+            pri_share_mode: if region.shared { SM_SHARED } else { SM_PRIVATE },
+            pri_address: region.start,
+            pri_size: region.end - region.start,
+            ..ProcRegionInfo::default()
+        },
+        prp_vip: mapping.file.as_ref().map_or(NO_VNODE, |file| {
+            vnode_record(&file.stat, file.path.as_deref())
+        }),
+    })
+}
+
+/// Fails the call with what the host said.
+fn refuse(error: &std::io::Error) -> c_int {
+    crate::errno::set(error.errno().unwrap_or(match error.kind() {
+        std::io::ErrorKind::Unsupported => libc::ENOTSUP,
+        _ => libc::EIO,
+    }));
+    0
+}
+
+/// The record of the socket `fd` is in `pid`.
+fn describe_socket(pid: i32, fd: c_int) -> std::io::Result<SocketFdInfo> {
+    if let Some(socket) = starnix::socket::internet(pid, fd) {
+        return Ok(socket_record(&socket));
+    }
+    if let Some(socket) = starnix::socket::unix(pid, fd) {
+        return Ok(unix_socket_record(&socket));
+    }
+    let is_socket = open_descriptors(pid)?
+        .iter()
+        .any(|entry| entry.fd == fd && entry.kind == FDTYPE_SOCKET);
+    // A socket of another family has nothing here to describe it.
+    Err(std::io::Error::from_raw_os_error(match is_socket {
+        true => libc::ENOTSUP,
+        false => libc::EBADF,
+    }))
+}
+
 /// `int proc_pidfdinfo(int pid, int fd, int flavor, void *buffer, int
-/// buffersize)`: bytes written, for the TCP and UDP sockets of a guest.
+/// buffersize)`: bytes written, for a descriptor of a guest.
 ///
 /// # Safety
 ///
@@ -232,25 +610,117 @@ pub unsafe extern "C" fn proc_pidfdinfo(
     } else {
         crate::process::host_pid(pid)
     };
-    let error = if flavor != PROC_PIDFDSOCKETINFO {
-        eprintln!("rosemary: proc_pidfdinfo: flavor {flavor} is not implemented");
-        libc::ENOTSUP
-    } else if !crate::process::visible(pid) {
-        libc::ESRCH
-    } else if let Some(socket) = starnix::socket::internet(pid, fd) {
-        // SAFETY: the caller's buffer.
-        return unsafe { copy_record(socket_record(&socket), buffer, size) };
-    } else {
-        libc::EBADF
+    if !crate::process::visible(pid) {
+        crate::errno::set(libc::ESRCH);
+        return 0;
+    }
+    let kind = match flavor {
+        PROC_PIDFDVNODEINFO | PROC_PIDFDVNODEPATHINFO => DescriptorKind::File,
+        PROC_PIDFDPIPEINFO => DescriptorKind::Pipe,
+        PROC_PIDFDKQUEUEINFO => DescriptorKind::Queue,
+        PROC_PIDFDSOCKETINFO => {
+            return match describe_socket(pid, fd) {
+                // SAFETY: the caller's buffer.
+                Ok(record) => unsafe { copy_record(record, buffer, size) },
+                Err(error) => refuse(&error),
+            };
+        }
+        _ => {
+            eprintln!("rosemary: proc_pidfdinfo: flavor {flavor} is not implemented");
+            crate::errno::set(libc::ENOTSUP);
+            return 0;
+        }
     };
-    crate::errno::set(error);
-    0
+    let open = match starnix::files::descriptor(pid, fd, kind) {
+        Ok(open) => open,
+        Err(error) => return refuse(&error),
+    };
+    match &open.object {
+        Object::File { path } => {
+            let record = VnodeFdInfo {
+                pfi: file_record(&open, FDTYPE_VNODE),
+                pvip: vnode_record(&open.stat, path.as_deref()),
+            };
+            let length = match flavor {
+                PROC_PIDFDVNODEINFO => std::mem::offset_of!(VnodeFdInfo, pvip.vip_path),
+                _ => size_of::<VnodeFdInfo>(),
+            };
+            // SAFETY: the caller's buffer, and no more than the record.
+            unsafe { copy_start(&record, length, buffer, size) }
+        }
+        &Object::Pipe { handle, peer } => {
+            let record = PipeFdInfo {
+                pfi: file_record(&open, FDTYPE_PIPE),
+                pipe_stat: crate::stat::from_host(&open.stat).into(),
+                pipe_handle: handle,
+                pipe_peerhandle: peer,
+                pipe_status: 0,
+                rfu_1: 0,
+            };
+            // SAFETY: the caller's buffer.
+            unsafe { copy_record(record, buffer, size) }
+        }
+        &Object::Queue { state } => {
+            let record = KqueueFdInfo {
+                pfi: file_record(&open, FDTYPE_KQUEUE),
+                kq_stat: crate::stat::from_host(&open.stat).into(),
+                kq_state: state,
+                rfu_1: 0,
+            };
+            // SAFETY: the caller's buffer.
+            unsafe { copy_record(record, buffer, size) }
+        }
+    }
+}
+
+/// The flavours whose answers come from the host's view of `pid`, a guest.
+///
+/// # Safety
+///
+/// `buffer` is null or writable for `size` bytes.
+unsafe fn host_view(
+    pid: i32,
+    flavor: c_int,
+    address: u64,
+    buffer: *mut c_void,
+    size: c_int,
+) -> c_int {
+    if !crate::process::visible(pid) {
+        crate::errno::set(libc::ESRCH);
+        return 0;
+    }
+    match flavor {
+        // SAFETY: the caller's buffer.
+        PROC_PIDLISTFDS => unsafe { list_descriptors(pid, buffer, size) },
+        PROC_PIDVNODEPATHINFO => match directories_record(pid) {
+            // SAFETY: the caller's buffer.
+            Ok(record) => unsafe { copy_record(record, buffer, size) },
+            Err(error) => refuse(&error),
+        },
+        PROC_PIDREGIONINFO => match region_record(pid, address) {
+            // SAFETY: the caller's buffer.
+            Ok(record) => unsafe { copy_record(record.prp_prinfo, buffer, size) },
+            Err(error) => refuse(&error),
+        },
+        PROC_PIDREGIONPATHINFO => match region_record(pid, address) {
+            // SAFETY: the caller's buffer.
+            Ok(record) => unsafe { copy_record(record, buffer, size) },
+            Err(error) => refuse(&error),
+        },
+        // FIXME (ACCURACY): a guest's fileports live in its own port space,
+        // which nothing outside it can list.
+        PROC_PIDLISTFILEPORTS => 0,
+        _ => {
+            crate::errno::set(libc::EINVAL);
+            0
+        }
+    }
 }
 
 pub unsafe extern "C" fn proc_pidinfo(
     pid: c_int,
     flavor: c_int,
-    _arg: u64,
+    arg: u64,
     buffer: *mut c_void,
     size: c_int,
 ) -> c_int {
@@ -273,13 +743,7 @@ pub unsafe extern "C" fn proc_pidinfo(
                 other_process_info(pid, flavor, buffer, size)
             },
             // SAFETY: as above.
-            PROC_PIDLISTFDS if crate::process::visible(pid) => unsafe {
-                list_descriptors(pid, buffer, size)
-            },
-            _ => {
-                crate::errno::set(libc::ESRCH);
-                0
-            }
+            _ => unsafe { host_view(pid, flavor, arg, buffer, size) },
         };
     }
     match flavor {
@@ -287,8 +751,6 @@ pub unsafe extern "C" fn proc_pidinfo(
         PROC_PIDTBSDINFO | PROC_PIDTASKALLINFO => unsafe {
             other_process_info(pid, flavor, buffer, size)
         },
-        // SAFETY: the caller's buffer.
-        PROC_PIDLISTFDS => unsafe { list_descriptors(pid, buffer, size) },
         PROC_PIDTASKINFO => {
             let wanted = size_of::<ProcTaskInfo>() as c_int;
             if buffer.is_null() {
@@ -306,10 +768,8 @@ pub unsafe extern "C" fn proc_pidinfo(
             unsafe { buffer.cast::<ProcTaskInfo>().write_unaligned(info) };
             wanted
         }
-        _ => {
-            crate::errno::set(libc::EINVAL);
-            0
-        }
+        // SAFETY: the caller's buffer.
+        _ => unsafe { host_view(pid, flavor, arg, buffer, size) },
     }
 }
 
@@ -457,6 +917,16 @@ const PROC_FLAG_LP64: u32 = 0x10;
 const PROC_FLAG_SLEADER: u32 = 0x20;
 const PROC_FLAG_CTTY: u32 = 0x40;
 
+/// The slots of `pid`'s descriptor table, up to the last in use. Callers size
+/// the buffer they give `PROC_PIDLISTFDS` by it, so 0 only where the host does
+/// not list them.
+fn descriptor_slots(pid: i32) -> u32 {
+    open_descriptors(crate::process::host_pid(pid))
+        .ok()
+        .and_then(|fds| fds.last().map(|entry| entry.fd as u32 + 1))
+        .unwrap_or(0)
+}
+
 fn bsd_record(process: &server::protocol::Process) -> ProcBsdInfo {
     use server::protocol::State;
     let mut info = ProcBsdInfo {
@@ -476,6 +946,7 @@ fn bsd_record(process: &server::protocol::Process) -> ProcBsdInfo {
         pbi_rgid: process.gid,
         pbi_svuid: process.suid,
         pbi_svgid: process.sgid,
+        pbi_nfiles: descriptor_slots(process.pid),
         pbi_pgid: process.pgid as u32,
         e_tdev: match process.tty_major {
             -1 => u32::MAX,
@@ -508,7 +979,22 @@ fn bsd_record(process: &server::protocol::Process) -> ProcBsdInfo {
 ///
 /// `buffer` is null or writable for `size` bytes.
 unsafe fn copy_record<T: Copy>(record: T, buffer: *mut c_void, size: c_int) -> c_int {
-    let wanted = size_of::<T>() as c_int;
+    // SAFETY: the caller's buffer, and the whole of the record.
+    unsafe { copy_start(&record, size_of::<T>(), buffer, size) }
+}
+
+/// [`copy_record`] for a structure that is the first `length` bytes of another.
+///
+/// # Safety
+///
+/// As [`copy_record`], and `length` is at most the size of `record`.
+unsafe fn copy_start<T: Copy>(
+    record: &T,
+    length: usize,
+    buffer: *mut c_void,
+    size: c_int,
+) -> c_int {
+    let wanted = length as c_int;
     if buffer.is_null() {
         return wanted;
     }
@@ -517,7 +1003,9 @@ unsafe fn copy_record<T: Copy>(record: T, buffer: *mut c_void, size: c_int) -> c
         return 0;
     }
     // SAFETY: the caller's buffer has room for the structure.
-    unsafe { buffer.cast::<T>().write_unaligned(record) };
+    unsafe {
+        std::ptr::copy_nonoverlapping((&raw const *record).cast::<u8>(), buffer.cast(), length)
+    };
     wanted
 }
 
@@ -825,12 +1313,100 @@ mod tests {
         let written =
             unsafe { proc_pidfdinfo(0, fd, PROC_PIDFDSOCKETINFO, (&raw mut info).cast(), size) };
         assert_eq!(written, size);
-        assert_eq!(info.pri_tcp.tcpsi_ini.insi_lport, i32::from(port.to_be()));
-        assert_eq!(info.pri_tcp.tcpsi_state, LISTEN);
+        assert_eq!(
+            unsafe { info.soi_proto.pri_tcp.tcpsi_ini.insi_lport },
+            i32::from(port.to_be())
+        );
+        assert_eq!(unsafe { info.soi_proto.pri_tcp.tcpsi_state }, LISTEN);
         // SAFETY: as above.
         let closed =
             unsafe { proc_pidfdinfo(0, 9999, PROC_PIDFDSOCKETINFO, (&raw mut info).cast(), size) };
         assert_eq!((closed, crate::errno::get()), (0, libc::EBADF));
+    }
+
+    /// A record of `T` from `proc_pidfdinfo`, with what the call returned.
+    fn fdinfo<T: Copy>(fd: c_int, flavor: c_int) -> (T, c_int) {
+        // SAFETY: plain data, valid when zeroed.
+        let mut info: T = unsafe { std::mem::zeroed() };
+        let size = size_of::<T>() as c_int;
+        // SAFETY: a record of the size it is said to be.
+        let got = unsafe { proc_pidfdinfo(0, fd, flavor, (&raw mut info).cast(), size) };
+        (info, got)
+    }
+
+    #[test]
+    fn the_working_directory_is_a_directory() {
+        // SAFETY: plain data, valid when zeroed.
+        let mut info: ProcVnodePathInfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<ProcVnodePathInfo>() as c_int;
+        // SAFETY: a record of the size it is said to be.
+        let got =
+            unsafe { proc_pidinfo(0, PROC_PIDVNODEPATHINFO, 0, (&raw mut info).cast(), size) };
+        assert_eq!(got, size);
+        const VDIR: i32 = 2;
+        assert_eq!(info.pvi_cdir.vi_type, VDIR);
+        assert_eq!(info.pvi_cdir.vip_path[0], b'/');
+    }
+
+    #[test]
+    fn an_open_file_is_described_only_as_a_file() {
+        use libc::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join(format!("libproc-file-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let fd = file.as_raw_fd();
+        let (info, got) = fdinfo::<VnodeFdInfo>(fd, PROC_PIDFDVNODEPATHINFO);
+        assert_eq!(got, size_of::<VnodeFdInfo>() as c_int);
+        assert_eq!(info.pfi.fi_openflags & (FREAD | FWRITE), FWRITE);
+        let name = path.file_name().unwrap().as_encoded_bytes();
+        let end = info.pvip.vip_path.iter().position(|&b| b == 0).unwrap();
+        assert!(info.pvip.vip_path[..end].ends_with(name));
+        let (_, got) = fdinfo::<PipeFdInfo>(fd, PROC_PIDFDPIPEINFO);
+        assert_eq!((got, crate::errno::get()), (0, libc::EBADF));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn a_unix_socket_is_described_by_its_name() {
+        use std::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join(format!("libproc-un-{}", std::process::id()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (info, got) = fdinfo::<SocketFdInfo>(listener.as_raw_fd(), PROC_PIDFDSOCKETINFO);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(got, size_of::<SocketFdInfo>() as c_int);
+        assert_eq!((info.soi_family, info.soi_kind), (AF_UNIX, SOCKINFO_UN));
+        // SAFETY: the kind says which member it is.
+        let address = unsafe { info.soi_proto.pri_un.unsi_addr };
+        let name = path.file_name().unwrap().as_encoded_bytes();
+        assert!(address[..address[0] as usize].ends_with(name));
+    }
+
+    #[test]
+    fn the_regions_are_walked_to_an_end() {
+        let mut address = 0;
+        let mut regions = 0;
+        loop {
+            let mut info = ProcRegionInfo::default();
+            let size = size_of::<ProcRegionInfo>() as c_int;
+            // SAFETY: a record of the size it is said to be.
+            let got = unsafe {
+                proc_pidinfo(0, PROC_PIDREGIONINFO, address, (&raw mut info).cast(), size)
+            };
+            if got == 0 {
+                break;
+            }
+            assert!(info.pri_address + info.pri_size > address);
+            address = info.pri_address + info.pri_size;
+            regions += 1;
+        }
+        assert!(regions > 0);
+        assert_eq!(crate::errno::get(), libc::EINVAL);
+    }
+
+    #[test]
+    fn the_descriptor_count_is_room_for_all_of_them() {
+        let me = crate::process::guest_pid(crate::process::host_self());
+        assert!(descriptor_slots(me) as usize >= open_descriptors(me).unwrap().len());
     }
 
     #[test]

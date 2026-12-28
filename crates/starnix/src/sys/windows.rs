@@ -4,6 +4,8 @@ pub mod signal;
 
 pub(crate) use crate::sandbox::none as sandbox;
 
+pub(crate) use crate::files::unsupported as files;
+
 use std::ffi::{CStr, OsString, c_int};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
@@ -425,6 +427,10 @@ unsafe fn split(line: *const u16) -> Option<Vec<u8>> {
 }
 
 pub fn internet_socket(_pid: i32, _fd: i32) -> Option<crate::socket::InternetSocket> {
+    None
+}
+
+pub fn unix_socket(_pid: i32, _fd: i32) -> Option<crate::socket::UnixSocket> {
     None
 }
 

@@ -37,6 +37,8 @@ pub mod memory {
     }
 }
 
+pub(crate) use crate::files::unsupported as files;
+
 use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::io;
 use std::os::{
@@ -270,6 +272,10 @@ pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
 
 /// FIXME (ACCURACY): `KERN_PROC_FILEDESC` holds the endpoints, unread here.
 pub fn internet_socket(_pid: i32, _fd: i32) -> Option<crate::socket::InternetSocket> {
+    None
+}
+
+pub fn unix_socket(_pid: i32, _fd: i32) -> Option<crate::socket::UnixSocket> {
     None
 }
 

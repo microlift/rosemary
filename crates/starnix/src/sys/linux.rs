@@ -1,5 +1,6 @@
 //! Linux: `/proc`, `/sys` and `SO_PEERCRED`.
 
+pub mod files;
 pub mod memory;
 pub mod signal;
 
@@ -17,7 +18,7 @@ use crate::process::{
     Audit, Descriptor, DescriptorKind, FileId, Footprint, Identity, InUse, Process, Region, State,
     Thread, Usage,
 };
-use crate::socket::{InternetSocket, Peer, TcpState};
+use crate::socket::{InternetSocket, Peer, TcpState, UnixSocket};
 use crate::system::{CpuTicks, Memory, Swap};
 
 /// `/proc/<pid>/stat` from the state onwards, split on whitespace.
@@ -261,13 +262,56 @@ pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
         .collect())
 }
 
-pub fn internet_socket(pid: i32, fd: c_int) -> Option<InternetSocket> {
+/// The inode of the socket `fd` is in process `pid`, as `/proc/net` prints it.
+fn socket_inode(pid: i32, fd: c_int) -> Option<String> {
     let target = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?;
-    let inode = target
-        .to_str()?
-        .strip_prefix("socket:[")?
-        .strip_suffix(']')?
-        .to_owned();
+    let inode = target.to_str()?.strip_prefix("socket:[")?;
+    Some(inode.strip_suffix(']')?.to_owned())
+}
+
+pub fn unix_socket(pid: i32, fd: c_int) -> Option<UnixSocket> {
+    let inode = socket_inode(pid, fd)?;
+    let table = std::fs::read(format!("/proc/{pid}/net/unix")).ok()?;
+    table
+        .split(|&byte| byte == b'\n')
+        .skip(1)
+        .find_map(|line| unix_socket_entry(line, &inode))
+}
+
+/// A `/proc/net/unix` line, if it is `inode`'s: `Num RefCount Protocol Flags
+/// Type St Inode Path`, the type in hex and the path, if any, after one space.
+fn unix_socket_entry(line: &[u8], inode: &str) -> Option<UnixSocket> {
+    const TYPE: usize = 4;
+    const INODE: usize = 6;
+    let mut rest = line;
+    let mut fields = [""; INODE + 1];
+    for field in &mut fields {
+        rest = rest.trim_ascii_start();
+        let end = rest.iter().position(|&b| b == b' ').unwrap_or(rest.len());
+        *field = std::str::from_utf8(&rest[..end]).ok()?;
+        rest = &rest[end..];
+    }
+    if fields[INODE] != inode {
+        return None;
+    }
+    let mut path = rest.strip_prefix(b" ").unwrap_or(rest).to_vec();
+    // An abstract name's leading NUL is printed as `@`; a file's name that is
+    // not absolute cannot be told from one, and is rarer.
+    if path.first() == Some(&b'@') {
+        path[0] = 0;
+    }
+    Some(UnixSocket {
+        kind: c_int::from_str_radix(fields[TYPE], 16).ok()?,
+        handle: inode.parse().ok()?,
+        path,
+        // `/proc` does not say who is connected.
+        peer: 0,
+        peer_path: Vec::new(),
+    })
+}
+
+pub fn internet_socket(pid: i32, fd: c_int) -> Option<InternetSocket> {
+    let inode = socket_inode(pid, fd)?;
     // The process's own tables, since it may have another network namespace.
     ["tcp", "tcp6", "udp", "udp6"]
         .into_iter()
@@ -311,6 +355,7 @@ fn socket_entry(line: &str, inode: &str, table: &str) -> Option<InternetSocket> 
         local: socket_address(fields[LOCAL])?,
         remote: socket_address(fields[REMOTE])?,
         tcp,
+        handle: inode.parse().ok()?,
     })
 }
 
@@ -330,6 +375,17 @@ fn socket_address(text: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?))
 }
 
+/// What a `/proc/<pid>/fd` link says its descriptor is.
+fn descriptor_kind(target: &std::path::Path) -> DescriptorKind {
+    let target = target.to_string_lossy();
+    match () {
+        _ if target.starts_with("socket:") => DescriptorKind::Socket,
+        _ if target.starts_with("pipe:") => DescriptorKind::Pipe,
+        _ if target.contains("[eventpoll]") => DescriptorKind::Queue,
+        _ => DescriptorKind::File,
+    }
+}
+
 /// The descriptors a `/proc/<pid>/fd` directory lists, each with its entry
 /// when it leads to a file that can be stat'ed through `/proc`.
 fn descriptors_in(
@@ -338,17 +394,11 @@ fn descriptors_in(
     Ok(std::fs::read_dir(dir)?.flatten().filter_map(|entry| {
         let fd = entry.file_name().to_str()?.parse::<i32>().ok()?;
         let target = std::fs::read_link(entry.path()).unwrap_or_default();
-        let target = target.to_string_lossy();
-        let kind = match () {
-            _ if target.starts_with("socket:") => DescriptorKind::Socket,
-            _ if target.starts_with("pipe:") => DescriptorKind::Pipe,
-            _ if target.contains("[eventpoll]") => DescriptorKind::Queue,
-            _ => DescriptorKind::File,
-        };
+        let kind = descriptor_kind(&target);
         // An `anon_inode:` link is an eventfd, a timerfd and the like: an
         // object of the kernel's, not a file anyone else can name.
-        let file =
-            (kind == DescriptorKind::File && !target.starts_with("anon_inode:")).then_some(entry);
+        let anonymous = target.to_string_lossy().starts_with("anon_inode:");
+        let file = (kind == DescriptorKind::File && !anonymous).then_some(entry);
         Some((Descriptor { fd, kind }, file))
     }))
 }

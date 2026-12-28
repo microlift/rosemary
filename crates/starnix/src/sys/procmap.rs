@@ -84,6 +84,30 @@ pub fn backing_files(maps: &str) -> io::Result<Vec<Backing>> {
         .collect())
 }
 
+/// The mapping that holds `address`, or else the next one, and its file.
+pub fn mapping_from(maps: &str, address: u64) -> io::Result<Option<(Region, Option<Backing>)>> {
+    let mut file = File::open(maps)?;
+    let mapping = match query_from(&file, address, &mut vec![0; NAME_ROOM]) {
+        Ok(mapping) => mapping,
+        // As in `mappings`.
+        Err(_) => {
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            text.lines()
+                .filter_map(parse_mapping)
+                .find(|mapping| mapping.region.end > address)
+        }
+    };
+    Ok(mapping.map(|mapping| {
+        let backing = (mapping.inode != 0).then_some(Backing {
+            dev: mapping.dev,
+            inode: mapping.inode,
+            path: mapping.path,
+        });
+        (mapping.region, backing)
+    }))
+}
+
 fn mappings(maps: &str, names: bool) -> io::Result<Vec<Mapping>> {
     let mut file = File::open(maps)?;
     match query(&file, names) {
@@ -97,12 +121,25 @@ fn mappings(maps: &str, names: bool) -> io::Result<Vec<Mapping>> {
     }
 }
 
+/// Room for most names; a longer one is asked for again.
+const NAME_ROOM: usize = 4096;
+
 /// Walks the mappings by asking for the first one at or after the end of the
 /// last. Unlike the text, this leaves out the gate area (`[vsyscall]`).
 fn query(file: &File, names: bool) -> Result<Vec<Mapping>, Errno> {
     let mut mappings = Vec::new();
-    let mut name = vec![0u8; if names { 4096 } else { 0 }];
+    let mut name = vec![0u8; if names { NAME_ROOM } else { 0 }];
     let mut addr = 0;
+    while let Some(mapping) = query_from(file, addr, &mut name)? {
+        addr = mapping.region.end;
+        mappings.push(mapping);
+    }
+    Ok(mappings)
+}
+
+/// The first mapping that ends after `addr`, named if `name` has any room.
+fn query_from(file: &File, addr: u64, name: &mut Vec<u8>) -> Result<Option<Mapping>, Errno> {
+    let names = !name.is_empty();
     loop {
         let mut q = ProcmapQuery {
             size: size_of::<ProcmapQuery>() as u64,
@@ -117,7 +154,7 @@ fn query(file: &File, names: bool) -> Result<Vec<Mapping>, Errno> {
         match unsafe { ioctl(file, Updater::<PROCMAP_QUERY, _>::new(&mut q)) } {
             Ok(()) => {}
             // Nothing at or past `addr`: the walk is done.
-            Err(Errno::NOENT) => return Ok(mappings),
+            Err(Errno::NOENT) => return Ok(None),
             // The kernel has set `vma_name_size` to what the name needs.
             Err(Errno::NAMETOOLONG) if names => {
                 name.resize(q.vma_name_size as usize, 0);
@@ -128,7 +165,7 @@ fn query(file: &File, names: bool) -> Result<Vec<Mapping>, Errno> {
         let path = (names && q.inode != 0 && q.vma_name_size > 1)
             .then(|| &name[..q.vma_name_size as usize - 1])
             .map(|bytes| PathBuf::from(OsStr::from_bytes(bytes)));
-        mappings.push(Mapping {
+        return Ok(Some(Mapping {
             region: Region {
                 start: q.vma_start,
                 end: q.vma_end,
@@ -141,8 +178,7 @@ fn query(file: &File, names: bool) -> Result<Vec<Mapping>, Errno> {
             dev: libc::makedev(q.dev_major, q.dev_minor),
             inode: q.inode,
             path,
-        });
-        addr = q.vma_end;
+        }));
     }
 }
 

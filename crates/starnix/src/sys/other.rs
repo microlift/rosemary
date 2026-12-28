@@ -3,6 +3,8 @@
 
 pub mod signal;
 
+pub(crate) use crate::files::unsupported as files;
+
 pub(crate) use crate::sandbox::none as sandbox;
 
 /// No call reaches this process's memory through the kernel more directly
@@ -80,6 +82,10 @@ pub fn descriptors(_pid: i32) -> io::Result<Vec<Descriptor>> {
 }
 
 pub fn internet_socket(_pid: i32, _fd: i32) -> Option<crate::socket::InternetSocket> {
+    None
+}
+
+pub fn unix_socket(_pid: i32, _fd: i32) -> Option<crate::socket::UnixSocket> {
     None
 }
 

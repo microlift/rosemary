@@ -29,7 +29,6 @@ int main(int argc, char **argv) {
     if (argc > 1) {
         int fd = open("/tmp/child-ready", O_CREAT | O_WRONLY, 0600);
         CHECK(fd >= 0);
-        close(fd);
         for (int i = 0; i < 10000 && access("/tmp/child-release", F_OK); i++) usleep(1000);
         CHECK(access("/tmp/child-release", F_OK) == 0);
         CHECK(setuid(getuid()) == 0);
@@ -101,6 +100,23 @@ int main(int argc, char **argv) {
     char executable[1024];
     CHECK(proc_pidpath(child, executable, sizeof executable) > 0);
     CHECK(!strcmp(executable, "/bin/child"));
+    struct proc_vnodepathinfo directories;
+    CHECK(proc_pidinfo(child, PROC_PIDVNODEPATHINFO, 0, &directories, sizeof directories) == sizeof directories);
+    CHECK(!strcmp(directories.pvi_cdir.vip_path, cwd));
+    struct proc_bsdinfo bsd;
+    CHECK(proc_pidinfo(child, PROC_PIDTBSDINFO, 0, &bsd, sizeof bsd) == sizeof bsd);
+    struct proc_fdinfo fds[256];
+    CHECK(bsd.pbi_nfiles > 0 && bsd.pbi_nfiles <= 256);
+    int listed = proc_pidinfo(child, PROC_PIDLISTFDS, 0, fds, bsd.pbi_nfiles * sizeof *fds) / sizeof *fds;
+    int ready = 0;
+    for (int i = 0; i < listed; i++) {
+        struct vnode_fdinfowithpath file;
+        if (fds[i].proc_fdtype != PROX_FDTYPE_VNODE) continue;
+        if (proc_pidfdinfo(child, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &file, sizeof file) != sizeof file) continue;
+        const char *name = file.pvip.vip_path;
+        if (!strcmp(name, "/tmp/child-ready") || !strcmp(name, "/private/tmp/child-ready")) ready++;
+    }
+    CHECK(ready == 1);
     mach_port_t task;
     CHECK(task_for_pid(mach_task_self(), child, &task) == KERN_SUCCESS);
     pid_t task_pid;
