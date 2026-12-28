@@ -109,6 +109,36 @@ mod tests {
     }
 
     #[test]
+    fn spaced_empty_elements_keep_proxy_settings() {
+        let proxy = create(
+            br#"<plist version="1.0"><dict>
+            <key>HTTPEnable</key><true />
+            <key>HTTPPort</key><integer>8080</integer>
+            <key>HTTPProxy</key><string />
+        </dict></plist>"#,
+        );
+        // SAFETY: the dictionary owns its values until released.
+        unsafe {
+            assert_eq!(xpc_dictionary_get_count(proxy), 3);
+            assert!(xpc_dictionary_get_bool(proxy, c"HTTPEnable".as_ptr()));
+            assert_eq!(xpc_dictionary_get_int64(proxy, c"HTTPPort".as_ptr()), 8080);
+            object::release(proxy);
+        }
+    }
+
+    #[test]
+    fn incomplete_or_mismatched_dictionaries_do_not_return_partial_settings() {
+        for xml in [
+            "<plist><dict><key>a</key><true/><key>b</key></dict></plist>",
+            "<plist><dict><key>a</key><true/></array></plist>",
+            "<plist><dict><key>a</key><key>b</key><true/></dict></plist>",
+            "<plist><dict><key>a</key><true/></dict>",
+        ] {
+            assert_eq!(create(xml.as_bytes()), 0, "{xml}");
+        }
+    }
+
+    #[test]
     fn invalid_or_unrepresentable_plists_return_null() {
         assert_eq!(create(b""), 0);
         assert_eq!(create(b"not a plist"), 0);
