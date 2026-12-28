@@ -58,7 +58,8 @@ pub(super) struct Occlusion {
     spent: Vec<vk::QueryPool>,
     /// The pool queries are being taken from, and the next free one in it.
     current: Option<(vk::QueryPool, u32)>,
-    active: Option<Segment>,
+    /// The query now counting, and the flags it began with.
+    active: Option<(Segment, vk::QueryControlFlags)>,
     /// The queries of the pass being recorded which have ended.
     segments: Vec<Segment>,
 }
@@ -86,22 +87,30 @@ impl Occlusion {
             gpu.device
                 .cmd_begin_query(command_buffer, pool, query, flags)
         };
-        self.active = Some(Segment {
+        let segment = Segment {
             offset,
             pool,
             query,
-        });
+        };
+        self.active = Some((segment, flags));
         Ok(())
     }
 
     /// End the active query, if there is one. It must be ended in the
     /// command buffer and the pass it began in.
     pub(super) fn end(&mut self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
-        if let Some(segment) = self.active.take() {
+        if let Some((segment, _)) = self.active.take() {
             // SAFETY: the query began in this command buffer, in this pass.
             unsafe { device.cmd_end_query(command_buffer, segment.pool, segment.query) };
             self.segments.push(segment);
         }
+    }
+
+    /// Whether the active query already counts into `offset` with `flags`,
+    /// so that setting that again has nothing to record.
+    fn is_counting(&self, offset: u64, flags: vk::QueryControlFlags) -> bool {
+        self.active
+            .is_some_and(|(segment, active)| segment.offset == offset && active == flags)
     }
 
     /// Take over a parallel sub-encoder's pools and the queries it recorded.
@@ -118,6 +127,14 @@ impl Occlusion {
     }
 }
 
+/// How many queries `command_buffer` has taken from its current pool.
+#[cfg(test)]
+pub(crate) fn queries_taken(command_buffer: Id) -> u32 {
+    // SAFETY: a command buffer of this crate's.
+    let command = unsafe { object::body::<CommandBuffer>(command_buffer) };
+    command.occlusion.current.map_or(0, |(_, next)| next)
+}
+
 /// `-[MTLRenderCommandEncoder setVisibilityResultMode:offset:]`.
 pub(super) unsafe extern "C" fn set_visibility_result_mode(
     receiver: Id,
@@ -132,20 +149,31 @@ pub(super) unsafe extern "C" fn set_visibility_result_mode(
     }
     let command = encoder.command();
     let gpu = command.gpu;
-    command.occlusion.end(&gpu.device, command.command_buffer);
     let flags = match mode {
-        MTL_VISIBILITY_RESULT_MODE_DISABLED => return,
-        MTL_VISIBILITY_RESULT_MODE_BOOLEAN => vk::QueryControlFlags::empty(),
+        MTL_VISIBILITY_RESULT_MODE_DISABLED => None,
+        MTL_VISIBILITY_RESULT_MODE_BOOLEAN => Some(vk::QueryControlFlags::empty()),
         MTL_VISIBILITY_RESULT_MODE_COUNTING if gpu.occlusion_precise => {
-            vk::QueryControlFlags::PRECISE
+            Some(vk::QueryControlFlags::PRECISE)
         }
         MTL_VISIBILITY_RESULT_MODE_COUNTING => {
             // FIXME (ACCURACY): without occlusionQueryPrecise a count is only
             // guaranteed to be non-zero when a sample passed.
             gpu::trace_once("MTLVisibilityResultModeCounting counts imprecisely on this device");
-            vk::QueryControlFlags::empty()
+            Some(vk::QueryControlFlags::empty())
         }
-        _ => return gpu::trace(format!("setVisibilityResultMode: unknown mode {mode}")),
+        _ => {
+            gpu::trace(format!("setVisibilityResultMode: unknown mode {mode}"));
+            None
+        }
+    };
+    if let Some(flags) = flags
+        && command.occlusion.is_counting(offset, flags)
+    {
+        return;
+    }
+    command.occlusion.end(&gpu.device, command.command_buffer);
+    let Some(flags) = flags else {
+        return;
     };
     let Some(target) = encoder.visibility else {
         return gpu::trace_once(
@@ -576,6 +604,23 @@ fn build_shader() -> Result<Vec<u32>, rspirv::dr::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_same_offset_and_flags_are_already_counting() {
+        let empty = vk::QueryControlFlags::empty();
+        let precise = vk::QueryControlFlags::PRECISE;
+        let mut occlusion = Occlusion::default();
+        assert!(!occlusion.is_counting(0, empty));
+        let segment = Segment {
+            offset: 8,
+            pool: vk::QueryPool::null(),
+            query: 0,
+        };
+        occlusion.active = Some((segment, empty));
+        assert!(occlusion.is_counting(8, empty));
+        assert!(!occlusion.is_counting(16, empty));
+        assert!(!occlusion.is_counting(8, precise));
+    }
 
     #[test]
     fn the_summation_shader_is_one_compute_entry_point() {

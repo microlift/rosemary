@@ -5071,6 +5071,49 @@ fn visibility_results_keep_their_offsets_across_query_pools() {
     }
 }
 
+/// Setting the mode and offset already counting takes no new query, and the
+/// result still holds every counted draw.
+#[test]
+fn setting_the_same_visibility_result_again_keeps_the_query() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(fixture) = covering_draw(device) else {
+        return;
+    };
+    let results = results_buffer(device, 2, 0);
+    let pass = fixture.pass(results);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let render = render_encoder(command, pass);
+        fixture.bind(render);
+        let taken = || crate::encoder::queries_taken(command);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 0);
+        draw(render, 3);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 0);
+        draw(render, 3);
+        assert_eq!(taken(), 1, "the same mode and offset");
+        set_visibility_mode(render, VISIBILITY_COUNTING, 8);
+        draw(render, 3);
+        assert_eq!(taken(), 2, "another offset");
+        set_visibility_mode(render, VISIBILITY_DISABLED, 0);
+        draw(render, 3);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 8);
+        draw(render, 3);
+        assert_eq!(taken(), 3, "after disabling");
+        // An unknown mode ends the query, so this draw is not counted.
+        set_visibility_mode(render, 99, 8);
+        draw(render, 3);
+        send_void(render, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+    }
+    assert_eq!(result_at(results, 0), 2 * COVERING_SIZE * COVERING_SIZE);
+    assert_eq!(result_at(results, 1), 2 * COVERING_SIZE * COVERING_SIZE);
+}
+
 /// `MTLVisibilityResultTypeAccumulate` adds to the count already in the
 /// buffer rather than starting from zero.
 #[test]
