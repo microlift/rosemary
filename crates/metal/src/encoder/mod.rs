@@ -39,6 +39,8 @@ pub(crate) use pass::AttachmentDescriptor;
 pub(crate) use pass::RenderPassDescriptor;
 pub(crate) use queue::new_command_queue;
 pub(crate) use retire::Submission;
+#[cfg(test)]
+pub(crate) use visibility::queries_taken;
 
 use ash::vk;
 use metal_translate::ir::ResourceKind;
