@@ -6623,6 +6623,7 @@ pub mod audio {
     ///
     /// As [`open_playback`].
     pub unsafe fn open_recording_sized(
+        device: u32,
         spec: AudioSpec,
         frames: u32,
         callback: AudioStreamCallback,
@@ -6634,7 +6635,7 @@ pub mod audio {
         let value = std::ffi::CString::new(frames.to_string()).ok()?;
         super::video::set_hint(HINT_SAMPLE_FRAMES, &value);
         // SAFETY: the caller's obligation.
-        let stream = unsafe { open_recording(spec, callback, userdata) };
+        let stream = unsafe { open_recording(device, spec, callback, userdata) };
         if let Some(reset) = api().and_then(|a| a.SDL_ResetHint) {
             // SAFETY: a NUL-terminated name.
             unsafe { reset(HINT_SAMPLE_FRAMES.as_ptr()) };
@@ -6642,7 +6643,7 @@ pub mod audio {
         stream
     }
 
-    /// Open the default recording device, converting from whatever it runs at
+    /// Open a device from [`recording_devices`], converting from whatever it runs at
     /// to `spec`. Paused, as [`open_playback`]'s is.
     ///
     /// The callback is told when captured bytes have arrived in the stream,
@@ -6652,12 +6653,13 @@ pub mod audio {
     ///
     /// As [`open_playback`].
     pub unsafe fn open_recording(
+        device: u32,
         spec: AudioSpec,
         callback: AudioStreamCallback,
         userdata: *mut c_void,
     ) -> Option<AudioStream> {
         // SAFETY: the caller's obligation.
-        unsafe { open_device(DEFAULT_RECORDING, spec, callback, userdata) }
+        unsafe { open_device(device, spec, callback, userdata) }
     }
 
     /// # Safety
@@ -6703,28 +6705,41 @@ pub mod audio {
         unsafe { f(device, &mut spec, std::ptr::null_mut()) }.then_some(spec)
     }
 
-    /// Whether the host has anything to record from. The default recording
-    /// device opens whichever one that is, so only whether there is one matters.
-    pub fn has_recording_device() -> bool {
+    /// A physical or virtual input and the SDL id that opens that exact source.
+    pub struct RecordingDevice {
+        pub id: u32,
+        pub name: String,
+        pub spec: Option<AudioSpec>,
+    }
+
+    /// Enumerate without opening any recording streams.
+    pub fn recording_devices() -> Vec<RecordingDevice> {
         if !init_audio() {
-            return false;
+            return Vec::new();
         }
         let Some(api) = api() else {
-            return false;
+            return Vec::new();
         };
         let (Some(get), Some(free)) = (api.SDL_GetAudioRecordingDevices, api.SDL_free) else {
-            return false;
+            return Vec::new();
         };
         let mut count: c_int = 0;
-        // SAFETY: SDL writes the count and returns an array from its own
-        // allocator, freed below.
-        unsafe {
-            let ids = get(&mut count);
-            if !ids.is_null() {
-                free(ids.cast());
-            }
+        // SAFETY: a writable count and SDL's array of that many device ids.
+        let ids = unsafe { get(&mut count) };
+        if ids.is_null() {
+            return Vec::new();
         }
-        count > 0
+        let devices = unsafe { std::slice::from_raw_parts(ids, count.max(0) as usize) }
+            .iter()
+            .map(|&id| RecordingDevice {
+                id,
+                name: name_of(id).unwrap_or_else(|| format!("Input {id}")),
+                spec: format_of(id),
+            })
+            .collect();
+        // SAFETY: returned by SDL, and no references to its array remain.
+        unsafe { free(ids.cast()) };
+        devices
     }
 
     /// # Safety
