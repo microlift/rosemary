@@ -29,6 +29,10 @@ pub enum Refusal {
 /// `cls` must be a class this runtime allocated and has not yet registered, and `ctor`
 /// an `IMP` it installed for [`CONSTRUCT`] on that class.
 pub unsafe fn install(cls: Class, ctor: Imp, name: &str) -> Vec<Refusal> {
+    // The builtin runtime constructs what it allocates.
+    if host::adopts_guest_classes() {
+        return Vec::new();
+    }
     {
         let mut map = CONSTRUCTORS.write().unwrap_or_else(|e| e.into_inner());
         map.get_or_insert_with(HashMap::new)
@@ -188,6 +192,9 @@ mod tests {
 
         let name = host::c_string("RosemaryCxxProbe").expect("no NUL");
         let root = host::c_string("NSObject").expect("no NUL");
+        if host::adopts_guest_classes() {
+            return;
+        }
         // SAFETY: an ordinary class-pair construction, disposed below.
         unsafe {
             let ns = host::objc_getClass(root.as_ptr());

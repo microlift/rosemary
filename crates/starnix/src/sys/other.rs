@@ -3,6 +3,8 @@
 
 pub mod signal;
 
+pub(crate) use crate::sandbox::none as sandbox;
+
 /// No call reaches this process's memory through the kernel more directly
 /// than a pipe does.
 pub mod memory {
@@ -22,8 +24,9 @@ pub mod memory {
     pub(crate) use crate::memory::no_dma_buf as dma_buf;
 }
 
+use libc::os::error::ErrorExt;
+use libc::os::fd::RawFd;
 use std::io;
-use std::os::fd::RawFd;
 use std::path::PathBuf;
 
 use crate::process::{Audit, Descriptor, Footprint, Identity, Process, Region, Thread, Usage};
@@ -33,7 +36,7 @@ use crate::system::{CpuTicks, Memory, Swap};
 fn exists(pid: i32) -> bool {
     // SAFETY: signal zero only checks that the pid can be signalled.
     unsafe { libc::kill(pid, 0) == 0 }
-    || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    || io::Error::last_os_error().errno() == Some(libc::EPERM)
 }
 
 fn unsupported() -> io::Error {
@@ -72,8 +75,12 @@ pub fn command_line(_pid: i32) -> Option<Vec<u8>> {
     None
 }
 
-pub fn descriptors() -> io::Result<Vec<Descriptor>> {
+pub fn descriptors(_pid: i32) -> io::Result<Vec<Descriptor>> {
     Err(unsupported())
+}
+
+pub fn internet_socket(_pid: i32, _fd: i32) -> Option<crate::socket::InternetSocket> {
+    None
 }
 
 pub fn region_count(pid: i32) -> Option<u32> {
@@ -163,6 +170,10 @@ pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+pub fn reflink(_: &std::path::Path, _: &std::path::Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub fn errno_location() -> *mut libc::c_int {
     // SAFETY: takes no argument and returns this thread's own slot.
     unsafe { libc::__error() }
@@ -199,6 +210,10 @@ pub fn xattr_remove_path(_: &std::ffi::CStr, _: &std::ffi::CStr, _: bool) -> io:
 
 pub fn xattr_is_missing(_: &io::Error) -> bool {
     false
+}
+
+pub fn hardware_address(_name: &std::ffi::CStr) -> Option<[u8; 6]> {
+    None
 }
 
 pub fn link_medium(_name: &std::ffi::CStr) -> Option<crate::net::Link> {

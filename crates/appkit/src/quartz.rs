@@ -1031,6 +1031,18 @@ pub(crate) fn draw_pixels(
         return;
     };
     let state = state.current.clone();
+    draw_pixels_in(context, state, rect, width, height, bgra);
+}
+
+/// [`draw_pixels`] as if `state` were the context's.
+fn draw_pixels_in(
+    context: CFTypeRef,
+    state: GState,
+    rect: NSRect,
+    width: usize,
+    height: usize,
+    bgra: Vec<u8>,
+) {
     let rect = standard(rect);
     let Some(path) = rect_path(rect) else {
         return;
@@ -1300,6 +1312,7 @@ pub(crate) fn draw_glyphs(
     // Into base space, which is where a context's paths are drawn from.
     let to_base = state.current.text_matrix.then(state.current.ctm);
     let to_device = frame_of(context).map(|frame| frame.base);
+    let color = face.has_color_glyphs();
     let mut path = Elements::default();
     for (glyph, (x, y)) in glyphs.iter().zip(positions) {
         let at = CGAffineTransform {
@@ -1312,6 +1325,19 @@ pub(crate) fn draw_glyphs(
         let mut at = at.then(to_base);
         if let Some(base) = to_device {
             (at.tx, at.ty) = row_aligned_origin((at.tx, at.ty), at, base);
+        }
+        if color {
+            // Pictures ignore the drawing mode's colours, as Core Graphics' do.
+            if mode != TEXT_INVISIBLE
+                && let Some(state) = state_of(context)
+            {
+                let mut state = state.current.clone();
+                state.ctm = at;
+                let pixels = f64::from(units) * at.then(to_device.unwrap_or(IDENTITY)).d.abs();
+                if draw_glyph_image(context, state, face, *glyph, pixels) {
+                    continue;
+                }
+            }
         }
         crate::cgpath::glyph_outline(face.face(), *glyph, at, &mut path);
     }
@@ -1329,6 +1355,46 @@ pub(crate) fn draw_glyphs(
     if mode >= 4 {
         clip(context, &path, sk::FillRule::Winding);
     }
+}
+
+/// `kCGTextInvisible`.
+const TEXT_INVISIBLE: i32 = 3;
+
+/// Draw the picture that is `glyph`, with `state`'s transform mapping font
+/// units, at about `pixels` device pixels per em; false if it is an outline.
+fn draw_glyph_image(
+    context: CFTypeRef,
+    state: GState,
+    face: &crate::fonts::LoadedFace,
+    glyph: u16,
+    pixels: f64,
+) -> bool {
+    let pixels = pixels.ceil().clamp(1.0, f64::from(u16::MAX)) as u16;
+    let Some(image) = crate::fonts::glyph_image(face.face(), glyph, pixels) else {
+        return false;
+    };
+    let Some(bitmap) = crate::raster::decode(image.data) else {
+        return false;
+    };
+    let mut bgra = bitmap.premultiplied_bgra();
+    if image.mirrored {
+        for row in bgra.chunks_exact_mut(bitmap.bytes_per_row()) {
+            row.as_chunks_mut::<4>().0.reverse();
+        }
+    }
+    let rect = NSRect {
+        origin: NSPoint {
+            x: image.x,
+            y: image.y,
+        },
+        size: NSSize {
+            width: image.width,
+            height: image.height,
+        },
+    };
+    let (width, height) = (bitmap.width as usize, bitmap.height as usize);
+    draw_pixels_in(context, state, rect, width, height, bgra);
+    true
 }
 
 /// A glyph origin in base space, moved down onto the device pixel row below

@@ -11,6 +11,22 @@ use crate::vararg::{LONG_DOUBLE_DIFFERS, narrow_long_double};
 mod host {
     use std::ffi::{VaList, c_int};
 
+    // A wide character is 16 bits to Windows' own, so a native guest's call fails. An
+    // emulated guest's is formatted by `rosemary`, and does not come here.
+    #[cfg(windows)]
+    pub unsafe extern "C" fn vswscanf(_: *const u32, _: *const u32, _: VaList) -> c_int {
+        crate::errno::set(libc::ENOTSUP);
+        -1
+    }
+
+    /// As [`vswscanf`].
+    #[cfg(windows)]
+    pub unsafe extern "C" fn vswprintf(_: *mut u32, _: usize, _: *const u32, _: VaList) -> c_int {
+        crate::errno::set(libc::ENOTSUP);
+        -1
+    }
+
+    #[cfg(not(windows))]
     unsafe extern "C" {
         pub fn vswscanf(input: *const u32, format: *const u32, ap: VaList) -> c_int;
         pub fn vswprintf(out: *mut u32, n: usize, format: *const u32, ap: VaList) -> c_int;

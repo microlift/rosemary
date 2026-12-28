@@ -229,7 +229,8 @@ mod tests {
     fn send<R>(receiver: Id, selector: &str) -> R {
         // SAFETY: each test names a selector returning `R` with no arguments.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> R = std::mem::transmute(objc::msg::entry());
+            let f: unsafe extern "C" fn(Id, Sel) -> R =
+                std::mem::transmute(objc::msg::entry_returning::<R>());
             f(receiver, objc::sel::get(selector))
         }
     }

@@ -8,7 +8,11 @@ license.workspace = true
 [dependencies]
 owned_ttf_parser.workspace = true
 ab_glyph_rasterizer.workspace = true
+memmap2.workspace = true
 rust-fontconfig.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry"] }
 
 [lints]
 workspace = true

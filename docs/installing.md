@@ -38,6 +38,10 @@ brew install sdl3
 
 The archives are signed ad hoc, so clear the quarantine after extracting with `xattr -dr com.apple.quarantine Rosemary`, then run `Rosemary/bin/rosemary`. The README inside has the details.
 
+## Windows
+
+There are no Windows releases yet. [windows.md](windows.md) covers building Rosemary for Windows, running it there or under Wine, and what does not work.
+
 ## Nix
 
 Rosemary ships a flake for `x86_64-linux`, `aarch64-linux`, `x86_64-darwin`, and `aarch64-darwin`. It exposes `packages.<system>.default` (alias `rosemary`) and a Home Manager module. There is no overlay or NixOS module.

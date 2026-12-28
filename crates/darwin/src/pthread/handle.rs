@@ -194,7 +194,9 @@ pub unsafe extern "C" fn pthread_equal(a: u64, b: u64) -> i32 {
 mod tests {
     use super::*;
 
+    /// Windows' handle is a number and not a pointer to anything.
     #[test]
+    #[cfg(unix)]
     fn a_cleanup_push_through_pthread_self_leaves_the_host_thread_alone() {
         // SAFETY: always callable; the handle is pointer-sized.
         let host: u64 = unsafe { core::mem::transmute_copy(&libc::pthread_self()) };

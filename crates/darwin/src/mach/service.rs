@@ -165,7 +165,7 @@ fn stack_top(tid: i32) -> Option<usize> {
 ///
 /// `top` is the 16-byte-aligned top of a stack nothing else is using, big
 /// enough for `body`, which must not unwind.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(unix, target_arch = "x86_64"))]
 #[unsafe(naked)]
 unsafe extern "C" fn on_stack(
     _argument: *mut c_void,
@@ -207,9 +207,10 @@ unsafe extern "C" fn on_stack(
 }
 
 /// Run `body(argument)` on this thread's service stack, or on the stack it is
-/// on when no service stack can be had.
+/// on when no service stack can be had. Windows has the first of a thread in its
+/// own records, and delivers a signal between calls, not on a stack about to end.
 fn on_service_stack(body: extern "C" fn(*mut c_void), argument: *mut c_void) {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(unix)]
     if let Some(top) = stack_top(crate::pthread::id() as i32) {
         // Already on it: a thread parked by its task's suspension takes the
         // signal again, nested, and the outer frames are still live up there.
@@ -452,9 +453,9 @@ fn code(rc: i32) -> Outcome {
 }
 
 fn send_all(fd: i32, mut bytes: &[u8]) -> Result<(), Broken> {
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", windows, target_os = "freebsd"))]
     const FLAGS: i32 = libc::MSG_NOSIGNAL;
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "freebsd")))]
     const FLAGS: i32 = 0;
     while !bytes.is_empty() {
         // SAFETY: a live buffer of the stated length.
@@ -516,6 +517,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn work_runs_on_the_threads_service_stack_and_returns() {
         let tid = crate::pthread::id() as i32;
         let top = stack_top(tid).unwrap();

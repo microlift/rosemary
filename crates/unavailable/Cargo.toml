@@ -1,0 +1,15 @@
+[package]
+name = "unavailable"
+description = "Frameworks whose service no supported host offers, answering that it is not there"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+exports.workspace = true
+corefoundation.workspace = true
+coretext.workspace = true
+appkit.workspace = true
+
+[lints]
+workspace = true

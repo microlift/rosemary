@@ -465,10 +465,18 @@ unsafe extern "C" fn set_user_activity(receiver: Id, _sel: Sel, activity: Id) {
     objc::arc::set_associated_with_policy(receiver, key, activity, RETAIN);
 }
 
+unsafe extern "C" fn ignored_coder(_receiver: Id, _sel: Sel, _coder: Id) {}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSResponder").expect("declared before its methods");
     methods!(class, {
         "userActivity" => user_activity, c"@16@0:8";
+        // Kept for the program; there is no Touch Bar to show it on.
+        "touchBar" => crate::props::get_object, c"@16@0:8";
+        "setTouchBar:" => crate::props::set_retained, c"v24@0:8@16";
+        // No state is saved for a next launch, so there is none to add to.
+        "encodeRestorableStateWithCoder:" => ignored_coder, c"v24@0:8@16";
+        "restoreStateWithCoder:" => ignored_coder, c"v24@0:8@16";
         "setUserActivity:" => set_user_activity, c"v24@0:8@16";
         "menu" => menu, c"@16@0:8";
         "setMenu:" => set_menu, c"v24@0:8@16";

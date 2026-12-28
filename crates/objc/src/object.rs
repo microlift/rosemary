@@ -64,7 +64,31 @@ fn allocate_instance(class: &'static Class, extra: usize, zeroed: bool) -> Id {
     // debug tail when enabled.
     unsafe { crate::debug::allocated(memory, class, size) };
     crate::census::allocated(class);
+    if class.constructs() {
+        // SAFETY: the zeroed instance made above.
+        unsafe { construct_instance(memory, class) };
+    }
     memory
+}
+
+/// Run every `.cxx_construct` of `object`'s classes, the root's first, as
+/// Apple's `class_createInstance` does.
+///
+/// # Safety
+///
+/// `object` must be a zeroed instance of `class`.
+unsafe fn construct_instance(object: Id, class: &'static Class) {
+    let construct = crate::sel::get(crate::class::CONSTRUCT);
+    let chain: Vec<_> = class.chain().collect();
+    for method in chain.iter().rev().filter_map(|c| c.own_method(construct)) {
+        // SAFETY: `.cxx_construct` is `id (*)(id, SEL)`, compiled for the ivars
+        // of a class `object` is an instance of.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, crate::sel::Sel) -> Id =
+                std::mem::transmute(method.implementation());
+            f(object, construct);
+        }
+    }
 }
 
 /// Run every `.cxx_destruct` of `object`'s classes, nearest first, as Apple's

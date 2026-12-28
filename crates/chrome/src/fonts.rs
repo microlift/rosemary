@@ -1,7 +1,7 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use owned_ttf_parser::{AsFaceRef, FaceMut, OwnedFace};
+use owned_ttf_parser::{Face, GlyphId, Tag};
 use rust_fontconfig::{FcFontCache, FcPattern, GenericFamily, OwnedFontSource, PatternMatch};
 
 /// One face a family offers.
@@ -14,11 +14,30 @@ pub struct FaceInfo {
     pub index: u32,
     /// OpenType `usWeightClass`: 400 regular, 700 bold.
     pub weight: u16,
+    /// OpenType `usWidthClass`: 3 condensed, [`NORMAL_WIDTH`], 7 expanded.
+    pub width: u16,
     pub italic: bool,
     pub monospace: bool,
 }
 
+impl FaceInfo {
+    /// The file the face is in, unless it is only in memory.
+    pub fn file(&self) -> Option<&str> {
+        (!self.path.starts_with(IN_MEMORY_PREFIX)).then_some(self.path.as_str())
+    }
+}
+
+/// The `usWidthClass` of a face that is neither condensed nor expanded.
+pub const NORMAL_WIDTH: u16 = 5;
+
 static REGISTERED: Mutex<Vec<FaceInfo>> = Mutex::new(Vec::new());
+
+/// Fonts a program supplied as bytes, by the path that stands for each. They
+/// have no file because a sandboxed program may have nowhere to write one.
+static IN_MEMORY: Mutex<BTreeMap<String, Arc<[u8]>>> = Mutex::new(BTreeMap::new());
+
+/// Before the hash of an in-memory font's bytes. No file has such a path.
+const IN_MEMORY_PREFIX: &str = "/dev/null/rosemary-font-";
 
 /// The host's font cache, scanned once.
 fn system_cache() -> &'static FcFontCache {
@@ -26,14 +45,30 @@ fn system_cache() -> &'static FcFontCache {
     CACHE.get_or_init(build_cache)
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "windows",
-    target_os = "android"
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 fn build_cache() -> FcFontCache {
     FcFontCache::build()
+}
+
+/// rust-fontconfig looks in Windows' own font folders, and a font can be installed from
+/// anywhere: all of Wine's are.
+#[cfg(windows)]
+fn build_cache() -> FcFontCache {
+    let cache = FcFontCache::build();
+    let known: std::collections::HashSet<String> = cache
+        .list()
+        .iter()
+        .filter_map(|(_, id)| match cache.get_font_by_id(id) {
+            Some(OwnedFontSource::Disk(font)) => Some(font.path.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    for path in crate::installed::fonts() {
+        if !known.contains(&path.to_ascii_lowercase()) {
+            add_file(&cache, std::path::Path::new(&path));
+        }
+    }
+    cache
 }
 
 /// rust-fontconfig only scans the hosts above, so parse the usual Unix font
@@ -45,7 +80,7 @@ fn build_cache() -> FcFontCache {
     target_os = "android"
 )))]
 fn build_cache() -> FcFontCache {
-    use rust_fontconfig::{FcFallbackConfig, FcFontPath, OperatingSystem};
+    use rust_fontconfig::{FcFallbackConfig, OperatingSystem};
     let os = OperatingSystem::current();
     let cache = FcFontCache::default().with_fallback_config(FcFallbackConfig::os_defaults(os));
     let mut pending = rust_fontconfig::config::font_directories(os);
@@ -54,29 +89,31 @@ fn build_cache() -> FcFontCache {
             continue;
         };
         for path in entries.flatten().map(|entry| entry.path()) {
-            if path.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let path = path.to_string_lossy();
-            for (pattern, font) in
-                rust_fontconfig::FcParseFontBytes(&bytes, &path).unwrap_or_default()
-            {
-                cache.insert_builder_font(
-                    pattern,
-                    FcFontPath {
-                        path: path.to_string(),
-                        font_index: font.font_index,
-                        bytes_hash: 0,
-                    },
-                );
+            match path.is_dir() {
+                true => pending.push(path),
+                false => add_file(&cache, &path),
             }
         }
     }
     cache
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
+fn add_file(cache: &FcFontCache, path: &std::path::Path) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let path = path.to_string_lossy();
+    for (pattern, font) in rust_fontconfig::FcParseFontBytes(&bytes, &path).unwrap_or_default() {
+        cache.insert_builder_font(
+            pattern,
+            rust_fontconfig::FcFontPath {
+                path: path.to_string(),
+                font_index: font.font_index,
+                bytes_hash: 0,
+            },
+        );
+    }
 }
 
 /// The host's faces, listed once.
@@ -89,14 +126,19 @@ fn system_faces() -> &'static [FaceInfo] {
             let Some(OwnedFontSource::Disk(path)) = cache.get_font_by_id(&id) else {
                 continue;
             };
-            let Some(face) = face_from_pattern(&pattern, &path.path, path.font_index) else {
+            let Some(mut face) = face_from_pattern(&pattern, &path.path, path.font_index) else {
                 continue;
             };
             // The cache maps the file, so this touches only the tables read.
-            let instances = cache
-                .get_font_bytes(&id)
-                .map(|bytes| named_instances(bytes.as_slice(), &face))
-                .unwrap_or_default();
+            let bytes = cache.get_font_bytes(&id);
+            let bytes = bytes.as_ref().map_or(&[][..], |bytes| bytes.as_slice());
+            // rust-fontconfig takes a face's first name, whatever its language.
+            if let Ok(parsed) = Face::parse(bytes, face.index)
+                && let Some(family) = english_name(&parsed, &FAMILY_NAMES)
+            {
+                face.family = family;
+            }
+            let instances = named_instances(bytes, &face);
             faces.push(face);
             faces.extend(instances);
         }
@@ -118,20 +160,56 @@ fn face_from_pattern(pattern: &FcPattern, path: &str, index: usize) -> Option<Fa
         .preferred_family
         .clone()
         .or_else(|| pattern.family.clone())?;
+    let style = metadata
+        .preferred_subfamily
+        .clone()
+        .or_else(|| metadata.font_subfamily.clone())
+        .unwrap_or_else(|| "Regular".to_string());
     Some(FaceInfo {
         family,
-        style: metadata
-            .preferred_subfamily
-            .clone()
-            .or_else(|| metadata.font_subfamily.clone())
-            .unwrap_or_else(|| "Regular".to_string()),
         postscript: metadata.postscript_name.clone().unwrap_or_default(),
         path: path.to_string(),
         index: u32::try_from(index).ok()?,
         weight: pattern.weight as u16,
+        width: pattern.stretch as u16,
         // fontconfig's slant counts oblique faces as italic too.
-        italic: pattern.italic == PatternMatch::True || pattern.oblique == PatternMatch::True,
+        italic: pattern.italic == PatternMatch::True
+            || pattern.oblique == PatternMatch::True
+            || is_italic_style(&style),
         monospace: pattern.monospace == PatternMatch::True,
+        style,
+    })
+}
+
+const FAMILY_NAMES: [u16; 2] = [
+    owned_ttf_parser::name_id::TYPOGRAPHIC_FAMILY,
+    owned_ttf_parser::name_id::FAMILY,
+];
+
+/// Some faces, Avenir Next's among them, are only marked italic by name.
+fn is_italic_style(style: &str) -> bool {
+    style.contains("Italic") || style.contains("Oblique")
+}
+
+/// The English name `face` records under the first of `ids` it has.
+fn english_name(face: &Face<'_>, ids: &[u16]) -> Option<String> {
+    const MAC_ROMAN: u16 = 0;
+    const MAC_ENGLISH: u16 = 0;
+    ids.iter().find_map(|id| {
+        let named = || face.names().into_iter().filter(|name| name.name_id == *id);
+        let windows = named()
+            .filter(|name| name.language() == owned_ttf_parser::Language::English_UnitedStates)
+            .find_map(|name| name.to_string());
+        windows.or_else(|| {
+            named()
+                .filter(|name| {
+                    name.platform_id == owned_ttf_parser::PlatformId::Macintosh
+                        && name.encoding_id == MAC_ROMAN
+                        && name.language_id == MAC_ENGLISH
+                        && name.name.is_ascii()
+                })
+                .find_map(|name| String::from_utf8(name.name.to_vec()).ok())
+        })
     })
 }
 
@@ -144,14 +222,33 @@ pub fn all_faces() -> Vec<FaceInfo> {
 
 /// Read the faces in a font file and make them available by family.
 pub fn register_file(path: &str) -> Vec<FaceInfo> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let count = owned_ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
+    match std::fs::read(path) {
+        Ok(bytes) => register(&bytes, path),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// [`register_file`], for a font that is only in memory. The same bytes are
+/// kept once.
+pub fn register_bytes(bytes: &[u8]) -> Vec<FaceInfo> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let path = format!("{IN_MEMORY_PREFIX}{:016x}", hasher.finish());
+    let faces = register(bytes, &path);
+    if !faces.is_empty() {
+        let mut fonts = IN_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        fonts.entry(path).or_insert_with(|| Arc::from(bytes));
+    }
+    faces
+}
+
+fn register(bytes: &[u8], path: &str) -> Vec<FaceInfo> {
+    let count = owned_ttf_parser::fonts_in_collection(bytes).unwrap_or(1);
     let faces: Vec<FaceInfo> = (0..count)
-        .filter_map(|index| describe(&bytes, index, path))
+        .filter_map(|index| describe(bytes, index, path))
         .flat_map(|face| {
-            let instances = named_instances(&bytes, &face);
+            let instances = named_instances(bytes, &face);
             std::iter::once(face).chain(instances)
         })
         .collect();
@@ -167,25 +264,29 @@ pub fn register_file(path: &str) -> Vec<FaceInfo> {
 fn describe(bytes: &[u8], index: u32, path: &str) -> Option<FaceInfo> {
     let face = owned_ttf_parser::Face::parse(bytes, index).ok()?;
     let name = |ids: &[u16]| {
-        ids.iter().find_map(|id| {
-            face.names()
-                .into_iter()
-                .filter(|name| name.name_id == *id && name.is_unicode())
-                .find_map(|name| name.to_string())
+        english_name(&face, ids).or_else(|| {
+            ids.iter().find_map(|id| {
+                face.names()
+                    .into_iter()
+                    .filter(|name| name.name_id == *id && name.is_unicode())
+                    .find_map(|name| name.to_string())
+            })
         })
     };
     use owned_ttf_parser::name_id;
-    let family = name(&[name_id::TYPOGRAPHIC_FAMILY, name_id::FAMILY])?;
+    let family = name(&FAMILY_NAMES)?;
+    let style = name(&[name_id::TYPOGRAPHIC_SUBFAMILY, name_id::SUBFAMILY])
+        .unwrap_or_else(|| "Regular".to_string());
     Some(FaceInfo {
         family,
-        style: name(&[name_id::TYPOGRAPHIC_SUBFAMILY, name_id::SUBFAMILY])
-            .unwrap_or_else(|| "Regular".to_string()),
         postscript: name(&[name_id::POST_SCRIPT_NAME]).unwrap_or_default(),
         path: path.to_string(),
         index,
         weight: face.weight().to_number(),
-        italic: face.is_italic(),
+        width: face.width().to_number(),
+        italic: face.is_italic() || is_italic_style(&style),
         monospace: face.is_monospaced(),
+        style,
     })
 }
 
@@ -238,9 +339,9 @@ fn named_instances(bytes: &[u8], base: &FaceInfo) -> Vec<FaceInfo> {
                     weight: coordinate(b"wght").map_or(base.weight, |weight| {
                         weight.round().clamp(1.0, 1000.0) as u16
                     }),
+                    width: base.width,
                     italic: base.italic
-                        || style.contains("Italic")
-                        || style.contains("Oblique")
+                        || is_italic_style(&style)
                         || coordinate(b"ital").is_some_and(|value| value >= 0.5)
                         || coordinate(b"slnt").is_some_and(|value| value != 0.0),
                     monospace: base.monospace,
@@ -331,7 +432,13 @@ pub fn resolve(family: &str, weight: u16, italic: bool) -> Option<FaceInfo> {
                     || face.postscript.eq_ignore_ascii_case(family)
             })
             .min_by_key(|face| {
-                (u32::from(face.italic != italic) * 1000) + u32::from(face.weight.abs_diff(weight))
+                (
+                    face.italic != italic,
+                    face.width.abs_diff(NORMAL_WIDTH),
+                    face.weight.abs_diff(weight),
+                    // A family's ornaments can share its regular's traits.
+                    face.style != "Regular",
+                )
             })
             .cloned()
     };
@@ -373,87 +480,282 @@ pub fn default_family(monospace: bool) -> Option<String> {
     })
 }
 
+/// What a face is read from.
+enum Source {
+    Mapped(memmap2::Mmap),
+    InMemory(Arc<[u8]>),
+}
+
+impl Source {
+    fn open(path: &str) -> Option<Source> {
+        if path.starts_with(IN_MEMORY_PREFIX) {
+            let fonts = IN_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+            return fonts.get(path).cloned().map(Source::InMemory);
+        }
+        let file = std::fs::File::open(path).ok()?;
+        // SAFETY: installed fonts are replaced rather than rewritten in place.
+        unsafe { memmap2::Mmap::map(&file) }
+            .ok()
+            .map(Source::Mapped)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Source::Mapped(map) => map,
+            Source::InMemory(bytes) => bytes,
+        }
+    }
+}
+
 pub struct LoadedFace {
-    face: OwnedFace,
+    /// Borrows from `_source`, so it is only lent out for as long as `self` lives.
+    face: Face<'static>,
+    apple_emoji: bool,
+    _source: Source,
 }
 
 impl LoadedFace {
-    pub fn face(&self) -> &owned_ttf_parser::Face<'_> {
-        self.face.as_face_ref()
+    fn map(path: &str, index: u32) -> Option<LoadedFace> {
+        let source = Source::open(path)?;
+        let bytes = source.bytes();
+        // SAFETY: the bytes do not move, and outlive the face beside them.
+        let bytes: &'static [u8] =
+            unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+        let face = Face::parse(bytes, index).ok()?;
+        let apple_emoji = face.names().into_iter().any(|name| {
+            name.name_id == owned_ttf_parser::name_id::POST_SCRIPT_NAME
+                // Its only records are Mac Roman, which `to_string` refuses.
+                && name.name == APPLE_COLOR_EMOJI
+        });
+        Some(LoadedFace {
+            face,
+            apple_emoji,
+            _source: source,
+        })
     }
+
+    pub fn face(&self) -> &Face<'_> {
+        &self.face
+    }
+
+    /// Whether this is the emoji font Core Text enlarges at text sizes.
+    pub fn is_apple_emoji(&self) -> bool {
+        self.apple_emoji
+    }
+
+    /// Whether some glyphs are pictures rather than outlines.
+    pub fn has_color_glyphs(&self) -> bool {
+        let tables = self.face.tables();
+        tables.sbix.is_some() || tables.cbdt.is_some() || tables.colr.is_some()
+    }
+}
+
+/// The PostScript name of macOS's emoji font.
+const APPLE_COLOR_EMOJI: &[u8] = b"AppleColorEmoji";
+
+/// A glyph that is an encoded picture, placed in font units, y up.
+pub struct GlyphImage<'a> {
+    pub data: &'a [u8],
+    /// Shown mirrored left to right.
+    pub mirrored: bool,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// The picture of `glyph` best suited to `pixels_per_em`, if it is one.
+pub fn glyph_image<'a>(
+    face: &'a Face<'_>,
+    glyph: u16,
+    pixels_per_em: u16,
+) -> Option<GlyphImage<'a>> {
+    if let Some(table) = face.raw_face().table(Tag::from_bytes(b"sbix")) {
+        return sbix_image(face, table, glyph, pixels_per_em);
+    }
+    let image = face.glyph_raster_image(GlyphId(glyph), pixels_per_em)?;
+    if image.format != owned_ttf_parser::RasterImageFormat::PNG {
+        return None;
+    }
+    let unit = f64::from(face.units_per_em()) / f64::from(image.pixels_per_em.max(1));
+    Some(GlyphImage {
+        data: image.data,
+        mirrored: false,
+        x: f64::from(image.x) * unit,
+        y: f64::from(image.y) * unit,
+        width: f64::from(image.width) * unit,
+        height: f64::from(image.height) * unit,
+    })
+}
+
+fn be16(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(*data.get(at..)?.first_chunk()?))
+}
+
+fn be32(data: &[u8], at: usize) -> Option<usize> {
+    usize::try_from(u32::from_be_bytes(*data.get(at..)?.first_chunk()?)).ok()
+}
+
+/// A glyph of an `sbix` table. ttf-parser reads these too, but not the `flip`
+/// type, which Apple's emoji use for a picture facing the other way.
+fn sbix_image<'a>(
+    face: &Face<'_>,
+    table: &'a [u8],
+    glyph: u16,
+    pixels_per_em: u16,
+) -> Option<GlyphImage<'a>> {
+    /// More references than this from one glyph to another are a cycle.
+    const MAX_REFERENCES: usize = 4;
+    const STRIKES: usize = 8;
+    const GLYPH_OFFSETS: usize = 4;
+    const GLYPH_HEADER: usize = 8;
+
+    let strikes: Vec<(u16, &'a [u8])> = (0..be32(table, 4)?)
+        .map_while(|index| {
+            let strike = table.get(be32(table, STRIKES + index * 4)?..)?;
+            Some((be16(strike, 0)?, strike))
+        })
+        .collect();
+    let (ppem, strike) = strikes
+        .iter()
+        .filter(|(ppem, _)| *ppem >= pixels_per_em)
+        .min_by_key(|(ppem, _)| *ppem)
+        .or_else(|| strikes.iter().max_by_key(|(ppem, _)| *ppem))?;
+    let mut source = glyph;
+    let mut mirrored = false;
+    for _ in 0..MAX_REFERENCES {
+        if source >= face.number_of_glyphs() {
+            return None;
+        }
+        let offset = GLYPH_OFFSETS + usize::from(source) * 4;
+        let entry = strike.get(be32(strike, offset)?..be32(strike, offset + 4)?)?;
+        let data = entry.get(GLYPH_HEADER..)?;
+        match entry.get(4..GLYPH_HEADER)? {
+            b"dupe" => source = be16(data, 0)?,
+            b"flip" => {
+                source = be16(data, 0)?;
+                mirrored = !mirrored;
+            }
+            b"png " => {
+                // The dimensions follow the signature and the `IHDR` header.
+                let (width, height) = (be32(data, 16)?, be32(data, 20)?);
+                let (left, bottom) = glyph_corner(face, glyph).unwrap_or((0, 0));
+                let unit = f64::from(face.units_per_em()) / f64::from((*ppem).max(1));
+                return Some(GlyphImage {
+                    data,
+                    mirrored,
+                    x: f64::from(left) + f64::from(be16(entry, 0)? as i16) * unit,
+                    y: f64::from(bottom) + f64::from(be16(entry, 2)? as i16) * unit,
+                    width: width as f64 * unit,
+                    height: height as f64 * unit,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The bottom left of the box a `glyf` entry declares, which an `sbix` picture
+/// is placed from even where the entry has no contours.
+fn glyph_corner(face: &Face<'_>, glyph: u16) -> Option<(i16, i16)> {
+    let raw = face.raw_face();
+    let loca = raw.table(Tag::from_bytes(b"loca"))?;
+    let glyf = raw.table(Tag::from_bytes(b"glyf"))?;
+    let at = usize::from(glyph);
+    let (start, end) = match face.tables().head.index_to_location_format {
+        owned_ttf_parser::head::IndexToLocationFormat::Short => (
+            usize::from(be16(loca, at * 2)?) * 2,
+            usize::from(be16(loca, at * 2 + 2)?) * 2,
+        ),
+        owned_ttf_parser::head::IndexToLocationFormat::Long => {
+            (be32(loca, at * 4)?, be32(loca, at * 4 + 4)?)
+        }
+    };
+    let entry = glyf.get(start..end)?;
+    Some((be16(entry, 2)? as i16, be16(entry, 4)? as i16))
 }
 
 // Enumeration asks for every installed face, including every named instance
-// of large collections. Keep only a working set, not a file copy per face for
-// the lifetime of each guest process. Callers' Arcs survive cache eviction.
-const FACE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+// of large collections. Keep only a working set of mappings, not all of them
+// for the lifetime of each guest process. Callers' Arcs survive eviction.
 const FACE_CACHE_ENTRIES: usize = 128;
 
-type FaceKey = (String, u32);
+/// A position on one variation axis: its tag and value.
+pub type Variation = (u32, f32);
+
+struct FaceKey {
+    path: String,
+    index: u32,
+    variations: Vec<Variation>,
+}
+
 struct FaceCache<T> {
-    entries: VecDeque<(FaceKey, Arc<T>, usize)>,
-    bytes: usize,
-    budget: usize,
+    entries: VecDeque<(FaceKey, Arc<T>)>,
+    limit: usize,
 }
 
 impl<T> FaceCache<T> {
-    fn new(budget: usize) -> Self {
+    fn new(limit: usize) -> Self {
         Self {
             entries: VecDeque::new(),
-            bytes: 0,
-            budget,
+            limit,
         }
     }
 
-    fn get(&mut self, path: &str, index: u32) -> Option<Arc<T>> {
+    fn get(&mut self, path: &str, index: u32, variations: &[Variation]) -> Option<Arc<T>> {
         // Used faces move to the back, so the one asked for is usually there.
-        let position = self
-            .entries
-            .iter()
-            .rposition(|(key, _, _)| key.1 == index && key.0 == path)?;
+        let position = self.entries.iter().rposition(|(key, _)| {
+            key.index == index && key.path == path && key.variations == variations
+        })?;
         let entry = self.entries.remove(position)?;
         let face = Arc::clone(&entry.1);
         self.entries.push_back(entry);
         Some(face)
     }
 
-    fn insert(&mut self, key: FaceKey, face: Arc<T>, bytes: usize) {
-        if bytes > self.budget {
-            return;
+    fn insert(&mut self, key: FaceKey, face: Arc<T>) {
+        while self.entries.len() >= self.limit {
+            self.entries.pop_front();
         }
-        while self.bytes > self.budget - bytes || self.entries.len() >= FACE_CACHE_ENTRIES {
-            if let Some((_, _, size)) = self.entries.pop_front() {
-                self.bytes -= size;
-            }
-        }
-        self.bytes += bytes;
-        self.entries.push_back((key, face, bytes));
+        self.entries.push_back((key, face));
     }
 }
 
 /// The parsed face at `path` and `index`, from a bounded working-set cache.
 pub fn load(path: &str, index: u32) -> Option<Arc<LoadedFace>> {
+    load_varied(path, index, &[])
+}
+
+/// [`load`], with a variable face moved to `variations`.
+pub fn load_varied(path: &str, index: u32, variations: &[Variation]) -> Option<Arc<LoadedFace>> {
     static CACHE: Mutex<Option<FaceCache<LoadedFace>>> = Mutex::new(None);
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = guard.get_or_insert_with(|| FaceCache::new(FACE_CACHE_BYTES));
-    if let Some(face) = cache.get(path, index) {
+    let cache = guard.get_or_insert_with(|| FaceCache::new(FACE_CACHE_ENTRIES));
+    if let Some(face) = cache.get(path, index, variations) {
         return Some(face);
     }
-    let bytes = std::fs::read(path).ok()?;
-    let size = bytes.len();
     // The high half picks a variable font's named instance, which
     // ttf-parser only knows as a set of axis coordinates.
-    let mut face = OwnedFace::from_vec(bytes, index & 0xffff).ok()?;
+    let mut loaded = LoadedFace::map(path, index & 0xffff)?;
     if let Some(instance) = (index >> 16).checked_sub(1) {
-        let instance = fvar_instances(face.as_face_ref())
+        let instance = fvar_instances(&loaded.face)
             .into_iter()
             .nth(usize::try_from(instance).ok()?)?;
         for (axis, value) in instance.coordinates {
-            face.set_variation(axis, value);
+            loaded.face.set_variation(axis, value);
         }
     }
-    let face = Arc::new(LoadedFace { face });
-    cache.insert((path.to_string(), index), Arc::clone(&face), size);
+    for &(axis, value) in variations {
+        loaded.face.set_variation(Tag(axis), value);
+    }
+    let face = Arc::new(loaded);
+    let key = FaceKey {
+        path: path.to_string(),
+        index,
+        variations: variations.to_vec(),
+    };
+    cache.insert(key, Arc::clone(&face));
     Some(face)
 }
 
@@ -582,38 +884,51 @@ pub fn rasterize(
 mod tests {
     use super::*;
 
+    fn key(path: &str, index: u32) -> FaceKey {
+        FaceKey {
+            path: path.to_string(),
+            index,
+            variations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn loads_a_font_from_memory() {
+        let installed = system_faces().first().expect("a host font");
+        let bytes = std::fs::read(&installed.path).expect("its file");
+        let registered = register_bytes(&bytes);
+        let face = registered.first().expect("a face");
+        assert_eq!(face.file(), None);
+        assert!(load(&face.path, face.index).is_some());
+    }
+
     #[test]
     fn enumeration_releases_old_faces_but_keeps_borrowed_faces_alive() {
-        let mut cache = FaceCache::new(8);
+        let mut cache = FaceCache::new(2);
         let first = Arc::new(vec![1u8; 4]);
         let weak = Arc::downgrade(&first);
-        cache.insert(("collection".into(), 0), first.clone(), 4);
+        cache.insert(key("collection", 0), first.clone());
         for index in 1..100 {
             let face = Arc::new(vec![index as u8; 4]);
-            cache.insert(("collection".into(), index), face, 4);
-            assert!(cache.bytes <= 8);
+            cache.insert(key("collection", index), face);
+            assert!(cache.entries.len() <= 2);
         }
-        assert!(cache.get("collection", 0).is_none());
+        assert!(cache.get("collection", 0, &[]).is_none());
         assert_eq!(&*first, &[1; 4]);
         drop(first);
         assert!(weak.upgrade().is_none());
     }
 
     #[test]
-    fn recently_used_faces_survive_eviction_and_oversized_faces_are_not_retained() {
-        let mut cache = FaceCache::new(8);
+    fn recently_used_faces_survive_eviction() {
+        let mut cache = FaceCache::new(2);
         for index in 0..2 {
-            cache.insert(("font".into(), index), Arc::new(index), 4);
+            cache.insert(key("font", index), Arc::new(index));
         }
-        let first = cache.get("font", 0).unwrap();
-        cache.insert(("font".into(), 2), Arc::new(2), 4);
-        assert!(Arc::ptr_eq(&first, &cache.get("font", 0).unwrap()));
-        assert!(cache.get("font", 1).is_none());
-        let large = Arc::new(3);
-        let weak = Arc::downgrade(&large);
-        cache.insert(("large".into(), 0), large, 9);
-        assert!(weak.upgrade().is_none());
-        assert_eq!(cache.bytes, 8);
+        let first = cache.get("font", 0, &[]).unwrap();
+        cache.insert(key("font", 2), Arc::new(2));
+        assert!(Arc::ptr_eq(&first, &cache.get("font", 0, &[]).unwrap()));
+        assert!(cache.get("font", 1, &[]).is_none());
     }
 
     #[test]
@@ -689,5 +1004,22 @@ mod tests {
             rasterize(&square, |x, y| (x + 3.0, y + 5.0)).expect("coverage");
         assert_eq!((left, top, width), (3, 6, 2));
         assert!(coverage.iter().all(|value| (value - 1.0).abs() < 1e-3));
+    }
+
+    /// Expected members are the ones Core Text gives for each family.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_family_resolves_to_its_upright_member_of_normal_width() {
+        for (family, member) in [
+            ("Futura", "Futura-Medium"),
+            ("Hoefler Text", "HoeflerText-Regular"),
+            ("American Typewriter", "AmericanTypewriter"),
+            ("Avenir Next", "AvenirNext-Regular"),
+            ("Papyrus", "Papyrus"),
+            ("Geeza Pro", "GeezaPro"),
+        ] {
+            let face = resolve(family, 400, false).expect("macOS has fonts");
+            assert_eq!(face.postscript, member, "{family}");
+        }
     }
 }

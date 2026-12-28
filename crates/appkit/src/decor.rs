@@ -161,7 +161,8 @@ pub(crate) struct Facts {
     pub closable: bool,
     pub miniaturizable: bool,
     pub resizable: bool,
-    pub panel: bool,
+    /// A window with no menu bar of its own.
+    pub menuless: bool,
     pub fullscreen: bool,
     /// Drawn as the full-screen reveal, as if the window were not full screen.
     pub revealed: bool,
@@ -184,25 +185,25 @@ pub(crate) struct Facts {
 pub(crate) fn inset_for(
     config: Config,
     titled: bool,
-    panel: bool,
+    menuless: bool,
     fullscreen: bool,
     full_size: bool,
 ) -> f64 {
     match titled && !fullscreen {
-        true => chrome_height(config, panel, false, full_size),
+        true => chrome_height(config, menuless, false, full_size),
         false => 0.0,
     }
 }
 
 /// The height of a titled window's chrome, drawn above its content or, when
 /// `revealed`, over a full-screen window.
-fn chrome_height(config: Config, panel: bool, revealed: bool, full_size: bool) -> f64 {
+fn chrome_height(config: Config, menuless: bool, revealed: bool, full_size: bool) -> f64 {
     let theme = theme();
     let titlebar = match config.decorations == Decorations::Client && !full_size {
         true => theme.titlebar_height,
         false => 0.0,
     };
-    let strip = match strip_menus(config, revealed, full_size) && !panel {
+    let strip = match strip_menus(config, revealed, full_size) && !menuless {
         true => theme.strip_height,
         false => 0.0,
     };
@@ -233,7 +234,7 @@ pub(crate) fn overlaid_titlebar_height(config: Config, titled: bool, fullscreen:
 fn rows(config: Config, facts: &Facts) -> (f32, f32) {
     let theme = theme();
     let inset = match facts.titled && !facts.fullscreen {
-        true => chrome_height(config, facts.panel, facts.revealed, facts.full_size),
+        true => chrome_height(config, facts.menuless, facts.revealed, facts.full_size),
         false => 0.0,
     } as f32;
     let titlebar =
@@ -578,7 +579,7 @@ fn menu_titles() -> Vec<(Id, MenuTitle)> {
 fn models(config: Config, facts: &Facts, window: Id) -> (Option<Bar>, Option<Bar>) {
     let (titlebar_height, strip_height) = rows(config, facts);
     let hidden = config.shown_menu(facts.revealed) == MenuPlacement::Hidden;
-    let menus: Vec<MenuTitle> = match hidden || facts.panel {
+    let menus: Vec<MenuTitle> = match hidden || facts.menuless {
         true => Vec::new(),
         false => menu_titles().into_iter().map(|(_, title)| title).collect(),
     };

@@ -1,7 +1,8 @@
 use std::ffi::c_int;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::mem::ManuallyDrop;
-use std::os::fd::{FromRawFd, IntoRawFd};
+
+use libc::os::fd::IntoRawFd;
+use libc::os::fs::BorrowedFile;
 
 use objc::class::Class;
 use objc::object::Id;
@@ -76,10 +77,10 @@ fn autoreleased_handle(fd: c_int, close_on_dealloc: bool) -> Id {
     ))
 }
 
-/// The descriptor as a `File` that never closes it, for std's retrying I/O.
-fn file(fd: c_int) -> ManuallyDrop<std::fs::File> {
-    // SAFETY: the caller's live descriptor; `ManuallyDrop` leaves it open.
-    ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) })
+/// The descriptor as a file that never closes it, for std's retrying I/O.
+fn file(fd: c_int) -> impl std::ops::Deref<Target = BorrowedFile> {
+    // SAFETY: the caller's live descriptor.
+    unsafe { libc::os::fs::borrowed(fd) }
 }
 
 /// Apple raises `NSFileHandleOperationException` here. There is no way to
@@ -223,7 +224,7 @@ unsafe extern "C" fn available_data(receiver: Id, _sel: Sel) -> Id {
         return std::ptr::null_mut();
     };
     let handle = file(fd);
-    let regular = handle.metadata().is_ok_and(|meta| meta.is_file());
+    let regular = libc::os::fs::is_regular(&handle);
     let mut bytes = Vec::new();
     let result = match regular {
         true => (&*handle).read_to_end(&mut bytes).map(drop),

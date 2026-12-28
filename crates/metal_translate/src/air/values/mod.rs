@@ -11,7 +11,7 @@ mod types;
 use super::*;
 
 use convert::{PointerAlias, cast_operation, narrow, reinterpretation, widen};
-use intrinsic::{air_intrinsic, known_helper, typed_air_intrinsic};
+use intrinsic::{air_intrinsic, float_splat, known_helper, typed_air_intrinsic};
 use switch::{PendingSwitch, PhiFixup, block_id, expand_switch, is_terminator};
 use types::{
     address_space_of, aggregate_types, boolean_type, emit, float_predicate, integer_predicate,
@@ -24,6 +24,9 @@ const GLOBAL_EXPLICIT_TYPE: u64 = 1 << 1;
 const GLOBAL_ADDRESS_SPACE_SHIFT: u64 = 2;
 /// LLVM's `CE_CAST` opcode for `bitcast`.
 const CAST_BITCAST: u64 = 11;
+/// `CE_CAST`'s opcode for `addrspacecast`. Only the compiler's own lists of
+/// globals hold one in AIR.
+const CAST_ADDRESS_SPACE: u64 = 12;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Constant {
@@ -65,13 +68,29 @@ impl ValueTable {
         Self::decode_inner(module, None, types, &[])
     }
 
+    /// The module global an LLVM value is the address of.
+    pub(super) fn global_index(&self, id: usize) -> Option<u32> {
+        match self.values.get(id)?.constant {
+            Some(Constant::Global(index)) => Some(index),
+            _ => None,
+        }
+    }
+
     pub(super) fn decode(
         module: &BitcodeBlock,
         body: &BitcodeBlock,
         types: &[DecodedType],
         parameters: &[usize],
     ) -> Result<Self, TranslateError> {
-        Self::decode_inner(module, Some(body), types, parameters)
+        let table = Self::decode_inner(module, Some(body), types, parameters)?;
+        let names_no_value = |value: &Value| match &value.constant {
+            Some(Constant::Aggregate(ids)) => ids.iter().any(|id| *id >= table.values.len()),
+            _ => false,
+        };
+        if table.values.iter().any(names_no_value) {
+            return Err(semantic("LLVM aggregate constant names a missing value"));
+        }
+        Ok(table)
     }
 
     fn decode_inner(
@@ -111,12 +130,11 @@ impl ValueTable {
                     let index = if *version == 2 { 2 } else { 0 };
                     let declared = type_reference(fields.get(index), types.len())?;
                     let flags = fields.get(index + 1).copied().unwrap_or(0);
-                    // Empty appending arrays (notably llvm.global_ctors) have
-                    // a value ID but no storage or initializers to lower.
+                    // Appending arrays (llvm.global_ctors, llvm.used) address
+                    // the compiler and linker: they have a value ID but no
+                    // storage a shader reads.
                     const APPENDING: u64 = 2;
-                    if fields.get(index + 3) == Some(&APPENDING)
-                        && matches!(types[declared], DecodedType::Array { count: 0, .. })
-                    {
+                    if fields.get(index + 3) == Some(&APPENDING) {
                         table.values.push(Value {
                             ty: declared,
                             constant: None,
@@ -210,7 +228,6 @@ impl ValueTable {
         block: &BitcodeBlock,
         types: &[DecodedType],
     ) -> Result<(), TranslateError> {
-        let start = self.values.len();
         let mut current_type = None;
         for record in block.elements.iter().filter_map(BitcodeElement::as_record) {
             let fields = record_values(record);
@@ -227,28 +244,6 @@ impl ValueTable {
                 ty,
                 constant: Some(constant),
             });
-        }
-        // Constants can refer to later constants in the same block. Validate
-        // after allocating every ID, without recursively expanding the graph.
-        for value in &self.values[start..] {
-            if let Some(Constant::Aggregate(ids)) = &value.constant {
-                let expected = aggregate_types(&types[value.ty])?;
-                if ids.len() != expected.len() {
-                    return Err(semantic(
-                        "LLVM aggregate constant has incorrect element count",
-                    ));
-                }
-                for (&id, ty) in ids.iter().zip(expected) {
-                    let member = self.values.get(id).ok_or_else(|| {
-                        semantic("LLVM aggregate constant refers to a missing value")
-                    })?;
-                    if member.ty != ty || member.constant.is_none() {
-                        return Err(semantic(
-                            "LLVM aggregate constant has an invalid element type or nonconstant value",
-                        ));
-                    }
-                }
-            }
         }
         Ok(())
     }
@@ -342,14 +337,16 @@ impl ValueTable {
     /// defines after the record which names it, so this runs once the whole
     /// value table exists.
     ///
-    /// A global in the `air.fc_initializer` section is a function constant,
-    /// and its name, `<name>.MTL_FC_INIT_<index>_<type>`, is the only place
-    /// AIR records which one.
+    /// A function constant is a global in the `air.fc_initializer` section or,
+    /// from newer compilers, one the module's metadata lists. Its own name,
+    /// `<name>.MTL_FC_INIT_<index>_<type>`, may be mangled, where the
+    /// metadata has the name Metal looks it up by.
     pub(super) fn global_variables(
         &self,
         types: &[DecodedType],
         names: &HashMap<usize, String>,
         sections: &[String],
+        constant_names: &HashMap<usize, &str>,
     ) -> Result<Vec<crate::ir::GlobalVariable>, TranslateError> {
         let mut operands = HashMap::new();
         self.globals
@@ -361,13 +358,19 @@ impl ValueTable {
                     .transpose()?;
                 let ty = ir_type(global.pointee, types)?;
                 let name = names.get(&global.value_id).cloned().unwrap_or_default();
-                let function_constant = match super::section_name(global.section, sections) {
-                    Some("air.fc_initializer") => {
-                        let slot = crate::specialize::parse_slot_name(&name).ok_or_else(|| {
-                            semantic(format!(
-                                "AIR function constant global `{name}` has no MTL_FC_INIT name"
-                            ))
-                        })?;
+                let source_name = constant_names.get(&global.value_id);
+                let section = super::section_name(global.section, sections);
+                let function_constant = match section {
+                    _ if source_name.is_some() || section == Some("air.fc_initializer") => {
+                        let mut slot =
+                            crate::specialize::parse_slot_name(&name).ok_or_else(|| {
+                                semantic(format!(
+                                    "AIR function constant global `{name}` has no MTL_FC_INIT name"
+                                ))
+                            })?;
+                        if let Some(source_name) = source_name {
+                            slot.name = (*source_name).to_owned();
+                        }
                         if global.space != AddressSpace::Constant
                             || !crate::specialize::encoding_matches(&ty, &slot.encoding)
                         {
@@ -433,8 +436,21 @@ impl ValueTable {
             Constant::Null if matches!(ty, Type::Int { .. }) => Operand::Integer { ty, value: 0 },
             Constant::Null if matches!(ty, Type::Float { .. }) => Operand::Float { ty, bits: 0 },
             Constant::Aggregate(ids) => {
+                // Checked here because constants may refer to later ones, and
+                // because the compiler's own lists hold functions.
+                let members = aggregate_types(&types[value.ty])?;
+                if ids.len() != members.len() {
+                    return Err(semantic(
+                        "LLVM aggregate constant has incorrect element count",
+                    ));
+                }
                 let mut elements = Vec::new();
-                for &id in ids {
+                for (&id, member) in ids.iter().zip(members) {
+                    if self.values.get(id).is_some_and(|value| value.ty != member) {
+                        return Err(semantic(
+                            "LLVM aggregate constant has an invalid element type",
+                        ));
+                    }
                     elements.push(self.materialize(id, types, operands, active)?);
                 }
                 Operand::Composite { ty, elements }
@@ -540,9 +556,11 @@ fn decode_constant(
 ) -> Result<Constant, TranslateError> {
     match (code, fields, ty) {
         // CE_CAST: opcode, source type, source.
-        (11, [CAST_BITCAST, _, source], DecodedType::Pointer { .. }) => Ok(Constant::Bitcast(
-            usize::try_from(*source).map_err(|_| semantic("LLVM constant reference overflows"))?,
-        )),
+        (11, [CAST_BITCAST | CAST_ADDRESS_SPACE, _, source], DecodedType::Pointer { .. }) => {
+            Ok(Constant::Bitcast(usize::try_from(*source).map_err(
+                |_| semantic("LLVM constant reference overflows"),
+            )?))
+        }
         (2 | 3, [], DecodedType::Void | DecodedType::Function { .. } | DecodedType::Metadata) => {
             Err(semantic("LLVM constant has a nonvalue type"))
         }

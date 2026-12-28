@@ -1,7 +1,8 @@
 //! The byte-oriented functions, each taking the stream's lock unless its name
 //! says `_unlocked`.
 
-use std::ffi::{c_char, c_int, c_long, c_void};
+use libc::c_long;
+use std::ffi::{c_char, c_int, c_void};
 
 use super::{EOF, File, Locked, STDERRP, STDINP, STDOUTP, engine, flag};
 

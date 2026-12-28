@@ -56,7 +56,7 @@ static GUEST_EXECUTABLE: std::sync::Mutex<String> = std::sync::Mutex::new(String
 /// Absolute, because a caller joins onto it, but with its symlinks kept, as
 /// `Layout::enclosing` keeps them.
 pub fn set_executable_path(path: &std::path::Path) {
-    let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = libc::os::fs::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     // What the guest is told, so the *guest* spelling: a program outside the
     // prefix is named through the `/Volumes/Host` mount rather than by a host
     // path it would go on to compare and store. See `docs/prefixes.md`.

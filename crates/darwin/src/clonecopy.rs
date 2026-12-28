@@ -1,8 +1,8 @@
-//! The copy `clonefile` makes when the host cannot clone: data, mode and
-//! times, a directory with everything under it.
+//! The copy `clonefile` makes: data - shared with the source where the host can
+//! - mode and times, a directory with everything under it.
 
+use libc::os::fs::MetadataExt;
 use std::ffi::CString;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 const STAT: u32 = 1 << 1;
@@ -22,29 +22,31 @@ fn may_write(path: &Path) -> bool {
 /// Copy one file, directory entry or symlink - never a directory's contents.
 fn copy_one(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
     let meta = match flags & NOFOLLOW_SRC != 0 {
-        true => std::fs::symlink_metadata(from)?,
-        false => std::fs::metadata(from)?,
+        true => libc::os::fs::symlink_metadata(from)?,
+        false => libc::os::fs::metadata(from)?,
     };
     if !may_write(to) {
         return Err(std::io::Error::last_os_error());
     }
-    let existing = match std::fs::symlink_metadata(to) {
+    let existing = match libc::os::fs::symlink_metadata(to) {
         Ok(meta) => Some(meta),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    if std::fs::metadata(to).is_ok_and(|dst| dst.dev() == meta.dev() && dst.ino() == meta.ino()) {
-        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    if libc::os::fs::metadata(to)
+        .is_ok_and(|dst| dst.dev() == meta.dev() && dst.ino() == meta.ino())
+    {
+        return Err(libc::os::error::from_errno(libc::EINVAL));
     }
     if flags & EXCL != 0 && existing.is_some() {
-        return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+        return Err(libc::os::error::from_errno(libc::EEXIST));
     }
     let kind = meta.file_type();
     if kind.is_symlink() {
         if existing.is_some() {
-            std::fs::remove_file(to)?;
+            libc::os::fs::remove_file(to)?;
         }
-        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
+        libc::os::fs::symlink(libc::os::fs::read_link(from)?, to)?;
         return Ok(());
     }
     if kind.is_dir() {
@@ -52,6 +54,8 @@ fn copy_one(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             other => other?,
         }
+    } else if flags & DATA != 0 && existing.is_none() && starnix::fs::reflink(from, to).is_ok() {
+        // The copy shares the source's blocks.
     } else if flags & DATA != 0 {
         let mut source = std::fs::File::open(from)?;
         let mut destination = std::fs::OpenOptions::new()
@@ -60,9 +64,9 @@ fn copy_one(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
             .truncate(false) // truncated below, after the same-file check
             .create_new(flags & EXCL != 0)
             .open(to)?;
-        let dst = destination.metadata()?;
+        let dst = libc::os::fs::file_metadata(&destination)?;
         if dst.dev() == meta.dev() && dst.ino() == meta.ino() {
-            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            return Err(libc::os::error::from_errno(libc::EINVAL));
         }
         destination.set_len(0)?;
         std::io::copy(&mut source, &mut destination)?;
@@ -70,7 +74,7 @@ fn copy_one(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
         std::fs::File::create(to)?;
     }
     if flags & STAT != 0 {
-        std::fs::set_permissions(to, std::fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+        libc::os::fs::set_mode(to, meta.mode() & 0o7777)?;
         let times = [
             libc::timespec {
                 tv_sec: meta.atime() as _,
@@ -95,7 +99,7 @@ fn copy_one(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
 fn copy_tree(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
     // A tree is walked physically, as `copyfile`'s own `fts` walk is: a link
     // inside it is copied as a link.
-    if !std::fs::symlink_metadata(from)?.is_dir() {
+    if !libc::os::fs::symlink_metadata(from)?.is_dir() {
         return copy_one(from, to, flags | NOFOLLOW_SRC);
     }
     copy_one(from, to, (flags | NOFOLLOW_SRC) & !STAT)?;
@@ -112,9 +116,9 @@ fn copy_tree(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
 /// Copy `from` to `to`, which does not exist yet.
 fn copy(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
     let meta = if flags & NOFOLLOW_SRC != 0 {
-        std::fs::symlink_metadata(from)?
+        libc::os::fs::symlink_metadata(from)?
     } else {
-        std::fs::metadata(from)?
+        libc::os::fs::metadata(from)?
     };
     let recursive = flags & RECURSIVE != 0 && meta.is_dir();
     if !recursive {
@@ -122,13 +126,13 @@ fn copy(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
     }
     // The top directory follows a link given as the source, as `fts` does for
     // its root.
-    let canonical_source = std::fs::canonicalize(from)?;
+    let canonical_source = libc::os::fs::canonicalize(from)?;
     let mut ancestor = to;
     loop {
-        match std::fs::canonicalize(ancestor) {
+        match libc::os::fs::canonicalize(ancestor) {
             Ok(path) => {
                 if path.starts_with(&canonical_source) {
-                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                    return Err(libc::os::error::from_errno(libc::EINVAL));
                 }
                 break;
             }
@@ -154,8 +158,8 @@ fn copy(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
 
 /// Make the independent copy used when the host cannot create an APFS clone.
 pub(crate) fn clonefile(from: &Path, to: &Path, nofollow: bool) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(to).is_ok() {
-        return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+    if libc::os::fs::symlink_metadata(to).is_ok() {
+        return Err(libc::os::error::from_errno(libc::EEXIST));
     }
     let flags = STAT | DATA | RECURSIVE | EXCL | if nofollow { NOFOLLOW_SRC } else { 0 };
     copy(from, to, flags)
@@ -164,10 +168,11 @@ pub(crate) fn clonefile(from: &Path, to: &Path, nofollow: bool) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libc::os::error::ErrorExt;
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("darwin-clonecopy-{name}-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir()
+            .join(format!("darwin-clonecopy-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -190,9 +195,22 @@ mod tests {
         std::fs::write(dir.join("a"), b"a").unwrap();
         std::fs::write(dir.join("b"), b"b").unwrap();
         let error = clonefile(&dir.join("a"), &dir.join("b"), false).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(error.errno(), Some(libc::EEXIST));
         clonefile(&dir.join("a"), &dir.join("c"), false).unwrap();
         assert_eq!(std::fs::read(dir.join("c")).unwrap(), b"a");
+    }
+
+    #[test]
+    fn a_copied_link_replaces_one_to_a_directory() {
+        let dir = scratch("link");
+        std::fs::create_dir_all(dir.join("A")).unwrap();
+        std::fs::create_dir_all(dir.join("B")).unwrap();
+        libc::os::fs::symlink("A", dir.join("Current")).unwrap();
+        libc::os::fs::symlink("B", dir.join("New")).unwrap();
+        copy_one(&dir.join("New"), &dir.join("Current"), DATA | NOFOLLOW_SRC).unwrap();
+        let target = libc::os::fs::read_link(dir.join("Current")).unwrap();
+        assert_eq!(target, Path::new("B"));
+        assert!(dir.join("A").is_dir());
     }
 
     #[test]
@@ -200,6 +218,6 @@ mod tests {
         let dir = scratch("into");
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let error = clonefile(&dir.join("src"), &dir.join("src/inner"), false).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(error.errno(), Some(libc::EINVAL));
     }
 }

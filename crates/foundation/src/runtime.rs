@@ -10,12 +10,15 @@ exports::exports! {
         "NSSelectorFromString" => NSSelectorFromString,
         "NSStringFromSelector" => NSStringFromSelector,
         "NSClassFromString" => NSClassFromString,
+        "NSStringFromProtocol" => NSStringFromProtocol,
         "NSStringFromClass" => NSStringFromClass,
         "NSFileTypeForHFSTypeCode" => NSFileTypeForHFSTypeCode,
         "NSUserName" => NSUserName,
         "NSFullUserName" => NSFullUserName,
         "NSSetUncaughtExceptionHandler" => NSSetUncaughtExceptionHandler,
         "NSGetUncaughtExceptionHandler" => NSGetUncaughtExceptionHandler,
+        "CFCharacterSetAddCharactersInString" => crate::characterset::CFCharacterSetAddCharactersInString,
+        "CFCharacterSetUnion" => crate::characterset::CFCharacterSetUnion,
         "CFCharacterSetGetPredefined" => crate::characterset::CFCharacterSetGetPredefined,
         "CFCharacterSetIsCharacterMember" => crate::characterset::CFCharacterSetIsCharacterMember,
         "CFCharacterSetCreateBitmapRepresentation" => crate::characterset::CFCharacterSetCreateBitmapRepresentation,
@@ -205,6 +208,15 @@ unsafe extern "C" fn NSClassFromString(name: Id) -> *const std::ffi::c_void {
         .unwrap_or(std::ptr::null())
 }
 
+unsafe extern "C" fn NSStringFromProtocol(protocol: *const std::ffi::c_void) -> Id {
+    if protocol.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the runtime owns the protocol's NUL-terminated name.
+    let name = unsafe { std::ffi::CStr::from_ptr(objc::api::protocol_getName(protocol)) };
+    autoreleased(&name.to_string_lossy())
+}
+
 /// `NSString *NSStringFromClass(Class)`.
 unsafe extern "C" fn NSStringFromClass(class: *const objc::class::Class) -> Id {
     // SAFETY: a live class object, as the caller's `Class` is.
@@ -271,6 +283,20 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn string_from_protocol_uses_the_runtime_name() {
+        crate::bootstrap();
+        // SAFETY: a fresh protocol with a static name.
+        unsafe {
+            let proto = objc::api::objc_allocateProtocol(c"RuntimeNameTest".as_ptr());
+            objc::api::objc_registerProtocol(proto);
+            assert_eq!(
+                crate::string::bytes(NSStringFromProtocol(proto)),
+                b"RuntimeNameTest"
+            );
+        }
+    }
 
     #[test]
     fn hfs_type_preserves_four_character_byte_order() {

@@ -205,6 +205,58 @@ pub unsafe extern "C" fn objc_copyStruct(
     unsafe { std::ptr::copy(src as *const u8, dest as *mut u8, size as usize) };
 }
 
+/// `void (*)(void *dest, const void *src)`: a C++ copy assignment.
+type CopyHelper = unsafe extern "C" fn(*mut c_void, *const c_void);
+
+/// The getter and setter of an atomic property whose type is a C++ class: the
+/// compiler's copy, with no other atomic copy running.
+pub unsafe extern "C" fn objc_copyCppObjectAtomic(
+    dest: *mut c_void,
+    src: *const c_void,
+    copy: CopyHelper,
+) {
+    // One lock where Apple's stripes them by address, since nothing says which
+    // side is the property. Reentrant: a copy may read another such property.
+    static COPYING: u64 = 0;
+    let lock = (&raw const COPYING).cast_mut().cast();
+    crate::arc::sync_enter(lock);
+    // SAFETY: the compiler's helper for the type of both.
+    unsafe { copy(dest, src) };
+    crate::arc::sync_exit(lock);
+}
+
+/// `id (*objc_exception_preprocessor)(id exception)`.
+type ExceptionPreprocessor = unsafe extern "C" fn(Id) -> Id;
+
+unsafe extern "C" fn keep_exception(exception: Id) -> Id {
+    exception
+}
+
+/// One pointer, for the reason [`crate::api::DEFAULT_GET_CLASS_HOOK`] is.
+pub(crate) static DEFAULT_EXCEPTION_PREPROCESSOR: ExceptionPreprocessor = keep_exception;
+
+static PREPROCESSOR: std::sync::Mutex<ExceptionPreprocessor> =
+    std::sync::Mutex::new(DEFAULT_EXCEPTION_PREPROCESSOR);
+
+/// Install what sees every exception as it is thrown, answering with what did.
+pub unsafe extern "C" fn objc_setExceptionPreprocessor(
+    preprocessor: ExceptionPreprocessor,
+) -> ExceptionPreprocessor {
+    let mut installed = PREPROCESSOR.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *installed, preprocessor)
+}
+
+/// The exception to throw for `exception`, once the preprocessor has seen it.
+///
+/// # Safety
+///
+/// `exception` is a live object about to be thrown.
+pub unsafe fn preprocess_exception(exception: Id) -> Id {
+    let preprocessor = *PREPROCESSOR.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a preprocessor, given what one takes.
+    unsafe { preprocessor(exception) }
+}
+
 /// # Safety
 ///
 /// `offset` must be an ivar offset of `receiver`'s own class.

@@ -218,6 +218,8 @@ impl Native {
         }
 
         let mut loader = Loader::new(HOST_SPEC);
+        crate::dyld::set_program(path);
+        loader.locate_with(crate::dyld::library_file);
         loader.insert_libraries(crate::dyld::inserted_libraries(&bytes, HOST_SPEC));
         let mut report = loader
             .link_with(
@@ -377,7 +379,7 @@ impl Execution for Native {
             // return, so this guard deliberately lives until `exit` ends the
             // process.
             let _darwin = darwin::tls::DarwinThread::enter();
-            darwin::pthread::set_main_stack(self.stack.range());
+            darwin::pthread::set_stack(self.stack.range());
             // SAFETY: the loader mapped `entry` from a host-architecture image,
             // and `GuestStack` owns the aligned, writable frame at `sp`.
             unsafe { enter_unix_thread(entry, sp) }
@@ -538,7 +540,10 @@ unsafe fn invalidate_icache(start: *mut u8, len: usize) {
         }
         unsafe { sys_icache_invalidate(start as *mut core::ffi::c_void, len) };
     }
-    #[cfg(not(target_os = "macos"))]
+    // Windows runs this on x86-64 alone, which sees its own writes.
+    #[cfg(windows)]
+    let _ = (start, len);
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         unsafe extern "C" {
             fn __clear_cache(start: *mut core::ffi::c_char, end: *mut core::ffi::c_char);

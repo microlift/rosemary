@@ -1,3 +1,4 @@
+use libc::os::error::ErrorExt;
 use objc::object::Id;
 use objc::sel::Sel;
 
@@ -50,7 +51,7 @@ unsafe fn make_file_url(path: Id, directory: Option<bool>) -> Id {
 }
 
 fn make_file_url_str(path: &str, directory: Option<bool>) -> Id {
-    let path = if std::path::Path::new(path).is_absolute() {
+    let path = if path.starts_with('/') {
         path.to_string()
     } else {
         let Some(cwd) = std::env::current_dir()
@@ -59,7 +60,7 @@ fn make_file_url_str(path: &str, directory: Option<bool>) -> Id {
         else {
             return std::ptr::null_mut();
         };
-        cwd.join(path).to_string_lossy().into_owned()
+        format!("{}/{path}", cwd.to_string_lossy().trim_end_matches('/'))
     };
     let directory = directory.unwrap_or_else(|| prefix::ns::existing_host_path(&path).is_dir());
     corefoundation::url::new_file_url(&path, directory) as Id
@@ -523,7 +524,7 @@ unsafe extern "C" fn url_by_deleting_path_extension(receiver: Id, _sel: Sel) -> 
 }
 
 fn reachability_error_code(error: &std::io::Error) -> i64 {
-    match error.raw_os_error() {
+    match error.errno() {
         Some(libc::ENOENT) => 260,
         Some(libc::EACCES | libc::EPERM) => 257,
         Some(libc::ENAMETOOLONG | libc::EINVAL) => 258,
@@ -547,7 +548,7 @@ unsafe extern "C" fn check_resource_is_reachable(receiver: Id, _sel: Sel, error:
         }
         return 0;
     };
-    let Err(cause) = std::fs::symlink_metadata(prefix::ns::existing_host_path(&path)) else {
+    let Err(cause) = libc::os::fs::symlink_metadata(prefix::ns::existing_host_path(&path)) else {
         return 1;
     };
     if error.is_null() {
@@ -565,7 +566,7 @@ unsafe extern "C" fn check_resource_is_reachable(receiver: Id, _sel: Sel, error:
             description_value as _,
         ),
     ];
-    if let Some(errno) = cause.raw_os_error() {
+    if let Some(errno) = cause.errno() {
         let underlying = crate::error::make(
             "NSPOSIXErrorDomain",
             i64::from(darwin::errno::from_host(errno)),
@@ -632,7 +633,7 @@ fn resource_value(path: &str, key: &str) -> Option<corefoundation::base::CFTypeR
         corefoundation::collections::new_number(corefoundation::collections::Number::Integer(value))
     };
     let modified = || {
-        let time = std::fs::symlink_metadata(prefix::ns::existing_host_path(path))
+        let time = libc::os::fs::symlink_metadata(prefix::ns::existing_host_path(path))
             .ok()?
             .modified()
             .ok()?;
@@ -904,6 +905,20 @@ unsafe extern "C" fn relative_string(receiver: Id, sel: Sel) -> Id {
     }
 }
 
+/// `-dataRepresentation`: `-relativeString`'s bytes.
+unsafe extern "C" fn data_representation(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: the receiver is an `NSURL`.
+    let Some(url) =
+        (unsafe { corefoundation::url::as_url(receiver as corefoundation::base::CFTypeRef) })
+    else {
+        return std::ptr::null_mut();
+    };
+    let text = url.relative.as_ref().unwrap_or(&url.text);
+    let data = corefoundation::collections::new_data(text.clone().into_bytes());
+    // SAFETY: the data just made, whose reference the pool takes.
+    unsafe { corefoundation::api::CFAutorelease(data) as Id }
+}
+
 /// `-baseURL`: the URL a relative one was resolved against, else nil.
 unsafe extern "C" fn base_url(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: the receiver is an `NSURL`.
@@ -963,7 +978,7 @@ unsafe extern "C" fn is_file_reference_url(receiver: Id, _sel: Sel) -> u8 {
 /// the file across renames. nil when the file does not exist or the URL is not
 /// a file URL, as Apple answers.
 unsafe extern "C" fn file_reference_url(receiver: Id, _sel: Sel) -> Id {
-    use std::os::unix::fs::MetadataExt;
+    use libc::os::fs::MetadataExt;
     // SAFETY: the receiver is an `NSURL`.
     let Some(url) =
         (unsafe { corefoundation::url::as_url(receiver as corefoundation::base::CFTypeRef) })
@@ -976,7 +991,7 @@ unsafe extern "C" fn file_reference_url(receiver: Id, _sel: Sel) -> Id {
     let Some(path) = url.file_path() else {
         return std::ptr::null_mut();
     };
-    let Ok(meta) = std::fs::metadata(prefix::ns::existing_host_path(&path)) else {
+    let Ok(meta) = libc::os::fs::metadata(prefix::ns::existing_host_path(&path)) else {
         return std::ptr::null_mut();
     };
     let target = corefoundation::url::new_file_url(&path, meta.is_dir());
@@ -995,7 +1010,7 @@ unsafe extern "C" fn url_by_resolving_symlinks_in_path(receiver: Id, sel: Sel) -
         return objc::arc::autorelease(objc::arc::retain(receiver));
     };
     let host = prefix::ns::existing_host_path(&path);
-    match std::fs::canonicalize(&host)
+    match libc::os::fs::canonicalize(&host)
         .ok()
         .and_then(|resolved| prefix::ns::to_guest(&resolved))
     {
@@ -1210,6 +1225,7 @@ pub(crate) fn install() {
         "path" => path, c"@16@0:8";
         "relativePath" => relative_path, c"@16@0:8";
         "relativeString" => relative_string, c"@16@0:8";
+        "dataRepresentation" => data_representation, c"@16@0:8";
         "baseURL" => base_url, c"@16@0:8";
         "standardizedURL" => standardized_url, c"@16@0:8";
         "filePathURL" => file_path_url, c"@16@0:8";
@@ -1269,7 +1285,7 @@ mod tests {
             (libc::EIO, 256),
         ] {
             assert_eq!(
-                super::reachability_error_code(&std::io::Error::from_raw_os_error(errno)),
+                super::reachability_error_code(&libc::os::error::from_errno(errno)),
                 expected
             );
         }

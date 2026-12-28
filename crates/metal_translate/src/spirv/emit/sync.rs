@@ -26,6 +26,27 @@ impl Emitter {
                     )
                     .map_err(build_error)?;
             }
+            // Vulkan gives a shader no such value, but a pipeline has one
+            // sample count, so the runtime specializes the shader with it.
+            InstructionKind::SampleCount => {
+                let uint = self.type_id(&Type::u32())?;
+                let count = match self.sample_count {
+                    Some(count) => count,
+                    None => {
+                        let count = self.builder.spec_constant_bit32(uint, 1);
+                        self.builder.decorate(
+                            count,
+                            Decoration::SpecId,
+                            [SpirvOperand::LiteralBit32(SAMPLE_COUNT_SPEC_ID)],
+                        );
+                        self.sample_count = Some(count);
+                        count
+                    }
+                };
+                self.builder
+                    .copy_object(uint, result_id, count)
+                    .map_err(build_error)?;
+            }
             // `discard_fragment` keeps executing in Metal, so demote the
             // invocation rather than terminating the block with OpKill.
             InstructionKind::DiscardFragment => {

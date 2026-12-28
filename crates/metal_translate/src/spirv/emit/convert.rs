@@ -47,7 +47,7 @@ impl Emitter {
                     | ConvertOp::UnsignedToFloat
                     | ConvertOp::SignedToFloat),
                 value,
-            } if operand_type(function, value) == Some(Type::Bool) => {
+            } if is_boolean(&source_type) => {
                 let result = instruction
                     .result
                     .ok_or_else(|| emission("conversion has no result"))?;
@@ -55,13 +55,23 @@ impl Emitter {
                 let ty = self.type_id(&result_type)?;
                 // A sign extension of a set bit is all ones, that is -1;
                 // a widening or a conversion to floating point yields one.
-                let set = match (op, &result_type) {
+                let (element, lanes) = match &result_type {
+                    Type::Vector { element, lanes } => (element.as_ref(), Some(*lanes)),
+                    scalar => (scalar, None),
+                };
+                let set = match (op, element) {
                     (ConvertOp::SignExtend, Type::Int { .. }) => u64::MAX,
                     (_, Type::Float { bits: 32 }) => u64::from(1.0f32.to_bits()),
+                    (_, Type::Float { bits: 16 }) => HALF_ONE,
                     _ => 1,
                 };
-                let one = self.constant(&result_type, set)?;
-                let zero = self.constant(&result_type, 0)?;
+                let mut one = self.constant(element, set)?;
+                let mut zero = self.constant(element, 0)?;
+                if let Some(lanes) = lanes {
+                    let splat = |id| vec![id; usize::from(lanes)];
+                    one = self.builder.constant_composite(ty, splat(one));
+                    zero = self.builder.constant_composite(ty, splat(zero));
+                }
                 let value = self.operand(value, values)?;
                 self.builder
                     .select(ty, result_id, value, one, zero)
@@ -112,6 +122,27 @@ impl Emitter {
                         GlslStd450Op::UnpackHalf2x16 as u32,
                         [SpirvOperand::IdRef(value)],
                     ),
+                    ConvertOp::UnpackNormalized { signed, lanes }
+                    | ConvertOp::PackNormalized { signed, lanes } => {
+                        let unpack = matches!(op, ConvertOp::UnpackNormalized { .. });
+                        let operation = match (unpack, signed, lanes) {
+                            (true, true, 4) => GlslStd450Op::UnpackSnorm4x8,
+                            (true, true, _) => GlslStd450Op::UnpackSnorm2x16,
+                            (true, false, 4) => GlslStd450Op::UnpackUnorm4x8,
+                            (true, false, _) => GlslStd450Op::UnpackUnorm2x16,
+                            (false, true, 4) => GlslStd450Op::PackSnorm4x8,
+                            (false, true, _) => GlslStd450Op::PackSnorm2x16,
+                            (false, false, 4) => GlslStd450Op::PackUnorm4x8,
+                            (false, false, _) => GlslStd450Op::PackUnorm2x16,
+                        };
+                        b.ext_inst(
+                            ty,
+                            result_id,
+                            glsl,
+                            operation as u32,
+                            [SpirvOperand::IdRef(value)],
+                        )
+                    }
                     ConvertOp::PackHalf2x16 => b.ext_inst(
                         ty,
                         result_id,
@@ -145,5 +176,15 @@ fn numeric_width(ty: &Type) -> Option<(bool, u8)> {
         Type::Float { bits } => Some((true, *bits)),
         Type::Vector { element, .. } => numeric_width(element),
         _ => None,
+    }
+}
+
+/// 1.0 in IEEE half precision.
+const HALF_ONE: u64 = 0x3c00;
+
+fn is_boolean(ty: &Type) -> bool {
+    match ty {
+        Type::Vector { element, .. } => **element == Type::Bool,
+        ty => *ty == Type::Bool,
     }
 }

@@ -1,6 +1,6 @@
+use libc::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -1432,7 +1432,7 @@ fn read_all(fd: OwnedFd) -> Option<Vec<u8>> {
     loop {
         let left = LIMIT.checked_sub(started.elapsed())?;
         let mut poll = libc::pollfd {
-            fd: std::os::fd::AsRawFd::as_raw_fd(&file.as_fd()),
+            fd: libc::os::fd::AsRawFd::as_raw_fd(&file.as_fd()),
             events: libc::POLLIN,
             revents: 0,
         };

@@ -2,8 +2,8 @@
 //! registration, holding the host's own filter of the same name. A kqueue
 //! polls readable while it has an event, which is all the backend needs.
 
+use libc::os::fd::{AsRawFd, OwnedFd};
 use std::ffi::c_int;
-use std::os::fd::{AsRawFd, OwnedFd};
 
 use super::*;
 use crate::kqueue::host_kevent;

@@ -14,21 +14,21 @@ struct Termios {
     pub c_ospeed: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn map_to_darwin(host: libc::tcflag_t, pairs: &[(u64, libc::tcflag_t)]) -> u64 {
     pairs.iter().fold(0, |out, (darwin, linux)| {
         out | if host & linux != 0 { *darwin } else { 0 }
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn map_to_host(darwin: u64, pairs: &[(u64, libc::tcflag_t)]) -> libc::tcflag_t {
     pairs.iter().fold(0, |out, (darwin_bit, linux)| {
         out | if darwin & darwin_bit != 0 { *linux } else { 0 }
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const IFLAGS: &[(u64, libc::tcflag_t)] = &[
     (0x1, libc::IGNBRK),
     (0x2, libc::BRKINT),
@@ -44,9 +44,9 @@ const IFLAGS: &[(u64, libc::tcflag_t)] = &[
     (0x800, libc::IXANY),
     (0x2000, libc::IMAXBEL),
 ];
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const OFLAGS: &[(u64, libc::tcflag_t)] = &[(0x1, libc::OPOST), (0x2, libc::ONLCR)];
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const CFLAGS: &[(u64, libc::tcflag_t)] = &[
     (0x400, libc::CSTOPB),
     (0x800, libc::CREAD),
@@ -55,7 +55,7 @@ const CFLAGS: &[(u64, libc::tcflag_t)] = &[
     (0x4000, libc::HUPCL),
     (0x8000, libc::CLOCAL),
 ];
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const LFLAGS: &[(u64, libc::tcflag_t)] = &[
     (0x1, libc::ECHOKE),
     (0x2, libc::ECHOE),
@@ -73,7 +73,7 @@ const LFLAGS: &[(u64, libc::tcflag_t)] = &[
     (0x80000000, libc::NOFLSH),
 ];
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn speed_to_darwin(speed: libc::speed_t) -> u64 {
     for (darwin, linux) in SPEEDS {
         if speed == *linux {
@@ -83,7 +83,7 @@ fn speed_to_darwin(speed: libc::speed_t) -> u64 {
     speed as u64
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn speed_to_host(speed: u64) -> libc::speed_t {
     for (darwin, linux) in SPEEDS {
         if speed == *darwin {
@@ -93,7 +93,7 @@ fn speed_to_host(speed: u64) -> libc::speed_t {
     speed as libc::speed_t
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const SPEEDS: &[(u64, libc::speed_t)] = &[
     (0, libc::B0),
     (50, libc::B50),
@@ -116,7 +116,7 @@ const SPEEDS: &[(u64, libc::speed_t)] = &[
     (230400, libc::B230400),
 ];
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const CC: &[(usize, usize)] = &[
     (0, libc::VEOF),
     (1, libc::VEOL),
@@ -136,7 +136,7 @@ const CC: &[(usize, usize)] = &[
     (17, libc::VTIME),
 ];
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
     let mut host = std::mem::MaybeUninit::<libc::termios>::uninit();
     let status = unsafe { libc::tcgetattr(fd, host.as_mut_ptr()) };
@@ -169,7 +169,7 @@ unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
     0
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 unsafe extern "C" fn tcsetattr(fd: c_int, action: c_int, input: *const Termios) -> c_int {
     let input = unsafe { &*input };
     let mut host = unsafe { std::mem::MaybeUninit::<libc::termios>::zeroed().assume_init() };
@@ -221,7 +221,7 @@ unsafe extern "C" fn tcsetattr(fd: c_int, action: c_int, input: *const Termios) 
 }
 
 /// Darwin's `TCSASOFT`, a flag on `tcsetattr`'s action.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const TCSASOFT: c_int = 0x10;
 
 // The remaining non-Darwin hosts are the BSDs, where none of the tables above
@@ -233,7 +233,7 @@ const TCSASOFT: c_int = 0x10;
 // word is widened, and narrowed again on the way back.
 const _: () = assert!(size_of::<Termios>() != size_of::<libc::termios>());
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
     let mut host = std::mem::MaybeUninit::<libc::termios>::uninit();
     // SAFETY: a live local, which the call fills in when it answers zero.
@@ -259,7 +259,7 @@ unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
     0
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 unsafe extern "C" fn tcsetattr(fd: c_int, action: c_int, input: *const Termios) -> c_int {
     // SAFETY: the caller's Darwin `struct termios`.
     let input = unsafe { &*input };
@@ -532,6 +532,7 @@ mod tests {
     /// `tcgetattr` said, set back with `TCSADRAIN | TCSASOFT`. The terminal it
     /// reads back must be raw by Darwin's bits.
     #[test]
+    #[cfg_attr(windows, ignore = "no pseudo-terminals")]
     fn a_terminal_made_raw_reads_back_raw() {
         const ECHO: u64 = 0x8;
         const ICANON: u64 = 0x100;
@@ -560,6 +561,7 @@ mod tests {
     /// `openpty` takes Darwin's `termios`: a raw one asked for at open time
     /// must read back raw, and the window size must land.
     #[test]
+    #[cfg_attr(windows, ignore = "no pseudo-terminals")]
     fn openpty_applies_darwin_settings() {
         const ECHO: u64 = 0x8;
         const ICANON: u64 = 0x100;

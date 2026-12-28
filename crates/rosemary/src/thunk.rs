@@ -25,6 +25,10 @@ use crate::vm::{Vm, VmError};
 /// runtime will carry back through a SysV host's hidden buffer.
 const RESULT_BYTES: usize = 32;
 
+/// Whether the host passes an aggregate no register holds as a pointer to a copy,
+/// rather than on the stack.
+const INDIRECT_BY_POINTER: bool = cfg!(any(target_arch = "aarch64", windows));
+
 /// Integer argument registers the guest's convention uses.
 const GUEST_INT_ARGS: usize = 6;
 /// Vector argument registers the guest's convention uses.
@@ -589,6 +593,8 @@ fn next_integer_register(sig: &Signature) -> Option<usize> {
             ArgumentPurpose::StructReturn if cfg!(target_arch = "aarch64") => {}
             // Copied to the stack.
             ArgumentPurpose::StructArgument(_) => {}
+            // A register goes by its argument's position, whichever kind it is.
+            _ if cfg!(windows) => used += 1,
             _ if param.value_type.is_float() => {}
             _ if param.value_type.is_int() && param.value_type.bits() <= 64 => used += 1,
             _ => return None,
@@ -662,9 +668,8 @@ fn typed_function(
             // Rounded up because the backend requires whole eightbytes, which is
             // also what the caller reserved: SysV pads a stack argument out.
             Incoming::Aggregate { size, .. } => {
-                if cfg!(target_arch = "aarch64") {
-                    // AAPCS64 passes composites larger than 16 bytes by
-                    // pointer. Cranelift does not support StructArgument there.
+                if INDIRECT_BY_POINTER {
+                    // Cranelift does not support StructArgument there.
                     AbiParam::new(ptr)
                 } else {
                     AbiParam::special(
@@ -726,10 +731,10 @@ fn typed_function(
                     let offset = i * 8;
                     let bytes = (size - offset).min(8);
                     // A SysV caller reserved whole eightbytes (see the
-                    // `StructArgument` above); an AAPCS64 caller's copy is only
+                    // `StructArgument` above); any other caller's copy is only
                     // the object's own size, so its last partial eightbyte is
                     // read a byte at a time.
-                    let w = if bytes == 8 || !cfg!(target_arch = "aarch64") {
+                    let w = if bytes == 8 || !INDIRECT_BY_POINTER {
                         b.ins()
                             .load(types::I64, MemFlagsData::trusted(), v, offset as i32)
                     } else {
@@ -789,7 +794,13 @@ fn typed_function(
 }
 
 /// The generic trampoline: six integer and eight floating-point arguments, since a
-/// bare function pointer says nothing about its own shape. As for
+/// bare function pointer says nothing about its own shape.
+///
+/// FIXME (ACCURACY): Windows gives a floating-point argument its position's register,
+/// so the eight declared here are only what followed six integers. A callback that takes
+/// one sooner needs a [`ThunkSignature`].
+///
+/// As for
 /// [`typed_function`], `(_, None)` under [`GuestAddress::Argument`] when no
 /// register is left for the guest address.
 fn generic_function(guest: GuestAddress) -> Result<(Function, Option<usize>), String> {

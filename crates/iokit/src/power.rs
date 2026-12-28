@@ -93,6 +93,23 @@ pub unsafe extern "C" fn IOPMAssertionCreateWithName(
     unsafe { grant(assertion) }
 }
 
+/// `IOReturn IOPMAssertionDeclareUserActivity(CFStringRef name,
+/// IOPMUserActiveType, IOPMAssertionID *)`, granted as above. An identifier
+/// passed in is an earlier declaration to renew, and is kept.
+pub unsafe extern "C" fn IOPMAssertionDeclareUserActivity(
+    _name: CFTypeRef,
+    _kind: u32,
+    assertion: *mut u32,
+) -> i32 {
+    // SAFETY: the caller's in and out parameter.
+    unsafe {
+        match assertion.as_ref() {
+            Some(held) if *held != 0 => 0,
+            _ => grant(assertion),
+        }
+    }
+}
+
 /// # Safety
 ///
 /// `assertion` is null or writable.
@@ -105,6 +122,19 @@ unsafe fn grant(assertion: *mut u32) -> i32 {
     0
 }
 
+/// `kIOReturnNotFound`
+const NOT_FOUND: i32 = 0xe000_02f0_u32 as i32;
+
+/// `IOReturn IOPMCopyCPUPowerStatus(CFDictionaryRef *)`: the answer of a Mac
+/// that has not slowed its processors since it started.
+pub unsafe extern "C" fn IOPMCopyCPUPowerStatus(status: *mut CFTypeRef) -> i32 {
+    if !status.is_null() {
+        // SAFETY: the caller's out-parameter.
+        unsafe { status.write(std::ptr::null()) };
+    }
+    NOT_FOUND
+}
+
 /// `IOReturn IOPMAssertionRelease(IOPMAssertionID)`.
 pub unsafe extern "C" fn IOPMAssertionRelease(_assertion: u32) -> i32 {
     0
@@ -113,7 +143,9 @@ pub unsafe extern "C" fn IOPMAssertionRelease(_assertion: u32) -> i32 {
 exports::exports! {
     functions {
         "IOPMAssertionCreateWithDescription" => IOPMAssertionCreateWithDescription,
+        "IOPMAssertionDeclareUserActivity" => IOPMAssertionDeclareUserActivity,
         "IOPMAssertionCreateWithName" => IOPMAssertionCreateWithName,
+        "IOPMCopyCPUPowerStatus" => IOPMCopyCPUPowerStatus,
         "IOPMAssertionRelease" => IOPMAssertionRelease,
         "IOPSCopyPowerSourcesInfo" => IOPSCopyPowerSourcesInfo,
         "IOPSCopyPowerSourcesList" => IOPSCopyPowerSourcesList,

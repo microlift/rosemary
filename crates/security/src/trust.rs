@@ -1017,6 +1017,30 @@ pub unsafe extern "C" fn SecTrustEvaluate(trust: CFTypeRef, out: *mut u32) -> OS
     SUCCESS
 }
 
+/// The type of a certificate, a policy and a trust.
+///
+/// FIXME (ACCURACY): Apple gives each its own; here one class holds them all.
+pub extern "C" fn SecCertificateGetTypeID() -> usize {
+    corefoundation::base::type_id_of(class())
+}
+
+/// `CFArrayRef SecTrustCopyCertificateChain(SecTrustRef)`.
+///
+/// # Safety
+///
+/// `trust` is null or a live object.
+pub unsafe extern "C" fn SecTrustCopyCertificateChain(trust: CFTypeRef) -> CFTypeRef {
+    // SAFETY: the caller's guarantee.
+    match unsafe { payload(trust) } {
+        Some(Payload::Trust(trust)) => corefoundation::collections::new_array(
+            trust.certificates(),
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        ),
+        _ => std::ptr::null(),
+    }
+}
+
 /// `bool SecTrustEvaluateWithError(SecTrustRef, CFErrorRef *)`.
 ///
 /// Returns `1` (trusted) and clears `*error`, or `0` (untrusted / invalid) and
@@ -1082,6 +1106,9 @@ pub unsafe extern "C" fn SecRandomCopyBytes(_rnd: CFTypeRef, count: usize, bytes
 
 exports::exports! {
     functions {
+        "SecCertificateGetTypeID" => SecCertificateGetTypeID,
+        "SecPolicyGetTypeID" => SecCertificateGetTypeID,
+        "SecTrustCopyCertificateChain" => SecTrustCopyCertificateChain,
         "SecCertificateCreateWithData" => SecCertificateCreateWithData,
         "SecCertificateCopySubjectSummary" => SecCertificateCopySubjectSummary,
         "SecPolicyCreateBasicX509" => SecPolicyCreateBasicX509,

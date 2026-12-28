@@ -31,19 +31,33 @@ impl BodyLowering<'_> {
                 .ok_or_else(|| semantic("LLVM call target has no name"))?
                 .clone();
             if let Some(callees) = self.callees
-                && let Some(function) = callees.lower(callee)?
+                && callees.defines(callee)
             {
                 if args.len() != parameters.len() {
                     return Err(semantic("LLVM call arity mismatch"));
                 }
                 let mut actual = Vec::new();
-                for (&arg, &expected) in args.iter().zip(parameters) {
+                let mut handles = Vec::new();
+                for (index, (&arg, &expected)) in args.iter().zip(parameters).enumerate() {
                     let (ty, value) = self.operand(arg, None, record, fields)?;
                     if ty != expected {
                         return Err(semantic("LLVM call argument type mismatch"));
                     }
+                    if let Some(handle @ (Type::Texture(_) | Type::Sampler)) =
+                        crate::ir::operand_type(&self.function, &value)
+                    {
+                        handles.push((index as u32, handle));
+                    }
                     actual.push(value);
                 }
+                for state in callees.inline_samplers {
+                    actual.push(
+                        self.operands.get(state).cloned().ok_or_else(|| {
+                            semantic("AIR caller was not given an inline sampler")
+                        })?,
+                    );
+                }
+                let function = callees.lower(callee, handles)?;
                 let returns = self.inline(&function, actual)?;
                 if matches!(self.types[*result], DecodedType::Void) {
                     return Ok(Lowered::Done);
@@ -182,6 +196,10 @@ impl BodyLowering<'_> {
                     &mut self.function,
                     &mut self.instructions,
                 )?
+            } else if let result_type = ir_type(*result, self.types)?
+                && let Some(kind) = self.packing(&name, &actual, &result_type)?
+            {
+                kind
             } else {
                 let result_type = ir_type(*result, self.types)?;
                 known_helper(&name, &actual)

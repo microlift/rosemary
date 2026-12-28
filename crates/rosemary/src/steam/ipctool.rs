@@ -101,13 +101,12 @@ pub fn install() {
 fn steam_path(dylib: &std::path::Path) -> Option<CString> {
     let dir = dylib.parent()?;
     let path = dir.join("steam");
-    let bytes = path.as_os_str().as_encoded_bytes();
+    // It goes to a guest, whatever this host separates names with.
+    let path = libc::os::fs::slashed(path.to_str()?);
+    let bytes = path.as_bytes();
     // One short of the field, so the NUL the caller reads up to is inside it.
     if bytes.len() >= PATH_BYTES {
-        eprintln!(
-            "rosemary: steam: {} is too long to report to a guest",
-            path.display()
-        );
+        eprintln!("rosemary: steam: {path} is too long to report to a guest");
         return None;
     }
     CString::new(bytes).ok()

@@ -4,7 +4,7 @@ use super::*;
 
 /// A path under the system temporary directory, unique to this test.
 fn scratch(name: &str) -> CString {
-    let dir = std::env::temp_dir().join(format!("rosemary-stdio-{}", std::process::id()));
+    let dir = libc::os::fs::temp_dir().join(format!("rosemary-stdio-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     CString::new(dir.join(name).into_os_string().into_encoded_bytes()).unwrap()
 }
@@ -523,6 +523,7 @@ fn tmpfile_is_readable_writable_and_already_unlinked() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "wide printf is only for emulated guests")]
 fn fwprintf_writes_multibyte_text() {
     let path = scratch("fwprintf");
     let wide: Vec<u32> = "n=%d\n\0".chars().map(|c| c as u32).collect();

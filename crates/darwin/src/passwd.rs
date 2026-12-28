@@ -824,6 +824,14 @@ pub extern "C" fn setpassent(_stayopen: c_int) -> c_int {
     1
 }
 
+/// `char *getlogin(void)`: the prefix's user, whose session every guest is in.
+extern "C" fn getlogin() -> *mut c_char {
+    static NAME: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| CString::new(prefix::layout::user_name()).unwrap_or_default())
+        .as_ptr()
+        .cast_mut()
+}
+
 exports::exports! {
     functions in crate::library::SYSTEM_INFO {
         "getgrouplist_2" => getgrouplist_2,
@@ -834,6 +842,7 @@ exports::exports! {
         "getgrnam_r" => getgrnam_r,
         "setgroupent" => setgroupent,
         "setpassent" => setpassent,
+        "getlogin" => getlogin,
         "getpwuid" => getpwuid,
         "getpwnam" => getpwnam,
         "getpwuid_r" => getpwuid_r,
@@ -862,7 +871,7 @@ mod tests {
             assert_eq!(offset(&raw const (*base).shell as *const c_char), 56);
         }
         assert_eq!(core::mem::size_of::<Passwd>(), 72);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert!(
             core::mem::size_of::<libc::passwd>() <= 48,
             "this host's whole structure ends at or before Darwin's pw_dir offset, \

@@ -4,6 +4,7 @@ pub mod bootstrap;
 pub mod clock;
 pub mod control;
 pub mod entry;
+pub(crate) mod fileport;
 pub(crate) mod handoff;
 pub mod info;
 pub mod kern;
@@ -111,13 +112,14 @@ exports::exports! {
         "mach_error" => kern::mach_error,
         "mach_error_string" => kern::mach_error_string,
 
-        "mach_task_self" => task::mach_task_self,
+        "task_self_trap" | "mach_task_self" => task::mach_task_self,
         "mach_host_self" => task::mach_host_self,
         "mach_thread_self" => task::mach_thread_self,
         "task_info" => info::task_info,
         "host_page_size" => info::host_page_size,
         "host_statistics" => info::host_statistics,
         "host_statistics64" => info::host_statistics64,
+        "host_processor_info" => info::host_processor_info,
         "host_info" => info::host_info,
         "host_get_clock_service" => clock::host_get_clock_service,
         "clock_get_time" => clock::clock_get_time,
@@ -144,10 +146,13 @@ exports::exports! {
         "thread_get_register_pointer_values" => thread::thread_get_register_pointer_values,
         "thread_set_state" => thread::thread_set_state,
         "thread_abort" | "thread_abort_safely" => thread::thread_abort,
+        "thread_switch" => thread::thread_switch,
         "thread_policy_set" => thread::thread_policy_set,
         "thread_policy_get" => thread::thread_policy_get,
         "mach_port_space_basic_info" => tasks::mach_port_space_basic_info,
         "task_policy_get" => tasks::task_policy_get,
+        "task_policy_set" => tasks::task_policy_set,
+        "task_create_identity_token" => tasks::task_create_identity_token,
         "task_suspend" => tasks::task_suspend,
         "task_resume" => tasks::task_resume,
         "task_set_special_port" => task::task_set_special_port,
@@ -166,6 +171,9 @@ exports::exports! {
             | "thread_swap_exception_ports" => task::task_swap_exception_ports,
 
         "mach_port_allocate" => space::mach_port_allocate,
+        "mach_port_construct" => space::mach_port_construct,
+        "mach_port_destruct" => space::mach_port_destruct,
+        "mach_port_peek" => space::mach_port_peek,
         "mach_port_deallocate" => space::mach_port_deallocate,
         "mach_port_destroy" => space::mach_port_destroy,
         "mach_port_mod_refs" => space::mach_port_mod_refs,
@@ -190,8 +198,10 @@ exports::exports! {
         "vm_map" | "vm_map_64" | "mach_vm_map" => vm::mach_vm_map,
         "vm_remap" | "mach_vm_remap" => vm::mach_vm_remap,
         "mach_make_memory_entry" | "mach_make_memory_entry_64" => entry::mach_make_memory_entry_64,
+        "vm_purgable_control" | "mach_vm_purgable_control" => vm::vm_purgable_control,
         "vm_copy" | "mach_vm_copy" => vm::vm_copy,
 
+        "voucher_mach_msg_set" => msg::voucher_mach_msg_set,
         "mach_msg" => msg::mach_msg,
         "mach_msg_send" => msg::mach_msg_send,
         "mach_msg_receive" => msg::mach_msg_receive,

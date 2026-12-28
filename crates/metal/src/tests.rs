@@ -24,6 +24,7 @@ macro_rules! isolate_metal_fixture {
 mod arguments;
 mod control_flow;
 mod depth_stencil;
+mod fills;
 mod geometry;
 mod half_fallback;
 mod nonshared_events;
@@ -31,6 +32,7 @@ mod pipeline_buffers;
 mod queue_order;
 mod short_fallback;
 mod source_constants;
+mod surfaces;
 mod texture_threads;
 mod viewports;
 
@@ -743,6 +745,108 @@ fn a_device_without_vulkan_refuses_resources() {
     unsafe {
         assert!(new_buffer(device, std::ptr::null(), 256, 0).is_null());
         assert!(new_command_queue(device, std::ptr::null()).is_null());
+    }
+}
+
+/// A kernel's own limit is its pipeline's, and one no device could honor
+/// makes no pipeline.
+#[test]
+fn a_kernel_pipeline_reports_the_thread_limit_it_declares() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let pipeline_of = |limit: u32| {
+        let source =
+            format!("[[max_total_threads_per_threadgroup({limit})]] kernel void clear() {{}}");
+        let library = source_library(device, &source);
+        assert!(!library.is_null());
+        let name = foundation::string::from_str("clear");
+        let mut error = std::ptr::null_mut();
+        // SAFETY: a library, and a function of it, this test made.
+        let pipeline = unsafe {
+            let function = new_function_with_name(library, std::ptr::null(), name);
+            new_compute_pipeline(device, std::ptr::null(), function, &mut error)
+        };
+        assert_eq!(pipeline.is_null(), !error.is_null());
+        pipeline
+    };
+    // SAFETY: the pipeline made above.
+    let limit = unsafe { send_number_result(pipeline_of(48), "maxTotalThreadsPerThreadgroup") };
+    assert_eq!(limit, 48);
+    assert!(pipeline_of(i32::MAX as u32).is_null());
+}
+
+/// A structure with matrices and arrays is a value a function builds and
+/// returns, as Dawn does with an external texture's parameters.
+#[test]
+fn a_structure_value_holds_matrices_and_arrays() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let source = "
+        struct Values { float scale; float3x2 matrix; float3x3 square; array<uint, 3> list; };
+        struct Packed { packed_float3 column; float pad; };
+        struct Input { float scale; float3x2 matrix; array<Packed, 3> square; uint list[3]; };
+        Values load(const constant Input* input) {
+            array<Packed, 3> const columns = (*input).square;
+            float3x3 const square = float3x3(float3(columns[0u].column),
+                float3(columns[1u].column), float3(columns[2u].column));
+            array<uint, 3> list = {};
+            for (uint i = 0; i < 3; i++) { list[i] = (*input).list[i]; }
+            return Values{.scale=(*input).scale, .matrix=(*input).matrix, .square=square,
+                          .list=list};
+        }
+        kernel void run(const constant Input* input [[buffer(0)]],
+                        device float* output [[buffer(1)]]) {
+            Values const values = load(input);
+            for (uint c = 0; c < 3; c++) {
+                output[c * 2] = values.matrix[c].x * values.scale;
+                output[c * 2 + 1] = values.matrix[c].y;
+                output[6 + c] = values.square[c].z;
+                output[9 + c] = float(values.list[c]);
+            }
+        }";
+    let library = source_library(device, source);
+    assert!(!library.is_null(), "the kernel must translate");
+    let mut error = std::ptr::null_mut();
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let name = foundation::string::from_str("run");
+        let function = new_function_with_name(library, std::ptr::null(), name);
+        let pipeline = new_compute_pipeline(device, std::ptr::null(), function, &mut error);
+        assert!(!pipeline.is_null());
+        let queue = new_command_queue(device, std::ptr::null());
+        // `matrix` and `square` start on the 8 and 4 bytes they align to.
+        let mut words = [0.0f32; 24];
+        words[0] = 2.0;
+        for (at, word) in words[2..20].iter_mut().enumerate() {
+            *word = at as f32 + 1.0;
+        }
+        for (at, word) in words[20..23].iter_mut().enumerate() {
+            *word = f32::from_bits(at as u32 + 40);
+        }
+        let input = new_buffer(device, std::ptr::null(), size_of_val(&words), 0);
+        let output = new_buffer(device, std::ptr::null(), 48, 0);
+        let contents = |buffer| object::body::<resource::Buffer>(buffer).inner.contents;
+        std::ptr::copy_nonoverlapping(words.as_ptr(), contents(input).cast(), words.len());
+        let command = send(queue, "commandBuffer");
+        let encoder = send(command, "computeCommandEncoder");
+        send_with_object(encoder, "setComputePipelineState:", pipeline);
+        set_buffer_at(encoder, input, 0, 0);
+        set_buffer_at(encoder, output, 0, 1);
+        dispatch(encoder, 1);
+        send_void(encoder, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        let seen = std::slice::from_raw_parts(contents(output).cast::<f32>(), 12);
+        assert_eq!(
+            seen,
+            [
+                2.0, 2.0, 6.0, 4.0, 10.0, 6.0, 9.0, 13.0, 17.0, 40.0, 41.0, 42.0
+            ]
+        );
     }
 }
 
@@ -1507,11 +1611,14 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
         globals: Vec::new(),
         entries: vec![
             ir::EntryPoint {
+                argument_buffers: Vec::new(),
                 early_fragment_tests: false,
+                max_total_threads: None,
                 function: 0,
                 stage: ir::Stage::Vertex,
                 resources: Vec::new(),
                 inputs: vec![ir::StageInput {
+                    gate: None,
                     argument: 0,
                     binding: ir::StageBinding::Location {
                         location: 0,
@@ -1525,19 +1632,26 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
                     binding: ir::StageBinding::Builtin(ir::Builtin::Position),
                     name: None,
                     invariant: false,
+                    gate: None,
                 }],
             },
             ir::EntryPoint {
+                argument_buffers: Vec::new(),
                 early_fragment_tests: false,
+                max_total_threads: None,
                 function: 1,
                 stage: ir::Stage::Fragment,
                 resources: Vec::new(),
                 inputs: Vec::new(),
                 outputs: vec![ir::StageOutput {
                     field: None,
-                    binding: ir::StageBinding::RenderTarget { index: 0 },
+                    binding: ir::StageBinding::RenderTarget {
+                        index: 0,
+                        source: 0,
+                    },
                     name: None,
                     invariant: false,
+                    gate: None,
                 }],
             },
         ],
@@ -6570,9 +6684,10 @@ fn a_new_texture_reads_zero_over_a_range_texels_were_written_to() {
             let clean = make();
             // SAFETY: a texture this test made.
             let image = unsafe { &object::body::<resource::Texture>(clean).image };
+            // A driver may want each image in memory of its own.
             reused |= image
                 .heap
-                .is_some_and(|(_, allocation)| !allocation.pristine);
+                .is_none_or(|(_, allocation)| !allocation.pristine);
             // SAFETY: as above.
             unsafe { get_bytes(clean, [0, 0, SIZE, SIZE], &mut read, row_bytes) };
             assert!(

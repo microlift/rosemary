@@ -20,8 +20,10 @@ use crate::kqueue::Kevent;
 
 const EVFILT_READ: i16 = -1;
 const EVFILT_WRITE: i16 = -2;
+const EVFILT_VNODE: i16 = -4;
 const EVFILT_PROC: i16 = -5;
 const EVFILT_SIGNAL: i16 = -6;
+const EVFILT_MACHPORT: i16 = -8;
 const EVFILT_USER: i16 = -10;
 
 const EV_ADD: u16 = 0x0001;
@@ -46,10 +48,12 @@ enum Type {
     Signal,
     Vnode,
     Timer,
+    MachRecv,
     Proc,
+    MemoryPressure,
 }
 
-const TYPES: [Type; 9] = [
+const TYPES: [Type; 11] = [
     Type::DataAdd,
     Type::DataOr,
     Type::DataReplace,
@@ -58,11 +62,13 @@ const TYPES: [Type; 9] = [
     Type::Signal,
     Type::Vnode,
     Type::Timer,
+    Type::MachRecv,
     Type::Proc,
+    Type::MemoryPressure,
 ];
 
 /// One word per type; only the addresses matter.
-static TYPE_OBJECTS: [u64; 9] = [0; 9];
+static TYPE_OBJECTS: [u64; TYPES.len()] = [0; TYPES.len()];
 
 fn type_object(t: Type) -> u64 {
     &TYPE_OBJECTS[t as usize] as *const u64 as u64
@@ -96,8 +102,14 @@ pub fn type_vnode() -> u64 {
 pub fn type_timer() -> u64 {
     type_object(Type::Timer)
 }
+pub fn type_mach_recv() -> u64 {
+    type_object(Type::MachRecv)
+}
 pub fn type_proc() -> u64 {
     type_object(Type::Proc)
+}
+pub fn type_memorypressure() -> u64 {
+    type_object(Type::MemoryPressure)
 }
 
 enum Handler {
@@ -132,6 +144,8 @@ struct State {
     cancel: Option<Handler>,
     /// Starts at one: a source does nothing until its first resume.
     suspended: u32,
+    /// Never resumed or activated, which is all `dispatch_activate` acts on.
+    inactive: bool,
     /// Merged but not yet delivered.
     pending: u64,
     /// The monitor's id for this source, once armed.
@@ -155,6 +169,7 @@ impl Default for State {
             event: None,
             cancel: None,
             suspended: 0,
+            inactive: false,
             pending: 0,
             id: None,
             scheduled: false,
@@ -213,9 +228,9 @@ impl Source {
         let mut state = self.lock();
         state.pending = match self.kind {
             Type::DataAdd | Type::Signal | Type::Timer => state.pending.wrapping_add(value),
-            Type::DataOr | Type::Vnode | Type::Proc => state.pending | value,
+            Type::DataOr | Type::Vnode | Type::Proc | Type::MemoryPressure => state.pending | value,
             // Readiness reports the current amount, not a sum.
-            Type::DataReplace | Type::Read | Type::Write => value,
+            Type::DataReplace | Type::Read | Type::Write | Type::MachRecv => value,
         };
         self.schedule(&mut state);
     }
@@ -289,7 +304,7 @@ unsafe extern "C" fn deliver(context: *mut c_void) {
         } else {
             // Level-triggered readiness was disabled when it fired, so the
             // handler had the chance to consume it first.
-            if matches!(s.kind, Type::Read | Type::Write)
+            if matches!(s.kind, Type::Read | Type::Write | Type::MachRecv)
                 && let Some(id) = state.id
             {
                 monitor().change(s, id, EV_ENABLE);
@@ -373,7 +388,19 @@ impl Monitor {
             Type::Read => Some(EVFILT_READ),
             Type::Write => Some(EVFILT_WRITE),
             Type::Signal => Some(EVFILT_SIGNAL),
+            Type::Vnode => Some(EVFILT_VNODE),
+            Type::Proc => Some(EVFILT_PROC),
+            Type::MachRecv => Some(EVFILT_MACHPORT),
             _ => None,
+        }
+    }
+
+    /// The `NOTE_*` conditions `s` watches for: its mask, which shares their
+    /// values, for the kinds that have conditions.
+    fn conditions(s: &Source) -> u32 {
+        match s.kind {
+            Type::Vnode => s.mask as u32,
+            _ => 0,
         }
     }
 
@@ -487,12 +514,14 @@ impl Monitor {
             .insert(id, handle);
         let flags = match filter {
             EVFILT_SIGNAL => EV_ADD,
+            EVFILT_VNODE => EV_ADD | EV_CLEAR,
             _ => EV_ADD | EV_DISPATCH,
         };
         let added = self.submit(&Kevent {
             ident: s.handle as usize,
             filter,
             flags,
+            fflags: Self::conditions(s),
             udata: id as usize,
             ..Kevent::default()
         });
@@ -575,6 +604,9 @@ fn run_monitor(kq: c_int) {
                 // Zero readable bytes at end of file is still an event.
                 let value = match s.kind {
                     Type::Signal => event.data.max(1) as u64,
+                    Type::Vnode => u64::from(event.fflags),
+                    // Mach receive sources report no data.
+                    Type::MachRecv => 1,
                     _ => (event.data as u64).max(1),
                 };
                 s.merge(value);
@@ -591,11 +623,11 @@ pub unsafe extern "C" fn create(kind: u64, handle: u64, mask: u64, target: u64) 
     let Some(kind) = type_of(kind) else {
         return 0;
     };
-    if kind == Type::Vnode {
+    if kind == Type::MemoryPressure {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        // FIXME (ACCURACY): the kqueue has no EVFILT_VNODE, so a vnode source
-        // is accepted but never fires.
-        ONCE.call_once(|| eprintln!("rosemary: dispatch: vnode sources never fire"));
+        // FIXME (ACCURACY): the host's memory pressure is not observed, so a
+        // memory pressure source is accepted but never fires.
+        ONCE.call_once(|| eprintln!("rosemary: dispatch: memory pressure sources never fire"));
     }
     let target = match target {
         // SAFETY: no flags, a valid identifier.
@@ -612,6 +644,7 @@ pub unsafe extern "C" fn create(kind: u64, handle: u64, mask: u64, target: u64) 
         data: AtomicU64::new(0),
         state: Mutex::new(State {
             suspended: 1,
+            inactive: true,
             ..State::default()
         }),
         timer_changed: Condvar::new(),
@@ -719,6 +752,16 @@ pub unsafe extern "C" fn merge_data(handle: u64, value: u64) {
     }
 }
 
+/// `dispatch_activate` for a source: its first resume, and nothing after.
+pub(crate) fn activate(handle: u64) {
+    // SAFETY: the guest holds a reference for the call.
+    if let Some(s) = unsafe { source(handle) }
+        && std::mem::take(&mut s.lock().inactive)
+    {
+        resume(handle);
+    }
+}
+
 /// `dispatch_resume` for a source: the first one arms it.
 pub(crate) fn resume(handle: u64) -> bool {
     // SAFETY: the guest holds a reference for the call.
@@ -726,6 +769,7 @@ pub(crate) fn resume(handle: u64) -> bool {
         return false;
     };
     let mut state = s.lock();
+    state.inactive = false;
     if state.suspended == 0 {
         return true;
     }
@@ -960,10 +1004,65 @@ mod tests {
         }
     }
 
+    static RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "C" fn on_message(context: *mut c_void) {
+        const RCV_MSG: i32 = 2;
+        let port = unsafe { get_handle(context as u64) } as u32;
+        let mut buffer = [0u32; 32];
+        let size = size_of_val(&buffer) as u32;
+        // SAFETY: a receive into a buffer of the size given.
+        let r = unsafe {
+            crate::mach::msg::mach_msg(buffer.as_mut_ptr().cast(), RCV_MSG, 0, size, port, 0, 0)
+        };
+        if r == 0 {
+            RECEIVED.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Every message fires the source again once the handler took the last.
+    #[test]
+    fn a_mach_source_fires_for_each_message() {
+        use crate::mach::{msg, space};
+        let mut port = 0;
+        // SAFETY: a live local for the out-parameter.
+        unsafe { space::mach_port_allocate(space::TASK_SELF, space::RIGHT_RECEIVE, &mut port) };
+        let queue = queue::create_serial("mach source test");
+        // SAFETY: entry points called as a guest would.
+        unsafe {
+            let s = create(type_mach_recv(), port as u64, 0, queue);
+            object::set_context(s, s as *mut c_void);
+            set_event_handler_f(s, on_message as *const () as u64);
+            activate(s);
+            activate(s);
+            for sent in 1..=3 {
+                // Size and destination: a header-only message.
+                let mut header = [0, 24, port, 0, 0, 0u32];
+                assert_eq!(msg::mach_msg_send(header.as_mut_ptr().cast()), 0);
+                wait_for(|| RECEIVED.load(Ordering::Acquire) == sent);
+            }
+            cancel(s);
+            object::release(s);
+            object::release(queue);
+        }
+        space::destroy(port);
+    }
+
     /// A child that exits once its standard input closes.
     fn child() -> std::process::Child {
-        std::process::Command::new("sh")
-            .args(["-c", "read _; exit 0"])
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "read _; exit 0"]);
+            command
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new("cmd.exe");
+            command.args(["/D", "/C", "set /p child_input= & exit /b 0"]);
+            command
+        };
+        command
             .stdin(std::process::Stdio::piped())
             .spawn()
             .expect("a shell")

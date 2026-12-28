@@ -17,6 +17,7 @@
 //! * [`errno`] - this thread's `errno` slot.
 //! * [`xattr`] - extended attributes by descriptor or path.
 //! * [`fd`] - a path that reaches what a descriptor has open.
+//! * [`sandbox`] - confining a process by a sandbox profile.
 //! * [`signal`] - what the kernel hands a signal handler.
 //! * [`fp`] - this thread's floating-point modes and sticky exception flags.
 //! * [`memory`] - copies of this process's memory that fail instead of faulting,
@@ -31,6 +32,7 @@ pub mod memory;
 pub mod net;
 pub mod ordering;
 pub mod process;
+pub mod sandbox;
 pub mod signal;
 pub mod socket;
 pub mod system;

@@ -5,6 +5,10 @@ use std::ffi::{c_char, c_int, c_void};
 
 use super::{CloseFn, File, ReadFn, SeekFn, WriteFn, flag};
 
+#[cfg(windows)]
+pub(super) use libc::{mbrtowc, wcrtomb};
+
+#[cfg(not(windows))]
 unsafe extern "C" {
     /// Declared here because the bindings do not have it on every host;
     /// `wchar_t` is `int` on all of them, as `xlocale` declares it too.

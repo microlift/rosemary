@@ -89,6 +89,16 @@ unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> u8 {
     1
 }
 
+unsafe extern "C" fn is_subview_collapsed(receiver: Id, _sel: Sel, pane: Id) -> u8 {
+    let size = crate::view::frame_of(pane).size;
+    let extent = if is_vertical(receiver) {
+        size.width
+    } else {
+        size.height
+    };
+    (crate::view::is_hidden_itself(pane) || extent <= 0.0) as u8
+}
+
 fn is_vertical(receiver: Id) -> bool {
     crate::props::integer(receiver, "vertical") != 0
 }
@@ -142,7 +152,8 @@ fn thickness(receiver: Id) -> f64 {
 fn frame_of(view: Id) -> NSRect {
     // SAFETY: `NSRect (id, SEL)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSRect = std::mem::transmute(objc::msg::entry());
+        let f: unsafe extern "C" fn(Id, Sel) -> NSRect =
+            std::mem::transmute(objc::msg::entry_returning::<NSRect>());
         f(view, objc::sel::get("frame"))
     }
 }
@@ -369,6 +380,7 @@ pub(crate) fn install() {
     });
     methods!(class, {
         "isFlipped" => yes, c"c16@0:8";
+        "isSubviewCollapsed:" => is_subview_collapsed, c"c24@0:8@16";
         "isVertical" => crate::props::get_bool, c"c16@0:8";
         "setVertical:" => set_vertical, c"v20@0:8c16";
         "dividerThickness" => divider_thickness, c"d16@0:8";

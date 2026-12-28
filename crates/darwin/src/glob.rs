@@ -1088,7 +1088,8 @@ mod tests {
     /// A directory of three files, named per test so the suite can run in
     /// parallel.
     fn fixture(test: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("rosemary-glob-{test}-{}", std::process::id()));
+        let dir =
+            libc::os::fs::temp_dir().join(format!("rosemary-glob-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a temporary directory");
         for name in ["beta", "alpha", "gamma"] {
@@ -1098,7 +1099,8 @@ mod tests {
     }
 
     fn pattern(dir: &std::path::Path, tail: &str) -> CString {
-        CString::new(format!("{}/{tail}", dir.display())).expect("no interior NUL")
+        let dir = libc::os::fs::slashed(dir.to_str().expect("UTF-8"));
+        CString::new(format!("{dir}/{tail}")).expect("no interior NUL")
     }
 
     fn zeroed() -> Glob {
@@ -1398,6 +1400,7 @@ mod tests {
     /// about: musl and glibc differ over `[!...]`, and neither sorts the way
     /// Darwin does.
     #[test]
+    #[cfg_attr(windows, ignore = "Windows takes no * in a name")]
     fn the_pattern_language_is_darwins() {
         let dir = fixture("language");
         std::fs::write(dir.join("a-b"), b"x").expect("a file");

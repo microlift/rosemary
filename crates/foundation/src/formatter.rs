@@ -337,7 +337,7 @@ impl Drop for DateFormat {
 }
 
 /// The English month names, long then abbreviated.
-const MONTHS: [(&str, &str); 12] = [
+pub(crate) const MONTHS: [(&str, &str); 12] = [
     ("January", "Jan"),
     ("February", "Feb"),
     ("March", "Mar"),
@@ -356,7 +356,7 @@ const MONTHS: [(&str, &str); 12] = [
 ///
 /// Sunday first because that is the order a `CFDateFormatter` weekday array is
 /// in, and a caller indexes it with a weekday number where Sunday is 1.
-const WEEKDAYS: [(&str, &str); 7] = [
+pub(crate) const WEEKDAYS: [(&str, &str); 7] = [
     ("Sunday", "Sun"),
     ("Monday", "Mon"),
     ("Tuesday", "Tue"),
@@ -1205,6 +1205,11 @@ mod calendar_api {
         unsafe { calendar(receiver) }.map_or(std::ptr::null_mut(), |c| c.timezone as Id)
     }
 
+    unsafe extern "C" fn first_weekday(receiver: Id, _sel: Sel) -> usize {
+        // SAFETY: a calendar.
+        unsafe { calendar(receiver) }.map_or(1, |c| c.first_weekday as usize)
+    }
+
     /// The wall-clock seconds of `date` in the calendar's zone, as Unix time.
     ///
     /// # Safety
@@ -1220,6 +1225,52 @@ mod calendar_api {
     fn split(wall: f64) -> (i64, f64) {
         let days = (wall / SECONDS_PER_DAY as f64).floor() as i64;
         (days, wall - (days * SECONDS_PER_DAY) as f64)
+    }
+
+    unsafe extern "C" fn ordinality(
+        receiver: Id,
+        _sel: Sel,
+        small: u64,
+        large: u64,
+        date: Id,
+    ) -> i64 {
+        // SAFETY: a calendar and a date.
+        let Some(time) = (unsafe { calendar(receiver).and_then(|c| wall(c, date)) }) else {
+            return UNDEFINED;
+        };
+        let (days, _) = split(time);
+        let (year, month, day) = super::civil_from_days(days);
+        match (small, large) {
+            (unit::DAY, unit::YEAR) => days - super::days_from_civil(year, 1, 1) + 1,
+            (unit::DAY, unit::MONTH) => day,
+            (unit::MONTH, unit::YEAR) => month,
+            _ => objc::fail!(
+                "NSCalendar ordinality of unit {small:#x} in {large:#x} is not implemented"
+            ),
+        }
+    }
+
+    #[test]
+    fn day_of_year_includes_leap_day_in_the_calendar_zone() {
+        crate::bootstrap();
+        let id = crate::string::from_str("gregorian");
+        let date = crate::timer::date_since_1970(
+            (super::days_from_civil(2024, 3, 1) * SECONDS_PER_DAY) as f64,
+        );
+        // SAFETY: a live identifier, calendar and fixed-offset time zone.
+        unsafe {
+            let cal = super::cf::create_calendar(id as CFTypeRef) as Id;
+            let zone = corefoundation::timezone::create_with_time_interval_from_gmt(
+                std::ptr::null(),
+                -3600.0,
+            ) as Id;
+            set_time_zone(cal, objc::sel::get("setTimeZone:"), zone);
+            let sel = objc::sel::get("ordinalityOfUnit:inUnit:forDate:");
+            assert_eq!(ordinality(cal, sel, unit::DAY, unit::YEAR, date), 60);
+            objc::arc::release(zone);
+            objc::arc::release(cal);
+        }
+        objc::arc::release(id);
     }
 
     /// `-components:fromDate:toDate:options:`: the difference between two
@@ -1325,6 +1376,8 @@ mod calendar_api {
             "setLocale:" => set_locale, c"v24@0:8@16";
             "setTimeZone:" => set_time_zone, c"v24@0:8@16";
             "timeZone" => time_zone, c"@16@0:8";
+            "firstWeekday" => first_weekday, c"Q16@0:8";
+            "ordinalityOfUnit:inUnit:forDate:" => ordinality, c"Q40@0:8Q16Q24@32";
             "components:fromDate:toDate:options:" => components_between, c"@48@0:8Q16@24@32Q40";
         });
     }
@@ -1525,6 +1578,42 @@ mod number_api {
         }
     }
 
+    /// What a style writes around a number's digits.
+    ///
+    /// # Safety
+    ///
+    /// `receiver` is a formatter.
+    unsafe fn affixes(receiver: Id) -> (String, String) {
+        // SAFETY: per the caller.
+        let Some(format) = (unsafe { format(receiver) }) else {
+            return Default::default();
+        };
+        let prefix = match format.is_currency() {
+            true => format.currency_symbol.clone().unwrap_or_else(|| "$".into()),
+            false => String::new(),
+        };
+        let suffix = match format.style {
+            number_style::PERCENT => "%",
+            _ => "",
+        };
+        (prefix, suffix.into())
+    }
+
+    unsafe extern "C" fn positive_prefix(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a formatter.
+        autoreleased(&unsafe { affixes(receiver) }.0)
+    }
+
+    unsafe extern "C" fn negative_prefix(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a formatter.
+        autoreleased(&format!("-{}", unsafe { affixes(receiver) }.0))
+    }
+
+    unsafe extern "C" fn suffix(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a formatter.
+        autoreleased(&unsafe { affixes(receiver) }.1)
+    }
+
     pub(super) fn install() {
         let base = objc::class::lookup(c"NSNumberFormatter").expect("registered by number_class");
         crate::define::methods!(base, {
@@ -1553,6 +1642,10 @@ mod number_api {
             "setFormat:" => ignored_object, c"v24@0:8@16";
             "setLocalizesFormat:" => ignored_flag, c"v20@0:8c16";
             "setHasThousandSeparators:" => set_uses_grouping_separator, c"v20@0:8c16";
+            "positivePrefix" => positive_prefix, c"@16@0:8";
+            "negativePrefix" => negative_prefix, c"@16@0:8";
+            "positiveSuffix" => suffix, c"@16@0:8";
+            "negativeSuffix" => suffix, c"@16@0:8";
             "stringFromNumber:" => string_from_number, c"@24@0:8@16";
             "stringForObjectValue:" => string_from_number, c"@24@0:8@16";
             "numberFromString:" => number_from_string, c"@24@0:8@16";

@@ -73,6 +73,32 @@ pub(super) unsafe extern "C" fn queue_device(receiver: Id, _sel: Sel) -> Id {
     unsafe { object::body_ref::<CommandQueue>(receiver) }.device
 }
 
+/// `MTLCommandQueueDescriptor`.
+pub(super) struct CommandQueueDescriptor {
+    max_command_buffers: u64,
+}
+
+pub(super) unsafe extern "C" fn queue_descriptor_init(receiver: Id, _sel: Sel) -> Id {
+    /// How many uncompleted command buffers a queue has room for by default.
+    const DEFAULT: u64 = 64;
+    let descriptor = CommandQueueDescriptor {
+        max_command_buffers: DEFAULT,
+    };
+    // SAFETY: a descriptor straight from `+alloc`.
+    unsafe { object::init(receiver, descriptor) };
+    receiver
+}
+
+pub(super) unsafe extern "C" fn max_command_buffers(receiver: Id, _sel: Sel) -> u64 {
+    // SAFETY: a descriptor of this crate's.
+    unsafe { object::body::<CommandQueueDescriptor>(receiver) }.max_command_buffers
+}
+
+pub(super) unsafe extern "C" fn set_max_command_buffers(receiver: Id, _sel: Sel, count: u64) {
+    // SAFETY: as above.
+    unsafe { object::body::<CommandQueueDescriptor>(receiver) }.max_command_buffers = count;
+}
+
 /// `MTLCommandBufferDescriptor`.
 pub(super) struct CommandBufferDescriptor {
     retained_references: bool,

@@ -157,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn the_two_mutex_types_that_matter_are_swapped() {
         assert_ne!(
             PTHREAD_MUTEX_RECURSIVE,

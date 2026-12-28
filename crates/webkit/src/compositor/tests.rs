@@ -1,8 +1,8 @@
 //! The compositor driven by a real Wayland client, as GTK drives it.
 
+use libc::os::fd::{AsFd, FromRawFd, OwnedFd};
+use libc::os::net::UnixStream;
 use std::collections::HashMap;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};

@@ -114,7 +114,7 @@ unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
 }
 
 /// `-init`: the defaults that are not zero.
-unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
+pub(crate) unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
     layer_of(receiver).contents_scale = 1.0;
     if is_metal(receiver) {
         let metal = metal_layer_of(receiver);
@@ -180,6 +180,13 @@ pub(crate) fn bounds_of(layer: Id) -> NSRect {
     }
 }
 
+pub(crate) fn autoresizing_mask_of(layer: Id) -> u32 {
+    match is_layer(layer) {
+        true => layer_of(layer).autoresizing_mask,
+        false => 0,
+    }
+}
+
 pub(crate) fn set_bounds_of(layer: Id, bounds: NSRect) {
     if is_layer(layer) {
         store_bounds(layer, bounds);
@@ -201,10 +208,20 @@ pub(crate) fn set_geometry_of(layer: Id, bounds: NSRect, frame: NSRect) {
 /// Set `-bounds`, and ask for display when the layer was told to on a change.
 fn store_bounds(receiver: Id, bounds: NSRect) {
     let layer = layer_of(receiver);
-    let changed = layer.bounds != bounds;
-    layer.bounds = bounds;
+    let old = std::mem::replace(&mut layer.bounds, bounds);
+    let changed = old != bounds;
     if changed {
         invalidate_layout(receiver);
+    }
+    if old.size != bounds.size {
+        // SAFETY: `-resizeSublayersWithOldSize:` is `void (id, SEL, CGSize)`.
+        unsafe {
+            objc::msg_send!(
+                receiver,
+                objc::sel::get("resizeSublayersWithOldSize:"),
+                old.size => NSSize; ()
+            );
+        }
     }
     if changed && layer.needs_display_on_bounds_change != 0 {
         // SAFETY: a layer of this crate's.
@@ -305,7 +322,6 @@ unsafe extern "C" fn set_contents_scale(receiver: Id, _sel: Sel, scale: f64) {
     }
 }
 
-// FIXME (ACCURACY): automatic sublayer layout does not yet apply the mask.
 unsafe extern "C" fn set_autoresizing_mask(receiver: Id, _sel: Sel, mask: u32) {
     layer_of(receiver).autoresizing_mask = mask;
 }
@@ -546,18 +562,30 @@ unsafe extern "C" fn layout_if_needed(receiver: Id, _sel: Sel) {
     }
 }
 
-/// `-actionForKey:`. The delegate is asked first, and its `NSNull` means "no
-/// action" without falling through. Nothing animates here, so there is no
-/// default action to fall through to either.
-unsafe extern "C" fn action_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
+/// The delegate's action for `key`, or null for one it leaves to the layer.
+fn delegate_action(receiver: Id, key: Id) -> Id {
     let Some((delegate, sel)) = delegate_responding(receiver, "actionForLayer:forKey:") else {
         return std::ptr::null_mut();
     };
     // SAFETY: `-actionForLayer:forKey:` is `id (id, SEL, CALayer *, NSString *)`.
-    let action = unsafe {
+    unsafe {
         let f: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id =
             std::mem::transmute(objc::msg::entry());
         f(delegate, sel, receiver, key)
+    }
+}
+
+/// `-actionForKey:`. The delegate is asked first and the `actions` dictionary
+/// next, and an `NSNull` from either means "no action" without falling
+/// through. Nothing animates here, so there is no default action.
+unsafe extern "C" fn action_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
+    let action = match delegate_action(receiver, key) {
+        // SAFETY: a copied property's getter, and a dictionary or nil.
+        action if action.is_null() => unsafe {
+            let actions = crate::props::get_object(receiver, objc::sel::get("actions"));
+            objc::msg_send!(actions, objc::sel::get("objectForKey:"), key => Id; Id)
+        },
+        action => action,
     };
     let null = objc::class::lookup(c"NSNull");
     // SAFETY: null or an object the delegate returned.
@@ -731,6 +759,10 @@ pub(crate) fn install() {
         "contentsScale" => contents_scale, c"d16@0:8";
         "setContentsScale:" => set_contents_scale, c"v24@0:8d16";
         "autoresizingMask" => autoresizing_mask, c"I16@0:8";
+        "resizeSublayersWithOldSize:" => crate::coreanimation::resize_sublayers,
+            c"v32@0:8{CGSize=dd}16";
+        "resizeWithOldSuperlayerSize:" => crate::coreanimation::resize_with_old_superlayer_size,
+            c"v32@0:8{CGSize=dd}16";
         "setAutoresizingMask:" => set_autoresizing_mask, c"v20@0:8I16";
         "setOpaque:" => set_opaque, c"v20@0:8c16";
         "isOpaque" => is_opaque, c"c16@0:8";
@@ -766,6 +798,7 @@ pub(crate) fn install() {
     });
     properties!(class, {
         copied "name", "setName:";
+        copied "actions", "setActions:";
     });
     let metal = objc::class::lookup(c"CAMetalLayer").expect("declared before its methods");
     methods!(metal, {
@@ -781,13 +814,21 @@ pub(crate) fn install() {
         "displaySyncEnabled" => display_sync_enabled, c"c16@0:8";
         "setAllowsNextDrawableTimeout:" => set_allows_next_drawable_timeout, c"v20@0:8c16";
         "allowsNextDrawableTimeout" => allows_next_drawable_timeout, c"c16@0:8";
-        // Presentation here never joins a Core Animation transaction, and
-        // every drawable is presented in the colour space it was drawn in.
-        "setPresentsWithTransaction:" => ignore_flag, c"v20@0:8c16";
+        // FIXME (ACCURACY): presentation never joins a Core Animation
+        // transaction; the flag only reads back.
+        "presentsWithTransaction" => crate::props::get_bool, c"c16@0:8";
+        "setPresentsWithTransaction:" => crate::props::set_bool, c"v20@0:8c16";
+        // Every drawable is presented in the colour space it was drawn in.
         "setColorspace:" => ignore_object, c"v24@0:8^{CGColorSpace=}16";
         // FIXME (ACCURACY): presentation is SDR only. SDL sets this on every
         // swapchain, and to YES only for an HDR composition it asked for.
         "setWantsExtendedDynamicRangeContent:" => ignore_flag, c"v20@0:8c16";
+        // Every display here is shown standard range, so neither changes a
+        // pixel; both read back.
+        "preferredDynamicRange" => crate::props::get_object, c"@16@0:8";
+        "setPreferredDynamicRange:" => crate::props::set_copied, c"v24@0:8@16";
+        "contentsHeadroom" => crate::props::get_double, c"d16@0:8";
+        "setContentsHeadroom:" => crate::props::set_double, c"v24@0:8d16";
     });
 }
 
@@ -835,6 +876,35 @@ mod tests {
             assert_eq!(get(layer, mask), WIDTH_AND_HEIGHT);
             objc::arc::release(layer);
         }
+    }
+
+    #[test]
+    fn a_sublayer_follows_its_superlayers_size_by_its_mask() {
+        const WIDTH_AND_HEIGHT: u32 = (1 << 1) | (1 << 4);
+        let (parent, child, fixed) = (layer(), layer(), layer());
+        for sublayer in [child, fixed] {
+            send_id(parent, "addSublayer:", sublayer);
+        }
+        // SAFETY: CAAutoresizingMask is an unsigned int.
+        unsafe {
+            set_autoresizing_mask(
+                child,
+                objc::sel::get("setAutoresizingMask:"),
+                WIDTH_AND_HEIGHT,
+            )
+        };
+        let size = NSSize {
+            width: 1200.0,
+            height: 900.0,
+        };
+        let bounds = NSRect {
+            origin: Default::default(),
+            size,
+        };
+        // SAFETY: a layer this test made.
+        unsafe { set_bounds(parent, objc::sel::get("setBounds:"), bounds) };
+        assert_eq!(bounds_of(child).size, size);
+        assert_eq!(bounds_of(fixed).size, NSSize::default());
     }
 
     /// A mask is a strong property: the layer that was set is the layer that

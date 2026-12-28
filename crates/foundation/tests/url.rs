@@ -65,7 +65,8 @@ struct Directory(std::path::PathBuf);
 
 impl Directory {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("rosemary-url-{name}-{}", std::process::id()));
+        let path =
+            libc::os::fs::temp_dir().join(format!("rosemary-url-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -88,15 +89,12 @@ impl Drop for Directory {
 fn reachability_checks_entries_and_preserves_success_error_output() {
     let _pool = Pool::new();
     let dir = Directory::new("entries");
-    std::fs::write(dir.0.join("a #b?c"), b"contents").unwrap();
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink("absent", dir.0.join("dangling")).unwrap();
-        std::os::unix::fs::symlink("loop", dir.0.join("loop")).unwrap();
-    }
-    let mut names = vec!["", "a #b?c"];
-    #[cfg(unix)]
-    names.extend(["dangling", "loop"]);
+    // Windows takes no `?` in a name.
+    let escaped = if cfg!(windows) { "a #b%c" } else { "a #b?c" };
+    std::fs::write(dir.0.join(escaped), b"contents").unwrap();
+    libc::os::fs::symlink("absent", dir.0.join("dangling")).unwrap();
+    libc::os::fs::symlink("loop", dir.0.join("loop")).unwrap();
+    let names = ["", escaped, "dangling", "loop"];
     // SAFETY: URLs and error pointers are live for these registered method calls.
     unsafe {
         let sentinel = foundation::error::make("sentinel", 42, "unchanged");
@@ -109,7 +107,7 @@ fn reachability_checks_entries_and_preserves_success_error_output() {
             assert_eq!(reachable(url, std::ptr::null_mut()), 1);
             objc::arc::release(url);
         }
-        let path = dir.guest_path("a #b?c");
+        let path = dir.guest_path(escaped);
         let file_url = corefoundation::url::new_file_url(&path, false);
         let text = format!(
             "{}?ignored#ignored",
@@ -453,22 +451,23 @@ fn file_url_relative_to_url_records_base_and_init_forms_match() {
 fn file_reference_urls_name_the_file_and_convert_back() {
     let _pool = Pool::new();
     unsafe {
-        let dir = std::env::temp_dir().join(format!("rosemary-ref-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-ref-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.txt");
         std::fs::write(&file, b"x").unwrap();
-        let text = format!("file://{}", file.display());
+        let guest = |path| prefix::ns::to_guest(path).unwrap().display().to_string();
+        let text = format!("file://{}", guest(&file));
         let url = url_from(&text);
         let reference = object(url, "fileReferenceURL");
         assert!(!reference.is_null());
         assert_eq!(integer(reference, "isFileReferenceURL") & 0xff, 1);
         assert!(string(reference, "absoluteString").starts_with("file:///.file/id="));
-        assert_eq!(string(reference, "path"), file.display().to_string());
+        assert_eq!(string(reference, "path"), guest(&file));
         let back = object(reference, "filePathURL");
         assert_eq!(string(back, "absoluteString"), text);
         assert_eq!(integer(back, "isFileReferenceURL") & 0xff, 0);
         // A missing file and a non-file URL have no reference URL.
-        let missing = url_from(&format!("file://{}/missing", dir.display()));
+        let missing = url_from(&format!("file://{}/missing", guest(&dir)));
         assert!(object(missing, "fileReferenceURL").is_null());
         assert!(object(url_from("https://example.test/"), "fileReferenceURL").is_null());
         std::fs::remove_dir_all(&dir).unwrap();

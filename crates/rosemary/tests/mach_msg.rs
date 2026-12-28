@@ -152,7 +152,9 @@ impl Drop for Server {
     }
 }
 
+// Ports cross as descriptors, which Windows gives no socket a way to carry.
 #[test]
+#[cfg_attr(windows, ignore = "no Mach messages between processes")]
 fn out_of_line_memory_and_ports_cross_between_guests() {
     let Some(path) = fixture() else {
         skip!("cannot build x86_64 fixtures")

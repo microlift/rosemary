@@ -5,6 +5,7 @@ pub mod mount;
 
 pub use guard::{may_write, may_write_at};
 pub use listing::{Listing, Shown, listing, listing_of};
+pub use mount::Mapping;
 use static_init::dynamic;
 
 use std::borrow::Cow;
@@ -48,10 +49,15 @@ fn resolved() -> &'static Resolved {
     static RESOLVED: LazyLock<Resolved> = LazyLock::new(|| {
         let setting = crate::layout::setting_from(std::env::var_os("ROSEMARY_PREFIX"));
         let Setting::At(directory) = setting else {
+            let table = Table::unrooted();
+            let home = host_home_directory();
             return Resolved {
                 prefix: None,
-                table: Table::identity(),
-                home: host_home_directory(),
+                home: table
+                    .to_guest(Path::new(&home))
+                    .and_then(|home| home.into_os_string().into_string().ok())
+                    .unwrap_or(home),
+                table,
             };
         };
         let prefix = Prefix::at(directory);
@@ -120,7 +126,6 @@ fn published_file(
     extension: &str,
     contents: &[u8],
 ) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     let digest = crate::format::sha256_hex(contents);
     let directory = prefix.control().join(directory);
     let path = directory.join(format!("{digest}.{extension}"));
@@ -130,7 +135,7 @@ fn published_file(
     std::fs::create_dir_all(&directory).ok()?;
     let staged = directory.join(format!("{digest}.{}.new", std::process::id()));
     std::fs::write(&staged, contents).ok()?;
-    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o444)).ok()?;
+    libc::os::fs::set_mode(&staged, 0o444).ok()?;
     std::fs::rename(&staged, &path).ok()?;
     Some(path)
 }
@@ -150,7 +155,7 @@ pub fn host_home_directory() -> String {
 
 /// [`host_home_directory`], or `None` for a user the host knows no home for.
 pub(crate) fn known_host_home() -> Option<String> {
-    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+    if let Some(home) = libc::os::fs::home() {
         return Some(home.to_string_lossy().into_owned());
     }
     // SAFETY: `getpwuid` returns a pointer into the library's own storage,
@@ -178,9 +183,7 @@ fn host_home() -> Option<&'static Path> {
         if std::env::var("ROSEMARY_PREFIX_HOME").as_deref() != Ok("host") {
             return None;
         }
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(PathBuf::from)
+        libc::os::fs::home().map(PathBuf::from)
     });
     HOME.as_deref()
 }
@@ -253,10 +256,10 @@ fn through_links(table: &mount::Table, guest: &str, depth: usize) -> Option<Path
     for (i, part) in parts.iter().enumerate() {
         let here = format!("{walked}/{part}");
         let host = table.to_host(&here)?;
-        let link = std::fs::symlink_metadata(&host).is_ok_and(|m| m.file_type().is_symlink());
+        let link = libc::os::fs::symlink_metadata(&host).is_ok_and(|m| m.file_type().is_symlink());
         if link {
-            let target = std::fs::read_link(&host).ok()?;
-            let target = match target.is_absolute() {
+            let target = libc::os::fs::read_link(&host).ok()?;
+            let target = match target.has_root() {
                 true => table.to_guest(&target)?.to_str()?.to_owned(),
                 false => format!("{walked}/{}", target.to_str()?),
             };
@@ -307,10 +310,9 @@ fn beneath(dirfd: libc::c_int, guest: &CStr) -> Option<CString> {
 /// The host path `guest` names, as a [`PathBuf`], for the Rust side of the
 /// tree - the framework crates, which deal in `Path` rather than `CStr`.
 pub fn host_path(guest: &str) -> PathBuf {
-    match table().to_host(guest) {
-        Some(host) => host,
-        None => PathBuf::from(guest),
-    }
+    table()
+        .to_host(guest)
+        .unwrap_or_else(|| PathBuf::from(guest))
 }
 
 /// [`host_path`], spelled the way the filesystem spells it when only a
@@ -322,7 +324,7 @@ pub fn host_path(guest: &str) -> PathBuf {
 /// A path that does not exist in any case comes back as `host_path` spells it,
 /// so creating one is unaffected.
 pub fn existing_host_path(guest: &str) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     let host = host_path(guest);
     let folded = CString::new(host.as_os_str().as_bytes())
         .ok()
@@ -347,9 +349,9 @@ pub fn to_guest(host: &Path) -> Option<PathBuf> {
         if tracing() {
             eprintln!("prefix: to_guest {} -> (identity)", host.display());
         }
-        return Some(host.to_path_buf());
+        return Some(slashed(host).map_or_else(|| host.to_path_buf(), PathBuf::from));
     }
-    let spelled = table.to_guest(host);
+    let spelled = table.to_guest(host).or_else(|| unmapped(host));
     if tracing() {
         match &spelled {
             Some(guest) => eprintln!("prefix: to_guest {} -> {}", host.display(), guest.display()),
@@ -357,6 +359,14 @@ pub fn to_guest(host: &Path) -> Option<PathBuf> {
         }
     }
     spelled
+}
+
+/// The guest spelling of what [`host_path`] left alone because no mount claimed it.
+///
+/// A host whose own paths start with a drive has none that look like this.
+fn unmapped(host: &Path) -> Option<PathBuf> {
+    let guest = host.has_root() && !host.is_absolute();
+    guest.then(|| slashed(host).map(PathBuf::from)).flatten()
 }
 
 /// The host path spelled the way the filesystem spells it, or `None` if no
@@ -373,8 +383,13 @@ pub fn fold_at(dirfd: libc::c_int, host: &CStr) -> Option<CString> {
     case::insensitive_at(dirfd, host)
 }
 
+/// `path` as text, with the separators a guest's path has.
+pub(crate) fn slashed(path: &Path) -> Option<String> {
+    Some(path.to_str()?.replace(std::path::MAIN_SEPARATOR, "/"))
+}
+
 fn cstring(path: PathBuf) -> Option<CString> {
-    use std::os::unix::ffi::OsStringExt;
+    use libc::os::ffi::OsStringExt;
     CString::new(path.into_os_string().into_vec()).ok()
 }
 

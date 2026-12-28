@@ -306,6 +306,18 @@ unsafe extern "C" fn set_length(receiver: Id, _sel: Sel, length: CGFloat) {
     lay_out();
 }
 
+unsafe extern "C" fn is_enabled(receiver: Id, _sel: Sel) -> u8 {
+    crate::controls::is_enabled(item_of(receiver).button) as u8
+}
+
+unsafe extern "C" fn set_enabled(receiver: Id, sel: Sel, enabled: u8) {
+    // SAFETY: the button implements -setEnabled: with the same signature.
+    unsafe {
+        let send: unsafe extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc::msg::entry());
+        send(item_of(receiver).button, sel, enabled);
+    }
+}
+
 unsafe extern "C" fn is_visible(receiver: Id, _sel: Sel) -> u8 {
     (item_of(receiver).visible != 0) as u8
 }
@@ -687,6 +699,15 @@ pub(crate) fn install() {
         "setMenu:" => set_menu, c"v24@0:8@16";
         "length" => length, c"d16@0:8";
         "setLength:" => set_length, c"v24@0:8d16";
+        "isEnabled" => is_enabled, c"c16@0:8";
+        "setEnabled:" => set_enabled, c"v20@0:8c16";
+        // FIXME (ACCURACY): SDL owns highlighting, placement and user removal.
+        "highlightMode" => crate::props::get_bool, c"c16@0:8";
+        "setHighlightMode:" => crate::props::set_bool, c"v20@0:8c16";
+        "behavior" => crate::props::get_integer, c"Q16@0:8";
+        "setBehavior:" => crate::props::set_integer, c"v24@0:8Q16";
+        "autosaveName" => crate::props::get_object, c"@16@0:8";
+        "setAutosaveName:" => crate::props::set_copied, c"v24@0:8@16";
         "isVisible" => is_visible, c"c16@0:8";
         "setVisible:" => set_visible, c"v24@0:8c16";
         "toolTip" => tool_tip, c"@16@0:8";

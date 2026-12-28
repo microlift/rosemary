@@ -32,6 +32,8 @@ use visibility::*;
 
 use objc::address::AddressSet;
 
+use crate::resource::surface::{self, SurfaceImage};
+
 #[cfg(target_os = "macos")]
 pub(crate) use pass::AttachmentDescriptor;
 pub(crate) use pass::RenderPassDescriptor;
@@ -279,6 +281,8 @@ pub(crate) struct CommandBuffer {
     snapshots: Vec<Snapshot>,
     /// Upload memory for snapshots too large for an upload chunk.
     staging: Vec<GpuBuffer>,
+    /// Surfaces its passes and copies wrote, copied out at commit.
+    surface_writes: Vec<Arc<SurfaceImage>>,
     framebuffers: Vec<vk::Framebuffer>,
     /// Sub-encoders' secondary command buffers this one executes.
     secondaries: Vec<gpu::SecondaryContext>,
@@ -600,6 +604,66 @@ impl CommandBuffer {
         }
     }
 
+    /// Remember that work recorded here writes `texture`, if a surface is
+    /// its memory.
+    pub(super) fn note_surface_write(&mut self, texture: Id) {
+        if let Some(image) = surface::of_texture(texture) {
+            self.add_surface_write(image);
+        }
+    }
+
+    fn add_surface_write(&mut self, image: Arc<SurfaceImage>) {
+        if !self
+            .surface_writes
+            .iter()
+            .any(|other| Arc::ptr_eq(other, &image))
+        {
+            self.surface_writes.push(image);
+        }
+    }
+
+    /// Bring the surface images this command buffer uses up to date, and
+    /// record the copies out of those it writes.
+    fn synchronize_surfaces(&mut self) -> Vec<(Arc<SurfaceImage>, GpuBuffer)> {
+        if !surface::any() {
+            return Vec::new();
+        }
+        let mut used = Vec::new();
+        for object in &self.retained {
+            let id = object.as_id();
+            if !object::is_kind(id, c"RosemaryMTLTexture") {
+                continue;
+            }
+            if let Some(image) = surface::of_texture(id) {
+                // SAFETY: a texture of this crate's.
+                let texture = unsafe { object::body_ref::<Texture>(id) };
+                // What a shader wrote is not known, only what it could.
+                let shader_writes = texture.descriptor.usage & gpu::USAGE_SHADER_WRITE != 0;
+                used.push((image, shader_writes));
+            }
+        }
+        for (image, shader_writes) in used {
+            if let Err(reason) = image.refresh() {
+                gpu::trace(format!(
+                    "copying a surface into its texture failed: {reason}"
+                ));
+            }
+            if shader_writes {
+                self.add_surface_write(image);
+            }
+        }
+        let mut copies = Vec::new();
+        for image in std::mem::take(&mut self.surface_writes) {
+            match image.record_copy_out(self.command_buffer) {
+                Ok(staging) => copies.push((image, staging)),
+                Err(reason) => {
+                    gpu::trace(format!("copying a texture to its surface failed: {reason}"))
+                }
+            }
+        }
+        copies
+    }
+
     /// A set this command buffer already wrote with exactly `entries`.
     fn written_set(
         &self,
@@ -825,6 +889,8 @@ fn install_attachment_methods(attachment: &'static objc::class::Class) {
         "setClearStencil:",
         "setResolveLevel:",
         "setResolveSlice:",
+        "setResolveDepthPlane:",
+        "setStoreActionOptions:",
         "setDepthResolveFilter:",
         "setStencilResolveFilter:",
     ] {
@@ -869,6 +935,14 @@ pub(crate) fn install() {
         "setErrorOptions:" => queue::set_error_options, c"v24@0:8Q16";
     });
 
+    let descriptor =
+        object::register::<queue::CommandQueueDescriptor>(c"MTLCommandQueueDescriptor");
+    methods!(descriptor, {
+        "init" => queue::queue_descriptor_init, c"@16@0:8";
+        "maxCommandBufferCount" => queue::max_command_buffers, c"Q16@0:8";
+        "setMaxCommandBufferCount:" => queue::set_max_command_buffers, c"v24@0:8Q16";
+    });
+
     let queue = objc::class::lookup(c"RosemaryMTLCommandQueue").expect("just registered");
     methods!(queue, {
         "device" => queue_device, c"@16@0:8";
@@ -883,6 +957,7 @@ pub(crate) fn install() {
     methods!(command, {
         "commandQueue" => command_buffer_queue, c"@16@0:8";
         "status" => command_buffer_status, c"Q16@0:8";
+        "error" => command_buffer_error, c"@16@0:8";
         "GPUStartTime" => command_buffer_gpu_start_time, c"d16@0:8";
         "GPUEndTime" => command_buffer_gpu_end_time, c"d16@0:8";
         "addScheduledHandler:" => add_handler, c"v24@0:8@?16";
@@ -916,8 +991,13 @@ pub(crate) fn install() {
         "setScissorRects:count:" => set_scissors, c"v32@0:8r^{MTLScissorRect=QQQQ}16Q24";
         "setDepthBias:slopeScale:clamp:" => set_depth_bias, c"v28@0:8f16f20f24";
         "setBlendColorRed:green:blue:alpha:" => set_blend_color, c"v32@0:8f16f20f24f28";
+        // A shader states the size of the threadgroup memory it is given.
+        "setThreadgroupMemoryLength:atIndex:" => set_threadgroup_memory, c"v32@0:8Q16Q24";
         "dispatchThreadgroups:threadsPerThreadgroup:" => dispatch_threadgroups,
             c"v64@0:8{MTLSize=QQQ}16{MTLSize=QQQ}40";
+        "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"
+            => dispatch_threadgroups_indirect, c"v56@0:8@16Q24{MTLSize=QQQ}32";
+        "fillBuffer:range:value:" => fill_buffer, c"v44@0:8@16{_NSRange=QQ}24C40";
         "dispatchThreads:threadsPerThreadgroup:" => dispatch_threadgroups,
             c"v64@0:8{MTLSize=QQQ}16{MTLSize=QQQ}40";
         "drawPrimitives:vertexStart:vertexCount:instanceCount:" => draw_primitives,
@@ -1024,10 +1104,24 @@ pub(crate) fn install() {
         }
     }
 
+    let compute_pass = object::register::<ComputePassDescriptor>(c"MTLComputePassDescriptor");
+    compute_pass.metaclass().replace_method(
+        objc::sel::get("computePassDescriptor"),
+        new_compute_pass_descriptor as *const std::ffi::c_void,
+        c"@16@0:8",
+    );
+    methods!(compute_pass, {
+        "copyWithZone:" => copy_compute_pass_descriptor, c"@24@0:8^{_NSZone=}16";
+        "dispatchType" => compute_pass_dispatch_type, c"Q16@0:8";
+        "setDispatchType:" => set_compute_pass_dispatch_type, c"v24@0:8Q16";
+    });
+
     methods!(command, {
         "computeCommandEncoder" => new_compute_encoder, c"@16@0:8";
         "computeCommandEncoderWithDispatchType:" => new_compute_encoder_with_dispatch_type,
             c"@24@0:8Q16";
+        "computeCommandEncoderWithDescriptor:" => new_compute_encoder_with_descriptor,
+            c"@24@0:8@16";
         "blitCommandEncoder" => new_blit_encoder, c"@16@0:8";
         "renderCommandEncoderWithDescriptor:" => new_render_encoder, c"@24@0:8@16";
         "parallelRenderCommandEncoderWithDescriptor:" => new_parallel_encoder,
@@ -1110,6 +1204,23 @@ pub(crate) fn install() {
             c"v32@0:8@16Q24",
         ),
     ];
+    let clamped: [(&str, *const std::ffi::c_void, &std::ffi::CStr); 3] = [
+        (
+            "setSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+            set_sampler_clamped::<COMPUTE> as *const std::ffi::c_void,
+            c"v40@0:8@16f24f28Q32",
+        ),
+        (
+            "setVertexSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+            set_sampler_clamped::<VERTEX> as *const std::ffi::c_void,
+            c"v40@0:8@16f24f28Q32",
+        ),
+        (
+            "setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+            set_sampler_clamped::<FRAGMENT> as *const std::ffi::c_void,
+            c"v40@0:8@16f24f28Q32",
+        ),
+    ];
     let ranged: [(&str, *const std::ffi::c_void, &std::ffi::CStr); 9] = [
         (
             "setBuffers:offsets:withRange:",
@@ -1157,7 +1268,7 @@ pub(crate) fn install() {
             c"v40@0:8r^@16{_NSRange=QQ}24",
         ),
     ];
-    for (selector, implementation, types) in per_stage.into_iter().chain(ranged) {
+    for (selector, implementation, types) in per_stage.into_iter().chain(clamped).chain(ranged) {
         encoder.replace_method(objc::sel::get(selector), implementation, types);
     }
     let raster: [(&str, unsafe extern "C" fn(Id, Sel, u64)); 4] = [

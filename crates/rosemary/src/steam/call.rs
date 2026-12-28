@@ -100,7 +100,7 @@ impl Args {
 /// `al` is set to eight because a variadic callee reads it as the number of
 /// vector registers in use, and a non-variadic one ignores it - neither the
 /// dispatch table nor the SDK headers say which a given slot is.
-#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+#[cfg(all(target_arch = "x86_64", not(any(target_os = "macos", windows))))]
 #[unsafe(naked)]
 unsafe extern "C" fn call_raw(
     func: *const core::ffi::c_void,
@@ -168,9 +168,9 @@ unsafe extern "C" fn call_raw(
 }
 
 // The bridge calls a Linux x86-64 Steam client using the System V ABI. It is
-// unavailable on macOS (and on non-x86 hosts), but the shared module still
+// unavailable on macOS and Windows (and on non-x86 hosts), but the shared module still
 // needs this symbol to type-check on every target.
-#[cfg(any(not(target_arch = "x86_64"), target_os = "macos"))]
+#[cfg(any(not(target_arch = "x86_64"), target_os = "macos", windows))]
 unsafe extern "C" fn call_raw(
     _func: *const core::ffi::c_void,
     _ints: *const u64,
@@ -183,7 +183,7 @@ unsafe extern "C" fn call_raw(
     unsafe { out.write(Returned::default()) };
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, target_arch = "x86_64", not(windows)))]
 mod tests {
     use super::*;
 

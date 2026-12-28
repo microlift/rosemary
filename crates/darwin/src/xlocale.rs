@@ -384,6 +384,7 @@ fn c_locale() -> Option<libc::locale_t> {
 ///
 /// `wchar_t` is `int` and `wint_t` is `unsigned int` on every host this builds
 /// for; `mbstate_t` is opaque - see the module note on why it is not converted.
+#[cfg(not(windows))]
 mod plain {
     use super::{Mbstate, c_char, c_int, c_uint};
 
@@ -455,14 +456,26 @@ mod plain {
         pub fn strtoull(nptr: *const c_char, endptr: *mut *mut c_char, base: c_int) -> u64;
         pub fn strcoll(a: *const c_char, b: *const c_char) -> c_int;
         pub fn strxfrm(dst: *mut c_char, src: *const c_char, n: usize) -> usize;
-        pub fn strftime(buf: *mut c_char, n: usize, fmt: *const c_char, tm: *const c_void)
-        -> usize;
+        pub fn strftime(
+            buf: *mut c_char,
+            n: usize,
+            fmt: *const c_char,
+            tm: *const libc::tm,
+        ) -> usize;
     }
 
     use super::c_void;
 }
 
+/// The same, which `libc` has whole where the C runtime is not one of Unix's.
+#[cfg(windows)]
+use libc as plain;
+
 /// A `mbstate_t *`, opaque on purpose.
+#[cfg(windows)]
+pub type Mbstate = *mut libc::mbstate_t;
+/// A `mbstate_t *`, opaque on purpose.
+#[cfg(not(windows))]
 pub type Mbstate = *mut c_void;
 
 /// Wrap a call in a locale switch, as one `_l` entry point.
@@ -560,7 +573,7 @@ localised! {
         buf: *mut c_char,
         n: usize,
         fmt: *const c_char,
-        tm: *const c_void
+        tm: *const libc::tm
     ) -> usize = strftime;
 }
 
@@ -862,7 +875,7 @@ pub unsafe extern "C" fn toupper_(c: c_int) -> c_int {
 /// `loc` is a `locale_t` this process obtained, or null.
 pub unsafe extern "C" fn localeconv_l(loc: libc::locale_t) -> *mut c_void {
     let _switched = switch(loc);
-    unsafe { plain::localeconv() }
+    unsafe { plain::localeconv().cast() }
 }
 
 /// `int __mb_cur_max_l(locale_t)`: how many bytes one character can take.
@@ -975,6 +988,7 @@ exports::exports! {
         "wcwidth_l" => wcwidth_l,
         "localeconv_l" => localeconv_l,
         "___mb_cur_max" => mb_cur_max,
+        "__mb_cur_max_l" | "___mb_cur_max_l" => mb_cur_max_l,
         "__collate_lookup" => collate_lookup,
         "__collate_lookup_l" => collate_lookup_l,
         "tolower_l" | "__tolower_l" | "___tolower_l" => tolower_l,
@@ -992,9 +1006,6 @@ exports::exports! {
         "strftime_l" => strftime_l,
         "__tolower" | "___tolower" => tolower_,
         "__toupper" | "___toupper" => toupper_,
-    }
-    functions {
-        "__mb_cur_max_l" | "___mb_cur_max_l" => mb_cur_max_l,
     }
     data {
         // The Mach-O underscore, put back: the guest imports
@@ -1233,7 +1244,7 @@ mod tests {
     fn darwin_locale_categories_are_translated() {
         assert_eq!(host_category(category::ALL), Some(libc::LC_ALL));
         assert_eq!(host_category(category::NUMERIC), Some(libc::LC_NUMERIC));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_ne!(category::NUMERIC, libc::LC_NUMERIC);
         assert_eq!(host_category(99), None);
 

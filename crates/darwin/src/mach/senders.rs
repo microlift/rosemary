@@ -1,3 +1,5 @@
+use libc::os::error::ErrorExt;
+use libc::os::fd::IntoRawFd;
 use std::ffi::c_int;
 use std::sync::Mutex;
 
@@ -9,6 +11,85 @@ const WAKE_CHECK_INTERVAL_MS: c_int = 1000;
 struct Request {
     notify: Address,
     sync: u32,
+}
+
+/// A dead-name request: `claim` is a duplicate of the send right's own claim on
+/// the port, which its receiver's end closes when the port goes away.
+struct Death {
+    id: u64,
+    name: u32,
+    address: Address,
+    claim: c_int,
+    notify: Address,
+}
+
+/// A dead-name request on a send right, withdrawn when it is dropped. A right
+/// that goes away with one still outstanding is reported as deleted.
+pub struct DeathRequest {
+    id: u64,
+    notify: Address,
+}
+
+impl DeathRequest {
+    /// Where the notification was to go; none is sent.
+    pub fn withdraw(self) -> Address {
+        let notify = self.notify;
+        forget_death(self.id, false);
+        std::mem::forget(self);
+        notify
+    }
+}
+
+impl Drop for DeathRequest {
+    fn drop(&mut self) {
+        forget_death(self.id, true);
+    }
+}
+
+fn forget_death(id: u64, deleted: bool) {
+    let mut registry = lock();
+    let Some(at) = registry.deaths.iter().position(|d| d.id == id) else {
+        return;
+    };
+    let death = registry.deaths.swap_remove(at);
+    // SAFETY: the duplicate this registry made and still owns.
+    unsafe { libc::close(death.claim) };
+    if deleted {
+        registry
+            .outgoing
+            .push((death.notify, super::space::NOTIFY_PORT_DELETED, death.name));
+    }
+    wake(&registry);
+}
+
+/// Report the port behind the send right `name` going away to `notify`, given
+/// the right's `claim` on it. `None` when it cannot be watched.
+pub fn watch_death(
+    name: u32,
+    address: Address,
+    claim: c_int,
+    notify: Address,
+) -> Option<DeathRequest> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut registry = lock();
+    if !prepare(&mut registry) {
+        return None;
+    }
+    // SAFETY: the caller's open descriptor.
+    let claim = unsafe { libc::fcntl(claim, libc::F_DUPFD_CLOEXEC, 0) };
+    if claim < 0 {
+        return None;
+    }
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    registry.deaths.push(Death {
+        id,
+        name,
+        address,
+        claim,
+        notify,
+    });
+    wake(&registry);
+    Some(DeathRequest { id, notify })
 }
 
 struct Entry {
@@ -69,12 +150,18 @@ impl WakeFd {
 
 struct Registry {
     entries: Vec<Entry>,
+    deaths: Vec<Death>,
+    /// Notifications for the watching thread to send, as the port to tell, the
+    /// message's id and its word.
+    outgoing: Vec<(Address, i32, u32)>,
     owner: u32,
     wake: Option<[WakeFd; 2]>,
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     entries: Vec::new(),
+    deaths: Vec::new(),
+    outgoing: Vec::new(),
     owner: 0,
     wake: None,
 });
@@ -96,6 +183,11 @@ fn prepare(registry: &mut Registry) -> bool {
                 unsafe { libc::close(claim) };
             }
         }
+        for death in registry.deaths.drain(..) {
+            // SAFETY: as above.
+            unsafe { libc::close(death.claim) };
+        }
+        registry.outgoing.clear();
         if let Some(wake) = registry.wake.take() {
             for fd in wake {
                 fd.close_if_current();
@@ -110,6 +202,7 @@ fn prepare(registry: &mut Registry) -> bool {
             }
             entry.claims.retain(|&fd| is_open(fd));
         }
+        registry.deaths.retain(|death| is_open(death.claim));
     }
     let mut pipe = [0 as c_int; 2];
     // SAFETY: a two-element array, as `pipe` requires.
@@ -211,6 +304,7 @@ fn run(wake_read: c_int, owner: u32) {
         Wake,
         Listener(Address, c_int),
         Claim(Address, c_int),
+        Death(u64),
     }
     loop {
         let mut what = vec![What::Wake];
@@ -240,6 +334,14 @@ fn run(wake_read: c_int, owner: u32) {
                     });
                 }
             }
+            for death in &registry.deaths {
+                what.push(What::Death(death.id));
+                polled.push(libc::pollfd {
+                    fd: death.claim,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
         }
         // SAFETY: `polled` is exactly the live `pollfd`s the count names.
         let rc = unsafe {
@@ -249,11 +351,12 @@ fn run(wake_read: c_int, owner: u32) {
                 WAKE_CHECK_INTERVAL_MS,
             )
         };
-        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+        if rc < 0 && std::io::Error::last_os_error().errno() == Some(libc::EINTR) {
             continue;
         }
 
         let mut due = Vec::new();
+        let mut died = Vec::new();
         {
             let mut registry = lock();
             if registry.owner != owner {
@@ -329,8 +432,26 @@ fn run(wake_read: c_int, owner: u32) {
                             unsafe { libc::close(*fd) };
                         }
                     }
+                    What::Death(id) => {
+                        let Some(at) = registry.deaths.iter().position(|d| d.id == *id) else {
+                            continue;
+                        };
+                        let death = &mut registry.deaths[at];
+                        if !closed(death.claim) {
+                            continue;
+                        }
+                        // SAFETY: the duplicate this registry made.
+                        unsafe { libc::close(death.claim) };
+                        // A port that moved to another task may have left
+                        // claims behind, so a closed one does not say it is gone.
+                        match super::wire::claim(death.address) {
+                            Some(claim) => death.claim = claim.into_raw_fd(),
+                            None => died.push(registry.deaths.swap_remove(at)),
+                        }
+                    }
                 }
             }
+            due.append(&mut registry.outgoing);
             for entry in &mut registry.entries {
                 let ready = matches!(
                     &entry.request,
@@ -339,12 +460,17 @@ fn run(wake_read: c_int, owner: u32) {
                         && entry.made > request.sync
                 );
                 if ready && let Some(request) = entry.request.take() {
-                    due.push((request.notify, entry.made));
+                    due.push((request.notify, super::space::NOTIFY_NO_SENDERS, entry.made));
                 }
             }
         }
-        for (notify, made) in due {
-            super::msg::deliver_no_senders(notify, made);
+        for death in died {
+            // The name is dead before anyone is told so.
+            super::space::port_died(death.name, death.address);
+            due.push((death.notify, super::space::NOTIFY_DEAD_NAME, death.name));
+        }
+        for (notify, id, word) in due {
+            super::msg::deliver_notification(notify, id, word);
         }
     }
 }
@@ -439,7 +565,7 @@ fn closed(fd: c_int) -> bool {
         if rc == 0 {
             return true;
         }
-        let error = std::io::Error::last_os_error().raw_os_error();
+        let error = std::io::Error::last_os_error().errno();
         return !matches!(error, Some(libc::EAGAIN) | Some(libc::EINTR));
     }
 }
@@ -448,7 +574,7 @@ fn closed(fd: c_int) -> bool {
 mod restart_tests {
     use super::*;
     use crate::mach::wire;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use libc::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::time::{Duration, Instant};
 
     const CLOSED_ENDS: &str = "ROSEMARY_MACH_SENDERS_TEST_CLOSED_ENDS";

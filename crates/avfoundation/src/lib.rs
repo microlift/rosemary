@@ -203,6 +203,22 @@ const STRINGS: &[(&str, &str)] = &[
     ("_AVVideoAverageBitRateKey", "AverageBitRate"),
     ("_AVVideoCodecTypeH264", "avc1"),
     ("_AVVideoExpectedSourceFrameRateKey", "ExpectedFrameRate"),
+    // Capture device and media types.
+    (
+        "_AVCaptureDeviceTypeBuiltInWideAngleCamera",
+        "AVCaptureDeviceTypeBuiltInWideAngleCamera",
+    ),
+    (
+        "_AVCaptureDeviceTypeExternalUnknown",
+        "AVCaptureDeviceTypeExternal",
+    ),
+    ("_AVLayerVideoGravityResize", "AVLayerVideoGravityResize"),
+    ("_AVMediaTypeMuxed", "muxx"),
+    ("_AVVideoCodecTypeJPEG", "jpeg"),
+    (
+        "_AVVideoScalingModeResizeAspectFill",
+        "AVVideoScalingModeResizeAspectFill",
+    ),
 ];
 
 /// The Objective-C class objects and constants exported by AVFoundation.framework.

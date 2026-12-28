@@ -452,6 +452,27 @@ fn object_and_block(
     Ok(())
 }
 
+/// `uint32_t notify_register_dispatch(const char *name, int *out_token,
+/// dispatch_queue_t queue, void (^handler)(int token))`
+fn notify_register_dispatch(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let handler = ctx.rcx;
+    if handler != 0 {
+        substitute_block(symbol, handler, mem, callbacks)?;
+    }
+    let host = host_or_refuse(symbol)?;
+    // SAFETY: the symbol [`shim_for`] matched, whose declaration is the one
+    // above: four pointers, and a 32-bit status.
+    let f: extern "C" fn(u64, u64, u64, u64) -> u32 =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(u64, u64, u64, u64) -> u32>(host) };
+    ctx.rax = f(ctx.rdi, ctx.rsi, ctx.rdx, handler).into();
+    Ok(())
+}
+
 /// `bool xpc_dictionary_apply(xpc_object_t, applier)` and `xpc_array_apply`:
 /// an object and a block run before the call returns, whose answer is the
 /// call's.
@@ -542,6 +563,9 @@ pub fn shim_for(name: &str) -> Option<Shim> {
         "CFRunLoopObserverCreateWithHandler" => Some(
             bind!(callback "CFRunLoopObserverCreateWithHandler" => run_loop_observer_create_with_handler),
         ),
+        "notify_register_dispatch" => {
+            Some(bind!(callback "notify_register_dispatch" => notify_register_dispatch))
+        }
         "nw_path_monitor_set_update_handler" => {
             Some(bind!(callback "nw_path_monitor_set_update_handler" => object_and_block))
         }

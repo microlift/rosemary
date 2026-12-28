@@ -1,10 +1,10 @@
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 use std::collections::BTreeSet;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 use std::ffi::c_void;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 use std::sync::Mutex;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,27 +20,27 @@ pub fn requested() -> bool {
 
 /// The guest's real `free`, and the predicate that says whether it owns a
 /// pointer. Written once, before any guest code runs.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 static REAL_FREE: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 static OWNS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 static REAL_REALLOC: AtomicUsize = AtomicUsize::new(0);
 static FOREIGN: AtomicU64 = AtomicU64::new(0);
 /// Proof the trampoline is on the path at all: a check that is never called
 /// reports the same "no crossings" a clean run does.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 static ANNOUNCED: std::sync::Once = std::sync::Once::new();
 
 /// Return addresses already reported, so a crossing on a hot path says its
 /// piece once rather than once per call.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 static SEEN: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 /// `free(p)`, with `ra` appended by the trampoline.
 /// Whether the guest's allocator made the block at `p`, reporting `ra` when it
 /// did not. `false` means the caller must not hand it over.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 fn owned(p: *mut c_void, ra: u64, what: &str) -> bool {
     ANNOUNCED.call_once(|| {
         eprintln!("rosemary: heapcheck: the check is live - first {what} from {ra:#x}");
@@ -67,7 +67,7 @@ fn owned(p: *mut c_void, ra: u64, what: &str) -> bool {
 }
 
 /// `free(p)`, with `ra` appended by the trampoline.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 unsafe extern "C" fn checked_free(p: *mut c_void, ra: u64) {
     if p.is_null() || !owned(p, ra, "free") {
         return;
@@ -82,7 +82,7 @@ unsafe extern "C" fn checked_free(p: *mut c_void, ra: u64) {
 /// `realloc(p, size)`. It frees too, and a foreign pointer reaching it is the
 /// same crossing one step removed - so the block is copied out rather than
 /// handed over, which is the only answer that keeps the caller's data.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 unsafe extern "C" fn checked_realloc(p: *mut c_void, size: usize, ra: u64) -> *mut c_void {
     let real: unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void =
         // SAFETY: `REAL_REALLOC` holds the guest's own `realloc`.
@@ -103,7 +103,7 @@ unsafe extern "C" fn checked_realloc(p: *mut c_void, size: usize, ra: u64) -> *m
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 #[unsafe(naked)]
 unsafe extern "C" fn rosemary_checked_free() {
     core::arch::naked_asm!(
@@ -113,7 +113,7 @@ unsafe extern "C" fn rosemary_checked_free() {
     );
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 #[unsafe(naked)]
 unsafe extern "C" fn rosemary_checked_realloc() {
     core::arch::naked_asm!(
@@ -125,10 +125,10 @@ unsafe extern "C" fn rosemary_checked_realloc() {
 
 /// Where each guest image landed, so a return address can be named without
 /// taking the loader's lock from inside a free.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 static IMAGES: Mutex<Vec<(String, u64, u64)>> = Mutex::new(Vec::new());
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 fn where_is(addr: u64) -> String {
     let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
     for (name, lo, hi) in images.iter() {
@@ -141,9 +141,9 @@ fn where_is(addr: u64) -> String {
 }
 
 /// Every name that hands a block back to the allocator.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 const FREES: &[&str] = &["free", "mi_free"];
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 const REALLOCS: &[&str] = &["realloc", "mi_realloc"];
 
 /// How many foreign frees were caught, for the line printed at exit.
@@ -155,7 +155,7 @@ pub fn foreign_count() -> u64 {
 ///
 /// Call after [`crate::interpose::apply`], so the address recovered is the
 /// allocator the guest's code actually ends up calling.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 pub fn install<M: Regions>(
     report: &mut LinkReport,
     memory: &mut M,
@@ -223,7 +223,8 @@ pub fn install<M: Regions>(
     Ok(rebound)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+/// Only a natively run guest has an allocator the host could call.
+#[cfg(not(all(target_arch = "x86_64", not(windows))))]
 pub fn install<M: Regions>(
     _report: &mut LinkReport,
     _memory: &mut M,

@@ -31,14 +31,9 @@ pub unsafe extern "C" fn CTFontDrawGlyphs(
             std::slice::from_raw_parts(positions, count),
         )
     };
-    let positions: Vec<(f64, f64)> = positions.iter().map(|p| (p.x, p.y)).collect();
-    crate::quartz::draw_glyphs(
-        context,
-        &face,
-        coretext::font_size(font),
-        glyphs,
-        &positions,
-    );
+    let (size, lowered) = coretext::drawn(coretext::font_size(font), &face);
+    let positions: Vec<(f64, f64)> = positions.iter().map(|p| (p.x, p.y + lowered)).collect();
+    crate::quartz::draw_glyphs(context, &face, size, glyphs, &positions);
 }
 
 pub unsafe extern "C" fn CTFontCreatePathForGlyph(
@@ -61,7 +56,11 @@ pub unsafe extern "C" fn CTFontCreatePathForGlyph(
         false => to_font.then(unsafe { *transform }),
     };
     let mut outline = crate::cgpath::Elements::default();
-    crate::cgpath::glyph_outline(face.face(), glyph, m, &mut outline);
+    // A picture's outline is only a placeholder for its box.
+    if !face.has_color_glyphs() || crate::fonts::glyph_image(face.face(), glyph, u16::MAX).is_none()
+    {
+        crate::cgpath::glyph_outline(face.face(), glyph, m, &mut outline);
+    }
     crate::cgpath::path_from(outline)
 }
 
@@ -127,5 +126,62 @@ mod tests {
         }
         let covered = pixels.iter().filter(|&&value| value > 128).count();
         assert!(covered > 20, "only {covered} pixels covered");
+    }
+
+    /// Expected values are real Core Text's for this font.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_emoji_draws_its_picture_enlarged_at_text_sizes() {
+        const SIDE: usize = 64;
+        const COLOR_GLYPHS: u32 = 1 << 13;
+        crate::bootstrap();
+        let name = corefoundation::string::from_bytes(b"Apple Color Emoji", false);
+        // SAFETY: a null matrix is documented.
+        let font = unsafe { coretext::CTFontCreateWithName(name, 16.0, std::ptr::null()) };
+        let characters: Vec<u16> = "\u{1f600}".encode_utf16().collect();
+        let mut glyphs = [0u16; 2];
+        let mut pixels = vec![0u8; SIDE * SIDE * 4];
+        // SAFETY: the arrays hold the counts passed; the context wraps `pixels`.
+        let bounds = unsafe {
+            assert_ne!(coretext::CTFontGetSymbolicTraits(font) & COLOR_GLYPHS, 0);
+            coretext::CTFontGetGlyphsForCharacters(
+                font,
+                characters.as_ptr(),
+                glyphs.as_mut_ptr(),
+                2,
+            );
+            let space = crate::graphics::CGColorSpaceCreateDeviceRGB();
+            let context = crate::cgcontext::CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                SIDE,
+                SIDE,
+                8,
+                SIDE * 4,
+                space,
+                1,
+            );
+            let origin = NSPoint { x: 10.0, y: 20.0 };
+            super::CTFontDrawGlyphs(font, glyphs.as_ptr(), &origin, 1, context);
+            corefoundation::api::CFRelease(context);
+            coretext::CTFontGetBoundingRectsForGlyphs(
+                font,
+                0,
+                glyphs.as_ptr(),
+                std::ptr::null_mut(),
+                1,
+            )
+        };
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(near(bounds.size.width, 20.0) && near(bounds.size.height, 20.0));
+        assert!(near(bounds.origin.y, -4.0));
+        let inked = |row: usize| pixels[row * SIDE * 4..][..SIDE * 4].iter().any(|&c| c != 0);
+        let rows: Vec<usize> = (0..SIDE).filter(|&row| inked(row)).collect();
+        // Rows run down: the picture spans y 16 to 36 of a 64 row bitmap.
+        assert!(
+            rows.first() >= Some(&28) && rows.last() <= Some(&47),
+            "{rows:?}"
+        );
+        let centre = &pixels[(38 * SIDE + 20) * 4..][..4];
+        assert!(centre[0] > centre[2] && centre[3] == 255, "{centre:?}");
     }
 }

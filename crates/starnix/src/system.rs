@@ -74,6 +74,11 @@ pub fn cpu_ticks() -> CpuTicks {
     sys::cpu_ticks()
 }
 
+/// The same for each processor, where the host keeps them apart.
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    sys::cpu_ticks_each()
+}
+
 /// Physical cores, where the host can tell them from SMT threads.
 pub fn physical_cores() -> Option<u32> {
     sys::physical_cores()
@@ -115,7 +120,7 @@ pub fn host_uuid() -> Option<[u8; 16]> {
 }
 
 /// Sixteen bytes from 32 hex digits, with or without a UUID's dashes.
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn parse_uuid(text: &str) -> Option<[u8; 16]> {
     let mut digits = text.trim().bytes().filter(|&b| b != b'-');
     let mut out = [0u8; 16];

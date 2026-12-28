@@ -20,7 +20,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-#include <unistd.h>
+
+#ifdef _WIN32
+void *mi_malloc(size_t size);
+void *mi_calloc(size_t count, size_t size);
+void *mi_realloc(void *p, size_t size);
+void mi_free(void *p);
+
+typedef ptrdiff_t ssize_t;
+
+// What `free` in Rust gives back to on Windows, whose own C runtime has another.
+#define malloc mi_malloc
+#define calloc mi_calloc
+#define realloc mi_realloc
+#define free mi_free
+
+// Its `long` is not Darwin's 64 bits, so no conversion of one can be left to it.
+#define LONG_IS_NARROW 1
+#else
+#define LONG_IS_NARROW 0
+#endif
 
 // Darwin's arm64 `long double` is `double`; this host's may not be.
 #if defined(__aarch64__) && !defined(__APPLE__)
@@ -360,6 +379,13 @@ static bool narrows_a_long_double(const struct plan *plan) {
   return false;
 }
 
+static bool has_a_long(const struct plan *plan) {
+  for (size_t i = 0; i < plan->nargs; i++)
+    if (plan->kinds[i] == KIND_LONG)
+      return true;
+  return false;
+}
+
 struct buffer {
   char *data;
   size_t len;
@@ -401,8 +427,6 @@ static void store_count(const struct conversion *c, void *at, size_t count) {
     *(short *)at = (short)count;
     break;
   case LEN_L:
-    *(long *)at = (long)count;
-    break;
   case LEN_LL:
   case LEN_BIG_L:
     *(long long *)at = (long long)count;
@@ -426,7 +450,7 @@ static void store_count(const struct conversion *c, void *at, size_t count) {
 // digits, and for a NaN the flags that would sign it left out.
 static bool single_format(const struct plan *plan, const struct conversion *c,
                           bool unsigned_nan, char **out) {
-  size_t room = (size_t)(c->end - c->start) + 2 * (3 * sizeof(int) + 2) + 1;
+  size_t room = (size_t)(c->end - c->start) + 2 * (3 * sizeof(int) + 2) + 2;
   char *f = malloc(room);
   if (!f)
     return false;
@@ -463,7 +487,10 @@ static bool single_format(const struct plan *plan, const struct conversion *c,
     }
   }
   bool narrowed = c->length == LEN_BIG_L && LONG_DOUBLE_IS_DOUBLE;
-  if (!narrowed) {
+  if (LONG_IS_NARROW && c->length >= LEN_L && plan->kinds[c->arg] == KIND_LONG) {
+    *w++ = 'l';
+    *w++ = 'l';
+  } else if (!narrowed) {
     memcpy(w, c->length_text, c->nlength);
     w += c->nlength;
   }
@@ -534,10 +561,12 @@ static bool render(const char *format, const struct plan *plan,
 static bool darwin_rendering(const char *format, va_list ap, char **out,
                              int *result) {
   struct plan plan;
-  if (!has_float_conversion(format) || !parse(format, &plan))
+  if (!(LONG_IS_NARROW || has_float_conversion(format)) ||
+      !parse(format, &plan))
     return false;
   if (!fetch(&plan, ap) ||
-      !(formats_a_nan(&plan) || narrows_a_long_double(&plan))) {
+      !(formats_a_nan(&plan) || narrows_a_long_double(&plan) ||
+        (LONG_IS_NARROW && has_a_long(&plan)))) {
     plan_free(&plan);
     return false;
   }
@@ -558,6 +587,17 @@ static bool darwin_rendering(const char *format, va_list ap, char **out,
   *result = (int)b.len;
   return true;
 }
+
+#ifdef _WIN32
+static int vasprintf(char **out, const char *format, va_list ap) {
+  va_list again;
+  va_copy(again, ap);
+  int n = vsnprintf(NULL, 0, format, again);
+  va_end(again);
+  *out = n < 0 ? NULL : malloc((size_t)n + 1);
+  return *out ? vsnprintf(*out, (size_t)n + 1, format, ap) : -1;
+}
+#endif
 
 int rosemary_vasprintf(char **out, const char *format, va_list ap) {
   int n;
@@ -588,25 +628,6 @@ int rosemary_vsprintf(char *buffer, const char *format, va_list ap) {
     return vsprintf(buffer, format, ap);
   if (n >= 0)
     memcpy(buffer, rendered, (size_t)n + 1);
-  free(rendered);
-  return n;
-}
-
-int rosemary_vdprintf(int fd, const char *format, va_list ap) {
-  char *rendered;
-  int n = rosemary_vasprintf(&rendered, format, ap);
-  if (n < 0)
-    return -1;
-  for (size_t done = 0; done < (size_t)n;) {
-    ssize_t put = write(fd, rendered + done, (size_t)n - done);
-    if (put < 0 && errno == EINTR)
-      continue;
-    if (put <= 0) {
-      free(rendered);
-      return -1;
-    }
-    done += (size_t)put;
-  }
   free(rendered);
   return n;
 }

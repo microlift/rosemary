@@ -21,9 +21,29 @@ pub(super) fn encode(key: &[u8; 32], library: &TranslatedLibrary) -> Vec<u8> {
             payload.push(access_tag(resource.access));
             payload.push(u8::from(resource.sampled));
             payload.push(u8::from(resource.texel_buffer));
+            payload.push(u8::from(resource.cube_faces));
             write_inline_sampler(&mut payload, resource.inline_sampler.as_ref());
             write_u32(&mut payload, resource.argument_offset.unwrap_or(u32::MAX));
         }
+        write_u32(&mut payload, entry.argument_buffers.len() as u32);
+        for buffer in &entry.argument_buffers {
+            for value in [
+                buffer.index,
+                buffer.size,
+                buffer.alignment,
+                buffer.members.len() as u32,
+            ] {
+                write_u32(&mut payload, value);
+            }
+            for member in &buffer.members {
+                for value in [member.id, member.count, member.offset, member.stride] {
+                    write_u32(&mut payload, value);
+                }
+                payload.push(member.resource.map_or(u8::MAX, resource_kind_tag));
+            }
+        }
+        // Zero is no limit a kernel can declare.
+        write_u32(&mut payload, entry.max_total_threads.unwrap_or(0));
         write_strings(&mut payload, &entry.required.capabilities);
         write_strings(&mut payload, &entry.required.extensions);
         for variables in [&entry.vertex_inputs, &entry.varyings] {
@@ -106,6 +126,7 @@ pub(super) fn decode(bytes: &[u8], key: &[u8; 32]) -> Option<TranslatedLibrary> 
                 access: access_of_tag(reader.u8()?)?,
                 sampled: reader.boolean()?,
                 texel_buffer: reader.boolean()?,
+                cube_faces: reader.boolean()?,
                 inline_sampler: read_inline_sampler(&mut reader)?,
                 argument_offset: match reader.u32()? {
                     u32::MAX => None,
@@ -113,6 +134,30 @@ pub(super) fn decode(bytes: &[u8], key: &[u8; 32]) -> Option<TranslatedLibrary> 
                 },
             });
         }
+        let mut argument_buffers = Vec::new();
+        for _ in 0..reader.u32()? {
+            let (index, size, alignment) = (reader.u32()?, reader.u32()?, reader.u32()?);
+            let mut members = Vec::new();
+            for _ in 0..reader.u32()? {
+                members.push(ArgumentMember {
+                    id: reader.u32()?,
+                    count: reader.u32()?,
+                    offset: reader.u32()?,
+                    stride: reader.u32()?,
+                    resource: match reader.u8()? {
+                        u8::MAX => None,
+                        tag => Some(resource_kind_of_tag(tag)?),
+                    },
+                });
+            }
+            argument_buffers.push(ArgumentBuffer {
+                index,
+                size,
+                alignment,
+                members,
+            });
+        }
+        let max_total_threads = Some(reader.u32()?).filter(|limit| *limit != 0);
         let required = RequiredFeatures {
             capabilities: reader.strings()?,
             extensions: reader.strings()?,
@@ -130,6 +175,8 @@ pub(super) fn decode(bytes: &[u8], key: &[u8; 32]) -> Option<TranslatedLibrary> 
         }
         let [vertex_inputs, varyings] = lists;
         entries.push(EntryArtifact {
+            argument_buffers,
+            max_total_threads,
             name,
             stage,
             words,

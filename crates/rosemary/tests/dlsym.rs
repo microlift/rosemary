@@ -143,6 +143,44 @@ fn dlsym_finds_the_dyld_family_the_imports_bind() {
     assert_eq!(out, expected, "stderr: {err}");
 }
 
+/// Both calls answer as they do on a Mac, bound as imports.
+const BIND_FULLY_AND_QUOTA_C: &str = r#"
+#include <errno.h>
+#include <mach-o/dyld.h>
+#include <stdio.h>
+#include <sys/types.h>
+#include <sys/quota.h>
+
+static int quota_errno(const char *path) {
+    struct dqblk block;
+    errno = 0;
+    return quotactl(path, Q_GETQUOTA | USRQUOTA, 0, (caddr_t)&block) == -1 ? errno : 0;
+}
+
+int main(void) {
+    printf("bind main %d null %d\n", _dyld_bind_fully_image_containing_address((void *)main),
+           _dyld_bind_fully_image_containing_address(NULL));
+    printf("quota root %d missing %d\n", quota_errno("/") == ENOTSUP,
+           quota_errno("/rosemary-no-such") == ENOENT);
+    return 0;
+}
+"#;
+
+#[test]
+fn binding_fully_succeeds_and_quotas_are_unsupported() {
+    let flags = ["-Wno-deprecated-declarations"];
+    let Some(guest) = common::build_x86_64("bind_fully_quota", BIND_FULLY_AND_QUOTA_C, &flags)
+    else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = common::run_guest_env(&[], &guest, &[]);
+    assert_eq!(status, Some(0), "stderr: {err}");
+    assert_eq!(
+        out, "bind main 1 null 1\nquota root 1 missing 1\n",
+        "stderr: {err}"
+    );
+}
+
 /// A sublibrary of libSystem is an image of its own: `RTLD_FIRST` finds only
 /// what it exports, and without it the search goes on into what it links.
 const SUBLIBRARY_C: &str = r#"

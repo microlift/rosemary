@@ -27,6 +27,12 @@ pub(crate) fn install() {
     add(meta, "superclass", superclass as Imp, c"#16@0:8");
     add(
         meta,
+        "isSubclassOfClass:",
+        is_subclass_of as Imp,
+        c"B24@0:8#16",
+    );
+    add(
+        meta,
         "instancesRespondToSelector:",
         instances_respond as Imp,
         c"B24@0:8:16",
@@ -358,6 +364,14 @@ unsafe extern "C" fn superclass(receiver: Id, _sel: Sel) -> Id {
         .map_or(std::ptr::null_mut(), |c| crate::class::ptr(c) as Id)
 }
 
+/// `+isSubclassOfClass:`, which a class answers yes to for itself.
+unsafe extern "C" fn is_subclass_of(receiver: Id, _sel: Sel, class: Id) -> bool {
+    // SAFETY: a class.
+    unsafe { as_class(receiver) }
+        .chain()
+        .any(|c| std::ptr::eq(crate::class::ptr(c), class as *const Class))
+}
+
 unsafe extern "C" fn instance_superclass(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an instance.
     unsafe { crate::object::class_of(receiver) }
@@ -631,6 +645,41 @@ mod tests {
 
         crate::arc::release(crate::object::create_instance(derived, 0));
         assert_eq!(DESTRUCTED.with(|d| d.borrow().clone()), ["derived", "base"]);
+    }
+
+    /// Allocated by the host and by `+alloc` alike.
+    #[test]
+    fn an_instance_has_its_cxx_ivars_constructed_once_from_the_root_down() {
+        thread_local!(static CONSTRUCTED: std::cell::RefCell<Vec<&'static str>> =
+            const { std::cell::RefCell::new(Vec::new()) });
+        unsafe extern "C" fn base(receiver: Id, _sel: Sel) -> Id {
+            CONSTRUCTED.with(|c| c.borrow_mut().push("base"));
+            receiver
+        }
+        unsafe extern "C" fn derived(receiver: Id, _sel: Sel) -> Id {
+            CONSTRUCTED.with(|c| c.borrow_mut().push("derived"));
+            receiver
+        }
+        let construct = sel::get(".cxx_construct");
+        let root = crate::class::lookup(c"NSObject").expect("NSObject");
+        let mut class = root;
+        for (name, imp) in [
+            (c"RosemaryConstructBase", Some(base as Imp)),
+            (c"RosemaryConstructMiddle", None),
+            (c"RosemaryConstructDerived", Some(derived as Imp)),
+        ] {
+            class = crate::class::allocate_pair(Some(class), name, 0).expect("a fresh name");
+            if let Some(imp) = imp {
+                assert!(class.add_method(construct, imp, c"@16@0:8"));
+            }
+            crate::class::register_pair(class);
+        }
+
+        crate::object::create_instance(class, 0);
+        assert_eq!(CONSTRUCTED.take(), ["base", "derived"]);
+        // SAFETY: a registered class, whose `+alloc` is `NSObject`'s.
+        unsafe { alloc(crate::class::ptr(class) as Id, sel::get("alloc")) };
+        assert_eq!(CONSTRUCTED.take(), ["base", "derived"]);
     }
 
     #[test]

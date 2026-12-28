@@ -925,6 +925,23 @@ pub unsafe extern "C" fn vm_deallocate(task: Name, address: u64, size: u64) -> i
     }
 }
 
+/// `kern_return_t vm_purgable_control(vm_map_t, vm_address_t, vm_purgable_t,
+/// int *state)`, and `mach_vm_purgable_control`, the same on a 64-bit task.
+///
+/// `vm_allocate` makes no purgeable memory, and this is what Darwin answers
+/// about any other.
+pub extern "C" fn vm_purgable_control(
+    task: Name,
+    _address: u64,
+    _control: i32,
+    _state: *mut i32,
+) -> i32 {
+    match space::target(task) {
+        Ok(_) => KERN_INVALID_ARGUMENT,
+        Err(code) => code,
+    }
+}
+
 /// `kern_return_t vm_protect(vm_map_t target_task, vm_address_t address,
 /// vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection)`, and
 /// `mach_vm_protect`, the same call on a 64-bit task.

@@ -2,6 +2,27 @@ use objc::object::Id;
 use objc::sel::Sel;
 
 use crate::define::{class_methods, methods};
+use crate::fonts::NORMAL_WIDTH;
+
+/// `NSFontTraitMask`.
+mod mask {
+    pub const ITALIC: usize = 1;
+    pub const BOLD: usize = 2;
+    pub const UNBOLD: usize = 4;
+    pub const EXPANDED: usize = 0x20;
+    pub const CONDENSED: usize = 0x40;
+    pub const FIXED_PITCH: usize = 0x400;
+    pub const UNITALIC: usize = 0x0100_0000;
+}
+
+/// OpenType weight classes.
+const REGULAR: u16 = 400;
+const SEMIBOLD: u16 = 600;
+const BOLD: u16 = 700;
+
+/// OpenType width classes, either side of [`NORMAL_WIDTH`].
+const CONDENSED_WIDTH: u16 = 3;
+const EXPANDED_WIDTH: u16 = 7;
 
 static SHARED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
@@ -44,23 +65,165 @@ unsafe extern "C" fn localized_name(_receiver: Id, _sel: Sel, family: Id, face: 
     if family.is_null() { face } else { family }
 }
 
-/// `-[NSFontManager fontWithFamily:traits:weight:size:]`.
-///
-/// The named family is resolved by CoreText. Trait and legacy integer weight
-/// selection can refine a family containing several faces; the current font
-/// facade resolves the family's regular face, which is still preferable to
-/// returning nil for UI text that can use it.
+/// The face of `family` closest to `width` and then `weight` that is italic or
+/// not, as asked.
+fn face_of(family: &str, italic: bool, width: u16, weight: u16) -> Option<crate::fonts::FaceInfo> {
+    crate::fonts::all_faces()
+        .into_iter()
+        .filter(|face| face.italic == italic && face.family.eq_ignore_ascii_case(family))
+        .min_by_key(|face| {
+            (
+                face.width.abs_diff(width),
+                face.weight.abs_diff(weight),
+                face.style != "Regular",
+            )
+        })
+}
+
+/// The installed face `font` is drawn with.
+fn face_behind(font: Id) -> Option<crate::fonts::FaceInfo> {
+    // SAFETY: a font this runtime made.
+    let name = unsafe { font_name(font, objc::sel::get("fontName")) };
+    if name.is_null() {
+        return None;
+    }
+    // SAFETY: an NSString.
+    let name = String::from_utf8_lossy(&unsafe { foundation::string::bytes(name) }).into_owned();
+    crate::fonts::all_faces()
+        .into_iter()
+        .find(|face| face.postscript == name)
+}
+
+fn traits_of(face: &crate::fonts::FaceInfo) -> usize {
+    let mut traits = 0;
+    if face.italic {
+        traits |= mask::ITALIC;
+    }
+    if face.weight >= SEMIBOLD {
+        traits |= mask::BOLD;
+    }
+    if face.monospace {
+        traits |= mask::FIXED_PITCH;
+    }
+    match face.width.cmp(&NORMAL_WIDTH) {
+        std::cmp::Ordering::Less => traits |= mask::CONDENSED,
+        std::cmp::Ordering::Equal => {}
+        std::cmp::Ordering::Greater => traits |= mask::EXPANDED,
+    }
+    traits
+}
+
+fn font_of_face(face: &crate::fonts::FaceInfo, size: f64) -> Id {
+    let name = objc::arc::autorelease(foundation::string::from_str(&face.postscript));
+    // SAFETY: the constructor ignores its receiver and takes a string.
+    unsafe { font_with_name(std::ptr::null_mut(), std::ptr::null_mut(), name, size) }
+}
+
+/// `-[NSFontManager traitsOfFont:]`, an `NSFontTraitMask`.
+unsafe extern "C" fn traits_of_font(_receiver: Id, _sel: Sel, font: Id) -> usize {
+    face_behind(font).map_or(0, |face| traits_of(&face))
+}
+
+/// `-[NSFontManager weightOfFont:]`, on AppKit's 0-15 scale.
+unsafe extern "C" fn weight_of_font(_receiver: Id, _sel: Sel, font: Id) -> isize {
+    appkit_weight(face_behind(font).map_or(REGULAR, |face| face.weight)) as isize
+}
+
+/// `-[NSFontManager convertFont:toHaveTrait:]`: the face of the same family
+/// that has the traits, or the font as it was when there is none.
+unsafe extern "C" fn convert_to_have(_receiver: Id, _sel: Sel, font: Id, traits: usize) -> Id {
+    let Some(face) = face_behind(font) else {
+        return font;
+    };
+    let italic = (face.italic || traits & mask::ITALIC != 0) && traits & mask::UNITALIC == 0;
+    let weight = match traits {
+        t if t & mask::UNBOLD != 0 => REGULAR,
+        t if t & mask::BOLD != 0 && face.weight < SEMIBOLD => BOLD,
+        _ => face.weight,
+    };
+    let wants_bold = weight >= SEMIBOLD;
+    match face_of(&face.family, italic, face.width, weight) {
+        Some(found)
+            if (found.weight >= SEMIBOLD) == wants_bold && found.postscript != face.postscript =>
+        {
+            // SAFETY: a font this runtime made.
+            font_of_face(&found, unsafe { font_point_size(font, _sel) })
+        }
+        _ => font,
+    }
+}
+
+/// `-[NSFontManager convertFont:toNotHaveTrait:]`.
+unsafe extern "C" fn convert_to_lack(receiver: Id, sel: Sel, font: Id, traits: usize) -> Id {
+    let mut opposite = 0;
+    if traits & mask::BOLD != 0 {
+        opposite |= mask::UNBOLD;
+    }
+    if traits & mask::ITALIC != 0 {
+        opposite |= mask::UNITALIC;
+    }
+    // SAFETY: the same receiver and font.
+    unsafe { convert_to_have(receiver, sel, font, opposite) }
+}
+
+/// `-[NSFontManager convertFont:toSize:]`.
+unsafe extern "C" fn convert_to_size(_receiver: Id, sel: Sel, font: Id, size: f64) -> Id {
+    if font.is_null() {
+        return font;
+    }
+    // SAFETY: a font this runtime made.
+    unsafe { font_with_size(font, sel, size) }
+}
+
+/// `-[NSFont fontWithSize:]`.
+unsafe extern "C" fn font_with_size(receiver: Id, sel: Sel, size: f64) -> Id {
+    // SAFETY: a font is its own descriptor.
+    unsafe { font_with_descriptor(std::ptr::null_mut(), sel, receiver, size) }
+}
+
+/// `-[NSFontManager availableFonts]`: every face's PostScript name.
+unsafe extern "C" fn available_fonts(_receiver: Id, _sel: Sel) -> Id {
+    let mut names: Vec<String> = crate::fonts::all_faces()
+        .into_iter()
+        .map(|face| face.postscript)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let strings: Vec<Id> = names
+        .iter()
+        .map(|name| foundation::string::from_str(name))
+        .collect();
+    autoreleased_array(&strings)
+}
+
+/// `-[NSFontManager fontWithFamily:traits:weight:size:]`: the family's face
+/// nearest the weight, which is on AppKit's 0-15 scale.
 unsafe extern "C" fn font_with_family(
     _receiver: Id,
     _sel: Sel,
     family: Id,
-    _traits: usize,
-    _weight: isize,
+    traits: usize,
+    weight: isize,
     size: f64,
 ) -> Id {
     if family.is_null() {
         // SAFETY: the system-font constructor's declared arguments.
         return unsafe { system_font_of_size(std::ptr::null_mut(), _sel, size) };
+    }
+    // SAFETY: an NSString, as the selector requires.
+    let wanted =
+        String::from_utf8_lossy(&unsafe { foundation::string::bytes(family) }).into_owned();
+    let weight = match traits & mask::BOLD != 0 {
+        true => BOLD,
+        false => opentype_weight(weight),
+    };
+    let width = match traits {
+        t if t & mask::CONDENSED != 0 => CONDENSED_WIDTH,
+        t if t & mask::EXPANDED != 0 => EXPANDED_WIDTH,
+        _ => NORMAL_WIDTH,
+    };
+    if let Some(face) = face_of(&wanted, traits & mask::ITALIC != 0, width, weight) {
+        return font_of_face(&face, size);
     }
     // SAFETY: `family` is an NSString as required by the selector.
     let font = unsafe { font_with_name(std::ptr::null_mut(), _sel, family, size) };
@@ -82,6 +245,31 @@ unsafe extern "C" fn font_with_name(_class: Id, _sel: Sel, name: Id, size: f64) 
     let font = unsafe { coretext::CTFontCreateWithName(name as *const _, size, std::ptr::null()) };
     // SAFETY: a fresh object, or null.
     unsafe { autorelease(font) }
+}
+
+/// `+[NSFont fontWithName:matrix:]`: the size is the matrix's scale, and no
+/// matrix is the identity's 1 point.
+///
+/// FIXME (ACCURACY): a font here has a size and no matrix, so one that is
+/// skewed, flipped or stretched is refused.
+unsafe extern "C" fn font_with_name_matrix(
+    class: Id,
+    sel: Sel,
+    name: Id,
+    matrix: *const [f64; 6],
+) -> Id {
+    // SAFETY: null or six numbers, as the selector requires.
+    let size = match unsafe { matrix.as_ref() } {
+        None => 1.0,
+        // The translation is dropped, as AppKit drops it.
+        Some(&[a, 0.0, 0.0, d, _, _]) if a == d && a > 0.0 => a,
+        Some(matrix) => {
+            eprintln!("rosemary: appkit: no font can have the matrix {matrix:?}");
+            return std::ptr::null_mut();
+        }
+    };
+    // SAFETY: the caller's name.
+    unsafe { font_with_name(class, sel, name, size) }
 }
 
 /// `+systemFontOfSize:`.
@@ -215,10 +403,6 @@ unsafe extern "C" fn available_font_families(_receiver: Id, _sel: Sel) -> Id {
 /// The weight is AppKit's 0-15 scale (5 regular, 9 bold) and the traits are
 /// `NSFontTraitMask` bits.
 unsafe extern "C" fn available_members_of_font_family(_receiver: Id, _sel: Sel, family: Id) -> Id {
-    /// `NSItalicFontMask`, `NSBoldFontMask` and `NSFixedPitchFontMask`.
-    const ITALIC: i64 = 1;
-    const BOLD: i64 = 2;
-    const FIXED_PITCH: i64 = 0x400;
     if family.is_null() {
         return std::ptr::null_mut();
     }
@@ -232,19 +416,24 @@ unsafe extern "C" fn available_members_of_font_family(_receiver: Id, _sel: Sel, 
     if faces.is_empty() {
         return std::ptr::null_mut();
     }
-    faces.sort_by_key(|face| (face.italic, face.weight.abs_diff(400)));
+    // Clients take the first of equally good members, so AppKit's order counts.
+    faces.sort_by_key(|face| {
+        (
+            face.width.abs_diff(NORMAL_WIDTH),
+            face.style != "Regular",
+            face.weight,
+            face.italic,
+        )
+    });
     faces.dedup_by(|a, b| a.postscript == b.postscript);
     let members: Vec<Id> = faces
         .iter()
         .map(|face| {
-            let traits = (if face.italic { ITALIC } else { 0 })
-                | (if face.weight >= 600 { BOLD } else { 0 })
-                | (if face.monospace { FIXED_PITCH } else { 0 });
             let row = [
                 foundation::string::from_str(&face.postscript),
                 foundation::string::from_str(&face.style),
                 number(appkit_weight(face.weight)),
-                number(traits),
+                number(traits_of(face) as i64),
             ];
             let array = autoreleased_array(&row);
             objc::arc::retain(array)
@@ -255,18 +444,32 @@ unsafe extern "C" fn available_members_of_font_family(_receiver: Id, _sel: Sel, 
 }
 
 /// An OpenType weight class on AppKit's 0-15 scale, by the table AppKit itself
-/// uses to go the other way: 100 is 2, 400 is 5, 700 is 9, 900 is 11.
+/// uses to go the other way: 100 is 2, 300 is 3, 400 is 5, 700 is 9, 900 is 11.
 fn appkit_weight(weight: u16) -> i64 {
     match weight {
         0..=149 => 2,
-        150..=249 => 3,
-        250..=349 => 4,
+        150..=349 => 3,
         350..=449 => 5,
         450..=549 => 6,
         550..=649 => 8,
         650..=749 => 9,
         750..=849 => 10,
         _ => 11,
+    }
+}
+
+/// The other way: an OpenType weight class for one on AppKit's scale.
+fn opentype_weight(weight: isize) -> u16 {
+    match weight {
+        ..=2 => 100,
+        3 => 200,
+        4 => 300,
+        5 => REGULAR,
+        6 | 7 => 500,
+        8 => SEMIBOLD,
+        9 => BOLD,
+        10 => 800,
+        _ => 900,
     }
 }
 
@@ -334,6 +537,30 @@ unsafe extern "C" fn descender(receiver: Id, _sel: Sel) -> f64 {
     -unsafe { coretext::CTFontGetDescent(receiver as *const _) }
 }
 
+/// `-maximumAdvancement`: the widest advance the font's `hhea` table names.
+unsafe extern "C" fn maximum_advancement(receiver: Id, _sel: Sel) -> foundation::geometry::NSSize {
+    const HHEA: u32 = u32::from_be_bytes(*b"hhea");
+    const ADVANCE_WIDTH_MAX: usize = 10;
+    let font = receiver as *const _;
+    // SAFETY: a font this runtime made, and the table it copies out.
+    let (units, size, em) = unsafe {
+        let table = coretext::CTFontCopyTable(font, HHEA, 0);
+        let units = corefoundation::collections::data(table.cast())
+            .and_then(|bytes| bytes.get(ADVANCE_WIDTH_MAX..ADVANCE_WIDTH_MAX + 2))
+            .map_or(0, |at| u16::from_be_bytes([at[0], at[1]]));
+        objc::arc::release(table as Id);
+        (
+            units,
+            coretext::CTFontGetSize(font),
+            coretext::CTFontGetUnitsPerEm(font),
+        )
+    };
+    foundation::geometry::NSSize {
+        width: f64::from(units) * size / f64::from(em.max(1)),
+        height: 0.0,
+    }
+}
+
 unsafe extern "C" fn leading(receiver: Id, _sel: Sel) -> f64 {
     // SAFETY: as above.
     unsafe { coretext::CTFontGetLeading(receiver as *const _) }
@@ -385,6 +612,30 @@ unsafe extern "C" fn font_with_descriptor(_class: Id, _sel: Sel, descriptor: Id,
     objc::arc::autorelease(made as Id)
 }
 
+/// `+[NSFontDescriptor fontDescriptorWithName:size:]`.
+unsafe extern "C" fn descriptor_with_name(_class: Id, _sel: Sel, name: Id, size: f64) -> Id {
+    // SAFETY: a string, or nil.
+    let made = unsafe { coretext::CTFontDescriptorCreateWithNameAndSize(name as *const _, size) };
+    objc::arc::autorelease(made as Id)
+}
+
+/// `-[NSFontDescriptor fontDescriptorWithSymbolicTraits:]`: the member of the
+/// family with those traits, or nil when it has none.
+unsafe extern "C" fn descriptor_with_traits(receiver: Id, _sel: Sel, traits: u32) -> Id {
+    const ITALIC: u32 = 1;
+    const BOLD: u32 = 2;
+    let none = std::ptr::null();
+    // SAFETY: a descriptor, and the font made of it; no matrices.
+    let made = unsafe {
+        let font = coretext::CTFontCreateWithFontDescriptor(receiver as *const _, 0.0, none);
+        let made =
+            coretext::CTFontCreateCopyWithSymbolicTraits(font, 0.0, none, traits, ITALIC | BOLD);
+        objc::arc::release(font as Id);
+        made
+    };
+    objc::arc::autorelease(made as Id)
+}
+
 /// `+[NSFontDescriptor fontDescriptorWithFontAttributes:]`.
 unsafe extern "C" fn descriptor_with_attributes(_class: Id, _sel: Sel, attributes: Id) -> Id {
     // SAFETY: an attribute dictionary.
@@ -395,11 +646,13 @@ unsafe extern "C" fn descriptor_with_attributes(_class: Id, _sel: Sel, attribute
 pub(crate) fn install() {
     let dictionary = objc::class::lookup(c"NSDictionary").expect("declared before its methods");
     methods!(dictionary, {
+        "fontWithSize:" => font_with_size, c"@24@0:8d16";
         "familyName" => font_family_name, c"@16@0:8";
         "fontName" => font_name, c"@16@0:8";
         "displayName" => font_family_name, c"@16@0:8";
         "pointSize" => font_point_size, c"d16@0:8";
         "ascender" => ascender, c"d16@0:8";
+        "maximumAdvancement" => maximum_advancement, c"{CGSize=dd}16@0:8";
         "descender" => descender, c"d16@0:8";
         "leading" => leading, c"d16@0:8";
         "capHeight" => cap_height, c"d16@0:8";
@@ -408,6 +661,7 @@ pub(crate) fn install() {
         "underlineThickness" => underline_thickness, c"d16@0:8";
         "italicAngle" => italic_angle, c"d16@0:8";
         "fontDescriptorByAddingAttributes:" => descriptor_adding, c"@24@0:8@16";
+        "fontDescriptorWithSymbolicTraits:" => descriptor_with_traits, c"@20@0:8I16";
         "fontDescriptor" => font_descriptor, c"@16@0:8";
         "symbolicTraits" => symbolic_traits, c"I16@0:8";
     });
@@ -415,6 +669,7 @@ pub(crate) fn install() {
     let class = objc::class::lookup(c"NSFont").expect("declared before its methods");
     class_methods!(class, {
         "fontWithName:size:" => font_with_name, c"@32@0:8@16d24";
+        "fontWithName:matrix:" => font_with_name_matrix, c"@32@0:8@16r^d24";
         "fontWithDescriptor:size:" => font_with_descriptor, c"@32@0:8@16d24";
         "systemFontOfSize:" => system_font_of_size, c"@24@0:8d16";
         "systemFontOfSize:weight:" => system_font_of_size_weight, c"@32@0:8d16d24";
@@ -438,6 +693,7 @@ pub(crate) fn install() {
     let descriptor = objc::class::lookup(c"NSFontDescriptor").expect("declared before its methods");
     class_methods!(descriptor, {
         "fontDescriptorWithFontAttributes:" => descriptor_with_attributes, c"@24@0:8@16";
+        "fontDescriptorWithName:size:" => descriptor_with_name, c"@32@0:8@16d24";
     });
 
     let class = objc::class::lookup(c"NSFontManager").expect("declared before its methods");
@@ -449,6 +705,12 @@ pub(crate) fn install() {
         "setFontMenu:" => set_font_menu, c"v24@0:8@16";
         "fontMenu:" => font_menu, c"@20@0:8c16";
         "fontWithFamily:traits:weight:size:" => font_with_family, c"@48@0:8@16Q24q32d40";
+        "availableFonts" => available_fonts, c"@16@0:8";
+        "traitsOfFont:" => traits_of_font, c"Q24@0:8@16";
+        "weightOfFont:" => weight_of_font, c"q24@0:8@16";
+        "convertFont:toHaveTrait:" => convert_to_have, c"@32@0:8@16Q24";
+        "convertFont:toNotHaveTrait:" => convert_to_lack, c"@32@0:8@16Q24";
+        "convertFont:toSize:" => convert_to_size, c"@32@0:8@16d24";
         "availableFontFamilies" => available_font_families, c"@16@0:8";
         "availableMembersOfFontFamily:" => available_members_of_font_family, c"@24@0:8@16";
         "setSelectedFont:isMultiple:" => set_selected_font, c"v28@0:8@16c24";
@@ -470,6 +732,45 @@ unsafe extern "C" fn set_selected_font(receiver: Id, _sel: Sel, font: Id, multip
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Expected rows are AppKit's own for this family.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn condensed_members_are_marked_and_follow_the_regular_ones() {
+        crate::bootstrap();
+        let family = foundation::string::from_str("Papyrus");
+        // SAFETY: a string, and an array of the rows the selector documents.
+        let rows: Vec<(String, i64)> = unsafe {
+            let members = available_members_of_font_family(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                family,
+            );
+            let at = |array: Id, index| {
+                corefoundation::api::CFArrayGetValueAtIndex(array.cast(), index) as Id
+            };
+            (0..corefoundation::api::CFArrayGetCount(members.cast()))
+                .map(|index| {
+                    let row = at(members, index);
+                    let name = foundation::string::bytes(at(row, 0));
+                    let mut traits = 0i64;
+                    corefoundation::api::CFNumberGetValue(
+                        at(row, 3).cast(),
+                        corefoundation::collections::number_type::SINT64,
+                        (&raw mut traits).cast(),
+                    );
+                    (String::from_utf8_lossy(&name).into_owned(), traits)
+                })
+                .collect()
+        };
+        assert_eq!(
+            rows,
+            [
+                ("Papyrus".to_string(), 0),
+                ("Papyrus-Condensed".to_string(), mask::CONDENSED as i64),
+            ]
+        );
+    }
 
     #[test]
     fn shared_font_manager_is_stable() {

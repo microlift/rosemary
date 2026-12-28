@@ -70,7 +70,49 @@ pub fn install() {
     let _ = ORIGINALS.set(originals);
     install_va_list_formatters();
     install_predicate();
+    // SAFETY: the class method takes five strings followed by format arguments.
+    unsafe {
+        let class = host::objc_lookUpClass(c"NSAlert".as_ptr());
+        if !class.is_null() {
+            host::class_addMethod(
+                host::object_getClass(class),
+                host::sel_registerName(c"alertWithMessageText:defaultButton:alternateButton:otherButton:informativeTextWithFormat:".as_ptr()),
+                alert_with_message as Imp,
+                c"@56@0:8@16@24@32@40@48".as_ptr(),
+            );
+        }
+    }
     install_object_lists();
+}
+
+unsafe extern "C" fn alert_with_message(
+    class: objc::object::Id,
+    _sel: Sel,
+    message: objc::object::Id,
+    default: objc::object::Id,
+    alternate: objc::object::Id,
+    other: objc::object::Id,
+    format: u64,
+    args: ...
+) -> objc::object::Id {
+    // Darwin arm64 va_list is a stack pointer. SysV AMD64 uses an array of one record.
+    #[cfg(target_arch = "aarch64")]
+    let tail = unsafe { std::mem::transmute_copy::<_, u64>(&args) };
+    #[cfg(not(target_arch = "aarch64"))]
+    let tail = std::ptr::from_ref(&args) as u64;
+    let text = if format == 0 {
+        Vec::new()
+    } else {
+        super::nslog::native::render_tail("alertWithMessageText:", format, tail)
+            .unwrap_or_else(|| objc::fail!("NSAlert: unreadable informative text format"))
+    };
+    let informative = foundation::string::from_str(&String::from_utf8_lossy(&text));
+    // SAFETY: this method is installed on NSAlert and takes NSString arguments.
+    let result = unsafe {
+        appkit::alert::with_message(class, message, [default, alternate, other], informative)
+    };
+    objc::arc::release(informative);
+    result
 }
 
 /// Add `-[NSString initWithFormat:arguments:]` and its `locale:` spelling,
@@ -358,7 +400,9 @@ fn install_object_lists() {
 /// object. Darwin's AArch64 ABI puts every variadic argument on the stack.
 #[cfg(target_arch = "aarch64")]
 const TAIL_REGISTERS: usize = 0;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(windows)]
+const TAIL_REGISTERS: usize = 1;
+#[cfg(not(any(target_arch = "aarch64", windows)))]
 const TAIL_REGISTERS: usize = 3;
 
 /// Collect the list up to its nil and send the counted method.
@@ -439,7 +483,25 @@ unsafe extern "C" fn list_trampoline() {
     )
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(windows)]
+#[unsafe(naked)]
+unsafe extern "C" fn list_trampoline() {
+    core::arch::naked_asm!(
+        // r9's place in the caller's home area is next to the stack's arguments.
+        "mov  [rsp + 32], r9",
+        "lea  r9, [rsp + 32]",
+        "lea  rax, [rsp + 40]",
+        // The service's fifth argument, above a home area of its own.
+        "sub  rsp, 40",
+        "mov  [rsp + 32], rax",
+        "call {service}",
+        "add  rsp, 40",
+        "ret",
+        service = sym list_service,
+    )
+}
+
+#[cfg(not(any(target_arch = "aarch64", windows)))]
 #[unsafe(naked)]
 unsafe extern "C" fn list_trampoline() {
     core::arch::naked_asm!(

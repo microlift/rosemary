@@ -3,8 +3,8 @@
 //! Where a sandbox refuses them, the pipe does the same job a page at a time.
 
 use core::ffi::c_void;
+use libc::os::fd::{FromRawFd, OwnedFd};
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd};
 
 use crate::memory::piped;
 
@@ -125,11 +125,11 @@ fn udmabuf() -> io::Result<&'static OwnedFd> {
             }
         })
         .as_ref()
-        .map_err(|&errno| io::Error::from_raw_os_error(errno))
+        .map_err(|&errno| libc::os::error::from_errno(errno))
 }
 
 pub fn dma_buf(object: &OwnedFd, len: u64) -> io::Result<OwnedFd> {
-    use std::os::fd::AsRawFd;
+    use libc::os::fd::AsRawFd;
     let device = udmabuf()?;
     // udmabuf pins the pages, so it refuses an object that could shrink.
     // SAFETY: valid file descriptor and F_ADD_SEALS flag.

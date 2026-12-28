@@ -1,3 +1,7 @@
+// The host's own `printf` is the oracle, and Windows' is not one: its `long`, `%n`,
+// `%a` and infinities all differ from Darwin's.
+#![cfg(not(windows))]
+
 mod common;
 
 use std::ffi::CString;

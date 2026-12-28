@@ -12,6 +12,8 @@ struct ColorSpace {
     name: CFTypeRef,
     /// Colour components: 3 for RGB, 1 for gray, 0 for a pattern space.
     components: usize,
+    /// The ICC profile it was made from, a retained CFData, or null.
+    profile: CFTypeRef,
 }
 
 /// `CGDataProviderReleaseDataCallback`.
@@ -101,9 +103,11 @@ unsafe extern "C" fn color_space_dealloc(receiver: objc::object::Id, _sel: objc:
     // SAFETY: `-dealloc` of a `__CGColorSpace`, whose body is `ColorSpace`.
     unsafe {
         let space = &mut *(receiver as *mut ColorSpace);
-        let name = std::mem::replace(&mut space.name, std::ptr::null());
-        if !name.is_null() {
-            corefoundation::api::CFRelease(name);
+        for object in [&mut space.name, &mut space.profile] {
+            let object = std::mem::replace(object, std::ptr::null());
+            if !object.is_null() {
+                corefoundation::api::CFRelease(object);
+            }
         }
         objc::arc::finalize(receiver);
     }
@@ -496,6 +500,34 @@ pub unsafe extern "C" fn CGImageGetAlphaInfo(image: CFTypeRef) -> u32 {
     image_of(image).map_or(0, |image| image.bitmap_info & ALPHA_INFO_MASK)
 }
 
+/// `CGBitmapInfo CGImageGetBitmapInfo(CGImageRef)`
+pub unsafe extern "C" fn CGImageGetBitmapInfo(image: CFTypeRef) -> u32 {
+    image_of(image).map_or(0, |image| image.bitmap_info)
+}
+
+/// `size_t CGImageGetBitsPerPixel(CGImageRef)`
+pub unsafe extern "C" fn CGImageGetBitsPerPixel(image: CFTypeRef) -> usize {
+    image_of(image).map_or(0, |image| image.bits_per_pixel)
+}
+
+/// `size_t CGImageGetBytesPerRow(CGImageRef)`
+pub unsafe extern "C" fn CGImageGetBytesPerRow(image: CFTypeRef) -> usize {
+    image_of(image).map_or(0, |image| image.bytes_per_row)
+}
+
+/// `CGDataProviderRef CGImageGetDataProvider(CGImageRef)`, not retained.
+pub unsafe extern "C" fn CGImageGetDataProvider(image: CFTypeRef) -> CFTypeRef {
+    image_of(image).map_or(std::ptr::null(), |image| image.provider)
+}
+
+/// `CFDataRef CGDataProviderCopyData(CGDataProviderRef)`
+pub unsafe extern "C" fn CGDataProviderCopyData(provider: CFTypeRef) -> CFTypeRef {
+    match provider_bytes(provider) {
+        Some(bytes) => corefoundation::collections::new_data(bytes.to_vec()),
+        None => std::ptr::null(),
+    }
+}
+
 pub unsafe extern "C" fn CGImageGetColorSpace(image: CFTypeRef) -> CFTypeRef {
     image_of(image).map_or(std::ptr::null(), |image| image.space)
 }
@@ -737,8 +769,83 @@ fn make_space(name: CFTypeRef, components: usize) -> CFTypeRef {
             false => corefoundation::api::CFRetain(name),
         };
         (*space).components = components;
+        (*space).profile = std::ptr::null();
     }
     space as CFTypeRef
+}
+
+/// `CGColorSpaceRef CGColorSpaceCreateICCBased(size_t components, const CGFloat
+/// *range, CGDataProviderRef profile, CGColorSpaceRef alternate)`
+///
+/// The profile is kept and handed back, and colours in the space are not
+/// converted by it, as with every other space here.
+pub unsafe extern "C" fn CGColorSpaceCreateICCBased(
+    components: usize,
+    _range: *const f64,
+    profile: CFTypeRef,
+    _alternate: CFTypeRef,
+) -> CFTypeRef {
+    let Some(bytes) = provider_bytes(profile) else {
+        return std::ptr::null();
+    };
+    let space = make_space(std::ptr::null(), components);
+    // SAFETY: a fresh `ColorSpace`, which takes over the new data's reference.
+    unsafe {
+        (*(space as *mut ColorSpace)).profile =
+            corefoundation::collections::new_data(bytes.to_vec());
+    }
+    space
+}
+
+/// `CFDataRef CGColorSpaceCopyICCData(CGColorSpaceRef)`: the profile a space
+/// was made from, or sRGB's for that and the device's RGB space. NULL for any
+/// other name, as Darwin gives for a space with no profile.
+pub unsafe extern "C" fn CGColorSpaceCopyICCData(space: CFTypeRef) -> CFTypeRef {
+    let Some(space) = color_space_of(space) else {
+        return std::ptr::null();
+    };
+    if !space.profile.is_null() {
+        // SAFETY: the data the space holds.
+        return unsafe { corefoundation::api::CFRetain(space.profile) };
+    }
+    let is_srgb = match space.name.is_null() {
+        true => space.components == 3,
+        false => {
+            // SAFETY: the string the space holds.
+            let name = unsafe { foundation::string::bytes(space.name as _) };
+            name == b"kCGColorSpaceSRGB"
+        }
+    };
+    match is_srgb {
+        true => corefoundation::collections::new_data(crate::icc::srgb_profile()),
+        false => std::ptr::null(),
+    }
+}
+
+/// `CGColorSpaceRef CGDisplayCopyColorSpace(CGDirectDisplayID)`
+///
+/// FIXME (ACCURACY): sRGB for every display, whatever the host's profile is.
+pub extern "C" fn CGDisplayCopyColorSpace(_display: u32) -> CFTypeRef {
+    make_space(
+        corefoundation::base::interned_name("kCGColorSpaceSRGB") as CFTypeRef,
+        3,
+    )
+}
+
+/// `CGColorRef CGColorCreateCopyByMatchingToColorSpace(CGColorSpaceRef,
+/// CGColorRenderingIntent, CGColorRef, CFDictionaryRef)`: the colour itself,
+/// as nothing here color-manages.
+pub unsafe extern "C" fn CGColorCreateCopyByMatchingToColorSpace(
+    _space: CFTypeRef,
+    _intent: i32,
+    color: CFTypeRef,
+    _options: CFTypeRef,
+) -> CFTypeRef {
+    match color.is_null() {
+        true => color,
+        // SAFETY: the caller's colour.
+        false => unsafe { corefoundation::api::CFRetain(color) },
+    }
 }
 
 pub unsafe extern "C" fn CGColorSpaceCreateDeviceGray() -> CFTypeRef {

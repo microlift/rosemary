@@ -216,7 +216,6 @@ pub(super) static RUNTIME: &[Runtime] = &[
     rt!("objc_autoreleasePoolPop", V, P),
     rt!("objc_autoreleasePoolPush", P),
     rtc!([0], "objc_autoreleaseReturnValue", P, P),
-    rtc!([0], "objc_constructInstance", P, P, P),
     //
     // These four are the whole of ARC's weak-reference support that SDL3's Cocoa
     // backend imports, and passthrough is right for a reason worth stating: a
@@ -230,7 +229,12 @@ pub(super) static RUNTIME: &[Runtime] = &[
     // `objc_storeWeak`'s *value* is the exception, and it is the ordinary one:
     // a guest may legally weakly reference a class, and a class is the one
     // pointer that means something different on each side.
+    rtc!([0], "objc_claimAutoreleasedReturnValue", P, P),
+    rtc!([0], "objc_constructInstance", P, P, P),
     rt!("objc_copyClassNamesForImage", P, P, P),
+    // `void objc_copyCppObjectAtomic(void *dest, const void *src,
+    // void (*copyHelper)(void *dest, const void *src))`.
+    rtb!([2], "objc_copyCppObjectAtomic", V, P, P, P),
     rt!("objc_copyProtocolList", P, P),
     // `void objc_copyStruct(void *dest, const void *src, ptrdiff_t size,
     // BOOL atomic, BOOL hasStrong)` - a synthesized accessor of a struct-typed
@@ -321,6 +325,9 @@ pub(super) static RUNTIME: &[Runtime] = &[
         protocols: &[],
         struct_return: None,
     },
+    // Answers with the preprocessor it replaced, which is guest-callable like
+    // the hooks below.
+    rtb!([0], "objc_setExceptionPreprocessor", P, P),
     // The hook a setter writes back is guest-callable: a thunk, or a default
     // `host::default_hooks` describes.
     rtb!([0], "objc_setHook_getClass", V, P, P),
@@ -772,6 +779,8 @@ fn absent(name: &str) -> Option<u64> {
 /// exception's reason is often all that says what went wrong (PyObjC puts the
 /// Python error there).
 unsafe extern "C" fn unthrowable(exception: objc::object::Id) -> ! {
+    // SAFETY: the exception the guest is throwing.
+    let exception = unsafe { objc::shorthand::preprocess_exception(exception) };
     let text = |path: &str| {
         // SAFETY: `id (id, SEL)` along a key path; nil answers nil.
         let value = path.split('.').fold(exception, |object, sel| unsafe {
@@ -909,7 +918,9 @@ fn exception_throw(
         symbol: symbol.to_string(),
         reason,
     };
-    let object = ctx.rdi;
+    // SAFETY: the exception the guest is throwing.
+    let object =
+        unsafe { objc::shorthand::preprocess_exception(ctx.rdi as objc::object::Id) } as u64;
     let isa = (mem as &dyn GuestMemory).read_u64(object, symbol)?;
     // SAFETY: `objc_host_class` maps a guest class object to the one this
     // runtime registered for it, and leaves anything else alone - so the pointer
@@ -2203,7 +2214,12 @@ mod tests {
             agg.host_class(),
             Ok(crate::abi::aggregate::HostClass::Integer { words: 2 })
         );
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(windows)]
+        assert_eq!(
+            agg.host_class(),
+            Ok(crate::abi::aggregate::HostClass::Indirect)
+        );
+        #[cfg(all(target_arch = "x86_64", not(windows)))]
         assert_eq!(
             agg.host_class(),
             Ok(crate::abi::aggregate::HostClass::Eightbytes {

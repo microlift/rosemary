@@ -3,6 +3,7 @@
 
 use std::ffi::{CStr, c_char, c_int};
 
+pub mod codesign;
 pub mod posix;
 pub mod process;
 

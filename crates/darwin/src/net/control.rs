@@ -65,9 +65,9 @@ const DARWIN_IP_TOS: i32 = 3;
 const DARWIN_IP_PKTINFO: i32 = 26;
 const DARWIN_IP_RECVTOS: i32 = 27;
 const DARWIN_IP_RECVTTL: i32 = 24;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const TTL_MESSAGE: i32 = libc::IP_TTL;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 const TTL_MESSAGE: i32 = libc::IP_RECVTTL;
 /// The arriving interface's `sockaddr_dl`.
 const DARWIN_IP_RECVIF: i32 = 20;
@@ -317,9 +317,9 @@ fn message_from_host(level: i32, kind: i32, payload: &[u8]) -> Option<Message> {
 /// What `fd`'s guest is owed for one host message: usually its one Darwin
 /// counterpart, but on a host whose `IP_PKTINFO` stands in for Darwin's
 /// `IP_RECVIF` too, whichever of the two the socket asked for.
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(unused_variables))]
 fn messages_from_host(fd: i32, level: i32, kind: i32, payload: &[u8]) -> Vec<Message> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if (level, kind) == (libc::IPPROTO_IP, libc::IP_PKTINFO) && payload.len() == IN_PKTINFO_LEN {
         let wanted = super::sockopt::interface::wanted(fd);
         let mut out = Vec::new();
@@ -356,7 +356,7 @@ fn messages_from_host(fd: i32, level: i32, kind: i32, payload: &[u8]) -> Vec<Mes
 
 /// What xnu's `ip_savecontrol` reports for an interface it cannot name: a
 /// `sockaddr_dl` that is only its header, with index zero.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn unnamed_link() -> Vec<u8> {
     /// `offsetof(struct sockaddr_dl, sdl_data)`.
     const HEADER_LEN: u8 = 8;
@@ -569,9 +569,10 @@ mod tests {
         ))
     }
 
+    #[cfg(unix)]
     #[test]
     fn udp_ecn_and_packet_info_reach_the_guest() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         for ipv6 in [false, true] {
             let Some((level, recv_ecn, recv_info, send_kind, ecn_kind, info_kind)) =
                 family_options(ipv6)
@@ -645,8 +646,9 @@ mod tests {
 
     /// The Darwin control messages one loopback datagram arrives with, after
     /// the guest set `options` at `level` on the receiving socket.
+    #[cfg(unix)]
     fn received_over_loopback(ipv6: bool, level: i32, options: &[i32]) -> Vec<(i32, Vec<u8>)> {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         let address = if ipv6 { "[::1]:0" } else { "127.0.0.1:0" };
         let receiver = std::net::UdpSocket::bind(address).unwrap();
         receiver
@@ -699,6 +701,7 @@ mod tests {
     }
 
     /// HTTP/3's UDP sockets ask which address each datagram was sent to.
+    #[cfg(unix)]
     #[test]
     fn ip_recvdstaddr_gives_the_address_a_datagram_was_sent_to() {
         let messages = received_over_loopback(false, libc::IPPROTO_IP, &[DARWIN_IP_RECVDSTADDR]);
@@ -706,9 +709,10 @@ mod tests {
     }
 
     /// The same number on send is `IP_SENDSRCADDR`, which picks the source.
+    #[cfg(unix)]
     #[test]
     fn ip_sendsrcaddr_sends_from_the_address_given() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         receiver
             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
@@ -727,7 +731,7 @@ mod tests {
             address.sin_family = libc::AF_INET as _;
             address.sin_port = to.port().to_be();
             address.sin_addr.s_addr = u32::from_ne_bytes(to.ip().octets());
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             {
                 address.sin_len = core::mem::size_of::<libc::sockaddr_in>() as u8;
             }
@@ -753,6 +757,7 @@ mod tests {
 
     /// libresolv's `recvmsg` is refused unless the arriving interface comes
     /// with every answer: `IP_RECVIF`'s `sockaddr_dl`, naming it.
+    #[cfg(unix)]
     #[test]
     fn ip_recvif_names_the_interface_a_datagram_arrived_on() {
         /// Darwin's `IP_RECVIF` option and `AF_LINK`.
@@ -781,6 +786,7 @@ mod tests {
     }
 
     /// RFC 2292's spelling of `IPV6_PKTINFO`, which libresolv also sets.
+    #[cfg(unix)]
     #[test]
     fn rfc_2292_packet_info_arrives_under_its_own_number() {
         if host::IPV6_2292PKTINFO.is_none() {
@@ -850,6 +856,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn recvttl_reports_the_datagrams_ttl_as_one_byte() {
         assert_eq!(

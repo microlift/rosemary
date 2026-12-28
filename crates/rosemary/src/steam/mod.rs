@@ -195,7 +195,7 @@ pub fn guest_dylib() -> Option<&'static Path> {
             return Some(path);
         }
         let exe = std::env::current_exe().ok()?;
-        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        let exe = libc::os::fs::canonicalize(&exe).unwrap_or(exe);
         let mut dir = exe.parent();
         // Beside the binary is how an install ships it. Walking up is for a
         // checkout, where the binary is in `target/<profile>/` and the

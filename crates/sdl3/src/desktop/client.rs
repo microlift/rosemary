@@ -9,12 +9,12 @@
 //! the length of one question, and the table's, held only to look something
 //! up. Nothing here calls out with either held.
 
+use libc::os::fd::AsRawFd;
+use libc::os::ffi::OsStrExt;
+use libc::os::net::UnixStream;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, Once, TryLockError};

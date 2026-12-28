@@ -22,10 +22,10 @@
 //! Only the report changes. The host still decides every access by the user
 //! who ran the guest, which is what makes this `fakeroot` rather than root.
 
+use libc::os::ffi::OsStrExt;
+use libc::os::fs::MetadataExt;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_int};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -190,7 +190,7 @@ fn view() -> Option<&'static View> {
         let prefix = crate::ns::current()?;
         let drive = prefix.drive();
         let mut drives = vec![drive.clone()];
-        if let Ok(resolved) = std::fs::canonicalize(&drive)
+        if let Ok(resolved) = libc::os::fs::canonicalize(&drive)
             && resolved != drive
         {
             drives.push(resolved);
@@ -203,7 +203,7 @@ fn view() -> Option<&'static View> {
             .iter()
             .filter_map(|program| {
                 let host = crate::ns::host_path(&program.path);
-                let meta = std::fs::metadata(host).ok()?;
+                let meta = libc::os::fs::metadata(host).ok()?;
                 let owner = Owner {
                     uid: program.owner,
                     gid: program.group,
@@ -344,7 +344,7 @@ fn host_path_of(found: Found<'_>) -> Option<PathBuf> {
         Found::At(dirfd, path, _) => (dirfd, path),
     };
     let path = Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
-    if path.is_absolute() {
+    if path.has_root() {
         return Some(path.to_path_buf());
     }
     let directory = match dirfd {
@@ -398,6 +398,7 @@ mod record {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use libc::os::error::ErrorExt;
         use std::ffi::CString;
 
         #[test]
@@ -418,15 +419,15 @@ mod record {
             let path = CString::new(file.to_str().unwrap()).unwrap();
             match write(Found::Path(&path, true), Some((0, 80))) {
                 // A filesystem without user attributes has nowhere to keep one.
-                Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => {}
+                Err(e) if e.errno() == Some(libc::ENOTSUP) => {}
                 Err(e) => panic!("{e}"),
                 Ok(()) => {
                     assert_eq!(read(Found::Path(&path, true)), Some((0, 80)));
-                    use std::os::fd::AsRawFd;
+                    use libc::os::fd::AsRawFd;
                     let handle = std::fs::File::open(&file).unwrap();
                     assert_eq!(read(Found::Fd(handle.as_raw_fd())), Some((0, 80)));
                     write(Found::Fd(handle.as_raw_fd()), Some((1234, 20))).unwrap();
-                    let directory = std::fs::File::open(&dir).unwrap();
+                    let directory = libc::os::fs::open_directory(&dir).unwrap();
                     assert_eq!(
                         read(Found::At(directory.as_raw_fd(), c"f", true)),
                         Some((1234, 20))
@@ -448,7 +449,11 @@ mod record {
 pub fn on_drive(dev: u64) -> bool {
     static DEV: LazyLock<Option<u64>> = LazyLock::new(|| {
         let _errno = starnix::errno::Held::now();
-        Some(std::fs::metadata(crate::ns::current()?.drive()).ok()?.dev())
+        Some(
+            libc::os::fs::metadata(crate::ns::current()?.drive())
+                .ok()?
+                .dev(),
+        )
     });
     *DEV == Some(dev)
 }
@@ -459,7 +464,7 @@ impl View {
         let host = normalise(host);
         self.drives.iter().find_map(|drive| {
             let rest = host.strip_prefix(drive).ok()?;
-            Some(format!("/{}", rest.to_str()?))
+            Some(format!("/{}", crate::ns::slashed(rest)?))
         })
     }
 }
@@ -579,9 +584,11 @@ impl Owned {
                             false => format!("{parent}/{target}"),
                         };
                         let rest = &path[next..];
-                        path = normalise(Path::new(&format!("{resolved}{rest}")))
-                            .to_string_lossy()
-                            .into_owned();
+                        let joined = normalise(Path::new(&format!("{resolved}{rest}")));
+                        let Some(joined) = crate::ns::slashed(&joined) else {
+                            return false;
+                        };
+                        path = joined;
                         continue 'restart;
                     }
                     Some((_, None)) => end = next,

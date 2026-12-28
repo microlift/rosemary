@@ -1,6 +1,6 @@
 #![allow(non_snake_case)]
 
-//! `CTLine`, `CTParagraphStyle` and `CTTextTab`: a line of attributed text
+//! `CTLine`, `CTRun`, `CTParagraphStyle` and `CTTextTab`: a line of attributed text
 //! laid out left to right with the attributed fonts, measured, hit-tested and
 //! drawn into a context.
 //!
@@ -10,9 +10,11 @@
 //! glyph.
 
 use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::OnceLock;
 
 use corefoundation::base::CFTypeRef;
-use foundation::geometry::{NSPoint, NSRect, NSSize};
+use foundation::geometry::{NSPoint, NSRange, NSRect, NSSize};
 use objc::object::Id;
 use objc::sel::Sel;
 
@@ -33,6 +35,9 @@ struct Run {
     /// A `CGColor`, retained, or null to draw in the context's fill colour.
     color: CFTypeRef,
     underline: i64,
+    /// The UTF-16 units it draws.
+    start: usize,
+    length: usize,
     glyphs: Vec<Glyph>,
 }
 
@@ -48,13 +53,30 @@ impl Drop for Run {
 }
 
 pub struct Line {
-    runs: Vec<Run>,
+    runs: Vec<Rc<Run>>,
+    /// The array `CTLineGetGlyphRuns` hands out, which the line owns.
+    run_array: OnceLock<RunArray>,
     width: f64,
     ascent: f64,
     descent: f64,
     leading: f64,
     /// UTF-16 units in the string the line was made from.
     length: usize,
+}
+
+struct RunArray(CFTypeRef);
+
+impl Drop for RunArray {
+    fn drop(&mut self) {
+        // SAFETY: the array's own reference, taken when it was made.
+        unsafe { corefoundation::api::CFRelease(self.0) };
+    }
+}
+
+#[repr(C)]
+struct RunObject {
+    isa: *const c_void,
+    run: *mut Rc<Run>,
 }
 
 #[repr(C)]
@@ -260,16 +282,19 @@ fn layout(string: Id) -> Line {
             x += advance;
             i += width;
         }
-        runs.push(Run {
+        runs.push(Rc::new(Run {
             font,
             color,
             underline,
+            start: at,
+            length: end - at,
             glyphs,
-        });
+        }));
         at = end;
     }
     Line {
         runs,
+        run_array: OnceLock::new(),
         width: x,
         ascent,
         descent,
@@ -330,6 +355,195 @@ pub unsafe extern "C" fn CTLineGetTypographicBounds(
         }
     }
     line.width
+}
+
+/// `kCTLineBoundsExcludeTypographicLeading` and `kCTLineBoundsUseGlyphPathBounds`.
+const EXCLUDE_LEADING: usize = 1 << 0;
+const USE_GLYPH_PATH_BOUNDS: usize = 1 << 3;
+
+/// The families whose lines macOS sets at 1.2 times their ascent and descent.
+const WIDELY_SET: [&str; 3] = ["Courier", "Helvetica", "Times"];
+
+/// What a run's font adds above its ascent in a line's bounds.
+fn extra_above(font: CFTypeRef) -> f64 {
+    // SAFETY: a font the run holds; the name is this call's to release.
+    unsafe {
+        let name = coretext::CTFontCopyFamilyName(font);
+        let family = corefoundation::string::as_string(name)
+            .map(|s| String::from_utf8_lossy(&s.utf8()).into_owned());
+        if !name.is_null() {
+            corefoundation::api::CFRelease(name);
+        }
+        match family.is_some_and(|f| WIDELY_SET.contains(&f.as_str())) {
+            true => 0.2 * (coretext::CTFontGetAscent(font) + coretext::CTFontGetDescent(font)),
+            false => 0.0,
+        }
+    }
+}
+
+/// `CGRect CTLineGetBoundsWithOptions(CTLineRef, CTLineBoundsOptions)`: from
+/// the line's origin.
+///
+/// FIXME (ACCURACY): the glyph path bounds are the typographic ones, and
+/// optical bounds and language extents add nothing.
+pub unsafe extern "C" fn CTLineGetBoundsWithOptions(line: CFTypeRef, options: usize) -> NSRect {
+    let Some(line) = line_of(line) else {
+        return NSRect::default();
+    };
+    let leading = match options & (EXCLUDE_LEADING | USE_GLYPH_PATH_BOUNDS) {
+        0 => line.leading,
+        _ => 0.0,
+    };
+    let above = match options & USE_GLYPH_PATH_BOUNDS {
+        0 => line
+            .runs
+            .iter()
+            .map(|r| extra_above(r.font))
+            .fold(0.0, f64::max),
+        _ => 0.0,
+    };
+    NSRect {
+        origin: NSPoint {
+            x: 0.0,
+            y: -(line.descent + leading),
+        },
+        size: NSSize {
+            width: line.width,
+            height: line.ascent + above + line.descent + leading,
+        },
+    }
+}
+
+/// `CFArrayRef CTLineGetGlyphRuns(CTLineRef)`, which the line owns.
+pub unsafe extern "C" fn CTLineGetGlyphRuns(line: CFTypeRef) -> CFTypeRef {
+    let Some(line) = line_of(line) else {
+        return std::ptr::null();
+    };
+    let array = line.run_array.get_or_init(|| {
+        let class = objc::class::lookup(c"CTRun").expect("installed during bootstrap");
+        let runs: Vec<CFTypeRef> = line
+            .runs
+            .iter()
+            .map(|run| {
+                // SAFETY: `RunObject` is the registered layout, and the
+                // allocation is fresh.
+                unsafe {
+                    let object = corefoundation::base::allocate::<RunObject>(class);
+                    (*object).run = Box::into_raw(Box::new(run.clone()));
+                    object as CFTypeRef
+                }
+            })
+            .collect();
+        let policy = corefoundation::callbacks::Policy::from_type_callbacks();
+        let array = corefoundation::collections::new_array(&runs, policy, false);
+        for run in runs {
+            // SAFETY: the array has its own reference now.
+            unsafe { corefoundation::api::CFRelease(run) };
+        }
+        RunArray(array)
+    });
+    array.0
+}
+
+fn run_of<'a>(run: CFTypeRef) -> Option<&'a Run> {
+    if !is_kind(run, c"CTRun") {
+        return None;
+    }
+    // SAFETY: a run object made by `CTLineGetGlyphRuns`.
+    unsafe { (*(run as *const RunObject)).run.as_ref() }.map(|run| &**run)
+}
+
+/// The glyphs of `run` in `range`, whose zero length means to the run's end.
+fn glyphs_in(run: &Run, range: NSRange) -> &[Glyph] {
+    let end = match range.length {
+        0 => run.glyphs.len(),
+        length => range.location.saturating_add(length),
+    };
+    run.glyphs.get(range.location..end).unwrap_or(&[])
+}
+
+/// Fill the caller's buffer with `value` of each glyph in `range`.
+///
+/// # Safety
+///
+/// `out` is null or has room for every glyph in the range.
+unsafe fn copy_out<T>(run: CFTypeRef, range: NSRange, out: *mut T, value: impl Fn(&Glyph) -> T) {
+    let Some(run) = run_of(run).filter(|_| !out.is_null()) else {
+        return;
+    };
+    for (i, glyph) in glyphs_in(run, range).iter().enumerate() {
+        // SAFETY: the caller's contract.
+        unsafe { out.add(i).write(value(glyph)) };
+    }
+}
+
+/// `CFIndex CTRunGetGlyphCount(CTRunRef)`.
+pub unsafe extern "C" fn CTRunGetGlyphCount(run: CFTypeRef) -> isize {
+    run_of(run).map_or(0, |run| run.glyphs.len() as isize)
+}
+
+/// `CFRange CTRunGetStringRange(CTRunRef)`.
+pub unsafe extern "C" fn CTRunGetStringRange(run: CFTypeRef) -> NSRange {
+    run_of(run).map_or(NSRange::default(), |run| NSRange {
+        location: run.start,
+        length: run.length,
+    })
+}
+
+/// `void CTRunGetGlyphs(CTRunRef, CFRange, CGGlyph *)`.
+pub unsafe extern "C" fn CTRunGetGlyphs(run: CFTypeRef, range: NSRange, out: *mut u16) {
+    // SAFETY: the caller's buffer.
+    unsafe { copy_out(run, range, out, |g| g.glyph) };
+}
+
+/// `void CTRunGetPositions(CTRunRef, CFRange, CGPoint *)`: from the line's
+/// origin.
+pub unsafe extern "C" fn CTRunGetPositions(run: CFTypeRef, range: NSRange, out: *mut NSPoint) {
+    // SAFETY: the caller's buffer.
+    unsafe { copy_out(run, range, out, |g| NSPoint { x: g.x, y: 0.0 }) };
+}
+
+/// `void CTRunGetAdvances(CTRunRef, CFRange, CGSize *)`.
+pub unsafe extern "C" fn CTRunGetAdvances(run: CFTypeRef, range: NSRange, out: *mut NSSize) {
+    let size = |g: &Glyph| NSSize {
+        width: g.advance,
+        height: 0.0,
+    };
+    // SAFETY: the caller's buffer.
+    unsafe { copy_out(run, range, out, size) };
+}
+
+/// `void CTRunGetStringIndices(CTRunRef, CFRange, CFIndex *)`.
+pub unsafe extern "C" fn CTRunGetStringIndices(run: CFTypeRef, range: NSRange, out: *mut isize) {
+    // SAFETY: the caller's buffer.
+    unsafe { copy_out(run, range, out, |g| g.index as isize) };
+}
+
+/// `double CTRunGetTypographicBounds(CTRunRef, CFRange, CGFloat *ascent,
+/// CGFloat *descent, CGFloat *leading)`: the range's width.
+pub unsafe extern "C" fn CTRunGetTypographicBounds(
+    run: CFTypeRef,
+    range: NSRange,
+    ascent: *mut f64,
+    descent: *mut f64,
+    leading: *mut f64,
+) -> f64 {
+    let Some(run) = run_of(run) else {
+        return 0.0;
+    };
+    // SAFETY: a font the run holds; each result is null or writable.
+    unsafe {
+        if let Some(out) = ascent.as_mut() {
+            *out = coretext::CTFontGetAscent(run.font);
+        }
+        if let Some(out) = descent.as_mut() {
+            *out = coretext::CTFontGetDescent(run.font);
+        }
+        if let Some(out) = leading.as_mut() {
+            *out = coretext::CTFontGetLeading(run.font);
+        }
+    }
+    glyphs_in(run, range).iter().map(|g| g.advance).sum()
 }
 
 /// `CGFloat CTLineGetTrailingWhitespaceWidth(CTLineRef)`.
@@ -584,6 +798,18 @@ unsafe extern "C" fn line_dealloc(receiver: Id, _sel: Sel) {
     objc::arc::finalize(receiver);
 }
 
+unsafe extern "C" fn run_dealloc(receiver: Id, _sel: Sel) {
+    // SAFETY: as `line_dealloc`.
+    unsafe {
+        let object = &mut *(receiver as *mut RunObject);
+        if !object.run.is_null() {
+            drop(Box::from_raw(object.run));
+            object.run = std::ptr::null_mut();
+        }
+    }
+    objc::arc::finalize(receiver);
+}
+
 unsafe extern "C" fn paragraph_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: as `line_dealloc`.
     unsafe {
@@ -601,6 +827,12 @@ pub(crate) fn install() {
     line.replace_method(
         objc::sel::get("dealloc"),
         line_dealloc as *const c_void,
+        c"v16@0:8",
+    );
+    let run = corefoundation::base::register(c"CTRun", None, size_of::<RunObject>(), true);
+    run.replace_method(
+        objc::sel::get("dealloc"),
+        run_dealloc as *const c_void,
         c"v16@0:8",
     );
     let paragraph = corefoundation::base::register(
@@ -621,6 +853,15 @@ exports::exports! {
     functions {
         "CTLineCreateWithAttributedString" => CTLineCreateWithAttributedString,
         "CTLineGetTypographicBounds" => CTLineGetTypographicBounds,
+        "CTLineGetBoundsWithOptions" => CTLineGetBoundsWithOptions,
+        "CTLineGetGlyphRuns" => CTLineGetGlyphRuns,
+        "CTRunGetAdvances" => CTRunGetAdvances,
+        "CTRunGetGlyphCount" => CTRunGetGlyphCount,
+        "CTRunGetGlyphs" => CTRunGetGlyphs,
+        "CTRunGetPositions" => CTRunGetPositions,
+        "CTRunGetStringIndices" => CTRunGetStringIndices,
+        "CTRunGetStringRange" => CTRunGetStringRange,
+        "CTRunGetTypographicBounds" => CTRunGetTypographicBounds,
         "CTLineGetTrailingWhitespaceWidth" => CTLineGetTrailingWhitespaceWidth,
         "CTLineGetGlyphCount" => CTLineGetGlyphCount,
         "CTLineGetStringRange" => CTLineGetStringRange,

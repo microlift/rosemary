@@ -360,6 +360,12 @@ unsafe extern "C" fn running_is_active(receiver: Id, _sel: Sel) -> u8 {
     u8::from(launched(receiver, |_| ()).is_none())
 }
 
+/// `-ownsMenuBar`: the active application does.
+unsafe extern "C" fn running_owns_menu_bar(receiver: Id, sel: Sel) -> u8 {
+    // SAFETY: as `running_is_active`.
+    unsafe { running_is_active(receiver, sel) }
+}
+
 /// `-activateWithOptions:`: this process is already active, which Apple
 /// reports as success; another application is asked to come forward.
 unsafe extern "C" fn activate_with_options(receiver: Id, _sel: Sel, _options: usize) -> u8 {
@@ -615,7 +621,7 @@ pub(crate) fn spawn_application(
     let cstring = |text: &str| std::ffi::CString::new(text).unwrap_or_default();
     let argv: Vec<std::ffi::CString> = arguments.iter().map(|a| cstring(a)).collect();
     let pid = darwin::spawn::spawn_application(&cstring(bundle), &argv, new_instance)
-        .map_err(std::io::Error::from_raw_os_error)?;
+        .map_err(libc::os::error::from_errno)?;
     // An application is not the launcher's to wait for, but its exit status
     // still has to be collected by somebody.
     std::thread::spawn(move || darwin::spawn::wait_child(pid, true));
@@ -788,6 +794,7 @@ pub(crate) fn install() {
         "bundleIdentifier" => bundle_identifier, c"@16@0:8";
         "localizedName" => localized_name, c"@16@0:8";
         "isActive" => running_is_active, c"c16@0:8";
+        "ownsMenuBar" => running_owns_menu_bar, c"c16@0:8";
         "activateWithOptions:" => activate_with_options, c"c24@0:8Q16";
         "bundleURL" => running_bundle_url, c"@16@0:8";
         "isHidden" => running_is_hidden, c"c16@0:8";

@@ -279,6 +279,10 @@ unsafe extern "C" fn decimal_digit_character_set(_class: Id, _sel: Sel) -> Id {
     standard(DECIMAL_DIGITS)
 }
 
+unsafe extern "C" fn uppercase_letter_character_set(_class: Id, _sel: Sel) -> Id {
+    standard(UPPERCASE)
+}
+
 unsafe extern "C" fn letter_character_set(_class: Id, _sel: Sel) -> Id {
     standard(LETTERS)
 }
@@ -306,6 +310,7 @@ pub(crate) fn install() {
         "newlineCharacterSet" => newline_character_set, c"@16@0:8";
         "whitespaceAndNewlineCharacterSet" => whitespace_and_newline_character_set, c"@16@0:8";
         "decimalDigitCharacterSet" => decimal_digit_character_set, c"@16@0:8";
+        "uppercaseLetterCharacterSet" => uppercase_letter_character_set, c"@16@0:8";
         "letterCharacterSet" => letter_character_set, c"@16@0:8";
         "alphanumericCharacterSet" => alphanumeric_character_set, c"@16@0:8";
         "punctuationCharacterSet" => punctuation_character_set, c"@16@0:8";
@@ -383,6 +388,55 @@ pub unsafe extern "C" fn CFCharacterSetAddCharactersInRange(
     } else {
         members.ranges.push(range);
     }
+}
+
+/// `void CFCharacterSetAddCharactersInString(CFMutableCharacterSetRef,
+/// CFStringRef)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CFCharacterSetAddCharactersInString(set: Id, string: Id) {
+    if string.is_null() {
+        return;
+    }
+    // SAFETY: a string, as the parameter is declared.
+    let text = unsafe { crate::string::bytes(string) };
+    for c in String::from_utf8_lossy(&text).chars() {
+        // SAFETY: the caller's set.
+        unsafe { CFCharacterSetAddCharactersInRange(set, c as isize, 1) };
+    }
+}
+
+/// `void CFCharacterSetUnion(CFMutableCharacterSetRef, CFCharacterSetRef)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CFCharacterSetUnion(set: Id, other: Id) {
+    if kind_of(set) != Some(CUSTOM) || kind_of(other).is_none() {
+        return;
+    }
+    // The members as runs, so that a predefined set, which is a rule rather
+    // than a list, joins the same way as a custom one.
+    let mut run: Option<(u32, u32)> = None;
+    let add = |run: Option<(u32, u32)>| {
+        if let Some((first, last)) = run {
+            // SAFETY: the caller's set.
+            unsafe {
+                CFCharacterSetAddCharactersInRange(set, first as isize, (last - first + 1) as isize)
+            };
+        }
+    };
+    for c in '\0'..=char::MAX {
+        // SAFETY: a character set, checked above.
+        if !unsafe { contains_char(other, c) } {
+            continue;
+        }
+        let code = c as u32;
+        run = match run {
+            Some((first, last)) if last + 1 == code => Some((first, code)),
+            _ => {
+                add(run);
+                Some((code, code))
+            }
+        };
+    }
+    add(run);
 }
 
 /// Bytes in one plane of a bitmap representation: a bit per code point.

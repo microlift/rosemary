@@ -1,6 +1,6 @@
 //! The host's AppKit, for what SDL does not expose: rounded corners on a
-//! Cocoa window, cut by the window server, the process's activation policy, and
-//! the name LaunchServices lists it under.
+//! Cocoa window, cut by the window server, its ordering animation, the process's
+//! activation policy, and the name LaunchServices lists it under.
 //!
 //! A window with the runtime's own titlebar is borderless to AppKit, which
 //! draws it square. Masking its content view's layer rounds every path that
@@ -47,6 +47,7 @@ send!(send_void() -> ());
 send!(send_void_id(value: Id) -> ());
 send!(send_void_bool(value: bool) -> ());
 send!(send_void_f64(value: f64) -> ());
+send!(send_void_isize(value: isize) -> ());
 send!(send_bool() -> bool);
 send!(send_bool_isize(value: isize) -> bool);
 
@@ -138,6 +139,17 @@ pub fn set_display_name(name: &CStr) {
             );
         }
         pool_pop(pool);
+    }
+}
+
+/// Give `window`'s `NSWindow` an `NSWindowAnimationBehavior`.
+pub(crate) fn set_animation_behavior(window: Window, behavior: isize) {
+    if window.is_null() || !video::is_video_thread() {
+        return;
+    }
+    if let Some(ns_window) = video::cocoa_window(window) {
+        // SAFETY: a live `NSWindow` SDL owns, on the Cocoa video thread.
+        unsafe { send_void_isize(ns_window, c"setAnimationBehavior:", behavior) };
     }
 }
 

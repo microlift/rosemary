@@ -4,10 +4,10 @@
 //! per mapping, which spares formatting and parsing every line. Older kernels
 //! answer `ENOTTY`, and then the same file is read as text.
 
+use libc::os::ffi::OsStrExt;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use rustix::io::Errno;

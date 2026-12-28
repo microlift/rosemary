@@ -1,7 +1,7 @@
 use metal_translate::{
     FunctionConstantValues, PassPipeline, TargetProfile,
     air::{AirInput, parse_air},
-    emit_spirv, metallib_air, specialize,
+    emit_spirv, metallib_airs, specialize,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -16,22 +16,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the common desktop Vulkan profile.
     let target = TargetProfile {
         shader_int8: true,
+        shader_int16: true,
         shader_int64: true,
+        shader_float16: true,
         storage_buffer8_bit_access: true,
+        storage_buffer16_bit_access: true,
+        shader_stencil_export: true,
         shader_storage_image_write_without_format: true,
         variable_pointers_storage_buffer: true,
         variable_pointers: true,
         demote_to_helper_invocation: true,
         ..TargetProfile::vulkan_1_3()
     };
-    for (ordinal, offset) in bytes
+    for (ordinal, (offset, module)) in bytes
         .windows(4)
         .enumerate()
         .filter_map(|(i, w)| (w == b"MTLB").then_some(i))
         .take(limit)
+        .flat_map(|offset| {
+            let modules = match metallib_airs(&bytes[offset..]) {
+                Ok(modules) => modules.into_iter().map(Ok).collect(),
+                Err(error) => vec![Err(error)],
+            };
+            modules.into_iter().map(move |module| (offset, module))
+        })
         .enumerate()
     {
-        let result = metallib_air(&bytes[offset..])
+        let result = module
             .inspect(|air| {
                 // The AIR itself, for `llvm-dis`, when a rejection needs to be
                 // read against the bitcode which produced it. Off unless asked

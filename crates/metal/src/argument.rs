@@ -148,7 +148,7 @@ pub(super) enum Kind {
 }
 
 struct Field {
-    descriptor: Descriptor,
+    index: u64,
     kind: Kind,
     offset: u64,
     stride: u64,
@@ -215,7 +215,7 @@ impl Layout {
                 return Err(overflow);
             }
             fields.push(Field {
-                descriptor: d,
+                index: d.index,
                 kind,
                 offset,
                 stride,
@@ -232,11 +232,32 @@ impl Layout {
         })
     }
 
+    fn of_buffer(buffer: &metal_translate::ir::ArgumentBuffer) -> Self {
+        use metal_translate::ir::ResourceKind;
+        let fields = buffer.members.iter().map(|member| Field {
+            index: u64::from(member.id),
+            kind: match member.resource {
+                Some(ResourceKind::Texture) => Kind::Texture,
+                Some(ResourceKind::Sampler) => Kind::Sampler,
+                Some(_) => Kind::Buffer,
+                None => Kind::Constant,
+            },
+            offset: u64::from(member.offset),
+            stride: u64::from(member.stride),
+            end: u64::from(member.id) + u64::from(member.count),
+        });
+        Self {
+            fields: fields.collect(),
+            length: u64::from(buffer.size),
+            alignment: u64::from(buffer.alignment),
+        }
+    }
+
     fn offset(&self, index: u64, kind: Kind) -> Option<u64> {
         let field = self
             .fields
             .get(self.fields.partition_point(|f| f.end <= index))?;
-        let element = index.checked_sub(field.descriptor.index)?;
+        let element = index.checked_sub(field.index)?;
         (field.kind == kind).then_some(field.offset + element * field.stride)
     }
 }
@@ -262,12 +283,11 @@ pub(super) unsafe extern "C" fn new_encoder(device: Id, _: Sel, arguments: Id) -
     {
         return null_mut();
     }
-    let layout = match Layout::new(
-        array
-            .values
-            .iter()
-            .map(|&id| *unsafe { object::body_ref::<Descriptor>(id as Id) }),
-    ) {
+    let descriptors = array
+        .values
+        .iter()
+        .map(|&id| *unsafe { object::body_ref::<Descriptor>(id as Id) });
+    let layout = match Layout::new(descriptors.clone()) {
         Ok(layout) => layout,
         Err(reason) => {
             eprintln!("rosemary: metal: newArgumentEncoderWithArguments: {reason}");
@@ -276,9 +296,7 @@ pub(super) unsafe extern "C" fn new_encoder(device: Id, _: Sel, arguments: Id) -
     };
     #[cfg(target_os = "macos")]
     let native = if object::is_kind(device, c"RosemaryNativeMTLDevice") {
-        let Some(host) =
-            native::argument::HostEncoder::new(device, layout.fields.iter().map(|f| f.descriptor))
-        else {
+        let Some(host) = native::argument::HostEncoder::new(device, descriptors) else {
             return null_mut();
         };
         Some(host)
@@ -294,6 +312,38 @@ pub(super) unsafe extern "C" fn new_encoder(device: Id, _: Sel, arguments: Id) -
             start: 0,
             #[cfg(target_os = "macos")]
             native,
+        },
+    )
+}
+
+/// `-[MTLFunction newArgumentEncoderWithBufferIndex:]`.
+pub(super) unsafe extern "C" fn new_function_encoder(function: Id, _: Sel, index: u64) -> Id {
+    // SAFETY: a `RosemaryMTLFunction`, which holds its library.
+    let function = unsafe { object::body_ref::<Function>(function) };
+    let buffer = unsafe { function.artifact() }.and_then(|artifact| {
+        artifact
+            .argument_buffers
+            .iter()
+            .find(|buffer| u64::from(buffer.index) == index)
+    });
+    let Some(buffer) = buffer else {
+        eprintln!(
+            "rosemary: metal: {} takes no argument buffer at index {index}",
+            function.name
+        );
+        return null_mut();
+    };
+    // SAFETY: the function's library is alive.
+    let device = unsafe { object::body_ref::<Library>(function.library) }.device;
+    object::make(
+        ENCODER,
+        Encoder {
+            device: objc::arc::retain(device),
+            layout: Layout::of_buffer(buffer),
+            target: null_mut(),
+            start: 0,
+            #[cfg(target_os = "macos")]
+            native: None,
         },
     )
 }

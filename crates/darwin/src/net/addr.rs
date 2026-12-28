@@ -157,7 +157,7 @@ impl HostAddr {
         self.storage.ss_family = family as _;
         // A BSD's `sa_len` is the byte before the family; Linux's family is
         // sixteen bits and has no such byte, so writing one would clobber it.
-        if cfg!(not(target_os = "linux")) {
+        if cfg!(not(any(target_os = "linux", windows))) {
             // SAFETY: the first byte of the storage this value owns.
             unsafe { self.as_mut_ptr().cast::<u8>().write(len as u8) };
         }
@@ -298,7 +298,7 @@ mod tests {
     /// `AF_INET6` is a family this host also has, meaning something else.
     #[test]
     fn af_inet6_is_not_the_hosts_number() {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_ne!(family::INET6, libc::AF_INET6);
         assert_eq!(family_to_host(family::INET6), Some(libc::AF_INET6));
     }

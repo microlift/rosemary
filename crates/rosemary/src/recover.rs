@@ -102,11 +102,28 @@ struct Call<'a> {
     panic: Option<Box<dyn Any + Send>>,
 }
 
+/// Runs the [`Call`] at `data`, for the assembly, whose convention on x86-64 is System
+/// V's on every host.
+#[cfg(target_arch = "aarch64")]
+type Body = extern "C" fn(*mut c_void);
+#[cfg(target_arch = "x86_64")]
+type Body = extern "sysv64" fn(*mut c_void);
+
+#[cfg(target_arch = "aarch64")]
 extern "C" fn body(data: *mut c_void) {
     // SAFETY: `enter_slow` passes its own live `Call`.
-    let call = unsafe { &mut *data.cast::<Call>() };
+    run(unsafe { &mut *data.cast::<Call>() });
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn body(data: *mut c_void) {
+    // SAFETY: as above.
+    run(unsafe { &mut *data.cast::<Call>() });
+}
+
+fn run(call: &mut Call) {
     // Caught here because a panic cannot unwind through the assembly frame.
-    // SAFETY: as above; nothing else uses the context until the entry is over.
+    // SAFETY: nothing else uses the context until the entry is over.
     let entered = std::panic::catch_unwind(AssertUnwindSafe(|| {
         crate::cache::enter(call.translation, unsafe { &mut *call.ctx })
     }));
@@ -156,7 +173,7 @@ fn enter_slow(
 #[unsafe(naked)]
 unsafe extern "C" fn enter_recoverable(
     landing: *mut Landing,
-    body: extern "C" fn(*mut c_void),
+    body: Body,
     data: *mut c_void,
 ) -> u64 {
     core::arch::naked_asm!(
@@ -211,9 +228,9 @@ unsafe extern "C" fn landed(landing: *mut Landing) -> u64 {
 
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
-unsafe extern "C" fn enter_recoverable(
+unsafe extern "sysv64" fn enter_recoverable(
     landing: *mut Landing,
-    body: extern "C" fn(*mut c_void),
+    body: Body,
     data: *mut c_void,
 ) -> u64 {
     core::arch::naked_asm!(
@@ -235,7 +252,7 @@ unsafe extern "C" fn enter_recoverable(
 
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
-unsafe extern "C" fn landed(landing: *mut Landing) -> u64 {
+unsafe extern "sysv64" fn landed(landing: *mut Landing) -> u64 {
     core::arch::naked_asm!(
         "mov rbx, [rdi]",
         "mov r12, [rdi + 8]",

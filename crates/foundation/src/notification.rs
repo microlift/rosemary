@@ -738,6 +738,50 @@ pub mod cf {
         crate::distributed::center()
     }
 
+    /// The center for the names of `<notify.h>`, which carry no object or user
+    /// info. Darwin's is no `NSNotificationCenter` anyone else can reach.
+    unsafe extern "C" fn CFNotificationCenterGetDarwinNotifyCenter() -> Id {
+        darwin_center()
+    }
+
+    fn darwin_center() -> Id {
+        static CENTER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *CENTER.get_or_init(|| {
+            let class = objc::class::lookup(c"NSNotificationCenter").expect("registered");
+            let center = objc::object::create_instance(class, 0);
+            objc::arc::make_immortal(center);
+            center as usize
+        }) as Id
+    }
+
+    /// Hear `name` for the Darwin center's callbacks, which run on the main
+    /// thread.
+    fn hear_darwin_name(name: &str) {
+        static HEARD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut heard = HEARD.lock().unwrap_or_else(|e| e.into_inner());
+        if !heard.iter().any(|known| known == name) {
+            heard.push(name.to_owned());
+            darwin::notify::subscribe(name, |name| {
+                let context = Box::into_raw(Box::new(name.to_owned())) as u64;
+                let function = post_darwin_name as *const () as u64;
+                let main = darwin::dispatch::queue::main_queue();
+                // SAFETY: the box is consumed once by `post_darwin_name`.
+                unsafe { darwin::dispatch::queue::async_f(main, context, function) };
+            });
+        }
+    }
+
+    unsafe extern "C" fn post_darwin_name(context: *mut c_void) {
+        // SAFETY: the box `hear_darwin_name` made for this call.
+        let name = unsafe { Box::from_raw(context.cast::<String>()) };
+        super::post_to_callbacks(
+            darwin_center(),
+            &name,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+    }
+
     /// `CFNotificationCenterAddObserver(center, observer, callback, name,
     /// object, suspensionBehavior)`
     ///
@@ -756,6 +800,13 @@ pub mod cf {
         };
         // SAFETY: null or a string.
         let name = (!name.is_null()).then(|| unsafe { super::text_of(name) });
+        if center == darwin_center() {
+            // Its names are the only thing it knows a registration by.
+            let Some(name) = &name else {
+                return;
+            };
+            hear_darwin_name(name);
+        }
         CALLBACK_OBSERVERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -827,6 +878,8 @@ pub mod cf {
         if center == crate::distributed::center() {
             // The callbacks hear it when it arrives, as every process does.
             crate::distributed::post(&text, object as Id, user_info);
+        } else if center == darwin_center() {
+            darwin::notify::post(&text);
         } else if center == local_center() {
             super::post(&text, object as Id, user_info);
         } else {
@@ -839,6 +892,7 @@ pub mod cf {
             "CFNotificationCenterPostNotification" => CFNotificationCenterPostNotification,
             "CFNotificationCenterGetLocalCenter" => CFNotificationCenterGetLocalCenter,
             "CFNotificationCenterGetDistributedCenter" => CFNotificationCenterGetDistributedCenter,
+            "CFNotificationCenterGetDarwinNotifyCenter" => CFNotificationCenterGetDarwinNotifyCenter,
             "CFNotificationCenterAddObserver" => CFNotificationCenterAddObserver,
             "CFNotificationCenterRemoveEveryObserver" => CFNotificationCenterRemoveEveryObserver,
             "CFNotificationCenterRemoveObserver" => CFNotificationCenterRemoveObserver,

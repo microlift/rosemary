@@ -115,13 +115,17 @@ impl Lowerer<'_, '_> {
     pub fn call(
         &mut self,
         name: &str,
-        template: Option<&Ty>,
+        template: &[TemplateArg],
         args: &[Expr],
         line: usize,
     ) -> Result<Value> {
-        if let Some(value) = self.call_helper(name, args, line)? {
-            return Ok(value);
+        if let Some(result) = self.call_helper(name, template, args, line)? {
+            return self.bound_value(result, line);
         }
+        let template = match template {
+            [TemplateArg::Type(ty)] => Some(ty),
+            _ => None,
+        };
         if name == "is_function_constant_defined" {
             return self.function_constant_defined(args, line);
         }
@@ -144,6 +148,9 @@ impl Lowerer<'_, '_> {
             let value = self.rvalue(arg)?;
             return self.convert(value, target, line);
         }
+        if let ("modf", [x, whole]) = (name, args) {
+            return self.modf(x, whole, line);
+        }
         let values = args
             .iter()
             .map(|arg| self.rvalue(arg))
@@ -162,6 +169,12 @@ impl Lowerer<'_, '_> {
                 "asin" => FloatUnaryOp::Asin,
                 "acos" => FloatUnaryOp::Acos,
                 "atan" => FloatUnaryOp::Atan,
+                "sinh" => FloatUnaryOp::Sinh,
+                "cosh" => FloatUnaryOp::Cosh,
+                "tanh" => FloatUnaryOp::Tanh,
+                "asinh" => FloatUnaryOp::Asinh,
+                "acosh" => FloatUnaryOp::Acosh,
+                "atanh" => FloatUnaryOp::Atanh,
                 "floor" => FloatUnaryOp::Floor,
                 "ceil" => FloatUnaryOp::Ceil,
                 "round" => FloatUnaryOp::Round,
@@ -194,6 +207,18 @@ impl Lowerer<'_, '_> {
             return Ok(self.float_unary(op, value));
         }
         match (name, values.as_slice()) {
+            ("get_num_samples", []) => {
+                if self.stage != Stage::Fragment {
+                    return Err(syntax_error(
+                        line,
+                        "get_num_samples outside a fragment function",
+                    ));
+                }
+                Ok(Value {
+                    op: self.emit(Type::u32(), InstructionKind::SampleCount),
+                    ty: Ty::Scalar(Scalar::UINT),
+                })
+            }
             ("abs", [value]) => {
                 let value = value.clone();
                 match value.ty.scalar() {
@@ -350,6 +375,7 @@ impl Lowerer<'_, '_> {
                 );
                 Ok(Value { op, ty })
             }
+            ("ldexp", [x, exponent]) => self.scale_by_power(x, exponent, line),
             ("smoothstep", [e0, e1, x]) => {
                 let ty = self.float_common(&[e0, e1, x], line)?;
                 let e0 = self.convert(e0.clone(), &ty, line)?;
@@ -380,6 +406,11 @@ impl Lowerer<'_, '_> {
                 self.arithmetic("*", square, tail, line)
             }
             ("transpose", [m]) => self.transpose(m.clone(), line),
+            ("determinant", [m]) => self.determinant(m, line),
+            (name, [value]) if let Some((direction, packing)) = packing(name) => match direction {
+                Direction::Unpack => self.unpack_normalized(packing, value.clone(), line),
+                Direction::Pack => self.pack_normalized(packing, value.clone(), line),
+            },
             ("dot", [a, b]) => {
                 let ty = self.float_common(&[a, b], line)?;
                 let Ty::Vector(scalar, lanes) = ty else {
@@ -407,6 +438,20 @@ impl Lowerer<'_, '_> {
                     &Ty::Scalar(scalar),
                     line,
                 )
+            }
+            ("length_squared", [v]) => self.call_values("dot", &[v.clone(), v.clone()], line),
+            ("distance_squared", [a, b]) => {
+                let difference = self.arithmetic("-", a.clone(), b.clone(), line)?;
+                self.call_values("length_squared", &[difference], line)
+            }
+            // `n` turned to face against `i`, as `reference` tells.
+            ("faceforward", [n, i, reference]) => {
+                let n = self.floating(n.clone(), line)?;
+                let facing = self.call_values("dot", &[i.clone(), reference.clone()], line)?;
+                let zero = self.float_constant(Scalar::FLOAT, 0.0);
+                let faces = self.arithmetic("<", facing, zero.clone(), line)?;
+                let negated = self.float_unary(FloatUnaryOp::Negate, n.clone());
+                self.call_values("select", &[negated, n, faces], line)
             }
             ("length", [v]) => {
                 let v = self.floating(v.clone(), line)?;
@@ -564,6 +609,134 @@ impl Lowerer<'_, '_> {
         }
     }
 
+    /// `modf(x, whole)`: the fraction, with the whole part stored.
+    fn modf(&mut self, x: &Expr, whole: &Expr, line: usize) -> Result<Value> {
+        let x = self.rvalue(x)?;
+        let x = self.floating(x, line)?;
+        let place = self
+            .lvalue(whole)?
+            .filter(|place| place.ty() == x.ty)
+            .ok_or_else(|| syntax_error(line, "modf stores to a place of its argument's type"))?;
+        let truncated = self.float_unary(FloatUnaryOp::Truncate, x.clone());
+        self.store(&place, truncated.clone(), line)?;
+        self.arithmetic("-", x, truncated, line)
+    }
+
+    /// `ldexp(x, k)`: `x * 2^k`.
+    fn scale_by_power(&mut self, x: &Value, exponent: &Value, line: usize) -> Result<Value> {
+        /// Past these every result is zero or infinite, and half of each is an
+        /// exponent a normal `float` has.
+        const EXPONENTS: [i64; 2] = [-252, 254];
+        const BIAS: i64 = 127;
+        const MANTISSA_BITS: i64 = 23;
+        let Some(lanes) =
+            x.ty.lanes()
+                .filter(|_| x.ty.scalar() == Some(Scalar::FLOAT))
+        else {
+            return Err(syntax_error(line, "ldexp of something not a float"));
+        };
+        let ints = Ty::of(Scalar::INT, lanes);
+        if exponent.ty != ints {
+            return Err(syntax_error(line, "ldexp needs an int for each component"));
+        }
+        let int = |lowerer: &mut Self, value| Value {
+            op: lowerer.constant_of(Scalar::INT, lanes, Number::Int(value)),
+            ty: ints.clone(),
+        };
+        let [lowest, highest] = EXPONENTS.map(|bound| int(self, bound));
+        let exponent = self.call_values("clamp", &[exponent.clone(), lowest, highest], line)?;
+        // One power of two cannot reach every exponent, so two halves do.
+        let one = int(self, 1);
+        let half = self.arithmetic(">>", exponent.clone(), one, line)?;
+        let rest = self.arithmetic("-", exponent, half.clone(), line)?;
+        let mut result = x.clone();
+        for power in [half, rest] {
+            let bias = int(self, BIAS);
+            let shift = int(self, MANTISSA_BITS);
+            let biased = self.arithmetic("+", power, bias, line)?;
+            let bits = self.arithmetic("<<", biased, shift, line)?;
+            let power = self.bitcast(bits, &x.ty, line)?;
+            result = self.arithmetic("*", result, power, line)?;
+        }
+        Ok(result)
+    }
+
+    /// `unpack_[us]normNxB_to_float(x)`, whose first component is the lowest
+    /// bits.
+    fn unpack_normalized(&mut self, packing: Packing, value: Value, line: usize) -> Result<Value> {
+        if value.ty.lanes() != Some(1) {
+            return Err(syntax_error(line, "an unpacked value must be a scalar"));
+        }
+        let Packing { signed, lanes, .. } = packing;
+        let bits = packing.bits();
+        let words = Ty::Vector(Scalar::Int { signed, bits: 32 }, lanes);
+        let word = self.convert(value, &Ty::Scalar(Scalar::UINT), line)?;
+        let word = self.convert(word, &words, line)?;
+        // Each component is moved to the top, so that the shift back down
+        // extends it as its signedness asks.
+        let up = self.lane_shifts(lanes, |lane| 32 - bits * (lane + 1));
+        let top = self.arithmetic("<<", word, up, line)?;
+        let down = self.lane_shifts(lanes, |_| 32 - bits);
+        let component = self.arithmetic(">>", top, down, line)?;
+        let floats = Ty::Vector(Scalar::FLOAT, lanes);
+        let component = self.convert(component, &floats, line)?;
+        let scale = self.float_constant(Scalar::FLOAT, packing.scale());
+        let result = self.arithmetic("/", component, scale, line)?;
+        if !signed {
+            return Ok(result);
+        }
+        let lowest = self.float_constant(Scalar::FLOAT, -1.0);
+        self.call_values("max", &[result, lowest], line)
+    }
+
+    /// `pack_float_to_[us]normNxB(x)`.
+    fn pack_normalized(&mut self, packing: Packing, value: Value, line: usize) -> Result<Value> {
+        let Packing { signed, lanes, .. } = packing;
+        let bits = packing.bits();
+        if value.ty != Ty::Vector(Scalar::FLOAT, lanes) {
+            return Err(syntax_error(
+                line,
+                format!("a packed value must be a float{lanes}"),
+            ));
+        }
+        let lowest = self.float_constant(Scalar::FLOAT, if signed { -1.0 } else { 0.0 });
+        let highest = self.float_constant(Scalar::FLOAT, 1.0);
+        let value = self.call_values("clamp", &[value, lowest, highest], line)?;
+        let scale = self.float_constant(Scalar::FLOAT, packing.scale());
+        let value = self.arithmetic("*", value, scale, line)?;
+        let value = self.float_unary(FloatUnaryOp::RoundEven, value);
+        let value = self.convert(
+            value,
+            &Ty::Vector(Scalar::Int { signed, bits: 32 }, lanes),
+            line,
+        )?;
+        let words = self.convert(value, &Ty::Vector(Scalar::UINT, lanes), line)?;
+        let up = self.lane_shifts(lanes, |_| 32 - bits);
+        let top = self.arithmetic("<<", words, up, line)?;
+        let down = self.lane_shifts(lanes, |lane| 32 - bits * (lane + 1));
+        let placed = self.arithmetic(">>", top, down, line)?;
+        let mut word = self.swizzle(placed.clone(), &[0], line)?;
+        for lane in 1..u32::from(lanes) {
+            let component = self.swizzle(placed.clone(), &[lane], line)?;
+            word = self.arithmetic("|", word, component, line)?;
+        }
+        Ok(word)
+    }
+
+    /// A shift count for each lane.
+    fn lane_shifts(&self, lanes: u8, count: impl Fn(u32) -> u32) -> Value {
+        let ty = Ty::Vector(Scalar::UINT, lanes);
+        Value {
+            op: Operand::Composite {
+                ty: self.context.ir(&ty),
+                elements: (0..u32::from(lanes))
+                    .map(|lane| Operand::u32(count(lane)))
+                    .collect(),
+            },
+            ty,
+        }
+    }
+
     pub(super) fn call_values(
         &mut self,
         name: &str,
@@ -585,7 +758,7 @@ impl Lowerer<'_, '_> {
                 }
             })
             .collect::<Vec<_>>();
-        let result = self.call(name, None, &args, line);
+        let result = self.call(name, &[], &args, line);
         self.scopes.pop();
         result
     }
@@ -715,6 +888,18 @@ impl Lowerer<'_, '_> {
                 Ok(Value {
                     op: Operand::Bool(false),
                     ty: Ty::Void,
+                })
+            }
+            "get_num_samples" if args.is_empty() => {
+                let op = self.emit(
+                    Type::u32(),
+                    InstructionKind::TextureQuerySamples {
+                        texture: texture.op,
+                    },
+                );
+                Ok(Value {
+                    op,
+                    ty: Ty::Scalar(Scalar::UINT),
                 })
             }
             "get_width" | "get_height" | "get_depth" => {
@@ -912,12 +1097,6 @@ impl Lowerer<'_, '_> {
                 }
             }
         }
-        if lod.is_none() && gradient.is_none() && self.stage != Stage::Fragment && !gather {
-            return Err(syntax_error(
-                line,
-                "an implicit level of detail outside a fragment function",
-            ));
-        }
         let texel = Ty::of(
             match *texture_type.texel {
                 Type::Float { bits } => Scalar::Float { bits },
@@ -1081,6 +1260,49 @@ impl Lowerer<'_, '_> {
         });
         Ok(())
     }
+}
+
+enum Direction {
+    Pack,
+    Unpack,
+}
+
+/// Normalized integers sharing 32 bits.
+#[derive(Clone, Copy)]
+struct Packing {
+    signed: bool,
+    lanes: u8,
+}
+
+impl Packing {
+    fn bits(self) -> u32 {
+        32 / u32::from(self.lanes)
+    }
+
+    /// What 1.0 is stored as.
+    fn scale(self) -> f64 {
+        let magnitude = self.bits() - u32::from(self.signed);
+        f64::from((1u32 << magnitude) - 1)
+    }
+}
+
+/// The packing `pack_float_to_unorm4x8` and its relatives name.
+fn packing(name: &str) -> Option<(Direction, Packing)> {
+    let (direction, format) = match name.strip_prefix("pack_float_to_") {
+        Some(format) => (Direction::Pack, format),
+        None => (
+            Direction::Unpack,
+            name.strip_prefix("unpack_")?.strip_suffix("_to_float")?,
+        ),
+    };
+    let (signed, lanes) = match format {
+        "unorm4x8" => (false, 4),
+        "snorm4x8" => (true, 4),
+        "unorm2x16" => (false, 2),
+        "snorm2x16" => (true, 2),
+        _ => return None,
+    };
+    Some((direction, Packing { signed, lanes }))
 }
 
 fn is_constant_operand(op: &Operand) -> bool {

@@ -333,7 +333,7 @@ fn launch(task: &mut Task) -> Result<(), c_int> {
             eprintln!(
                 "rosemary: foundation: NSTask could not launch {:?}: {}",
                 task.launch_path.as_deref().unwrap_or("<no launch path>"),
-                std::io::Error::from_raw_os_error(error)
+                libc::os::error::from_errno(error)
             );
             state.status = Some(COULD_NOT_RUN);
         }
@@ -396,7 +396,7 @@ unsafe extern "C" fn launch_and_return_error(receiver: Id, _sel: Sel, error_out:
         Ok(()) => 1,
         Err(errno) => {
             if !error_out.is_null() {
-                let message = std::io::Error::from_raw_os_error(errno).to_string();
+                let message = libc::os::error::from_errno(errno).to_string();
                 // SAFETY: the caller's writable `NSError **`.
                 unsafe {
                     *error_out = crate::error::make("NSPOSIXErrorDomain", errno.into(), &message)
@@ -561,6 +561,7 @@ mod tests {
     /// runtime, which a unit-test binary is not; `tests/spawn.rs` covers that.
     #[test]
     #[cfg(not(target_os = "macos"))]
+    #[cfg_attr(windows, ignore = "no shell")]
     fn a_task_reports_its_output_and_exit_code() {
         let pool = objc::arc::pool_push();
         let task = new_task();
@@ -594,7 +595,7 @@ mod tests {
 
     /// A guest may keep only the pid, and leaves the reaping to the task.
     #[test]
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn a_released_task_still_reaps_its_child() {
         let pool = objc::arc::pool_push();
         let task = new_task();

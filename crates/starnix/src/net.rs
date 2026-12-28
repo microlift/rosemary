@@ -132,6 +132,12 @@ unsafe fn address(addr: *const libc::sockaddr) -> Option<IpAddr> {
     }
 }
 
+/// The hardware (MAC) address of the interface called `name`, where it has one.
+pub fn hardware_address(name: &str) -> Option<[u8; 6]> {
+    let name = std::ffi::CString::new(name).ok()?;
+    sys::hardware_address(&name).filter(|address| *address != [0; 6])
+}
+
 /// The local address a packet to the public internet would leave from, for
 /// IPv4. Asked of the routing table without sending anything: `connect` on a
 /// datagram socket only picks the route. `None` when there is no route.

@@ -88,6 +88,7 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
             upload_used: 0,
             snapshots: Vec::new(),
             staging: Vec::new(),
+            surface_writes: Vec::new(),
             framebuffers: Vec::new(),
             secondaries: Vec::new(),
             secondary: true,

@@ -102,6 +102,9 @@ fn handle_unix_syscall(number: u32, args: [u64; 6]) -> Option<Result<u64, i32>> 
         numbers::bsd::SYS_fstatfs | numbers::bsd::SYS_fstatfs64 => {
             unix_call!(unsafe crate::stat::fstatfs(args[0], args[1]))
         }
+        numbers::bsd::SYS_quotactl => {
+            unix_call!(unsafe crate::stat::quotactl(args[0], args[1], args[2], args[3]))
+        }
         _ => return None,
     })
 }

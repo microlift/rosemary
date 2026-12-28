@@ -36,14 +36,13 @@ pub(super) fn dump_spirv(entry: &str, words: &[u32]) {
     for word in words {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
-    let mut path = directory.join(&safe);
+    let mut path = directory.join(format!("{safe}.spv"));
     // Two libraries may carry the same entry point name with different bodies.
     let mut ordinal = 0;
     while path.exists() {
         ordinal += 1;
-        path = directory.join(format!("{safe}.{ordinal}"));
+        path = directory.join(format!("{safe}.{ordinal}.spv"));
     }
-    path.set_extension("spv");
     let _ = std::fs::write(path, bytes);
 }
 

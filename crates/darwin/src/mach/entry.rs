@@ -6,8 +6,8 @@
 //! second mapping could share, so an entry sharing it is refused rather than
 //! made from a copy.
 
+use libc::os::fd::{AsRawFd, OwnedFd};
 use std::ffi::c_void;
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::kern::*;
@@ -653,21 +653,30 @@ mod tests {
     /// even when the host puts something else at the same address.
     #[test]
     fn an_unmapped_mapping_is_no_longer_shareable() {
+        /// Windows cannot replace a shared mapping in one step, and another thread
+        /// may take the address first.
+        const TRIES: usize = 16;
         let entry = named(page(), RW);
-        let mapped = map(entry, 0, page(), 0, RW).unwrap();
         // Replaced in place rather than unmapped, so a concurrent test cannot
         // put a shared mapping of its own there before the check.
-        // SAFETY: the mapping just made, which nothing else uses.
-        let replaced = unsafe {
-            libc::mmap(
-                mapped as *mut c_void,
-                page() as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
-                -1,
-                0,
-            )
-        };
+        let (mapped, replaced) = (0..TRIES)
+            .map(|_| {
+                let mapped = map(entry, 0, page(), 0, RW).unwrap();
+                // SAFETY: the mapping just made, which nothing else uses.
+                let replaced = unsafe {
+                    libc::mmap(
+                        mapped as *mut c_void,
+                        page() as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                        -1,
+                        0,
+                    )
+                };
+                (mapped, replaced)
+            })
+            .find(|(_, replaced)| cfg!(unix) || *replaced != libc::MAP_FAILED)
+            .expect("the mapping replaced");
         assert_eq!(replaced as u64, mapped);
         assert_eq!(
             entry_on(mapped, page(), RW, MACH_PORT_NULL),

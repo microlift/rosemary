@@ -1045,6 +1045,7 @@ fn visit_metal_scene(
                 && crate::coreanimation::has_renderable_sublayers(layer));
     let has_layer_group = !layer.is_null()
         && own_layer_opacity < 1.0
+        && crate::coreanimation::composites_as_group(layer)
         && (backed_descendants
             || crate::layer::is_metal(layer)
                 && crate::coreanimation::has_renderable_sublayers(layer));
@@ -1654,8 +1655,24 @@ unsafe extern "C" fn resize_with_old_superview_size(receiver: Id, _sel: Sel, old
         return;
     }
     let new = view_of(superview).frame.size;
-    let mask = view.autoresizing_mask;
     let before = view.frame;
+    let frame = autoresized(view.autoresizing_mask, before, old, new);
+    if frame == before {
+        return;
+    }
+    // Sent rather than written, for the reason `-[NSWindow setContentView:]`
+    // sends it: a view that tracks its own size overrides `-setFrame:`, and
+    // this path also has to reach the subviews and observers of *this* view.
+    // SAFETY: `-setFrame:` is `void (id, SEL, NSRect)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc::msg::entry());
+        f(receiver, objc::sel::get("setFrame:"), frame);
+    }
+}
+
+/// Where `mask` puts a frame whose parent went from `old` to `new`, for a view
+/// or, `CAAutoresizingMask` being the same bits, a layer.
+pub(crate) fn autoresized(mask: usize, before: NSRect, old: NSSize, new: NSSize) -> NSRect {
     let (x, width) = distribute(
         mask & autoresizing::MIN_X_MARGIN != 0,
         mask & autoresizing::WIDTH_SIZABLE != 0,
@@ -1674,20 +1691,9 @@ unsafe extern "C" fn resize_with_old_superview_size(receiver: Id, _sel: Sel, old
         old.height,
         new.height,
     );
-    let frame = NSRect {
+    NSRect {
         origin: NSPoint { x, y },
         size: NSSize { width, height },
-    };
-    if frame == before {
-        return;
-    }
-    // Sent rather than written, for the reason `-[NSWindow setContentView:]`
-    // sends it: a view that tracks its own size overrides `-setFrame:`, and
-    // this path also has to reach the subviews and observers of *this* view.
-    // SAFETY: `-setFrame:` is `void (id, SEL, NSRect)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("setFrame:"), frame);
     }
 }
 
@@ -2179,6 +2185,9 @@ pub unsafe fn describe(view: Id, depth: usize, out: &mut String) {
         },
         indent = depth * 2,
     );
+    if !v.layer.is_null() {
+        crate::coreanimation::describe(v.layer, depth + 1, out);
+    }
     // SAFETY: the subview list is an array of this runtime's, holding views.
     let children = unsafe { corefoundation::collections::array(v.subviews as *const c_void) };
     for child in children.map(|a| a.values.clone()).unwrap_or_default() {
@@ -3194,6 +3203,44 @@ unsafe extern "C" fn next_key_view(receiver: Id, _sel: Sel) -> Id {
 /// The first view after `receiver` in the key view loop that can become key,
 /// or nil when the loop returns to `receiver` or ends first.
 unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
+    valid_key_view(receiver, "nextKeyView")
+}
+
+/// The same the other way.
+unsafe extern "C" fn previous_valid_key_view(receiver: Id, _sel: Sel) -> Id {
+    valid_key_view(receiver, "previousKeyView")
+}
+
+/// The view whose `-nextKeyView` is `receiver`.
+unsafe extern "C" fn previous_key_view(receiver: Id, _sel: Sel) -> Id {
+    let views = key_views().lock().unwrap_or_else(|e| e.into_inner());
+    views
+        .iter()
+        .find(|(_, next)| *next == receiver as usize)
+        .map_or(std::ptr::null_mut(), |(view, _)| *view as Id)
+}
+
+/// `-backingAlignedRect:options:`: `rect` with each edge the options name on a
+/// pixel boundary.
+unsafe extern "C" fn backing_aligned_rect(
+    receiver: Id,
+    sel: Sel,
+    rect: NSRect,
+    options: u64,
+) -> NSRect {
+    // SAFETY: a view of this crate's.
+    unsafe {
+        let pixels = convert_rect_to_backing(receiver, sel, rect);
+        let aligned = crate::geometry::NSIntegralRectWithOptions(pixels, options);
+        convert_rect_from_backing(receiver, sel, aligned)
+    }
+}
+
+/// `-showDefinitionForAttributedString:atPoint:`. There is no dictionary to
+/// look the words up in, which on a Mac shows nothing for a word it lacks.
+unsafe extern "C" fn show_definition(_receiver: Id, _sel: Sel, _string: Id, _at: NSPoint) {}
+
+fn valid_key_view(receiver: Id, step: &str) -> Id {
     // SAFETY: `-nextKeyView` is `id (id, SEL)`, `-canBecomeKeyView` is `BOOL (id, SEL)`.
     let (next, can_become_key): (
         unsafe extern "C" fn(Id, Sel) -> Id,
@@ -3204,10 +3251,7 @@ unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
             std::mem::transmute(objc::msg::entry()),
         )
     };
-    let (next_sel, can_become_key_sel) = (
-        objc::sel::get("nextKeyView"),
-        objc::sel::get("canBecomeKeyView"),
-    );
+    let (next_sel, can_become_key_sel) = (objc::sel::get(step), objc::sel::get("canBecomeKeyView"));
     // A loop that never comes back to `receiver` still ends: stop at a view
     // already visited.
     let mut visited = Vec::new();
@@ -3221,30 +3265,6 @@ unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
         candidate = unsafe { next(candidate, next_sel) };
     }
     std::ptr::null_mut()
-}
-
-/// `(view, retained tool tip)`. Kept for `-toolTip`; nothing here shows one.
-fn tool_tips() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
-    static TIPS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-    &TIPS
-}
-
-unsafe extern "C" fn set_tool_tip(receiver: Id, _sel: Sel, tip: Id) {
-    let mut tips = tool_tips().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(at) = tips.iter().position(|(view, _)| *view == receiver as usize) {
-        let (_, old) = tips.remove(at);
-        objc::arc::release(old as Id);
-    }
-    if !tip.is_null() {
-        tips.push((receiver as usize, objc::arc::retain(tip) as usize));
-    }
-}
-
-unsafe extern "C" fn tool_tip(receiver: Id, _sel: Sel) -> Id {
-    let tips = tool_tips().lock().unwrap_or_else(|e| e.into_inner());
-    tips.iter()
-        .find(|(view, _)| *view == receiver as usize)
-        .map_or(std::ptr::null_mut(), |(_, tip)| *tip as Id)
 }
 
 /// `-tag`: a plain view has none, which Apple spells -1. `NSControl`
@@ -3336,6 +3356,26 @@ unsafe extern "C" fn set_subviews(receiver: Id, _sel: Sel, views: Id) {
     }
 }
 
+/// `-sortSubviewsUsingFunction:context:`, stably.
+unsafe extern "C" fn sort_subviews(
+    receiver: Id,
+    _sel: Sel,
+    compare: unsafe extern "C" fn(Id, Id, *mut c_void) -> isize,
+    context: *mut c_void,
+) {
+    let mut views = subviews_of(receiver);
+    // SAFETY: the caller's comparator, given two subviews and its own context.
+    views.sort_by(|a, b| unsafe { compare(*a, *b, context) }.cmp(&0));
+    // SAFETY: this view's own list, of which `views` is a permutation.
+    let list =
+        unsafe { corefoundation::collections::array(view_of(receiver).subviews as *const c_void) };
+    if let Some(list) = list {
+        for (slot, view) in list.values.iter_mut().zip(views) {
+            *slot = view as _;
+        }
+    }
+}
+
 unsafe extern "C" fn subviews(receiver: Id, _sel: Sel) -> Id {
     let view = view_of(receiver);
     if view.subviews.is_null() {
@@ -3392,6 +3432,32 @@ fn tell_bare(view: Id, selector: &str) {
     unsafe {
         let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
         f(view, objc::sel::get(selector));
+    }
+}
+
+/// Tell `view`, and what below it is not hidden itself, that they are now
+/// hidden, or now are not.
+fn tell_hidden(view: Id, hidden: bool) {
+    let hook = match hidden {
+        true => "viewDidHide",
+        false => "viewDidUnhide",
+    };
+    tell_bare(view, hook);
+    for child in subviews_of(view) {
+        if !is_hidden_itself(child) {
+            tell_hidden(child, hidden);
+        }
+    }
+}
+
+/// `view` has left a superview that was hidden, or not, for its current one.
+///
+/// FIXME (ACCURACY): AppKit unhides a view before it takes it out of the old
+/// superview, which `-superview` still answers in `-viewDidUnhide`.
+fn tell_moved_hidden(view: Id, was_hidden: bool) {
+    let hidden = is_hidden_or_has_hidden_ancestor(view_of(view).superview);
+    if hidden != was_hidden && !is_hidden_itself(view) {
+        tell_hidden(view, hidden);
     }
 }
 
@@ -3470,6 +3536,7 @@ unsafe extern "C" fn add_subview(receiver: Id, sel: Sel, subview: Id) {
     let (old_window, new_window) = unsafe { (window_of(subview), window_of(receiver)) };
     will_move_to_window(subview, old_window, new_window);
     tell(subview, "viewWillMoveToSuperview:", receiver);
+    let was_hidden = is_hidden_or_has_hidden_ancestor(view_of(subview).superview);
     if !view_of(subview).superview.is_null() {
         detach_from_superview(subview);
     }
@@ -3484,6 +3551,7 @@ unsafe extern "C" fn add_subview(receiver: Id, sel: Sel, subview: Id) {
             .values
             .push(array.policy.retain(subview as *const c_void));
     }
+    tell_moved_hidden(subview, was_hidden);
     tell_bare(subview, "viewDidMoveToSuperview");
     tell(receiver, "didAddSubview:", subview);
     did_move_to_window(subview, old_window, new_window);
@@ -3586,6 +3654,7 @@ unsafe extern "C" fn remove_from_superview(receiver: Id, _sel: Sel) {
     will_move_to_window(receiver, old_window, std::ptr::null_mut());
     tell(receiver, "viewWillMoveToSuperview:", std::ptr::null_mut());
     detach_from_superview(receiver);
+    tell_moved_hidden(receiver, is_hidden_or_has_hidden_ancestor(parent));
     tell_bare(receiver, "viewDidMoveToSuperview");
     did_move_to_window(receiver, old_window, std::ptr::null_mut());
     objc::arc::release(receiver);
@@ -3834,6 +3903,9 @@ unsafe extern "C" fn set_hidden(receiver: Id, _sel: Sel, hidden: u8) {
         if crate::controls::is_arranged(receiver) {
             crate::layout::solve();
         }
+        if !is_hidden_or_has_hidden_ancestor(view_of(receiver).superview) {
+            tell_hidden(receiver, hidden != 0);
+        }
     }
 }
 
@@ -3989,9 +4061,13 @@ pub(crate) fn install() {
         "convertSize:fromView:" => convert_size_from_view, c"{CGSize=dd}40@0:8{CGSize=dd}16@32";
         "tag" => tag, c"q16@0:8";
         "setNextKeyView:" => set_next_key_view, c"v24@0:8@16";
-        "setToolTip:" => set_tool_tip, c"v24@0:8@16";
-        "toolTip" => tool_tip, c"@16@0:8";
         "nextKeyView" => next_key_view, c"@16@0:8";
+        "previousKeyView" => previous_key_view, c"@16@0:8";
+        "previousValidKeyView" => previous_valid_key_view, c"@16@0:8";
+        "backingAlignedRect:options:" => backing_aligned_rect,
+            c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16Q48";
+        "showDefinitionForAttributedString:atPoint:" => show_definition,
+            c"v40@0:8@16{CGPoint=dd}24";
         "nextValidKeyView" => next_valid_key_view, c"@16@0:8";
         "viewWithTag:" => view_with_tag, c"@24@0:8q16";
         "window" => window, c"@16@0:8";
@@ -4001,6 +4077,7 @@ pub(crate) fn install() {
         "setNextResponder:" => set_next_responder, c"v24@0:8@16";
         "setSubviews:" => set_subviews, c"v24@0:8@16";
         "subviews" => subviews, c"@16@0:8";
+        "sortSubviewsUsingFunction:context:" => sort_subviews, c"v32@0:8^?16^v24";
         "hitTest:" => hit_test_method, c"@32@0:8{CGPoint=dd}16";
         "addSubview:" => add_subview, c"v24@0:8@16";
         "addSubview:positioned:relativeTo:" => add_subview_positioned, c"v40@0:8@16q24@32";
@@ -4019,6 +4096,8 @@ pub(crate) fn install() {
         "viewDidMoveToWindow" => hook, c"v16@0:8";
         "viewWillMoveToSuperview:" => hook_with_object, c"v24@0:8@16";
         "viewDidMoveToSuperview" => hook, c"v16@0:8";
+        "viewDidHide" => hook, c"v16@0:8";
+        "viewDidUnhide" => hook, c"v16@0:8";
         "didAddSubview:" => hook_with_object, c"v24@0:8@16";
         "willRemoveSubview:" => hook_with_object, c"v24@0:8@16";
         "removeFromSuperview" => remove_from_superview, c"v16@0:8";
@@ -6808,6 +6887,78 @@ mod tests {
         assert!(unsafe { presentation_frame(orphan) }.is_none());
         // SAFETY: null is one of the values this accepts.
         assert!(unsafe { presentation_frame(std::ptr::null_mut()) }.is_none());
+    }
+
+    /// The order and the cases are real AppKit's, recorded on macOS.
+    #[test]
+    fn views_are_told_when_they_or_an_ancestor_hide_and_unhide() {
+        crate::bootstrap();
+        thread_local! {
+            static TOLD: std::cell::RefCell<Vec<(Id, bool, bool)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn record(view: Id, hidden: bool) {
+            let effective = is_hidden_or_has_hidden_ancestor(view);
+            TOLD.with_borrow_mut(|told| told.push((view, hidden, effective)));
+        }
+        unsafe extern "C" fn did_hide(receiver: Id, _sel: Sel) {
+            record(receiver, true);
+        }
+        unsafe extern "C" fn did_unhide(receiver: Id, _sel: Sel) {
+            record(receiver, false);
+        }
+        let base = objc::class::lookup(c"NSView").expect("NSView");
+        let class =
+            objc::class::allocate_pair(Some(base), c"HiddenRecorder", 0).expect("a subclass");
+        for (name, hook) in [
+            ("viewDidHide", did_hide as objc::class::Imp),
+            ("viewDidUnhide", did_unhide as objc::class::Imp),
+        ] {
+            assert!(class.add_method(objc::sel::get(name), hook, c"v16@0:8"));
+        }
+        objc::class::register_pair(class);
+        let [top, middle, leaf, hidden, other] =
+            [(); 5].map(|()| objc::object::create_instance(class, 0));
+        let hide = |view, flag| {
+            // SAFETY: a view this test made.
+            unsafe { set_hidden(view, objc::sel::get("setHidden:"), flag) }
+        };
+        let add = |parent, view| {
+            // SAFETY: as above.
+            unsafe { add_subview(parent, objc::sel::get("addSubview:"), view) }
+        };
+        let expect = |views: &[Id], hidden: bool, why: &str| {
+            let told = TOLD.take();
+            let wanted: Vec<_> = views.iter().map(|view| (*view, hidden, hidden)).collect();
+            assert_eq!(told, wanted, "{why}");
+        };
+        add(top, middle);
+        add(middle, leaf);
+        expect(&[], false, "nothing is hidden");
+        hide(top, 1);
+        expect(&[top, middle, leaf], true, "an ancestor hid");
+        hide(top, 1);
+        hide(middle, 1);
+        expect(&[], true, "they were hidden already");
+        hide(top, 0);
+        expect(&[top], false, "the middle is still hidden itself");
+        hide(middle, 0);
+        expect(&[middle, leaf], false, "the last hidden ancestor showed");
+
+        for view in [hidden, other] {
+            hide(view, 1);
+            expect(&[view], true, "a view of its own hid");
+        }
+        add(hidden, middle);
+        expect(&[middle, leaf], true, "moved into a hidden view");
+        add(other, middle);
+        expect(&[], true, "moved between hidden views");
+        // SAFETY: a view this test made.
+        unsafe { remove_from_superview(middle, objc::sel::get("removeFromSuperview")) };
+        expect(&[middle, leaf], false, "taken out of a hidden view");
+        for view in [top, middle, leaf, hidden, other] {
+            objc::arc::release(view);
+        }
     }
 
     #[test]

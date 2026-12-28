@@ -5,8 +5,8 @@
 //! has to start it by hand; the subcommand exists for that launch, and for a
 //! person who wants to run one in the foreground or stop one.
 
+use libc::os::ffi::OsStrExt;
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -27,25 +27,16 @@ pub(crate) fn directory() -> PathBuf {
 }
 
 /// Run this binary with `args`, as a subcommand that daemonizes itself.
-///
-/// The child's first half exits at once, so waiting for it here costs
-/// nothing and leaves no zombie behind in a guest that never reaps children
-/// it did not make.
 pub(crate) fn launch_detached(args: &[&OsStr]) -> std::io::Result<()> {
     let exe = darwin::exe::current()?;
-    let status = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-    match status.success() {
-        true => Ok(()),
-        false => Err(std::io::Error::other(format!(
-            "{} launch {status}",
-            args[0].display()
-        ))),
-    }
+        .stderr(std::process::Stdio::null());
+    starnix::process::start_detached(&mut command)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{} launch: {e}", args[0].display())))
 }
 
 /// Start a detached server for `directory`.
@@ -100,7 +91,8 @@ fn launchd_enabled() -> bool {
 /// `None` outside a prefix - the host's own `/sbin/launchd` is not this
 /// runtime's to start - and for a prefix whose base has none.
 fn init_for(directory: &Path) -> Option<server::daemon::Init> {
-    if !launchd_enabled() {
+    // launchd forks to start each of its jobs.
+    if !starnix::process::CAN_FORK || !launchd_enabled() {
         return None;
     }
     let prefix = prefix::ns::current()?;
@@ -141,21 +133,10 @@ fn linger() -> Duration {
         .map_or(server::daemon::DEFAULT_LINGER, Duration::from_secs_f64)
 }
 
-/// Leave the caller's session and process group, as a daemon does: a server
-/// started from a terminal must not die with it or take its signals.
-///
-/// Returns in the daemon only; the first half exits here.
+/// Leave the caller's session, and the directory it was in.
 pub(crate) fn detach() {
-    // SAFETY: `setsid` and `fork` have no memory-safety preconditions; nothing
-    // in this process has started a thread yet.
-    unsafe {
-        libc::setsid();
-        match libc::fork() {
-            0 => {}
-            -1 => {}
-            _ => libc::_exit(0),
-        }
-    }
+    // A daemon that could not is still the one that was asked for.
+    let _ = starnix::process::detach();
     let _ = std::env::set_current_dir("/");
 }
 

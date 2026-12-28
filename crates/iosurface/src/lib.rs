@@ -8,15 +8,12 @@
 //! has to be exact is the layout a program reads back and the use count, which
 //! is how a program such as Qt's layer backing store decides whether a buffer
 //! is still on screen and it must draw into another one.
-//!
-//! Planar surfaces (`kIOSurfacePlaneInfo`) are refused rather than laid out as
-//! one plane.
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+use libc::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::any::Any;
 use std::ffi::c_void;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -54,6 +51,10 @@ const PAGE: usize = 4096;
 const MAX_EXTENT: usize = 16384;
 const MAX_BYTES_PER_ELEMENT: usize = 16;
 
+/// The most planes a surface here has. No CoreVideo pixel format has more:
+/// luma, two of chroma and alpha.
+pub const MAX_PLANES: usize = 4;
+
 /// The property keys, as `(Mach-O name, text)`. The texts are Apple's: a
 /// program may build a key with `CFSTR` instead of importing it, and the two
 /// have to compare equal.
@@ -68,17 +69,14 @@ const KEYS: &[(&str, &str)] = &[
     ("_kIOSurfaceOffset", OFFSET),
     ("_kIOSurfacePixelFormat", PIXEL_FORMAT),
     ("_kIOSurfacePlaneInfo", PLANE_INFO),
-    // The plane description keys, for a caller that builds a plane info; a
-    // creation that carries one is refused.
-    ("_kIOSurfacePlaneWidth", "IOSurfacePlaneWidth"),
-    ("_kIOSurfacePlaneHeight", "IOSurfacePlaneHeight"),
-    (
-        "_kIOSurfacePlaneBytesPerElement",
-        "IOSurfacePlaneBytesPerElement",
-    ),
-    ("_kIOSurfacePlaneBytesPerRow", "IOSurfacePlaneBytesPerRow"),
-    ("_kIOSurfacePlaneOffset", "IOSurfacePlaneOffset"),
-    ("_kIOSurfacePlaneSize", "IOSurfacePlaneSize"),
+    ("_kIOSurfacePlaneWidth", PLANE_WIDTH),
+    ("_kIOSurfacePlaneHeight", PLANE_HEIGHT),
+    ("_kIOSurfacePlaneBytesPerElement", PLANE_BYTES_PER_ELEMENT),
+    ("_kIOSurfacePlaneBytesPerRow", PLANE_BYTES_PER_ROW),
+    ("_kIOSurfacePlaneElementWidth", PLANE_ELEMENT_WIDTH),
+    ("_kIOSurfacePlaneElementHeight", PLANE_ELEMENT_HEIGHT),
+    ("_kIOSurfacePlaneOffset", PLANE_OFFSET),
+    ("_kIOSurfacePlaneSize", PLANE_SIZE),
     ("_kIOSurfaceCacheMode", "IOSurfaceCacheMode"),
     ("_kIOSurfaceIsGlobal", "IOSurfaceIsGlobal"),
     (
@@ -97,6 +95,14 @@ const ELEMENT_HEIGHT: &str = "IOSurfaceElementHeight";
 const OFFSET: &str = "IOSurfaceOffset";
 const PIXEL_FORMAT: &str = "IOSurfacePixelFormat";
 const PLANE_INFO: &str = "IOSurfacePlaneInfo";
+const PLANE_WIDTH: &str = "IOSurfacePlaneWidth";
+const PLANE_HEIGHT: &str = "IOSurfacePlaneHeight";
+const PLANE_BYTES_PER_ELEMENT: &str = "IOSurfacePlaneBytesPerElement";
+const PLANE_BYTES_PER_ROW: &str = "IOSurfacePlaneBytesPerRow";
+const PLANE_ELEMENT_WIDTH: &str = "IOSurfacePlaneElementWidth";
+const PLANE_ELEMENT_HEIGHT: &str = "IOSurfacePlaneElementHeight";
+const PLANE_OFFSET: &str = "IOSurfacePlaneOffset";
+const PLANE_SIZE: &str = "IOSurfacePlaneSize";
 
 /// The data symbols this crate publishes.
 pub fn data_symbols() -> Vec<(String, u64)> {
@@ -117,6 +123,44 @@ const MAGIC: u64 = u64::from_be_bytes(*b"RMIOSurf");
 /// The generation once it can no longer advance, after which publications
 /// are no longer tracked.
 const EXHAUSTED: u64 = u64::MAX;
+
+/// One plane of a planar surface.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Plane {
+    width: u64,
+    height: u64,
+    bytes_per_element: u64,
+    bytes_per_row: u64,
+    element_width: u64,
+    element_height: u64,
+    /// From the start of the allocation, whatever the surface's own offset.
+    offset: u64,
+}
+
+impl Plane {
+    /// The bytes one row of elements needs, or `None` for a plane no surface
+    /// can have.
+    fn row(&self) -> Option<u64> {
+        let extent = 1..=MAX_EXTENT as u64;
+        let element = 1..=MAX_BYTES_PER_ELEMENT as u64;
+        (extent.contains(&self.width)
+            && extent.contains(&self.height)
+            && element.contains(&self.bytes_per_element)
+            && self.element_width > 0
+            && self.element_height > 0)
+            .then(|| self.width.div_ceil(self.element_width) * self.bytes_per_element)
+    }
+
+    /// The bytes all its rows take, or `None` where they do not hold it.
+    fn size(&self) -> Option<u64> {
+        if self.bytes_per_row < self.row()? {
+            return None;
+        }
+        self.bytes_per_row
+            .checked_mul(self.height.div_ceil(self.element_height))
+    }
+}
 
 /// The start of a surface's memory object, which every process mapping it
 /// shares: the layout its creator made, and the counts a Mac's kernel keeps.
@@ -139,6 +183,9 @@ struct Shared {
     offset: u64,
     alloc_size: u64,
     pixel_format: u32,
+    /// How many of `planes` there are: none for a surface that is not planar.
+    plane_count: u32,
+    planes: [Plane; MAX_PLANES],
     use_count: AtomicI32,
     seed: AtomicU32,
     /// Write locks held now in every process. Only a writer can leave a
@@ -173,22 +220,31 @@ impl Shared {
     /// Whether this is a surface's header whose layout fits in `size` bytes
     /// of object: another process wrote it, so it is checked like input.
     fn describes(&self, size: u64) -> bool {
-        let extent = 1..=MAX_EXTENT as u64;
-        let in_range = self.magic == MAGIC
-            && self.header >= size_of::<Shared>() as u64
-            && extent.contains(&self.width)
-            && extent.contains(&self.height)
-            && (1..=MAX_BYTES_PER_ELEMENT as u64).contains(&self.bytes_per_element)
-            && self.element_width > 0
-            && self.element_height > 0;
+        let in_range = self.magic == MAGIC && self.header >= size_of::<Shared>() as u64;
+        let whole = Plane {
+            width: self.width,
+            height: self.height,
+            bytes_per_element: self.bytes_per_element,
+            bytes_per_row: self.bytes_per_row,
+            element_width: self.element_width,
+            element_height: self.element_height,
+            offset: self.offset,
+        };
         let fits = || {
-            let row = self.width.div_ceil(self.element_width) * self.bytes_per_element;
-            let end = self
-                .bytes_per_row
-                .checked_mul(self.height.div_ceil(self.element_height))?
-                .checked_add(self.offset)?;
-            let total = self.header.checked_add(self.alloc_size)?;
-            Some(self.bytes_per_row >= row && end <= self.alloc_size && total <= size)
+            let end = |plane: &Plane| plane.offset.checked_add(plane.size()?);
+            let planes = self.planes.get(..self.plane_count as usize)?;
+            // A planar surface's own rows describe no memory.
+            let held = match planes {
+                [] => end(&whole)? <= self.alloc_size,
+                _ => {
+                    whole.size()?;
+                    self.offset <= self.alloc_size
+                        && planes
+                            .iter()
+                            .all(|plane| end(plane).is_some_and(|end| end <= self.alloc_size))
+                }
+            };
+            Some(held && self.header.checked_add(self.alloc_size)? <= size)
         };
         in_range && fits() == Some(true)
     }
@@ -204,6 +260,8 @@ struct State {
     element_height: usize,
     pixel_format: u32,
     offset: usize,
+    /// Empty for a surface that is not planar.
+    planes: Vec<Plane>,
     alloc_size: usize,
     /// The pixel allocation, `Shared::header` bytes into `mapping`.
     memory: *mut u8,
@@ -237,6 +295,7 @@ impl State {
             element_height: shared.element_height as usize,
             pixel_format: shared.pixel_format,
             offset: shared.offset as usize,
+            planes: shared.planes[..shared.plane_count as usize].to_vec(),
             alloc_size: shared.alloc_size as usize,
             // SAFETY: the header says the allocation lies inside the mapping.
             memory: unsafe { mapping.add(shared.header as usize) },
@@ -257,8 +316,10 @@ impl State {
     fn gpu_memory(&self) -> Option<GpuMemory> {
         packed_layout(self).ok()?;
         let dma_buf = starnix::memory::dma_buf(&self.object, self.mapped as u64).ok()?;
-        let header_len = self.shared().header as usize;
-        let header = map(&self.object, header_len)?;
+        let pages = Arc::new(Pages {
+            at: map(&self.object, self.mapped)?,
+            len: self.mapped,
+        });
         Some(GpuMemory {
             dma_buf,
             offset: self.shared().header + self.offset as u64,
@@ -266,8 +327,7 @@ impl State {
             width: u32::try_from(self.width).ok()?,
             height: u32::try_from(self.height).ok()?,
             pixel_format: self.pixel_format,
-            header: header.cast(),
-            header_len,
+            pages,
         })
     }
 
@@ -413,8 +473,8 @@ fn has(properties: CFTypeRef, name: &str) -> bool {
 
 fn alignment_of(name: &str) -> usize {
     match name {
-        BYTES_PER_ROW => ROW_ALIGNMENT,
-        ALLOC_SIZE => PAGE,
+        BYTES_PER_ROW | PLANE_BYTES_PER_ROW => ROW_ALIGNMENT,
+        ALLOC_SIZE | PLANE_OFFSET => PAGE,
         _ => 1,
     }
 }
@@ -432,13 +492,74 @@ fn refuse(what: &str) -> CFTypeRef {
     std::ptr::null()
 }
 
+/// The planes `info`, a `kIOSurfacePlaneInfo` array, asks for, and where the
+/// last of their memory ends. `None` where they are not a surface's.
+fn planes(info: CFTypeRef) -> Option<(Vec<Plane>, u64)> {
+    // SAFETY: an object from the caller's dictionary.
+    let info = unsafe { corefoundation::collections::array(info) }?;
+    let mut planes = Vec::new();
+    let mut taken: Vec<std::ops::Range<u64>> = Vec::new();
+    let mut end = 0;
+    for &properties in info.values.iter() {
+        // SAFETY: an element of a live array.
+        unsafe { corefoundation::collections::dictionary(properties) }?;
+        // Absent is fine; negative is not.
+        let given = |name| match number(properties, name) {
+            Some(value) => u64::try_from(value).ok().map(Some),
+            None => Some(None),
+        };
+        let mut plane = Plane {
+            width: given(PLANE_WIDTH)??,
+            height: given(PLANE_HEIGHT)??,
+            bytes_per_element: given(PLANE_BYTES_PER_ELEMENT)?.unwrap_or(1),
+            bytes_per_row: 0,
+            element_width: given(PLANE_ELEMENT_WIDTH)?.unwrap_or(1),
+            element_height: given(PLANE_ELEMENT_HEIGHT)?.unwrap_or(1),
+            offset: match given(PLANE_OFFSET)? {
+                Some(offset) => offset,
+                None => u64::checked_next_multiple_of(end, PAGE as u64)?,
+            },
+        };
+        plane.bytes_per_row = match given(PLANE_BYTES_PER_ROW)? {
+            Some(row) => row,
+            None => plane.row()?.next_multiple_of(ROW_ALIGNMENT as u64),
+        };
+        let needed = plane.size()?;
+        let size = given(PLANE_SIZE)?.unwrap_or(needed);
+        let range = plane.offset..plane.offset.checked_add(size)?;
+        let overlaps =
+            |other: &std::ops::Range<u64>| other.start < range.end && range.start < other.end;
+        if size < needed || taken.iter().any(overlaps) {
+            return None;
+        }
+        end = end.max(range.end);
+        taken.push(range);
+        planes.push(plane);
+    }
+    (!planes.is_empty()).then_some((planes, end))
+}
+
 /// `IOSurfaceRef IOSurfaceCreate(CFDictionaryRef properties)`.
 pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
     if properties.is_null() {
         return std::ptr::null();
     }
-    if has(properties, PLANE_INFO) {
-        return refuse("planar surfaces (kIOSurfacePlaneInfo) are not supported");
+    // SAFETY: a dictionary the caller passed, and a key this crate made.
+    let info = unsafe { corefoundation::api::CFDictionaryGetValue(properties, key(PLANE_INFO)) };
+    let planar = match info.is_null() {
+        true => None,
+        false => match planes(info) {
+            Some(planar) => Some(planar),
+            None => return refuse("kIOSurfacePlaneInfo describes no planes a surface can have"),
+        },
+    };
+    if let Some((planes, _)) = &planar
+        && planes.len() > MAX_PLANES
+    {
+        return refuse(&format!(
+            "{} planes are more than the {MAX_PLANES} supported",
+            planes.len()
+        ));
     }
     let positive = |name, default: i64| {
         let value = number(properties, name).unwrap_or(default);
@@ -485,7 +606,20 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
     let requested_size = number(properties, ALLOC_SIZE)
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(0);
-    let Some(alloc_size) = requested_size.max(needed).checked_next_multiple_of(PAGE) else {
+    let alloc_size = match &planar {
+        None => requested_size.max(needed).checked_next_multiple_of(PAGE),
+        // The planes are all of a planar surface's memory, and a size too
+        // small for them is an error rather than a floor.
+        Some((_, end)) => {
+            usize::try_from(*end)
+                .ok()
+                .and_then(|end| match has(properties, ALLOC_SIZE) {
+                    true => Some(requested_size).filter(|size| *size >= end),
+                    false => end.checked_next_multiple_of(PAGE),
+                })
+        }
+    };
+    let Some(alloc_size) = alloc_size.filter(|size| offset <= *size) else {
         return std::ptr::null();
     };
     let header = starnix::system::page_size() as usize;
@@ -510,6 +644,9 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
     static NEXT_ID: AtomicU32 = AtomicU32::new(1);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let origin = std::process::id();
+    let given = planar.map_or(Vec::new(), |(planes, _)| planes);
+    let mut planes = [Plane::default(); MAX_PLANES];
+    planes[..given.len()].copy_from_slice(&given);
     // SAFETY: a fresh mapping of at least a page, which a header fits in.
     unsafe {
         mapping.cast::<Shared>().write(Shared {
@@ -526,6 +663,8 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
             offset: offset as u64,
             alloc_size: alloc_size as u64,
             pixel_format,
+            plane_count: given.len() as u32,
+            planes,
             use_count: AtomicI32::new(0),
             seed: AtomicU32::new(0),
             writers: AtomicU32::new(0),
@@ -737,34 +876,49 @@ pub unsafe extern "C" fn IOSurfaceGetBaseAddress(surface: CFTypeRef) -> *mut c_v
     })
 }
 
-/// `size_t IOSurfaceGetPlaneCount(IOSurfaceRef)`: zero, as planar surfaces
-/// are refused at creation.
-pub unsafe extern "C" fn IOSurfaceGetPlaneCount(_surface: CFTypeRef) -> usize {
-    0
+/// `size_t IOSurfaceGetPlaneCount(IOSurfaceRef)`: zero for a surface that is
+/// not planar, and one for a planar surface of one plane.
+pub unsafe extern "C" fn IOSurfaceGetPlaneCount(surface: CFTypeRef) -> usize {
+    state(surface).map_or(0, |s| s.planes.len())
 }
 
 /// The `...OfPlane` forms. A surface with no planes answers plane zero as the
-/// non-planar call does, and any other plane with zero.
+/// non-planar call does; a plane that does not exist is zero.
 macro_rules! of_plane {
-    ($($name:ident => $whole:ident -> $ty:ty, $none:expr;)*) => {$(
-        pub unsafe extern "C" fn $name(surface: CFTypeRef, plane: usize) -> $ty {
-            match plane {
+    ($($name:ident => $whole:ident, $field:ident;)*) => {$(
+        pub unsafe extern "C" fn $name(surface: CFTypeRef, plane: usize) -> usize {
+            match state(surface) {
                 // SAFETY: the caller's surface, as the non-planar call takes it.
-                0 => unsafe { $whole(surface) },
-                _ => $none,
+                Some(s) if s.planes.is_empty() && plane == 0 => unsafe { $whole(surface) },
+                Some(s) => s.planes.get(plane).map_or(0, |plane| plane.$field as usize),
+                None => 0,
             }
         }
     )*};
 }
 
 of_plane! {
-    IOSurfaceGetWidthOfPlane => IOSurfaceGetWidth -> usize, 0;
-    IOSurfaceGetHeightOfPlane => IOSurfaceGetHeight -> usize, 0;
-    IOSurfaceGetBytesPerElementOfPlane => IOSurfaceGetBytesPerElement -> usize, 0;
-    IOSurfaceGetBytesPerRowOfPlane => IOSurfaceGetBytesPerRow -> usize, 0;
-    IOSurfaceGetElementWidthOfPlane => IOSurfaceGetElementWidth -> usize, 0;
-    IOSurfaceGetElementHeightOfPlane => IOSurfaceGetElementHeight -> usize, 0;
-    IOSurfaceGetBaseAddressOfPlane => IOSurfaceGetBaseAddress -> *mut c_void, std::ptr::null_mut();
+    IOSurfaceGetWidthOfPlane => IOSurfaceGetWidth, width;
+    IOSurfaceGetHeightOfPlane => IOSurfaceGetHeight, height;
+    IOSurfaceGetBytesPerElementOfPlane => IOSurfaceGetBytesPerElement, bytes_per_element;
+    IOSurfaceGetBytesPerRowOfPlane => IOSurfaceGetBytesPerRow, bytes_per_row;
+    IOSurfaceGetElementWidthOfPlane => IOSurfaceGetElementWidth, element_width;
+    IOSurfaceGetElementHeightOfPlane => IOSurfaceGetElementHeight, element_height;
+}
+
+pub unsafe extern "C" fn IOSurfaceGetBaseAddressOfPlane(
+    surface: CFTypeRef,
+    plane: usize,
+) -> *mut c_void {
+    match state(surface) {
+        // SAFETY: the caller's surface.
+        Some(s) if s.planes.is_empty() && plane == 0 => unsafe { IOSurfaceGetBaseAddress(surface) },
+        Some(s) => s.planes.get(plane).map_or(std::ptr::null_mut(), |plane| {
+            // SAFETY: creation checked that the plane is in the allocation.
+            unsafe { s.memory.add(plane.offset as usize) }.cast()
+        }),
+        None => std::ptr::null_mut(),
+    }
 }
 
 pub unsafe extern "C" fn IOSurfaceIncrementUseCount(surface: CFTypeRef) {
@@ -911,9 +1065,11 @@ pub unsafe extern "C" fn IOSurfaceGetPropertyAlignment(property: CFTypeRef) -> u
 pub unsafe extern "C" fn IOSurfaceGetPropertyMaximum(property: CFTypeRef) -> usize {
     let row = MAX_EXTENT * MAX_BYTES_PER_ELEMENT;
     match key_name(property) {
-        Some(WIDTH | HEIGHT | ELEMENT_WIDTH | ELEMENT_HEIGHT) => MAX_EXTENT,
-        Some(BYTES_PER_ELEMENT) => MAX_BYTES_PER_ELEMENT,
-        Some(BYTES_PER_ROW) => row,
+        Some(WIDTH | HEIGHT | ELEMENT_WIDTH | ELEMENT_HEIGHT | PLANE_WIDTH | PLANE_HEIGHT) => {
+            MAX_EXTENT
+        }
+        Some(BYTES_PER_ELEMENT | PLANE_BYTES_PER_ELEMENT) => MAX_BYTES_PER_ELEMENT,
+        Some(BYTES_PER_ROW | PLANE_BYTES_PER_ROW) => row,
         Some(ALLOC_SIZE) => row * MAX_EXTENT,
         _ => 0,
     }
@@ -927,13 +1083,15 @@ pub struct Pixels {
     pub bytes_per_row: usize,
     pub bytes_per_element: usize,
     pub pixel_format: u32,
+    /// Whether the pixels are in planes, which `data` does not describe.
+    pub planar: bool,
     pub data: *const u8,
 }
 
 /// `object`'s pixels, or `None` for something that is not a surface.
 ///
 /// The pointer is valid for `bytes_per_row * height` bytes for as long as the
-/// caller holds a reference to `object`.
+/// caller holds a reference to `object`, unless the surface is planar.
 pub fn pixels(object: CFTypeRef) -> Option<Pixels> {
     let state = state(object)?;
     Some(Pixels {
@@ -942,6 +1100,7 @@ pub fn pixels(object: CFTypeRef) -> Option<Pixels> {
         bytes_per_row: state.bytes_per_row,
         bytes_per_element: state.bytes_per_element,
         pixel_format: state.pixel_format,
+        planar: !state.planes.is_empty(),
         // SAFETY: the offset lies inside the allocation.
         data: unsafe { state.memory.add(state.offset) },
     })
@@ -1036,7 +1195,8 @@ const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 /// The visible row length and image size of a packed 32-bit surface, the
 /// only kind whose publications are tracked.
 fn packed_layout(s: &State) -> Result<(usize, usize), SnapshotError> {
-    if s.bytes_per_element != 4
+    if !s.planes.is_empty()
+        || s.bytes_per_element != 4
         || s.element_width != 1
         || s.element_height != 1
         || !matches!(s.pixel_format, PIXEL_FORMAT_BGRA | PIXEL_FORMAT_RGBA)
@@ -1299,19 +1459,37 @@ pub struct GpuMemory {
     pub width: u32,
     pub height: u32,
     pub pixel_format: u32,
-    /// The header, mapped apart from the surface's own mapping, which goes
-    /// with the surface while a device may still be reading.
-    header: *const Shared,
-    header_len: usize,
+    /// The whole memory object too, for a device which imports host memory.
+    pub pages: Arc<Pages>,
 }
 
-// SAFETY: the header is a mapping this value owns, used only through atomics.
-unsafe impl Send for GpuMemory {}
-unsafe impl Sync for GpuMemory {}
+/// A surface's memory object mapped apart from the surface's own mapping,
+/// which goes with the surface while a device may still be reading.
+pub struct Pages {
+    at: *mut u8,
+    len: usize,
+}
 
-impl Drop for GpuMemory {
+// SAFETY: a mapping this value owns; this process touches only its header,
+// through atomics.
+unsafe impl Send for Pages {}
+unsafe impl Sync for Pages {}
+
+impl Pages {
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.at
+    }
+
+    /// The mapping's length: whole host pages.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for Pages {
     fn drop(&mut self) {
-        unmap(self.header.cast_mut().cast(), self.header_len);
+        unmap(self.at, self.len);
     }
 }
 
@@ -1319,8 +1497,8 @@ impl GpuMemory {
     /// Keep CPU writers out while a device reads the pixels, or `None` while
     /// one holds the surface locked.
     pub fn read(&self) -> Option<GpuRead<'_>> {
-        // SAFETY: the header mapping lives as long as `self`.
-        let shared = unsafe { &*self.header };
+        // SAFETY: the mapping starts with the header and outlives `self`.
+        let shared = unsafe { &*self.pages.as_ptr().cast::<Shared>() };
         // Counted before writers are checked, as a writer counts itself
         // before checking readers, so one of the two always sees the other.
         shared.gpu_readers.fetch_add(1, Ordering::SeqCst);

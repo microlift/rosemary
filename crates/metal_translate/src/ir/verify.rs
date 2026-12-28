@@ -328,10 +328,12 @@ fn verify_instruction_types(
         InstructionKind::TextureSample { .. }
         | InstructionKind::TextureRead { .. }
         | InstructionKind::TextureQuerySize { .. }
+        | InstructionKind::TextureQuerySamples { .. }
         | InstructionKind::TextureWrite { .. } => {
             texture_is_well_typed(function, &instruction.kind, result)
         }
         InstructionKind::GlobalInvocationId
+        | InstructionKind::SampleCount
         | InstructionKind::DiscardFragment
         | InstructionKind::Barrier { .. }
         | InstructionKind::Atomic { .. }
@@ -387,6 +389,24 @@ fn coordinate_shape(
     operand_type(function, coordinate) == Some(expected)
 }
 
+/// A texel is addressed by unsigned integers. A cube's face stands beside the
+/// position within it, in the place of an array index.
+fn texel_position(
+    function: &Function,
+    coordinate: &Operand,
+    face: Option<&Operand>,
+    texture: &TextureType,
+) -> bool {
+    if texture.dimension != TextureDimension::Cube {
+        return coordinate_shape(function, coordinate, texture, Type::u32());
+    }
+    let within_face = Type::Vector {
+        element: Box::new(Type::u32()),
+        lanes: 2,
+    };
+    !texture.array && face.is_some() && operand_type(function, coordinate) == Some(within_face)
+}
+
 /// Metal always returns four components from a texture access, whatever the
 /// texture's storage format.
 fn texel_vector(texture: &TextureType) -> Type {
@@ -427,16 +447,22 @@ fn verify_convert(op: ConvertOp, source: Option<Type>, result: Option<&Type>) ->
     let (Some(source), Some(result)) = (source, result) else {
         return false;
     };
-    let float2 = Type::Vector {
+    let floats = |lanes| Type::Vector {
         element: Box::new(Type::Float { bits: 32 }),
-        lanes: 2,
+        lanes,
     };
     match op {
         ConvertOp::UnpackHalf2x16 => {
-            return matches!(source, Type::Int { bits: 32, .. }) && *result == float2;
+            return matches!(source, Type::Int { bits: 32, .. }) && *result == floats(2);
+        }
+        ConvertOp::UnpackNormalized { lanes, .. } => {
+            return matches!(source, Type::Int { bits: 32, .. }) && *result == floats(lanes);
+        }
+        ConvertOp::PackNormalized { lanes, .. } => {
+            return source == floats(lanes) && matches!(result, Type::Int { bits: 32, .. });
         }
         ConvertOp::PackHalf2x16 => {
-            return source == float2 && matches!(result, Type::Int { bits: 32, .. });
+            return source == floats(2) && matches!(result, Type::Int { bits: 32, .. });
         }
         _ => {}
     }
@@ -895,11 +921,17 @@ fn texture_is_well_typed(
             let Some(Type::Texture(texture)) = operand_type(function, texture) else {
                 return false;
             };
-            coordinate_shape(function, coordinate, &texture, Type::u32())
+            texel_position(function, coordinate, array_index.as_ref(), &texture)
                 && optional_is(function, array_index.as_ref(), &Type::u32())
                 && optional_is(function, lod.as_ref(), &Type::u32())
                 && optional_is(function, sample.as_ref(), &Type::u32())
                 && result == Some(texel_vector(&texture))
+        }
+        InstructionKind::TextureQuerySamples { texture } => {
+            matches!(
+                operand_type(function, texture),
+                Some(Type::Texture(texture)) if texture.multisampled
+            ) && result == Some(Type::u32())
         }
         InstructionKind::TextureQuerySize { texture, lod, .. } => {
             matches!(operand_type(function, texture), Some(Type::Texture(_)))
@@ -917,7 +949,7 @@ fn texture_is_well_typed(
             };
             result.is_none()
                 && texture.access != Access::Sample
-                && coordinate_shape(function, coordinate, &texture, Type::u32())
+                && texel_position(function, coordinate, array_index.as_ref(), &texture)
                 && optional_is(function, array_index.as_ref(), &Type::u32())
                 && operand_type(function, value) == Some(texel_vector(&texture))
         }
@@ -935,6 +967,7 @@ fn sync_is_well_typed(function: &Function, kind: &InstructionKind, result: Optio
                     lanes: 3,
                 })
         }
+        InstructionKind::SampleCount => result == Some(Type::u32()),
         InstructionKind::DiscardFragment => result.is_none(),
         InstructionKind::Barrier { .. } => result.is_none(),
         InstructionKind::Atomic { pointer, value, .. } => {

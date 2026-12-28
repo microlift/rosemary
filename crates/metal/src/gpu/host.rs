@@ -88,6 +88,16 @@ pub struct HostPages {
     /// Read on every binding, so it is not behind the lock.
     whole: AtomicU64,
     imports: Mutex<Vec<Import>>,
+    /// Set where the pages are the guest's own, handed over by
+    /// `-newBufferWithBytesNoCopy:`.
+    lent: Option<Lent>,
+}
+
+/// How the guest takes back pages it lent: its deallocator, a block this owns
+/// or null, and the length it gave.
+struct Lent {
+    deallocator: usize,
+    length: u64,
 }
 
 // SAFETY: `base` is a private mapping which lives as long as this value, and
@@ -126,6 +136,40 @@ impl Gpu {
             size,
             whole: AtomicU64::new(0),
             imports: Mutex::new(Vec::new()),
+            lent: None,
+        })
+    }
+
+    /// The guest's own `length` bytes at `base` as a buffer's pages, or `None`
+    /// where the device cannot import them: Metal too takes only whole pages.
+    ///
+    /// # Safety
+    ///
+    /// The guest keeps the pages mapped until `deallocator`, a block or null,
+    /// is called with them.
+    pub unsafe fn borrow_host_pages(
+        &self,
+        base: *mut u8,
+        length: u64,
+        deallocator: objc::object::Id,
+    ) -> Option<HostPages> {
+        let host = self.host_import.as_ref()?;
+        if !(base as u64).is_multiple_of(host.alignment) || !length.is_multiple_of(host.alignment) {
+            return None;
+        }
+        let deallocator = match deallocator.is_null() {
+            true => 0,
+            false => objc::block::copy(deallocator) as usize,
+        };
+        Some(HostPages {
+            base,
+            size: length,
+            whole: AtomicU64::new(0),
+            imports: Mutex::new(Vec::new()),
+            lent: Some(Lent {
+                deallocator,
+                length,
+            }),
         })
     }
 
@@ -199,10 +243,38 @@ impl Gpu {
     }
 
     fn import(&self, pages: &HostPages, start: u64, end: u64) -> Result<Import, String> {
+        // SAFETY: inside the mapping, which lives as long as `pages`, whose
+        // imports go before it does.
+        let (buffer, memory) = unsafe {
+            let pointer = pages.base.add(start as usize);
+            self.import_host_memory(pointer, end - start, BUFFER_USAGE)?
+        };
+        self.host_imported.fetch_add(end - start, Ordering::Relaxed);
+        Ok(Import {
+            buffer,
+            memory,
+            start,
+            end,
+        })
+    }
+
+    /// A buffer of `size` bytes of host memory at `pointer`, and the memory it
+    /// is bound to. The device sees what the host wrote before a submission.
+    ///
+    /// # Safety
+    ///
+    /// The memory stays mapped until the caller has freed both.
+    pub(crate) unsafe fn import_host_memory(
+        &self,
+        pointer: *mut u8,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
         let host = self.host_import.as_ref().ok_or("no host memory import")?;
-        let size = end - start;
-        // SAFETY: inside the mapping, which lives as long as `pages`.
-        let pointer = unsafe { pages.base.add(start as usize) };
+        if !(pointer as u64).is_multiple_of(host.alignment) || !size.is_multiple_of(host.alignment)
+        {
+            return Err("host memory not aligned for import".into());
+        }
         let mut pointer_properties = vk::MemoryHostPointerPropertiesEXT::default();
         // SAFETY: an aligned pointer into a live mapping. ash 0.38 has no
         // wrapper for this entry point.
@@ -219,7 +291,7 @@ impl Gpu {
         let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(HANDLE);
         let info = vk::BufferCreateInfo::default()
             .size(size)
-            .usage(BUFFER_USAGE)
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .push_next(&mut external);
         // SAFETY: a well-formed create info on this live device.
@@ -264,13 +336,7 @@ impl Gpu {
         // SAFETY: a fresh, unbound buffer and memory exactly its size.
         unsafe { self.device.bind_buffer_memory(*buffer, *memory, 0) }
             .map_err(|error| format!("vkBindBufferMemory failed with {error:?}"))?;
-        self.host_imported.fetch_add(size, Ordering::Relaxed);
-        Ok(Import {
-            buffer: buffer.take(),
-            memory: memory.take(),
-            start,
-            end,
-        })
+        Ok((buffer.take(), memory.take()))
     }
 
     /// Release every import of `pages` and unmap them. The caller must have
@@ -285,6 +351,24 @@ impl Gpu {
             }
             self.host_imported
                 .fetch_sub(import.end - import.start, Ordering::Relaxed);
+        }
+        if let Some(lent) = pages.lent {
+            let block = lent.deallocator as objc::object::Id;
+            if block.is_null() {
+                return;
+            }
+            let _darwin = darwin::tls::DarwinThread::enter();
+            // SAFETY: a block this value copied, of the type
+            // `void (^)(void *pointer, NSUInteger length)`.
+            unsafe {
+                if let Some(invoke) = objc::block::invoke(block) {
+                    let call: unsafe extern "C" fn(objc::object::Id, *mut u8, u64) =
+                        std::mem::transmute(invoke);
+                    darwin::call_as_darwin!(call(block, pages.base, lent.length));
+                }
+            }
+            darwin::call_as_darwin!(objc::block::release(block));
+            return;
         }
         // SAFETY: the mapping this value made, which nothing imports now.
         unsafe { libc::munmap(pages.base.cast(), pages.size as usize) };

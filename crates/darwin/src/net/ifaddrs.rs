@@ -364,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn packet_address_preserves_name_index_and_mac() {
         let mut packet: libc::sockaddr_ll = unsafe { core::mem::zeroed() };
         packet.sll_family = libc::AF_PACKET as _;
@@ -392,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn linux_private_flags_do_not_become_darwin_link_flags() {
         let flags = libc::IFF_UP
             | libc::IFF_MULTICAST

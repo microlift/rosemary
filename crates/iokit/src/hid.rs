@@ -76,6 +76,18 @@ pub struct Element {
     pub source: Source,
 }
 
+impl Element {
+    /// The element's width in its report, as [`descriptor`] declares it.
+    pub fn report_bits(&self) -> u32 {
+        match self.source {
+            Source::Axis(_) | Source::GamepadAxis(_, _) => i16::BITS,
+            Source::Hat(_) => u8::BITS,
+            Source::Button(_) | Source::GamepadButton(_) => 1,
+            Source::Collection => 0,
+        }
+    }
+}
+
 /// Axes a HID gamepad reports, in the order SDL numbers them.
 const AXIS_USAGES: &[u32] = &[
     usage::X,

@@ -281,6 +281,32 @@ pub unsafe fn wake_u32(word: &AtomicU32, count: WakeCount, scope: Scope) -> Resu
     }
 }
 
+/// # Safety
+///
+/// As the Linux form above.
+#[cfg(windows)]
+unsafe fn park_u32(
+    word: &AtomicU32,
+    expected: u32,
+    timeout_ns: Option<u64>,
+    scope: Scope,
+) -> Result<(), WaitError> {
+    let timeout = timeout_ns.map(std::time::Duration::from_nanos);
+    libc::futex_wait(word, expected, timeout, scope == Scope::Shared).map_err(classify)
+}
+
+/// # Safety
+///
+/// As the Linux form above.
+#[cfg(windows)]
+pub unsafe fn wake_u32(word: &AtomicU32, count: WakeCount, _scope: Scope) -> Result<usize, i32> {
+    let count = match count {
+        WakeCount::One => 1,
+        WakeCount::All => usize::MAX,
+    };
+    Ok(libc::futex_wake(word, count))
+}
+
 /// Portability fallback for a host with neither futexes nor ulocks.
 ///
 /// Correct and slow: a waiter polls with a bounded backoff rather than sleeping, so a
@@ -290,7 +316,12 @@ pub unsafe fn wake_u32(word: &AtomicU32, count: WakeCount, scope: Scope) -> Resu
 /// # Safety
 ///
 /// As the Linux form above.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "freebsd"
+)))]
 unsafe fn park_u32(
     word: &AtomicU32,
     expected: u32,
@@ -328,7 +359,12 @@ unsafe fn park_u32(
 /// # Safety
 ///
 /// As the Linux form above.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "freebsd"
+)))]
 pub unsafe fn wake_u32(_word: &AtomicU32, _count: WakeCount, _scope: Scope) -> Result<usize, i32> {
     // Polling waiters need no notification. Report a possible waiter, because this
     // cannot tell whether there was one and a caller that skips work on "nobody was
@@ -338,7 +374,12 @@ pub unsafe fn wake_u32(_word: &AtomicU32, _count: WakeCount, _scope: Scope) -> R
 
 #[cfg(all(
     test,
-    any(target_os = "linux", target_os = "macos", target_os = "freebsd")
+    any(
+        target_os = "linux",
+        windows,
+        target_os = "macos",
+        target_os = "freebsd"
+    )
 ))]
 mod tests {
     use super::*;

@@ -34,9 +34,9 @@ fn semctl(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) 
 }
 
 /// The `semctl` command names the `libc` crate declares on Linux and not on
-/// FreeBSD. These are FreeBSD's own numbers, which are 4.4BSD's and so Darwin's
+/// FreeBSD, or for Windows, which has no such semaphores. These are FreeBSD's own numbers, which are 4.4BSD's and so Darwin's
 /// as well - they are *not* Linux's.
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", windows))]
 #[allow(dead_code)]
 mod sem {
     pub const GETNCNT: i32 = 3;
@@ -47,7 +47,7 @@ mod sem {
     pub const SETVAL: i32 = 8;
     pub const SETALL: i32 = 9;
 }
-#[cfg(not(target_os = "freebsd"))]
+#[cfg(not(any(target_os = "freebsd", windows)))]
 use libc as sem;
 
 /// Whether `cmd` reads a fourth argument.
@@ -116,7 +116,8 @@ mod tests {
         }
         // Some sandboxes allow creating a set but refuse every semctl operation.
         if unsafe { libc::semctl(id, 0, sem::SETVAL, 7) } < 0 {
-            let error = std::io::Error::last_os_error().raw_os_error();
+            use libc::os::error::ErrorExt;
+            let error = std::io::Error::last_os_error().errno();
             if matches!(error, Some(libc::EPERM | libc::EACCES)) {
                 return;
             }

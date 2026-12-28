@@ -71,6 +71,30 @@ const SWIFT_FOUNDATION: &str = "/usr/lib/swift/libswiftFoundation.dylib";
 // against a real install. A row standing for several frameworks - AppKit with
 // CoreGraphics - answers for all of them wherever any one is linked.
 
+/// A framework of the `unavailable` crate. Its few functions are published with
+/// each, all under names of their own.
+macro_rules! unavailable {
+    ($leaf:literal) => {
+        Framework {
+            leaf: $leaf,
+            version: 'A',
+            umbrellas: &[],
+            provide: Some(unavailable::provide),
+            data: Some(|| unavailable::constants::of($leaf)),
+            symbol: Some(unavailable::symbol),
+            links: Links {
+                reexports: &[],
+                dependencies: &[
+                    framework!("Foundation"),
+                    framework!("CoreFoundation"),
+                    LIBOBJC,
+                    LIBSYSTEM,
+                ],
+            },
+        }
+    };
+}
+
 static FRAMEWORKS: &[Framework] = &[
     Framework {
         leaf: "CoreFoundation",
@@ -253,7 +277,7 @@ static FRAMEWORKS: &[Framework] = &[
         version: 'A',
         umbrellas: &["Carbon"],
         provide: Some(coreservices::provide),
-        data: None,
+        data: Some(coreservices::launch::data_symbols),
         symbol: Some(coreservices::symbol),
         links: Links {
             reexports: &[],
@@ -504,6 +528,22 @@ static FRAMEWORKS: &[Framework] = &[
             ],
         },
     },
+    unavailable!("Accessibility"),
+    unavailable!("ScreenCaptureKit"),
+    unavailable!("AVFAudio"),
+    unavailable!("AuthenticationServices"),
+    unavailable!("CoreBluetooth"),
+    unavailable!("CoreHaptics"),
+    unavailable!("CoreImage"),
+    unavailable!("CoreLocation"),
+    unavailable!("IOBluetooth"),
+    unavailable!("MediaAccessibility"),
+    unavailable!("MediaPlayer"),
+    unavailable!("NetworkExtension"),
+    unavailable!("OpenDirectory"),
+    unavailable!("ServiceManagement"),
+    unavailable!("UserNotifications"),
+    unavailable!("Vision"),
 ];
 
 /// Frameworks that macOS keeps in `/System/Library/PrivateFrameworks`.
@@ -775,6 +815,14 @@ const AV_CONSTANTS: &[(&str, &str)] = &[
         "AVCaptureSessionRuntimeErrorNotification",
     ),
     ("_AVCaptureSessionErrorKey", "AVCaptureSessionErrorKey"),
+    (
+        "_AVCaptureDeviceTypeContinuityCamera",
+        "AVCaptureDeviceTypeContinuityCamera",
+    ),
+    (
+        "_AVCaptureDeviceTypeMicrophone",
+        "AVCaptureDeviceTypeMicrophone",
+    ),
     ("_AVMediaTypeVideo", "vide"),
     ("_AVMediaTypeAudio", "soun"),
     ("_AVMediaTypeText", "text"),
@@ -925,6 +973,49 @@ const CV_CONSTANTS: &[(&str, &str)] = &[
         "_kCVPixelBufferPoolAllocationThresholdKey",
         "kCVPixelBufferPoolAllocationThresholdKey",
     ),
+    // Clean aperture, colour and pixel-format keys.
+    (
+        "_kCVImageBufferAmbientViewingEnvironmentKey",
+        "AmbientViewingEnvironment",
+    ),
+    ("_kCVImageBufferCleanApertureHeightKey", "Height"),
+    (
+        "_kCVImageBufferCleanApertureHorizontalOffsetKey",
+        "HorizontalOffset",
+    ),
+    (
+        "_kCVImageBufferCleanApertureVerticalOffsetKey",
+        "VerticalOffset",
+    ),
+    ("_kCVImageBufferCleanApertureWidthKey", "Width"),
+    ("_kCVImageBufferColorPrimaries_DCI_P3", "DCI_P3"),
+    ("_kCVImageBufferColorPrimaries_P3_D65", "P3_D65"),
+    (
+        "_kCVImageBufferContentLightLevelInfoKey",
+        "ContentLightLevelInfo",
+    ),
+    ("_kCVImageBufferGammaLevelKey", "CVImageBufferGammaLevel"),
+    (
+        "_kCVImageBufferMasteringDisplayColorVolumeKey",
+        "MasteringDisplayColorVolume",
+    ),
+    (
+        "_kCVImageBufferTransferFunction_ITU_R_2100_HLG",
+        "ITU_R_2100_HLG",
+    ),
+    ("_kCVImageBufferTransferFunction_Linear", "Linear"),
+    (
+        "_kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ",
+        "SMPTE_ST_2084_PQ",
+    ),
+    (
+        "_kCVImageBufferTransferFunction_SMPTE_ST_428_1",
+        "SMPTE_ST_428_1",
+    ),
+    ("_kCVImageBufferTransferFunction_UseGamma", "UseGamma"),
+    ("_kCVImageBufferTransferFunction_sRGB", "IEC_sRGB"),
+    ("_kCVPixelFormatComponentRange", "ComponentRange"),
+    ("_kCVPixelFormatComponentRange_FullRange", "FullRange"),
 ];
 
 /// CoreFoundation's `CFUserNotification` keys.
@@ -1155,7 +1246,41 @@ pub fn deny_host_frameworks(provider: &mut NativeDylibProvider) {
         provider.deny_prefix(prefix);
     }
     deny_window_server_spaces(provider);
+    for name in HOST_STATE.iter().chain(&HOST_DESCRIPTORS) {
+        provider.deny(name);
+    }
 }
+
+/// Calls that fill or read an `AEDesc`. The host's would put its own handle in
+/// one that `foundation::appleevent` later reads and releases as an object.
+const HOST_DESCRIPTORS: [&str; 3] = ["_AECreateAppleEvent", "_AEGetParamDesc", "_AEPutParamDesc"];
+
+/// Calls that change the user's own Mac: its files, disks, launchd jobs or
+/// input. The host's would do it to what a guest path or name means there.
+const HOST_STATE: [&str; 22] = [
+    "_AuthorizationExecuteWithPrivileges",
+    "_DADiskClaim",
+    "_DADiskEject",
+    "_DADiskMount",
+    "_DADiskMountWithArguments",
+    "_DADiskRename",
+    "_DADiskSetOptions",
+    "_DADiskUnclaim",
+    "_DADiskUnmount",
+    "_FSMoveObjectToTrashAsync",
+    "_FSMoveObjectToTrashSync",
+    "_FSPathMoveObjectToTrashAsync",
+    "_FSPathMoveObjectToTrashSync",
+    "_RegisterEventHotKey",
+    "_SMJobBless",
+    "_SMJobRemove",
+    "_SMJobSubmit",
+    "_SMLoginItemSetEnabled",
+    "_bootstrap_create_server",
+    "_bootstrap_create_service",
+    "_bootstrap_subset",
+    "_bootstrap_unprivileged",
+];
 
 /// The window server's private Spaces calls, which a program finds with
 /// `dlsym` and does without when it cannot. They take this runtime's window

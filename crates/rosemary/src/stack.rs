@@ -1,6 +1,6 @@
+use libc::os::ffi::OsStrExt;
 use std::ffi::{CString, OsString};
 use std::ops::Range;
-use std::os::unix::ffi::OsStrExt;
 
 use machish::memory::{AddressSpace, MmapSpace, Placement, Prot, Regions};
 

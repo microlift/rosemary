@@ -1581,6 +1581,12 @@ fn view(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Option<Id> {
         return None;
     }
 
+    if let Some(cell) = builder.archive().field_object(uid, "NSCell")
+        && let Some(name) = builder.archive().class_name(cell)
+    {
+        crate::cell::install_custom_cell(view, &made_as(builder, cell, name));
+    }
+
     if builder
         .archive()
         .field(uid, "NSViewWantsBestResolutionOpenGLSurface")
@@ -1827,7 +1833,8 @@ mod tests {
     fn send<R>(receiver: Id, selector: &str) -> R {
         // SAFETY: every selector this reads is a nullary accessor of `NSView`'s.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> R = std::mem::transmute(objc::msg::entry());
+            let f: unsafe extern "C" fn(Id, Sel) -> R =
+                std::mem::transmute(objc::msg::entry_returning::<R>());
             f(receiver, objc::sel::get(selector))
         }
     }

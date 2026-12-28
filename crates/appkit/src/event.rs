@@ -491,6 +491,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         }
         Event::WindowFocus { window, gained } => {
             crate::decor::focus_changed(window, gained);
+            coreservices::process::set_in_front(window::has_host_focus());
             // Control may be let go where this pump never hears of it.
             if !gained {
                 leave_edit_chord(0);

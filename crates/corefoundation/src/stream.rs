@@ -10,6 +10,7 @@
 // The C spellings are the interface; renaming them would only hide it.
 #![allow(non_snake_case)]
 
+use libc::os::error::ErrorExt;
 use std::ffi::c_void;
 use std::io::Read;
 
@@ -121,7 +122,7 @@ impl State {
                     self.status = Status::Open;
                 }
                 Err(e) => {
-                    self.errno = e.raw_os_error().unwrap_or(libc::EIO);
+                    self.errno = e.errno().unwrap_or(libc::EIO);
                     self.status = Status::Error;
                 }
             },
@@ -146,7 +147,7 @@ impl State {
                         Ok(n) => break n,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) => {
-                            self.errno = e.raw_os_error().unwrap_or(libc::EIO);
+                            self.errno = e.errno().unwrap_or(libc::EIO);
                             self.status = Status::Error;
                             return -1;
                         }
@@ -643,10 +644,11 @@ mod tests {
     #[test]
     fn a_file_stream_reads_its_file_then_ends() {
         crate::bootstrap();
-        let dir = std::env::temp_dir().join(format!("rosemary-stream-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-stream-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         let file = dir.join("contents");
         std::fs::write(&file, b"twelve bytes").expect("a file to read");
+        let file = prefix::ns::to_guest(&file).expect("a guest spelling");
         let url = crate::url::new_file_url(file.to_str().expect("a UTF-8 path"), false);
         // SAFETY: a file URL this test made.
         let stream = unsafe { CFReadStreamCreateWithFile(std::ptr::null(), url) };

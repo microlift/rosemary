@@ -1,7 +1,7 @@
-use std::ffi::OsString;
+use libc::os::fd::AsRawFd;
+use libc::os::net::{UnixListener, UnixStream};
+use std::ffi::{CStr, OsString};
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -489,6 +489,9 @@ fn answer(
             Some(pid) => Reply::Credentials(shared.registry().change(pid, &change)),
             None => Reply::Refused("ids are changed by their own process".into()),
         },
+        Request::Shutdown if starnix::sandbox::confined(peer_pid) => {
+            Reply::Refused("the server is not stopped from inside a sandbox".into())
+        }
         Request::Shutdown => {
             shared.shutdown.store(true, Ordering::Relaxed);
             Reply::Done
@@ -502,6 +505,9 @@ fn answer(
                     "pid {} launched from pid {peer_pid}",
                     application.pid
                 ));
+            }
+            if !starnix::sandbox::allows(peer_pid, LAUNCH_OPERATION, None) {
+                return Reply::Refused("the sandbox allows no launch of an application".into());
             }
             match starnix::process::identity(application.pid) {
                 Some(identity) => {
@@ -517,12 +523,15 @@ fn answer(
             if !is_guest(peer_pid, state, shared) {
                 return Reply::Refused("tasks are asked about by guests".into());
             }
+            if !reaches(peer_pid, shared.registry().host_pid(pid)) {
+                return Reply::Refused("the sandbox keeps this task out of reach".into());
+            }
             settle_system(peer_pid, state, shared);
             Reply::Task(perform(shared, pid, image, op))
         }
         Request::Regions { pid, image } => {
             let host = shared.registry().host_pid(pid);
-            if !shared.alive(host, image) {
+            if !shared.alive(host, image) || !reaches(peer_pid, host) {
                 return Reply::Regions(None);
             }
             Reply::Regions(starnix::process::regions_of(host).ok())
@@ -555,6 +564,19 @@ fn answer(
             None => Reply::Refused("work is completed on a service connection".into()),
         },
     }
+}
+
+/// The sandbox operation of starting an application through Launch Services.
+const LAUNCH_OPERATION: &CStr = c"lsopen";
+/// That of getting a right to another process's task.
+const TASK_OPERATION: &CStr = c"mach-priv-task-port";
+
+/// Whether the peer's sandbox lets it work on the task `target`.
+///
+/// FIXME (ACCURACY): on a Mac a right to a task that another process sent it
+/// is enough; this does not know how the peer came by the right, and refuses.
+fn reaches(peer: i32, target: i32) -> bool {
+    peer == target || starnix::sandbox::allows(peer, TASK_OPERATION, None)
 }
 
 /// Whether the peer is a guest: one that checked in on this connection, or a

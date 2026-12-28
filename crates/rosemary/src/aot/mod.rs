@@ -123,7 +123,7 @@ impl Layout {
             base_directory_from(
                 std::env::var_os(CACHE_ENV),
                 std::env::var_os("XDG_CACHE_HOME"),
-                std::env::var_os("HOME"),
+                libc::os::fs::home(),
             )
             .map(Layout::new)
         });

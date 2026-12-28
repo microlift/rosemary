@@ -20,6 +20,7 @@ pub mod eightbit;
 #[cfg(target_os = "macos")]
 pub mod foreign;
 mod fsevents;
+mod literal;
 mod messageport;
 pub mod plist;
 pub mod preferences;
@@ -30,6 +31,7 @@ mod socket;
 pub mod stream;
 pub mod string;
 pub mod sysconfig;
+mod systemversion;
 pub mod timezone;
 pub mod tzif;
 pub mod url;
@@ -58,6 +60,7 @@ pub fn bootstrap() {
         // FIXME (ACCURACY): this tree's own CF type classes descend from `NSObject`
         // directly rather than from it.
         base::abstract_class(c"__NSCFType", None);
+        literal::install();
     });
 }
 
@@ -94,6 +97,14 @@ exports::exports! {
         "CFStringFindWithOptions" => api::CFStringFindWithOptions,
         "CFStringFind" => api::CFStringFind,
         "CFStringFindWithOptionsAndLocale" => api::CFStringFindWithOptionsAndLocale,
+        "CFDictionaryRemoveValue" => api::CFDictionaryRemoveValue,
+        "CFMachPortCreateRunLoopSource" => api::CFMachPortCreateRunLoopSource,
+        "CFMachPortInvalidate" => api::CFMachPortInvalidate,
+        "CFStringGetRangeOfCharacterClusterAtIndex"
+            => api::CFStringGetRangeOfCharacterClusterAtIndex,
+        "CFStringIsHyphenationAvailableForLocale" => api::CFStringIsHyphenationAvailableForLocale,
+        "CFStringGetHyphenationLocationBeforeIndex"
+            => api::CFStringGetHyphenationLocationBeforeIndex,
         "CFStringGetRangeOfComposedCharactersAtIndex"
             => api::CFStringGetRangeOfComposedCharactersAtIndex,
         "CFStringCreateArrayBySeparatingStrings" => api::CFStringCreateArrayBySeparatingStrings,
@@ -125,6 +136,9 @@ exports::exports! {
         "CFArrayExchangeValuesAtIndices" => api::CFArrayExchangeValuesAtIndices,
         "CFArraySortValues" => api::CFArraySortValues,
         "CFArrayCreateCopy" => api::CFArrayCreateCopy,
+        "CFArrayCreateMutableCopy" => api::CFArrayCreateMutableCopy,
+        "CFArraySetValueAtIndex" => api::CFArraySetValueAtIndex,
+        "CFArrayGetFirstIndexOfValue" => api::CFArrayGetFirstIndexOfValue,
         "CFArrayInsertValueAtIndex" => api::CFArrayInsertValueAtIndex,
         "CFArrayRemoveValueAtIndex" => api::CFArrayRemoveValueAtIndex,
         "CFArrayRemoveAllValues" => api::CFArrayRemoveAllValues,
@@ -270,6 +284,7 @@ exports::exports! {
         preferences,
         propertylist,
         diskarbitration,
+        systemversion,
         fsevents,
         urlresource,
         sysconfig,
@@ -336,6 +351,15 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         (
             "___NSDictionary0__".to_string(),
             base::global_cell("___NSDictionary0__", empty_dictionary as u64),
+        ),
+        (
+            // The empty literals themselves, where the two above point to them.
+            "___NSArray0__struct".to_string(),
+            empty_array as u64,
+        ),
+        (
+            "___NSDictionary0__struct".to_string(),
+            empty_dictionary as u64,
         ),
         (
             "___CFConstantStringClassReference".to_string(),
@@ -490,6 +514,7 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     ));
     out.extend(preferences::data_symbols());
     out.extend(diskarbitration::data_symbols());
+    out.extend(systemversion::data_symbols());
     out.extend(urlresource::data_symbols());
     out.extend(sysconfig::data_symbols());
     out

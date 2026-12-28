@@ -272,12 +272,19 @@ pub fn bootstrap() {
             "peerGroupID" => zero, c"Q16@0:8";
             "peerIndex" => zero, c"I16@0:8";
             "supportsTextureSampleCount:" => supports_sample_count, c"B24@0:8Q16";
+            "supportsVertexAmplificationCount:" => supports_vertex_amplification, c"B24@0:8Q16";
             "newCommandQueue" => new_command_queue, c"@16@0:8";
             "newCommandQueueWithMaxCommandBufferCount:" => new_command_queue_with_count,
                 c"@24@0:8Q16";
+            "newCommandQueueWithDescriptor:" => new_command_queue_with_descriptor,
+                c"@24@0:8@16";
             "newBufferWithLength:options:" => new_buffer, c"@32@0:8Q16Q24";
+            "newBufferWithBytesNoCopy:length:options:deallocator:" => new_buffer_no_copy,
+                c"@48@0:8^v16Q24Q32@?40";
             "newBufferWithBytes:length:options:" => new_buffer_with_bytes, c"@40@0:8^v16Q24Q32";
             "newTextureWithDescriptor:" => new_texture, c"@24@0:8@16";
+            "newTextureWithDescriptor:iosurface:plane:" => resource::surface::new_surface_texture,
+                c"@40@0:8@16^{__IOSurface=}24Q32";
             "newSamplerStateWithDescriptor:" => new_sampler_state, c"@24@0:8@16";
             "newDepthStencilStateWithDescriptor:" => new_depth_stencil_state, c"@24@0:8@16";
             "newDefaultLibrary" => new_default_library, c"@16@0:8";
@@ -348,6 +355,8 @@ pub fn bootstrap() {
             "patchControlPointCount" => zero, c"q16@0:8";
             "functionConstantsDictionary" => function_constants_dictionary, c"@16@0:8";
             "device" => function_device, c"@16@0:8";
+            "newArgumentEncoderWithBufferIndex:" => argument::new_function_encoder,
+                c"@24@0:8Q16";
             "setLabel:" => no_op, c"v24@0:8@16";
         });
         methods!(constant_values_class, {

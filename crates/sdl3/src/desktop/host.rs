@@ -10,12 +10,12 @@
 //! never waits on a guest - what a guest has not read is kept for it, and a
 //! guest that stops reading altogether is dropped.
 
+use libc::os::fd::AsRawFd;
+use libc::os::ffi::OsStrExt;
+use libc::os::net::{UnixListener, UnixStream};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::CStr;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 

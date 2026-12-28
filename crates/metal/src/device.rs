@@ -17,6 +17,31 @@ pub(super) unsafe extern "C" fn new_command_queue_with_count(
     unsafe { new_command_queue(receiver, sel) }
 }
 
+/// `-newCommandQueueWithDescriptor:`; see [`new_command_queue_with_count`].
+pub(super) unsafe extern "C" fn new_command_queue_with_descriptor(
+    receiver: Id,
+    sel: Sel,
+    _descriptor: Id,
+) -> Id {
+    // SAFETY: as above.
+    unsafe { new_command_queue(receiver, sel) }
+}
+
+pub(super) unsafe extern "C" fn new_buffer_no_copy(
+    receiver: Id,
+    _sel: Sel,
+    bytes: *mut u8,
+    length: usize,
+    options: u64,
+    deallocator: Id,
+) -> Id {
+    let Some(gpu) = gpu_of(receiver) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the guest keeps the bytes until its deallocator is called.
+    unsafe { resource::new_borrowed_buffer(gpu, bytes, length, options, deallocator) }
+}
+
 pub(super) unsafe extern "C" fn new_buffer(
     receiver: Id,
     _sel: Sel,
@@ -384,6 +409,16 @@ pub(super) unsafe extern "C" fn supports_sample_count(receiver: Id, _sel: Sel, c
         return false;
     };
     gpu.limits.framebuffer_color_sample_counts.contains(samples)
+}
+
+/// Drawing each vertex once is all there is: no encoder here takes the calls
+/// that set up more.
+pub(super) unsafe extern "C" fn supports_vertex_amplification(
+    _receiver: Id,
+    _sel: Sel,
+    count: u64,
+) -> bool {
+    count == 1
 }
 
 pub(super) unsafe extern "C" fn new_event(receiver: Id, _sel: Sel) -> Id {

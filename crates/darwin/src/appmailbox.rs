@@ -10,7 +10,8 @@
 //!
 //! What a message *is* belongs to AppKit; this moves bytes.
 
-use std::os::unix::net::UnixDatagram;
+use libc::os::error::ErrorExt;
+use libc::os::net::UnixDatagram;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -101,7 +102,7 @@ fn sweep(directory: &std::path::Path) {
         };
         // SAFETY: a signal-0 probe of a pid.
         let gone = unsafe { libc::kill(pid, 0) } != 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            && std::io::Error::last_os_error().errno() == Some(libc::ESRCH);
         if gone {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -156,7 +157,7 @@ pub fn consume(deliver: fn(Vec<u8>)) {
 /// Send `message` to the application running as `pid`.
 pub fn send(pid: i32, message: &[u8]) -> std::io::Result<()> {
     if message.len() > MAX_MESSAGE {
-        return Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE));
+        return Err(libc::os::error::from_errno(libc::EMSGSIZE));
     }
     let path = path_for(pid).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
     let socket = UnixDatagram::unbound()?;

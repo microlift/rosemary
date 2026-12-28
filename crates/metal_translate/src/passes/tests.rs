@@ -32,7 +32,9 @@ fn module(function: Function) -> Module {
         static_initializers: Vec::new(),
         functions: vec![function],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: Vec::new(),
@@ -223,6 +225,29 @@ fn a_branch_on_a_constant_leaves_one_path() {
         )],
         "the phi became its one remaining input"
     );
+}
+
+/// The arm uses a value of the block that no longer branches to it.
+#[test]
+fn folding_a_branch_alone_leaves_a_valid_function() {
+    let mut module = constant_branch();
+    let function = &mut module.functions[0];
+    function.values.push(Type::u32());
+    function.blocks[0].instructions.push(instruction(
+        Some(3),
+        InstructionKind::Load {
+            pointer: Operand::Value(ValueId(0)),
+        },
+    ));
+    function.blocks[2].instructions.push(instruction(
+        None,
+        InstructionKind::Store {
+            pointer: Operand::Value(ValueId(0)),
+            value: Operand::Value(ValueId(3)),
+        },
+    ));
+    let function = run(&[Pass::FoldConstants], module);
+    assert!(function.verify().is_ok());
 }
 
 #[test]

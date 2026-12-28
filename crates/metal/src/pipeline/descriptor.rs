@@ -275,6 +275,8 @@ pub(super) unsafe extern "C" fn set_descriptor_number(receiver: Id, sel: Sel, va
         b"setAlphaToOneEnabled:" => descriptor.alpha_to_one = value & 0xff != 0,
         b"setRasterizationEnabled:" => descriptor.rasterization = value & 0xff != 0,
         b"setInputPrimitiveTopology:" => descriptor.input_topology = value,
+        // The device makes no indirect command buffer to use the pipeline in.
+        b"setSupportIndirectCommandBuffers:" => (),
         _ => (),
     }
 }

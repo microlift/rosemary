@@ -1,5 +1,5 @@
+use libc::os::ffi::{OsStrExt, OsStringExt};
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 use crate::stat::Stat;
 
@@ -22,6 +22,7 @@ const ATTR_CMN_NAME: u32 = 0x0000_0001;
 const ATTR_CMN_DEVID: u32 = 0x0000_0002;
 const ATTR_CMN_FSID: u32 = 0x0000_0004;
 const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+const ATTR_CMN_OBJTAG: u32 = 0x0000_0010;
 const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
 const ATTR_CMN_CHGTIME: u32 = 0x0000_0800;
 const ATTR_CMN_ACCTIME: u32 = 0x0000_1000;
@@ -50,6 +51,7 @@ const ATTR_FILE_DATAALLOCSIZE: u32 = 0x0000_0400;
 const COMMON: u32 = ATTR_CMN_DEVID
     | ATTR_CMN_FSID
     | ATTR_CMN_OBJTYPE
+    | ATTR_CMN_OBJTAG
     | ATTR_CMN_MODTIME
     | ATTR_CMN_CHGTIME
     | ATTR_CMN_ACCTIME
@@ -77,6 +79,9 @@ const FSOPT_NOFOLLOW: u64 = 0x1;
 const FSOPT_REPORT_FULLSIZE: u64 = 0x4;
 const FSOPT_PACK_INVAL_ATTRS: u64 = 0x8;
 const OPTIONS: u64 = FSOPT_NOFOLLOW | FSOPT_REPORT_FULLSIZE | FSOPT_PACK_INVAL_ATTRS;
+
+/// `VT_APFS` of `enum vtagtype`: every volume a guest sees reads as APFS.
+const VT_APFS: u32 = 26;
 
 /// `enum vtype`, which `ATTR_CMN_OBJTYPE` reports.
 fn object_type(mode: u16) -> u32 {
@@ -252,6 +257,9 @@ fn pack(
     if common & ATTR_CMN_OBJTYPE != 0 {
         u32_(&mut out, object_type(st.mode));
     }
+    if common & ATTR_CMN_OBJTAG != 0 {
+        u32_(&mut out, VT_APFS);
+    }
     if common & ATTR_CMN_MODTIME != 0 {
         time(&mut out, st.mtime);
     }
@@ -336,7 +344,7 @@ fn pack(
 
 /// Entries in the directory at host path `path`, not counting `.` and `..`.
 fn count_entries(path: &CStr) -> u32 {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     let path = std::path::Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
     std::fs::read_dir(path).map_or(0, |d| d.count() as u32)
 }
@@ -672,7 +680,7 @@ pub unsafe extern "C" fn getattrlistbulk(
             _ => Err(crate::errno::from_host(crate::errno::get())),
         };
         let finder = || {
-            use std::os::unix::ffi::OsStrExt;
+            use libc::os::ffi::OsStrExt;
             let mut path = starnix::fd::path(fd).unwrap_or_default();
             path.push(std::ffi::OsStr::from_bytes(name.to_bytes()));
             let path = std::ffi::CString::new(path.into_os_string().into_encoded_bytes())
@@ -1290,7 +1298,7 @@ mod tests {
     }
 
     fn scratch_file(name: &str) -> (std::path::PathBuf, std::ffi::CString) {
-        let file = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let file = libc::os::fs::temp_dir().join(format!("{name}-{}", std::process::id()));
         std::fs::write(&file, b"x").unwrap();
         let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
         (file, path)
@@ -1299,8 +1307,12 @@ mod tests {
     /// The attributes are read in xnu's order - modification time, then
     /// access time, then the mode - and each lands where `stat` sees it.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "times are kept to 100 ns, and files keep one permission bit"
+    )]
     fn setattrlist_sets_the_times_and_the_mode() {
-        use std::os::unix::fs::MetadataExt;
+        use libc::os::fs::MetadataExt;
         let (file, path) = scratch_file("setattrlist");
         let mut buf = times(&[(1_000_000_000, 5), (1_100_000_000, 7)]);
         buf.extend_from_slice(&0o600u32.to_ne_bytes());
@@ -1311,7 +1323,7 @@ mod tests {
         );
         // SAFETY: live locals of the sizes passed.
         let rc = unsafe { setattrlist(path.as_ptr(), &l, buf.as_ptr().cast(), buf.len(), 0) };
-        let meta = std::fs::metadata(&file).unwrap();
+        let meta = libc::os::fs::metadata(&file).unwrap();
         std::fs::remove_file(&file).unwrap();
         assert_eq!(rc, 0, "errno {}", crate::errno::get());
         assert_eq!((meta.mtime(), meta.mtime_nsec()), (1_000_000_000, 5));
@@ -1322,14 +1334,14 @@ mod tests {
     /// With FSOPT_NOFOLLOW a symlink's mode is the link's, and setting it
     /// leaves the target alone and does not stop the times that follow it.
     #[test]
+    #[cfg_attr(windows, ignore = "files keep one permission bit")]
     fn setattrlist_sets_a_symlinks_mode_without_following_it() {
-        use std::os::unix::fs::MetadataExt;
+        use libc::os::fs::MetadataExt;
         let (file, _) = scratch_file("setattrlist-link-target");
-        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o644))
-            .unwrap();
+        libc::os::fs::set_mode(&file, 0o644).unwrap();
         let link = file.with_extension("link");
         let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(&file, &link).unwrap();
+        libc::os::fs::symlink(&file, &link).unwrap();
         let path = std::ffi::CString::new(link.to_str().unwrap()).unwrap();
         let mut buf = times(&[(1_000_000_000, 0)]);
         buf.extend_from_slice(&0o600u32.to_ne_bytes());
@@ -1345,8 +1357,8 @@ mod tests {
             )
         };
         let errno = crate::errno::get();
-        let link_meta = std::fs::symlink_metadata(&link).unwrap();
-        let target_meta = std::fs::metadata(&file).unwrap();
+        let link_meta = libc::os::fs::symlink_metadata(&link).unwrap();
+        let target_meta = libc::os::fs::metadata(&file).unwrap();
         std::fs::remove_file(&link).unwrap();
         std::fs::remove_file(&file).unwrap();
         assert_eq!(rc, 0, "errno {errno}");
@@ -1356,15 +1368,15 @@ mod tests {
 
     #[test]
     fn fsetattrlist_sets_a_time_through_a_descriptor() {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::MetadataExt;
+        use libc::os::fd::AsRawFd;
+        use libc::os::fs::MetadataExt;
         let (file, _) = scratch_file("fsetattrlist");
         let handle = std::fs::File::open(&file).unwrap();
         let buf = times(&[(1_234_567_890, 0)]);
         let l = list(ATTR_CMN_MODTIME, 0, 0);
         // SAFETY: an open descriptor and live locals of the sizes passed.
         let rc = unsafe { fsetattrlist(handle.as_raw_fd(), &l, buf.as_ptr().cast(), buf.len(), 0) };
-        let meta = std::fs::metadata(&file).unwrap();
+        let meta = libc::os::fs::metadata(&file).unwrap();
         std::fs::remove_file(&file).unwrap();
         assert_eq!(rc, 0);
         assert_eq!(meta.mtime(), 1_234_567_890);
@@ -1468,12 +1480,12 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn setattrlist_puts_back_what_it_changed_when_a_later_change_fails() {
-        use std::os::unix::fs::MetadataExt;
+        use libc::os::fs::MetadataExt;
         let (file, _) = scratch_file("setattrlist-undo-target");
         let link = file.with_extension("link");
         let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(&file, &link).unwrap();
-        let before = std::fs::symlink_metadata(&link).unwrap();
+        libc::os::fs::symlink(&file, &link).unwrap();
+        let before = libc::os::fs::symlink_metadata(&link).unwrap();
         let path = std::ffi::CString::new(link.to_str().unwrap()).unwrap();
         let mut buf = times(&[(1_000_000_000, 0)]);
         buf.extend_from_slice(b"TEXTttxt");
@@ -1490,7 +1502,7 @@ mod tests {
             )
         };
         let errno = crate::errno::get();
-        let after = std::fs::symlink_metadata(&link).unwrap();
+        let after = libc::os::fs::symlink_metadata(&link).unwrap();
         std::fs::remove_file(&link).unwrap();
         std::fs::remove_file(&file).unwrap();
         assert_eq!(rc, -1, "Linux keeps no user attribute on a symlink");
@@ -1505,16 +1517,16 @@ mod tests {
     /// is not the volume's root rather than applied to it.
     #[test]
     fn setattrlist_refuses_volume_attributes_below_the_root() {
-        use std::os::unix::fs::MetadataExt;
+        use libc::os::fs::MetadataExt;
         let (file, path) = scratch_file("setattrlist-volume");
-        let before = std::fs::metadata(&file).unwrap().mtime();
+        let before = libc::os::fs::metadata(&file).unwrap().mtime();
         let buf = times(&[(1_000_000_000, 0)]);
         let mut l = list(ATTR_CMN_MODTIME, 0, 0);
         l.volattr = ATTR_VOL_INFO;
         // SAFETY: live locals of the sizes passed.
         let rc = unsafe { setattrlist(path.as_ptr(), &l, buf.as_ptr().cast(), buf.len(), 0) };
         let errno = crate::errno::get();
-        let after = std::fs::metadata(&file).unwrap().mtime();
+        let after = libc::os::fs::metadata(&file).unwrap().mtime();
         std::fs::remove_file(&file).unwrap();
         assert_eq!((rc, errno), (-1, libc::EINVAL));
         assert_eq!(after, before);
@@ -1525,7 +1537,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn fsetattrlist_writes_finder_info_on_a_renamed_file() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         let (file, _) = scratch_file("fsetattrlist-finderinfo");
         let moved = file.with_extension("moved");
         let handle = std::fs::File::open(&file).unwrap();
@@ -1618,7 +1630,7 @@ mod tests {
     /// many subdirectories give it a host link count above two.
     #[test]
     fn a_directory_has_one_link() {
-        let dir = std::env::temp_dir().join(format!("attrlist-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("attrlist-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let path = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
         let b = ask(
@@ -1711,7 +1723,7 @@ mod tests {
     }
 
     fn scratch(what: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("attrlist-{what}-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("attrlist-{what}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("five"), b"12345").unwrap();
         dir

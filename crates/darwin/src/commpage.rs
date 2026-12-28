@@ -110,6 +110,10 @@ pub fn install() -> std::io::Result<()> {
     if guest_arch() != GuestArch::X86_64 {
         return Ok(());
     }
+    // An Intel macOS host's own, which even a Windows process under Wine sees.
+    if is_provided() {
+        return Ok(());
+    }
     let wanted = COMM_PAGE64_BASE_ADDRESS as usize as *mut libc::c_void;
     // Fixed only over this module's own reservation. Otherwise a hint, so
     // that a host which already has something there keeps it and this
@@ -147,6 +151,13 @@ pub fn install() -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Whether the address already holds an x86-64 comm page.
+fn is_provided() -> bool {
+    let mut signature = [0; COMM_PAGE_SIGNATURE64.len()];
+    starnix::memory::read(COMM_PAGE64_BASE_ADDRESS as usize, &mut signature).is_ok()
+        && signature == *COMM_PAGE_SIGNATURE64
 }
 
 fn fill(page: &mut [u8]) {

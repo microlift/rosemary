@@ -6,6 +6,7 @@ mod composite;
 mod control;
 mod inline;
 mod memory;
+mod packing;
 
 /// The bit of an LLVM call's marker field which says a function type precedes
 /// the callee.

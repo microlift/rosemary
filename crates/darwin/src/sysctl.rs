@@ -22,8 +22,13 @@ const KERN_BOOTTIME: i32 = 21;
 pub const KERN_OSVERSION: i32 = 65;
 const KERN_OSPRODUCTVERSION: i32 = 138;
 const KERN_OSPRODUCTVERSIONCOMPAT: i32 = 137;
-/// Darwin numbers this at boot (`OID_AUTO`); this is this module's number.
+/// Darwin numbers these at boot (`OID_AUTO`); they are this module's numbers.
 const KERN_MEMORYSTATUS_LEVEL: i32 = 139;
+const KERN_MEMORYSTATUS_VM_PRESSURE_LEVEL: i32 = 140;
+const KERN_HV_VMM_PRESENT: i32 = 141;
+
+/// `kVMPressureNormal`.
+const VM_PRESSURE_NORMAL: u32 = 1;
 
 /// `CTL_VM` second-level identifiers.
 const VM_SWAPUSAGE: i32 = 5;
@@ -357,6 +362,19 @@ const KEYS: &[Key] = &[
         name: "kern.memorystatus_level",
         mib: &[CTL_KERN, KERN_MEMORYSTATUS_LEVEL],
         source: Source::Host(|| Some(Value::U32(memorystatus_level()))),
+    },
+    // `kVMPressureNormal`: no host here tells a process it is short of memory
+    // the way Darwin's does.
+    Key {
+        name: "kern.memorystatus_vm_pressure_level",
+        mib: &[CTL_KERN, KERN_MEMORYSTATUS_VM_PRESSURE_LEVEL],
+        source: Source::Host(|| Some(Value::U32(VM_PRESSURE_NORMAL))),
+    },
+    // Whether Darwin is itself a virtual machine's guest, which Rosemary is not.
+    Key {
+        name: "kern.hv_vmm_present",
+        mib: &[CTL_KERN, KERN_HV_VMM_PRESENT],
+        source: Source::Host(|| Some(Value::U32(0))),
     },
     Key {
         name: "vm.swapusage",

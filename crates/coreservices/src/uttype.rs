@@ -67,6 +67,9 @@ const CONFORMS: &[(&str, &[&str])] = &[
         "public.audiovisual-content",
         &["public.data", "public.content"],
     ),
+    ("public.svg-image", &["public.image", "public.xml"]),
+    ("com.apple.internet-location", &["public.data"]),
+    ("com.microsoft.internet-shortcut", &["public.data"]),
     ("public.audio", &["public.audiovisual-content"]),
     ("public.mp3", &["public.audio"]),
     ("public.movie", &["public.audiovisual-content"]),
@@ -105,6 +108,9 @@ const CONSTANTS: &[(&str, &str)] = &[
     ("_UTTypeBMP", "com.microsoft.bmp"),
     ("_UTTypePDF", "com.adobe.pdf"),
     ("_UTTypeZIP", "public.zip-archive"),
+    ("_UTTypeSVG", "public.svg-image"),
+    ("_UTTypeInternetLocation", "com.apple.internet-location"),
+    ("_UTTypeInternetShortcut", "com.microsoft.internet-shortcut"),
 ];
 
 #[repr(C)]

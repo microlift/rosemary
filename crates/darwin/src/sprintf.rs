@@ -16,7 +16,6 @@ unsafe extern "C" {
         ap: VaList,
     ) -> c_int;
     fn rosemary_vsprintf(buffer: *mut c_char, format: *const c_char, ap: VaList) -> c_int;
-    fn rosemary_vdprintf(fd: c_int, format: *const c_char, ap: VaList) -> c_int;
 }
 
 /// `vasprintf`, with the result **moved into the guest's allocator**.
@@ -108,7 +107,11 @@ pub unsafe extern "C" fn vsnprintf(
 /// # Safety
 ///
 /// As [`vasprintf_into_guest`].
-unsafe extern "C" fn vasprintf(out: *mut *mut c_char, format: *const c_char, ap: VaList) -> c_int {
+pub(crate) unsafe extern "C" fn vasprintf(
+    out: *mut *mut c_char,
+    format: *const c_char,
+    ap: VaList,
+) -> c_int {
     // SAFETY: the caller's obligations.
     unsafe { vasprintf_into_guest(out, format, ap) }
 }
@@ -119,8 +122,24 @@ unsafe extern "C" fn vasprintf(out: *mut *mut c_char, format: *const c_char, ap:
 ///
 /// The arguments match `format`.
 unsafe extern "C" fn vdprintf(fd: c_int, format: *const c_char, ap: VaList) -> c_int {
-    // SAFETY: the caller's obligations.
-    unsafe { rosemary_vdprintf(fd, format, ap) }
+    let mut text = std::ptr::null_mut();
+    // SAFETY: the caller's obligations. The rendering is the host allocator's.
+    unsafe {
+        let len = rosemary_vasprintf(&mut text, format, ap);
+        if len < 0 {
+            return -1;
+        }
+        let mut done = 0;
+        while done < len as usize {
+            match libc::write(fd, text.add(done).cast(), len as usize - done) {
+                put @ 1.. => done += put as usize,
+                -1 if starnix::errno::get() == libc::EINTR => {}
+                _ => break,
+            }
+        }
+        libc::free(text.cast());
+        if done == len as usize { len } else { -1 }
+    }
 }
 
 exports::exports! {

@@ -1,5 +1,8 @@
-use std::ffi::{CStr, c_char, c_int, c_long};
+use std::ffi::{CStr, c_char, c_int};
 
+use libc::c_long;
+
+#[cfg(not(windows))]
 unsafe extern "C" {
     fn warnx(format: *const c_char, ...);
 }
@@ -10,7 +13,16 @@ fn complain(message: &[u8]) {
         return;
     };
     // SAFETY: a literal format and one NUL-terminated argument for it.
-    unsafe { warnx(c"%s".as_ptr(), message.as_ptr()) };
+    #[cfg(not(windows))]
+    unsafe {
+        warnx(c"%s".as_ptr(), message.as_ptr())
+    };
+    #[cfg(windows)]
+    {
+        // SAFETY: the runtime's own NUL-terminated name for the program.
+        let name = unsafe { CStr::from_ptr(crate::progname::getprogname()) };
+        eprintln!("{}: {}", name.to_string_lossy(), message.to_string_lossy());
+    }
 }
 
 /// The header and block size `BLOCKSIZE` asks for.

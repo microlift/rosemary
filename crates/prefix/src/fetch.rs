@@ -62,12 +62,16 @@ fn one(source: &str, limit: Option<u64>, dest: &Path) -> Result<u64, String> {
     Ok(written)
 }
 
-/// `file:///a/b` as `/a/b`.
+/// `file:///a/b` as `/a/b`, and `file:///C:/a` as `C:/a` where that is a path.
 fn local(source: &str) -> Option<&Path> {
-    source
+    let path = source
         .strip_prefix("file://")
-        .filter(|path| path.starts_with('/'))
-        .map(Path::new)
+        .filter(|path| path.starts_with('/'))?;
+    let after = Path::new(&path[1..]);
+    Some(match after.is_absolute() && !after.starts_with("/") {
+        true => after,
+        false => Path::new(path),
+    })
 }
 
 /// One agent for the process: it holds the connection pool.
@@ -88,16 +92,21 @@ fn agent() -> &'static ureq::Agent {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::verify::tests::scratch;
+
+    pub(crate) fn file_url(path: &Path) -> String {
+        let path = crate::ns::slashed(path).unwrap();
+        format!("file:///{}", path.trim_start_matches('/'))
+    }
 
     #[test]
     fn file_sources_are_read_and_bounded() {
         let at = scratch("fetch");
         let source = at.join("source");
         std::fs::write(&source, b"0123456789").unwrap();
-        let url = format!("file://{}", source.display());
+        let url = file_url(&source);
         let dest = at.join("dest");
         assert_eq!(
             fetch(std::slice::from_ref(&url), Some(10), &dest).unwrap(),
@@ -107,7 +116,7 @@ mod tests {
         assert!(fetch(std::slice::from_ref(&url), Some(9), &dest).is_err());
         assert!(!dest.exists(), "a refused fetch leaves nothing behind");
         // The first working source wins.
-        let missing = format!("file://{}", at.join("nope").display());
+        let missing = file_url(&at.join("nope"));
         assert_eq!(fetch(&[missing, url.clone()], None, &dest).unwrap(), 10);
         assert!(!needs_network(&[url]));
         let _ = std::fs::remove_dir_all(&at);

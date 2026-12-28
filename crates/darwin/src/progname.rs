@@ -55,6 +55,14 @@ pub extern "C" fn getprogname() -> *const c_char {
     }
 }
 
+/// The name [`getprogname`] answers.
+pub fn current() -> String {
+    // SAFETY: a NUL-terminated string that outlives this call.
+    unsafe { CStr::from_ptr(getprogname()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// `void setprogname(const char *progname)`
 ///
 /// Darwin keeps a pointer into the caller's string rather than a copy, and so

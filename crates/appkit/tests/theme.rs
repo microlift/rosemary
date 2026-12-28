@@ -1,3 +1,6 @@
+// It puts a mock SDL, built by the host's C compiler, on the loader's search path.
+#![cfg(unix)]
+
 use std::process::Command;
 
 use objc::{object::Id, sel::Sel};

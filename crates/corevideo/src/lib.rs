@@ -12,6 +12,13 @@ use std::sync::{Arc, Mutex};
 const SUCCESS: i32 = 0;
 const INVALID_ARGUMENT: i32 = -6661;
 
+/// The units of a timestamp's video time a second has, which make it count as
+/// its host time does.
+const TIME_SCALE: i32 = 1_000_000_000;
+/// `kCVTimeStampVideoTimeValid`, `kCVTimeStampHostTimeValid`,
+/// `kCVTimeStampVideoRefreshPeriodValid` and `kCVTimeStampRateScalarValid`.
+const FILLED_IN: u64 = 1 << 0 | 1 << 1 | 1 << 3 | 1 << 4;
+
 /// `CVTimeStamp`, which the callback receives twice - "now" and "when this frame
 /// will be shown".
 ///
@@ -72,6 +79,30 @@ struct Link {
 // SAFETY: the context is the guest's own pointer and is only ever handed back to
 // the guest's callback; the callback is a thunk this runtime made.
 unsafe impl Send for Link {}
+
+impl Link {
+    /// The time now, and when the frame after it is shown.
+    fn times(&self) -> (TimeStamp, TimeStamp) {
+        let refresh = (self.period * f64::from(TIME_SCALE)).round() as i64;
+        let now = TimeStamp {
+            version: 0,
+            video_time_scale: TIME_SCALE,
+            video_time: self.started.elapsed().as_nanos() as i64,
+            host_time: darwin::mach::absolute_time_nanos(),
+            rate_scalar: 1.0,
+            video_refresh_period: refresh,
+            smpte_time: [0; 24],
+            flags: FILLED_IN,
+            reserved: 0,
+        };
+        let output = TimeStamp {
+            video_time: now.video_time + refresh,
+            host_time: now.host_time + refresh as u64,
+            ..now
+        };
+        (now, output)
+    }
+}
 
 /// Every link this process has made, by the handle the guest holds.
 ///
@@ -213,6 +244,30 @@ pub unsafe extern "C" fn CVDisplayLinkGetActualOutputVideoRefreshPeriod(
     })
 }
 
+/// `CVReturn CVDisplayLinkGetCurrentTime(CVDisplayLinkRef, CVTimeStamp *)`: the
+/// time of a running link.
+///
+/// # Safety
+///
+/// `out` must be null or a writable `CVTimeStamp`.
+pub unsafe extern "C" fn CVDisplayLinkGetCurrentTime(
+    handle: *mut c_void,
+    out: *mut TimeStamp,
+) -> i32 {
+    /// `kCVReturnDisplayLinkNotRunning`.
+    const NOT_RUNNING: i32 = -6672;
+    let Some(link) = link_for(handle).filter(|_| !out.is_null()) else {
+        return INVALID_ARGUMENT;
+    };
+    let link = link.lock().unwrap_or_else(|e| e.into_inner());
+    if link.running.is_none() {
+        return NOT_RUNNING;
+    }
+    // SAFETY: the caller's obligation.
+    unsafe { out.write(link.times().0) };
+    SUCCESS
+}
+
 /// `CVTime`: sixteen bytes, so both ABIs return it in two integer registers.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -342,24 +397,7 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
             return;
         };
         guard.frame += 1;
-        let scale = 1_000_000_000i32;
-        let elapsed = guard.started.elapsed().as_secs_f64();
-        let now = TimeStamp {
-            version: 0,
-            video_time_scale: scale,
-            video_time: (elapsed * scale as f64) as i64,
-            host_time: elapsed.to_bits(),
-            rate_scalar: 1.0,
-            video_refresh_period: (guard.period * scale as f64) as i64,
-            smpte_time: [0; 24],
-            flags: 0,
-            reserved: 0,
-        };
-        // The frame after this one, which is what "output time" means.
-        let output = TimeStamp {
-            video_time: now.video_time + now.video_refresh_period,
-            ..now
-        };
+        let (now, output) = guard.times();
         (callback, guard.context, now, output)
     };
     // Called with the lock released: the guest's callback may stop the link, and
@@ -380,6 +418,7 @@ exports::exports! {
         "CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext" => CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext,
         "CVDisplayLinkGetActualOutputVideoRefreshPeriod" => CVDisplayLinkGetActualOutputVideoRefreshPeriod,
         "CVDisplayLinkGetNominalOutputVideoRefreshPeriod" => CVDisplayLinkGetNominalOutputVideoRefreshPeriod,
+        "CVDisplayLinkGetCurrentTime" => CVDisplayLinkGetCurrentTime,
         "CVDisplayLinkStart" => CVDisplayLinkStart,
         "CVDisplayLinkStop" => CVDisplayLinkStop,
         "CVDisplayLinkRetain" => CVDisplayLinkRetain,
@@ -453,8 +492,25 @@ mod tests {
         // SAFETY: two timestamps the caller built on its own frame.
         unsafe {
             assert!((*output).video_time > (*now).video_time, "output is later");
+            assert!((*output).host_time > (*now).host_time, "on both clocks");
         }
         SUCCESS
+    }
+
+    #[test]
+    fn only_a_running_link_tells_the_time() {
+        let mut handle = std::ptr::null_mut();
+        let mut time = TimeStamp::default();
+        let before = darwin::mach::absolute_time_nanos();
+        // SAFETY: writable slots, and the link made in the first.
+        unsafe {
+            CVDisplayLinkCreateWithCGDisplay(0, &mut handle);
+            assert_ne!(CVDisplayLinkGetCurrentTime(handle, &mut time), SUCCESS);
+            CVDisplayLinkStart(handle);
+            assert_eq!(CVDisplayLinkGetCurrentTime(handle, &mut time), SUCCESS);
+            CVDisplayLinkStop(handle);
+        }
+        assert!((before..=darwin::mach::absolute_time_nanos()).contains(&time.host_time));
     }
 
     #[test]

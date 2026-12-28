@@ -38,7 +38,7 @@ fn source_msl_overloads_preserve_reference_updates_and_single_argument_evaluatio
 }
 
 #[test]
-fn source_msl_value_overloads_use_exact_types_and_reject_unranked_conversions() {
+fn source_msl_value_overloads_rank_conversions_and_reject_ties() {
     let functions = "int choose(int value) { return value + 1; }
         float choose(float value) { return value + 2.0; }";
     let source = format!(
@@ -57,14 +57,25 @@ fn source_msl_value_overloads_use_exact_types_and_reject_unranked_conversions() 
     );
     let unsupported = format!(
         "{functions}
-        fragment float4 probe() {{ return float4(choose(true)); }}"
+        fragment float4 probe() {{ return float4(choose(3u)); }}"
     );
     assert!(
         parse_msl(&unsupported)
             .unwrap_err()
             .to_string()
-            .contains("conversion ranking")
+            .contains("ambiguous")
     );
+    // A promotion, `bool` to `int`, beats a conversion.
+    let promoted = |argument: &str| {
+        let source = format!(
+            "{functions}
+            fragment float4 probe() {{ return float4(choose({argument})); }}"
+        );
+        translate_msl(&source, &target).unwrap().entries[0]
+            .words
+            .clone()
+    };
+    assert_eq!(promoted("true"), promoted("1"));
 }
 
 #[test]
@@ -144,6 +155,33 @@ fn source_msl_early_fragment_tests_become_an_execution_mode() {
                 ),
             early
         );
+    }
+}
+
+#[test]
+fn source_msl_kernels_carry_their_thread_limit() {
+    let limit_of = |source: &str| {
+        let library = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap();
+        library.entries[0].max_total_threads
+    };
+    assert_eq!(limit_of("kernel void work() {}"), None);
+    let limited = "[[max_total_threads_per_threadgroup(48)]] kernel void work() {}";
+    assert_eq!(limit_of(limited), Some(48));
+    let computed = "[[max_total_threads_per_threadgroup(8 * 2)]] kernel void work() {}";
+    assert_eq!(limit_of(computed), Some(16));
+}
+
+#[test]
+fn source_msl_rejects_thread_limits_that_are_none() {
+    for source in [
+        "[[max_total_threads_per_threadgroup]] kernel void work() {}",
+        "[[max_total_threads_per_threadgroup(0)]] kernel void work() {}",
+        "[[max_total_threads_per_threadgroup(-1)]] kernel void work() {}",
+        "[[max_total_threads_per_threadgroup(8), max_total_threads_per_threadgroup(4)]]
+         kernel void work() {}",
+        "[[max_total_threads_per_threadgroup(8)]] fragment float4 color() { return 1.0; }",
+    ] {
+        assert!(parse_msl(source).is_err(), "accepted {source}");
     }
 }
 
@@ -889,8 +927,49 @@ fn source_msl_preprocessor_macros_replace_defaults() {
     let fragment = &module.entries[1];
     assert_eq!(
         fragment.outputs[0].binding,
-        metal_translate::ir::StageBinding::RenderTarget { index: 3 }
+        metal_translate::ir::StageBinding::RenderTarget {
+            index: 3,
+            source: 0
+        }
     );
+}
+
+#[test]
+fn source_msl_expands_variadic_macros() {
+    // With and without the optional bias, as ANGLE's own texture macro is used.
+    let source = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        #define SAMPLE(t, ...) sample_impl(t, linear, __VA_ARGS__)\n\
+        constexpr sampler linear(filter::linear);\n\
+        float4 sample_impl(texture2d<float> t, sampler s, float2 at)\n\
+        { return t.sample(s, at); }\n\
+        float4 sample_impl(texture2d<float> t, sampler s, float2 at, float lod)\n\
+        { return t.sample(s, at, bias(lod)); }\n\
+        struct Varyings { float4 position [[position]]; float2 at; };\n\
+        fragment float4 blend(Varyings in [[stage_in]], texture2d<float> t [[texture(0)]])\n\
+        { return SAMPLE(t, in.at) + SAMPLE(t, in.at, -0.5f); }\0";
+    let library = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap();
+    assert_eq!(library.entries.len(), 1);
+
+    let named = "#define F(a, rest...) a\n";
+    let error = translate_msl(named, &TargetProfile::vulkan_1_3()).unwrap_err();
+    assert!(error.to_string().contains("last parameter"), "{error}");
+}
+
+#[test]
+fn source_msl_accepts_only_an_empty_asm_statement() {
+    let source = |asm: &str| {
+        format!(
+            "#include <metal_stdlib>\n\
+             using namespace metal;\n\
+             fragment float4 count(float4 at [[position]])\n\
+             {{ float n = 0.0f; while (n < at.x) {{ __asm__({asm}); n += 1.0f; }} return n; }}\0"
+        )
+    };
+    let target = TargetProfile::vulkan_1_3();
+    let library = translate_msl(&source("\"\""), &target).unwrap();
+    assert_eq!(library.entries.len(), 1);
+    assert!(translate_msl(&source("\"nop\""), &target).is_err());
 }
 
 #[test]
@@ -1666,10 +1745,13 @@ fn emits_a_writable_3d_texture_descriptor_in_its_metal_namespace() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Texture,
                 index: 7,
@@ -1760,7 +1842,9 @@ fn emits_structured_merges_for_a_loop_containing_a_conditional() {
         globals: Vec::new(),
         functions: vec![function],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Fragment,
             resources: Vec::new(),
@@ -1840,7 +1924,9 @@ fn gives_each_short_circuit_selection_its_own_merge() {
         globals: Vec::new(),
         functions: vec![function],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Fragment,
             resources: Vec::new(),
@@ -1900,7 +1986,9 @@ fn routes_several_returns_through_one_exit_block() {
             ],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Fragment,
             resources: Vec::new(),
@@ -2018,10 +2106,13 @@ fn a_module_constant_table_becomes_a_private_variable() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -2145,10 +2236,13 @@ fn a_local_variable_is_declared_in_the_entry_block() {
             ],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -2217,10 +2311,13 @@ fn buffer_kernel(values: Vec<Type>, instructions: Vec<Instruction>) -> Module {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -2264,10 +2361,13 @@ fn typed_buffer_kernel(element: Type, values: Vec<Type>, instructions: Vec<Instr
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -2688,10 +2788,13 @@ fn a_constant_address_space_pointer_phi_keeps_its_buffer_storage_class() {
             ],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -2740,7 +2843,9 @@ fn fragment_demote_is_negotiated_and_fully_reflected() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Fragment,
             resources: Vec::new(),
@@ -2868,10 +2973,13 @@ fn a_signed_texture_is_read_through_a_signed_image_type() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Texture,
                 index: 0,
@@ -2936,11 +3044,14 @@ fn a_signed_vertex_attribute_is_declared_signed() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Vertex,
             resources: Vec::new(),
             inputs: vec![StageInput {
+                gate: None,
                 argument: 0,
                 binding: StageBinding::Location {
                     location: 0,
@@ -3087,11 +3198,14 @@ fn sample_with_offset(offset: Operand) -> (rspirv::dr::Module, Vec<rspirv::dr::O
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
             early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![
                 Resource {
+                    gate: None,
                     argument: 0,
                     kind: ResourceKind::Texture,
                     index: 0,
@@ -3103,6 +3217,7 @@ fn sample_with_offset(offset: Operand) -> (rspirv::dr::Module, Vec<rspirv::dr::O
                     argument_offset: None,
                 },
                 Resource {
+                    gate: None,
                     argument: 1,
                     kind: ResourceKind::Sampler,
                     index: 0,

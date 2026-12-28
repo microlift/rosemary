@@ -5,6 +5,7 @@ use machish::error::{Error, Result};
 use machish::exports::ExportTable;
 use machish::image::MachObject;
 use machish::namespace::{DylibRequest, DylibSource, FetchedDylib};
+use machish::report::BindingRecord;
 use machish::spec::arch::{Arm64, X86_64};
 
 /// Which architecture's C++ runtime a link wants.
@@ -415,6 +416,33 @@ fn rebind_to_runtime<M: machish::memory::Regions>(
             // The tag is the *provider's*, and the provider that answered was
             // the host's.
             binding.tag = 0;
+            rebound += 1;
+        }
+        // A host with no such symbol leaves the import missing, and the runtime image
+        // answers it all the same.
+        let missing = std::mem::take(&mut image.missing);
+        for import in missing {
+            let addr = exports
+                .get(&import.symbol)
+                .filter(|_| wanted(&import.symbol))
+                .and_then(|export| export.address(slide));
+            let Some(addr) = addr else {
+                image.missing.push(import);
+                continue;
+            };
+            let addr = addr.wrapping_add(import.addend as u64);
+            memory.write(import.slot_va, &addr.to_le_bytes())?;
+            image.bindings.push(BindingRecord {
+                slot_va: import.slot_va,
+                stub_va: import.stub_va,
+                library: import.library,
+                symbol: import.symbol,
+                resolved: addr,
+                addend: import.addend,
+                kind: import.kind,
+                weak_import: import.weak_import,
+                tag: 0,
+            });
             rebound += 1;
         }
     }

@@ -1,4 +1,5 @@
-#![cfg(not(target_os = "macos"))]
+//! Access control lists. No file of a guest's has one: most hosts cannot store
+//! a Darwin ACL, and on macOS a prefix answers as it does elsewhere.
 
 use std::ffi::{c_char, c_int, c_void};
 
@@ -180,6 +181,32 @@ pub extern "C" fn mbr_gid_to_uuid(_gid: u32, _uuid: *mut u8) -> c_int {
     libc::ENOENT
 }
 
+/// `int acl_set_file(const char *, acl_type_t, acl_t)` and `acl_set_link_np`
+pub extern "C" fn acl_set_file(_path: *const c_char, _kind: c_int, _acl: *mut c_void) -> c_int {
+    not_an_acl()
+}
+
+/// `int acl_set_fd_np(int, acl_t, acl_type_t)`
+pub extern "C" fn acl_set_fd_np(_fd: c_int, _acl: *mut c_void, _kind: c_int) -> c_int {
+    not_an_acl()
+}
+
+/// `int acl_valid(acl_t)`
+pub extern "C" fn acl_valid(_acl: *mut c_void) -> c_int {
+    not_an_acl()
+}
+
+/// `acl_t acl_dup(acl_t)`
+pub extern "C" fn acl_dup(_acl: *mut c_void) -> *mut c_void {
+    not_an_acl();
+    std::ptr::null_mut()
+}
+
+/// `ssize_t acl_size(acl_t)`
+pub extern "C" fn acl_size(_acl: *mut c_void) -> isize {
+    not_an_acl() as isize
+}
+
 exports::exports! {
     functions in crate::library::SYSTEM_C {
         "acl_get_link_np" => acl_get_link_np,
@@ -206,6 +233,12 @@ exports::exports! {
         "acl_add_perm" => acl_add_perm,
         "acl_clear_perms" => acl_clear_perms,
         "acl_set_fd" => acl_set_fd,
+        "acl_set_file" => acl_set_file,
+        "acl_set_link_np" => acl_set_file,
+        "acl_set_fd_np" => acl_set_fd_np,
+        "acl_valid" => acl_valid,
+        "acl_dup" => acl_dup,
+        "acl_size" => acl_size,
     }
     functions in crate::library::SYSTEM_INFO {
         "mbr_identifier_translate" => mbr_identifier_translate,

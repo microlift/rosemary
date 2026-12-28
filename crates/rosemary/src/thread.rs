@@ -145,6 +145,12 @@ pub fn by_tid(tid: i32) -> Option<&'static GuestThread> {
     None
 }
 
+/// The key is the kernel's id where threads have no Mach port.
+#[cfg(not(target_os = "macos"))]
+pub fn by_tid(tid: i32) -> Option<&'static GuestThread> {
+    by_key(tid as u32)
+}
+
 /// Pass Darwin's signal `signum` on to a guest thread, when the host gave it to a
 /// thread that is not one. Async-signal-safe.
 pub(crate) fn forward_signal(signum: i32) {
@@ -743,6 +749,8 @@ unsafe extern "C" fn release(value: *mut c_void) {
     // Unregistered first: after this the port may be reused by a thread created
     // later, and an entry naming a freed stack is worse than no entry.
     unregister(key());
+    #[cfg(not(target_os = "macos"))]
+    darwin::pthread::forget_stack();
     // SAFETY: the only thing ever stored under this key is a `Box::into_raw` of
     // a `ThreadState`, and libpthread calls this once, with the key cleared, so
     // the box is not reachable from anywhere else.
@@ -781,6 +789,9 @@ pub fn install(state: ThreadState) -> &'static ThreadState {
     // Registered under this thread's Mach port, which is how a collector on
     // another thread finds it.
     register(key(), Arc::clone(&state.published));
+    // Where there is no Mach port to ask by, the runtime's own libpthread answers.
+    #[cfg(not(target_os = "macos"))]
+    darwin::pthread::set_stack(state.published.stack());
     crate::jit::enter_guest_memory_model();
     clear_errno();
     state

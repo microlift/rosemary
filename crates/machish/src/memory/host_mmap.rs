@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
+use libc::os::error::ErrorExt;
 
 use crate::error::{Error, Result};
 use crate::memory::{AddressSpace, Placement, Prot, host_page_size};
@@ -220,7 +221,7 @@ impl MmapSpace {
             false => unsafe { libc::mmap(hint as *mut c_void, size, prot, flags, -1, 0) },
         };
         if raw == libc::MAP_FAILED {
-            if exact && std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+            if exact && std::io::Error::last_os_error().errno() == Some(libc::EEXIST) {
                 return Ok(None);
             }
             return Err(Error::Memory("mmap failed"));
@@ -316,7 +317,7 @@ impl AddressSpace for MmapSpace {
     }
 
     fn map_file(&mut self, addr: Word, path: &str, offset: u64, data: &[u8]) -> Result<usize> {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
 
         // MAP_JIT memory cannot be file-backed at all.
         if !self.file_backed || self.jit {

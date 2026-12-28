@@ -138,7 +138,7 @@ fn initial(
     baseline: &dyn Fn(&str) -> Option<std::ffi::OsString>,
     app: bool,
 ) -> Vec<Vec<u8>> {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     let host_value = |name: &[u8]| {
         host.iter()
             .find(|(n, _)| n.as_bytes() == name)
@@ -193,7 +193,7 @@ pub const FORWARD_VAR: &str = "ROSEMARY_FORWARD_ENV_VARS";
 
 /// Whether the guest's `name` crosses into a child runtime's environment.
 pub fn is_forwarded(name: &[u8]) -> bool {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     let list = std::env::var_os(FORWARD_VAR).unwrap_or_default();
     allows(list.as_bytes(), name)
 }
@@ -239,7 +239,7 @@ pub fn is_hand_off(name: &[u8]) -> bool {
 /// `su -`'s `HOME=/var/root`, `env -i`'s nothing at all - is what its child
 /// must start with.
 fn handed_off() -> Option<Vec<Vec<u8>>> {
-    use std::os::unix::ffi::OsStringExt;
+    use libc::os::ffi::OsStringExt;
     let count: usize = std::env::var(HAND_OFF_COUNT).ok()?.parse().ok()?;
     Some(
         (0..count)
@@ -270,13 +270,14 @@ pub unsafe fn hand_off(envp: *const *const c_char) -> Vec<CString> {
 
 /// The guest's value for a [`BASELINE`] name.
 ///
-/// In identity mode that is this host's, if it has one: with no prefix the
-/// guest's paths are this host's, and correcting them would only make them
-/// wrong.
+/// In identity mode that is this host's, if it has one: the guest's paths are
+/// this host's, and correcting them would only make them wrong. With no prefix
+/// on a host whose paths are not, it is the host's in the guest's spelling.
 pub(crate) fn guest_value(name: &str) -> Option<std::ffi::OsString> {
-    if prefix::ns::current().is_none() {
+    if prefix::ns::table().is_identity() {
         return std::env::var_os(name);
     }
+    let rooted = prefix::ns::current().is_some();
     let value = match name {
         // Where the guest's files go.
         "HOME" => prefix::ns::home().to_string(),
@@ -290,9 +291,21 @@ pub(crate) fn guest_value(name: &str) -> Option<std::ffi::OsString> {
         }
         // Darwin's is per-session and ends in a separator, which a program that
         // concatenates rather than joining depends on.
-        "TMPDIR" => "/tmp/".to_string(),
+        "TMPDIR" if rooted => "/tmp/".to_string(),
+        "TMPDIR" => {
+            let host = prefix::ns::to_guest(&libc::os::fs::temp_dir())?;
+            format!("{}/", host.display())
+        }
         // Directories in the guest's namespace, not this machine's.
-        "PATH" => DEFAULT_PATH.to_string(),
+        "PATH" if rooted => DEFAULT_PATH.to_string(),
+        "PATH" => std::env::split_paths(&std::env::var_os("PATH")?)
+            .filter_map(|directory| {
+                prefix::ns::to_guest(&directory)?
+                    .to_str()
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>()
+            .join(":"),
         // A shell sets this to the directory it started the program in. It is
         // the same directory `getcwd` reports, so it gets the same spelling.
         "PWD" => prefix::ns::to_guest(&std::env::current_dir().ok()?)?

@@ -8,6 +8,8 @@ pub mod checkbox;
 pub mod corners;
 pub mod fonts;
 pub mod geometry;
+#[cfg(windows)]
+mod installed;
 pub mod menu;
 pub mod paint;
 pub mod rich;

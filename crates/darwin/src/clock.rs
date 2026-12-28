@@ -255,7 +255,7 @@ pub mod id {
 /// The host clocks the mapping picks from, named by the property being preserved
 /// rather than by the host's spelling - a host without `CLOCK_BOOTTIME` still has to
 /// answer, and answering with the nearest clock is what these names make explicit.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod host {
     use libc::clockid_t;
 
@@ -266,6 +266,10 @@ mod host {
     pub const PROCESS_CPU: clockid_t = libc::CLOCK_PROCESS_CPUTIME_ID;
     pub const THREAD_CPU: clockid_t = libc::CLOCK_THREAD_CPUTIME_ID;
 
+    #[cfg(windows)]
+    pub use libc::clock;
+
+    #[cfg(not(windows))]
     unsafe extern "C" {
         pub fn clock() -> libc::clock_t;
     }
@@ -288,7 +292,7 @@ mod host {
 
 /// As for Linux, for a host with no clock that counts a sleep and none that is
 /// coarse. Both fall back to plain monotonic, which differs only across a suspend.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod host {
     use libc::clockid_t;
 
@@ -625,27 +629,29 @@ mod tests {
 
     fn scratch(test: &str) -> std::path::PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("rosemary-clock-{test}-{}", std::process::id()));
+            libc::os::fs::temp_dir().join(format!("rosemary-clock-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a temporary directory");
         dir
     }
 
     fn c_path(path: &std::path::Path) -> std::ffi::CString {
-        use std::os::unix::ffi::OsStrExt;
+        use libc::os::ffi::OsStrExt;
         std::ffi::CString::new(path.as_os_str().as_bytes()).expect("no NUL")
     }
 
     fn mtime(path: &std::path::Path) -> i64 {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(path).expect("a file").mtime()
+        use libc::os::fs::MetadataExt;
+        libc::os::fs::symlink_metadata(path)
+            .expect("a file")
+            .mtime()
     }
 
     #[test]
     fn utimensat_sets_a_symlinks_own_time_with_darwins_nofollow() {
         let dir = scratch("utimensat-nofollow");
         // The target does not exist, as `tar` restores a link before its file.
-        std::os::unix::fs::symlink("missing", dir.join("link")).expect("a symlink");
+        libc::os::fs::symlink("missing", dir.join("link")).expect("a symlink");
         let link = c_path(&dir.join("link"));
         let at = crate::stat::Timespec {
             sec: 1_000_000,
@@ -680,7 +686,7 @@ mod tests {
             sec: 0,
             nsec: DARWIN_UTIME_OMIT,
         };
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         // SAFETY: a live descriptor and two timespecs.
         unsafe {
             assert_eq!(futimens(file.as_raw_fd(), [set, set].as_ptr()), 0);
@@ -748,7 +754,7 @@ mod tests {
 
     #[test]
     fn utime_sets_both_times() {
-        let path = std::env::temp_dir().join(format!("rosemary-utime-{}", std::process::id()));
+        let path = libc::os::fs::temp_dir().join(format!("rosemary-utime-{}", std::process::id()));
         std::fs::write(&path, b"x").expect("a file");
         let name = std::ffi::CString::new(path.to_str().expect("utf-8")).expect("no NUL");
         let times = libc::utimbuf {
@@ -757,7 +763,7 @@ mod tests {
         };
         // SAFETY: a NUL-terminated path and a live `utimbuf`.
         assert_eq!(unsafe { utime(name.as_ptr(), &times) }, 0);
-        let modified = std::fs::metadata(&path)
+        let modified = libc::os::fs::metadata(&path)
             .expect("metadata")
             .modified()
             .expect("mtime");
@@ -779,7 +785,7 @@ mod tests {
     /// The collision this module exists for: Darwin's monotonic id is the host's
     /// coarse monotonic, so the mapping must not be the identity.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn darwin_monotonic_is_not_the_host_s_number() {
         assert_eq!(id::MONOTONIC, libc::CLOCK_MONOTONIC_COARSE as id::clockid_t);
         assert_eq!(translate(id::MONOTONIC), Some(libc::CLOCK_BOOTTIME));

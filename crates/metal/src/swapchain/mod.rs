@@ -2123,7 +2123,7 @@ static NATIVE_HARD_BUDGET_REFUSALS: std::sync::atomic::AtomicUsize =
 /// qualify. Never replace an unreadable DMA-BUF with transparent pixels.
 #[cfg(target_os = "linux")]
 fn linear_dmabuf_cpu_fallback(layer: &ScenePlacement) -> Option<ScenePlacement> {
-    use std::os::fd::AsRawFd;
+    use libc::os::fd::AsRawFd;
     #[cfg(test)]
     if TEST_BLOCK_LINEAR_DMA_FALLBACK.load(Ordering::Acquire) {
         return None;
@@ -2664,9 +2664,6 @@ fn stage_surface_native_source(
     // image: the import of it goes with the surface.
     let owned = (Arc::clone(&lease), Arc::clone(memory));
     gpu.one_shot_owned(owned, |device, cb, (lease, _)| unsafe {
-        // FIXME (ACCURACY): this reuses a cached dma-buf VkBuffer across CPU
-        // writes without a foreign queue ownership barrier or DMA_BUF_IOCTL_SYNC,
-        // which non-coherent GPUs or caches may need to see updated pages.
         device.cmd_copy_buffer_to_image(
             cb,
             buffer,

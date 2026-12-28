@@ -28,6 +28,41 @@ const IFM_NMASK: c_int = 0xe0;
 const IFM_ETHER: c_int = 0x20;
 const IFM_IEEE80211: c_int = 0x80;
 
+pub fn hardware_address(name: &CStr) -> Option<[u8; 6]> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: a list pointer for `getifaddrs` to fill in, freed below.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return None;
+    }
+    let mut found = None;
+    let mut at = list;
+    while !at.is_null() && found.is_none() {
+        // SAFETY: a node of the list, whose name is NUL-terminated.
+        let (entry, entry_name) = unsafe { (&*at, CStr::from_ptr((*at).ifa_name)) };
+        at = entry.ifa_next;
+        // SAFETY: a live address, where there is one.
+        let family = unsafe { entry.ifa_addr.as_ref() }.map(|a| a.sa_family as c_int);
+        if entry_name != name || family != Some(libc::AF_LINK) {
+            continue;
+        }
+        let link = entry.ifa_addr.cast::<libc::sockaddr_dl>();
+        let mut address = [0u8; 6];
+        // SAFETY: a link-level address: `sdl_nlen` bytes of name, then
+        // `sdl_alen` of address, which may run past the declared array.
+        unsafe {
+            if usize::from((*link).sdl_alen) == address.len() {
+                let data = (&raw const (*link).sdl_data).cast::<u8>();
+                let from = data.add(usize::from((*link).sdl_nlen));
+                std::ptr::copy_nonoverlapping(from, address.as_mut_ptr(), address.len());
+                found = Some(address);
+            }
+        }
+    }
+    // SAFETY: the list `getifaddrs` returned, freed once.
+    unsafe { libc::freeifaddrs(list) };
+    found
+}
+
 pub fn link_medium(name: &CStr) -> Option<Link> {
     let bytes = name.to_bytes();
     if bytes.starts_with(b"pdp_ip") {

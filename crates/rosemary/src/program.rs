@@ -650,6 +650,9 @@ pub(crate) struct HostProviders {
     eager: machish::resolve::SyntheticDylib,
     /// What only lifted code is given. See [`crate::shims::ldt`].
     emulation: machish::resolve::SyntheticDylib,
+    /// See [`crate::shims::shimmed`].
+    #[cfg(windows)]
+    shimmed: machish::resolve::SyntheticDylib,
     native: NativeDylibProvider,
 }
 
@@ -696,6 +699,8 @@ impl HostProviders {
             opengl: crate::gl::provider(),
             eager: eager_binding_shims(),
             emulation: crate::shims::ldt::emulation_provider(),
+            #[cfg(windows)]
+            shimmed: crate::shims::shimmed::provider(),
             native,
         }
     }
@@ -722,6 +727,8 @@ impl HostProviders {
         providers.push(&self.openal);
         providers.push(&self.eager);
         providers.push(&self.emulation);
+        #[cfg(windows)]
+        providers.push(&self.shimmed);
         // Last, and only when the host's own libraries are allowed to answer at
         // all: under `darwin::strict` an import this tree does not implement goes
         // unbound and is named by `announce_unbound_imports` instead.
@@ -869,6 +876,8 @@ impl<M: Regions> Program<M> {
         darwin::sysctl::set_is_translated(darwin::sysctl::translation_reported());
 
         let mut loader = Loader::new(X86_64);
+        crate::dyld::set_program(path);
+        loader.locate_with(crate::dyld::library_file);
         loader.insert_libraries(crate::dyld::inserted_libraries(bytes, X86_64));
         let mut report = loader.link_with(bytes, path, &mut memory, &mut source, &providers)?;
 
@@ -1404,6 +1413,8 @@ mod tests {
             library: None,
             slot_va: 0x1_0000_0000,
             stub_va: None,
+            addend: 0,
+            kind: machish::fixups::BindKind::NonLazy,
             weak_import: weak,
         }
     }

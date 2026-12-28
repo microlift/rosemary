@@ -134,7 +134,7 @@ typedef struct mi_rosemary_block_info_s {
 // Only what is cheap: a block deeper in a free list is `MI_ROSEMARY_LIVE`. A
 // page's bookkeeping beyond its constant fields and its atomic thread-free
 // list is read only by the thread that owns the page.
-mi_decl_export int mi_rosemary_block_state(const void* p, mi_rosemary_block_info_t* info) mi_attr_noexcept {
+mi_decl_externc mi_decl_export int mi_rosemary_block_state(const void* p, mi_rosemary_block_info_t* info) mi_attr_noexcept {
   info->heap = NULL;
   info->usable = 0;
   mi_page_t* const page = _mi_safe_ptr_page(p);

@@ -89,14 +89,19 @@ fn decodes_a_fragment_stage_interface_from_metadata() {
         interface.outputs,
         vec![StageOutput {
             field: Some(0),
-            binding: StageBinding::RenderTarget { index: 0 },
+            binding: StageBinding::RenderTarget {
+                index: 0,
+                source: 0
+            },
             name: None,
             invariant: false,
+            gate: None,
         }]
     );
     assert_eq!(
         interface.inputs,
         vec![StageInput {
+            gate: None,
             argument: 0,
             binding: StageBinding::Location {
                 location: 3,
@@ -235,6 +240,34 @@ fn decodes_modern_node_operands_and_value_wrappers() {
     assert_eq!(metadata.named("entry"), Some([2].as_slice()));
 }
 
+/// The global's own name may be mangled; this is the one Metal looks up.
+#[test]
+fn a_function_constant_is_named_by_its_metadata() {
+    let module = bitcode_block(block(
+        8,
+        vec![
+            record(1, &[0]),
+            record(8, &[3, 0, 0, 0]),
+            block(
+                15,
+                vec![
+                    record(1, string("uint")), // metadata 0
+                    record(1, string("flip")), // metadata 1
+                    record(2, &[3, 0]),        // metadata 2: module value 0
+                    record(3, &[3, 1, 2]),     // metadata 3: value, type, name
+                    record(4, string("air.function_constants")),
+                    record(10, &[3]),
+                ],
+            ),
+        ],
+    ));
+    let metadata = Metadata::decode(&module, &types()).unwrap();
+    assert_eq!(
+        metadata.function_constant_names(),
+        HashMap::from([(0, "flip")])
+    );
+}
+
 #[test]
 fn decodes_packed_metadata_string_table() {
     fn push_vbr6(bits: &mut Vec<bool>, mut value: u64) {
@@ -322,4 +355,44 @@ fn numbers_generated_varyings_after_explicit_locations() {
             interpolation: None,
         }
     );
+}
+
+/// A module whose one entry is a kernel with no arguments and `attribute`,
+/// whose number is the constant 2.
+fn kernel_with(attribute: &str) -> BitcodeBlock {
+    bitcode_block(block(
+        8,
+        vec![
+            record(1, &[0]),
+            record(8, &[3, 0, 0, 0]),
+            // Constants: SETTYPE i32, then 2.
+            block(11, vec![record(1, &[1]), record(4, &[4])]),
+            block(
+                15,
+                vec![
+                    record(1, string(attribute)),         // 0
+                    record(8, &[2, 0, 1, 1]),             // 1: attribute
+                    record(8, &[]),                       // 2: no arguments
+                    record(8, &[3, 0, 2, 2, 2, 2, 2, 1]), // 3: entry
+                    record(4, string("air.kernel")),
+                    record(10, &[3]),
+                ],
+            ),
+        ],
+    ))
+}
+
+#[test]
+fn a_kernel_entry_carries_its_thread_limit() {
+    let types = types();
+    let interface_of = |attribute| {
+        let module = kernel_with(attribute);
+        let metadata = Metadata::decode(&module, &types).unwrap();
+        let values = ValueTable::module_values(&module, &types).unwrap();
+        metadata.stage_interface(Stage::Kernel, &values, &types)
+    };
+    let limited = interface_of("air.max_work_group_size").unwrap();
+    assert_eq!(limited.max_total_threads, Some(2));
+    let refused = interface_of("air.something_else").unwrap_err();
+    assert!(refused.to_string().contains("air.something_else"));
 }

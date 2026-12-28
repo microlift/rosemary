@@ -43,6 +43,7 @@ fn dladdr(addr: u64) -> Option<(String, Option<String>)> {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "this host has no libSystem")]
 fn ls_links_against_the_host_and_every_address_is_real() {
     let Some(bytes) = common::system_binary(LS) else {
         skip!("{LS} not present")
@@ -112,6 +113,7 @@ fn ls_links_against_the_host_and_every_address_is_real() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "names resolve in the program itself")]
 fn resolved_addresses_are_the_hosts_own_implementations() {
     // The point of high-level emulation, stated as an assertion: the address
     // written into the guest's slot for `_strlen` is the *same address* this

@@ -3,7 +3,7 @@
 //! through EGL, or canvases of its driver's under GLX. Where the presenter is
 //! OpenGL too, the two share the frames themselves.
 
-use std::os::fd::AsFd;
+use libc::os::fd::AsFd;
 use std::sync::Arc;
 
 use sdl3::video::egl;
