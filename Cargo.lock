@@ -1194,6 +1194,7 @@ dependencies = [
  "posix",
  "posix-regex",
  "prefix",
+ "quick-xml",
  "rc2",
  "rc4",
  "rustix 1.1.6",

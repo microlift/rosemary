@@ -77,6 +77,9 @@ pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
     }
 }
 
+// Bound recursion in nested containers and cyclic binary offset tables.
+const MAX_DEPTH: usize = 64;
+
 /// The binary spelling: a trailer that says how wide the offsets are, a table of
 /// them, and one tagged object at each.
 mod binary {
@@ -125,13 +128,6 @@ mod binary {
     fn be(bytes: &[u8]) -> u64 {
         bytes.iter().fold(0u64, |v, b| (v << 8) | *b as u64)
     }
-
-    /// How deep a plist may nest.
-    ///
-    /// A file with a cycle in its offset table would otherwise recurse until the
-    /// stack ran out, and a bundle is something this runtime reads from disk on
-    /// a guest's say-so.
-    const MAX_DEPTH: usize = 64;
 
     impl Reader<'_> {
         fn object(&self, index: usize, depth: usize) -> Result<Value, Error> {
@@ -272,129 +268,103 @@ mod binary {
     }
 }
 
-/// The XML spelling, read by shape rather than by a general parser.
-///
-/// Enough for an `Info.plist` a person edited: the tags are a fixed set and they
-/// nest, so a stack of containers and a tag scanner is the whole of it.
 mod xml {
     use super::*;
+    use quick_xml::{Reader, escape::resolve_xml_entity, events::Event};
 
     pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
-        let text: String = String::from_utf8_lossy(bytes).into_owned();
-        let mut stack: Vec<Value> = Vec::new();
-        let mut keys: Vec<Option<String>> = Vec::new();
-        let mut root = None;
-        let mut rest: &str = &text;
-
-        while let Some(open) = rest.find('<') {
-            let close = match rest[open..].find('>') {
-                Some(at) => open + at,
-                None => break,
-            };
-            let tag = &rest[open + 1..close];
-            let body_start = close + 1;
-            let body_end = rest[body_start..].find('<').map(|at| body_start + at);
-            let body = body_end.map(|end| &rest[body_start..end]).unwrap_or("");
-
-            let mut push =
-                |value: Value, stack: &mut Vec<Value>, keys: &mut Vec<Option<String>>| match stack
-                    .last_mut()
-                {
-                    Some(Value::Array(a)) => a.push(value),
-                    Some(Value::Dictionary(d)) => {
-                        if let Some(Some(key)) = keys.last_mut().map(std::mem::take) {
-                            d.insert(key, value);
-                        }
-                    }
-                    _ => root = Some(value),
-                };
-
-            match tag {
-                "dict" => {
-                    stack.push(Value::Dictionary(BTreeMap::new()));
-                    keys.push(None);
-                }
-                "array" => {
-                    stack.push(Value::Array(Vec::new()));
-                    keys.push(None);
-                }
-                "/dict" | "/array" => {
-                    let done = stack
-                        .pop()
-                        .ok_or_else(|| bad("a closing tag with nothing open"))?;
-                    keys.pop();
-                    push(done, &mut stack, &mut keys);
-                }
-                "key" => {
-                    if let Some(slot) = keys.last_mut() {
-                        *slot = Some(unescape(body));
-                    }
-                }
-                "string" => push(Value::String(unescape(body)), &mut stack, &mut keys),
-                "string/" => push(Value::String(String::new()), &mut stack, &mut keys),
-                "dict/" => push(Value::Dictionary(BTreeMap::new()), &mut stack, &mut keys),
-                "array/" => push(Value::Array(Vec::new()), &mut stack, &mut keys),
-                "data" => push(Value::Data(base64_decode(body)), &mut stack, &mut keys),
-                "data/" => push(Value::Data(Vec::new()), &mut stack, &mut keys),
-                "date" => push(
-                    Value::Date(parse_date(body.trim()).unwrap_or(0.0)),
-                    &mut stack,
-                    &mut keys,
-                ),
-                "integer" => push(
-                    Value::Integer(body.trim().parse().unwrap_or(0)),
-                    &mut stack,
-                    &mut keys,
-                ),
-                "real" => push(
-                    Value::Real(body.trim().parse().unwrap_or(0.0)),
-                    &mut stack,
-                    &mut keys,
-                ),
-                "true/" => push(Value::Bool(true), &mut stack, &mut keys),
-                "false/" => push(Value::Bool(false), &mut stack, &mut keys),
-                _ => {}
-            }
-            rest = &rest[close + 1..];
+        let mut reader = Reader::from_reader(bytes);
+        reader.config_mut().expand_empty_elements = true;
+        let first = next(&mut reader)?;
+        let wrapped = matches!(&first, Event::Start(tag) if tag.name().as_ref() == b"plist");
+        let start = if wrapped { next(&mut reader)? } else { first };
+        let root = value(&mut reader, start, 0)?;
+        if wrapped && !matches!(next(&mut reader)?, Event::End(_)) {
+            return Err(bad("expected the end of the plist"));
         }
-        root.ok_or_else(|| bad("an XML plist with no root value"))
+        if !matches!(next(&mut reader)?, Event::Eof) {
+            return Err(bad("trailing data after the plist"));
+        }
+        Ok(root)
     }
 
-    fn unescape(text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut rest = text;
-        while let Some(at) = rest.find('&') {
-            out.push_str(&rest[..at]);
-            rest = &rest[at..];
-            let Some(end) = rest.find(';') else { break };
-            let entity = &rest[1..end];
-            let decoded = match entity {
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "amp" => Some('&'),
-                _ => entity.strip_prefix('#').and_then(|n| {
-                    match n.strip_prefix(['x', 'X']) {
-                        Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                        None => n.parse().ok(),
-                    }
-                    .and_then(char::from_u32)
-                }),
-            };
-            match decoded {
-                Some(c) => {
-                    out.push(c);
-                    rest = &rest[end + 1..];
-                }
-                None => {
-                    out.push('&');
-                    rest = &rest[1..];
-                }
+    // Ignore formatting between elements, but preserve whitespace inside strings.
+    fn next<'a>(reader: &mut Reader<&'a [u8]>) -> Result<Event<'a>, Error> {
+        loop {
+            match reader.read_event().map_err(bad)? {
+                Event::Decl(_) | Event::DocType(_) | Event::PI(_) | Event::Comment(_) => {}
+                Event::Text(text) if text.iter().all(u8::is_ascii_whitespace) => {}
+                event => return Ok(event),
             }
         }
-        out.push_str(rest);
-        out
+    }
+
+    fn value(reader: &mut Reader<&[u8]>, start: Event<'_>, depth: usize) -> Result<Value, Error> {
+        if depth > MAX_DEPTH {
+            return Err(bad("a plist nested past sixty-four levels"));
+        }
+        let Event::Start(tag) = start else {
+            return Err(bad("expected a plist value"));
+        };
+        // The XML reader checks that each end tag matches its opening tag.
+        match tag.name().as_ref() {
+            b"dict" => {
+                let mut entries = BTreeMap::new();
+                loop {
+                    match next(reader)? {
+                        Event::End(_) => return Ok(Value::Dictionary(entries)),
+                        Event::Start(key) if key.name().as_ref() == b"key" => {
+                            let key = text(reader)?;
+                            let start = next(reader)?;
+                            entries.insert(key, value(reader, start, depth + 1)?);
+                        }
+                        _ => return Err(bad("expected a dictionary key")),
+                    }
+                }
+            }
+            b"array" => {
+                let mut items = Vec::new();
+                loop {
+                    let start = next(reader)?;
+                    if matches!(start, Event::End(_)) {
+                        return Ok(Value::Array(items));
+                    }
+                    items.push(value(reader, start, depth + 1)?);
+                }
+            }
+            b"string" => Ok(Value::String(text(reader)?)),
+            b"data" => Ok(Value::Data(base64_decode(&text(reader)?))),
+            b"date" => Ok(Value::Date(parse_date(text(reader)?.trim()).unwrap_or(0.0))),
+            b"integer" => Ok(Value::Integer(text(reader)?.trim().parse().unwrap_or(0))),
+            b"real" => Ok(Value::Real(text(reader)?.trim().parse().unwrap_or(0.0))),
+            b"true" | b"false" if text(reader)?.trim().is_empty() => {
+                Ok(Value::Bool(tag.name().as_ref() == b"true"))
+            }
+            _ => Err(bad(format!("invalid plist element {:?}", tag.name()))),
+        }
+    }
+
+    fn text(reader: &mut Reader<&[u8]>) -> Result<String, Error> {
+        let mut result = String::new();
+        loop {
+            match reader.read_event().map_err(bad)? {
+                Event::End(_) => return Ok(result),
+                Event::Text(body) => result.push_str(&body.decode().map_err(bad)?),
+                Event::CData(body) => result.push_str(&body.decode().map_err(bad)?),
+                Event::Comment(_) | Event::PI(_) => {}
+                Event::GeneralRef(entity) => {
+                    if let Some(ch) = entity.resolve_char_ref().map_err(bad)? {
+                        result.push(ch);
+                    } else {
+                        let name = entity.decode().map_err(bad)?;
+                        result.push_str(
+                            resolve_xml_entity(&name).ok_or_else(|| bad("unknown XML entity"))?,
+                        );
+                    }
+                }
+                _ => return Err(bad("expected text or a closing tag")),
+            }
+        }
     }
 
     /// `2001-01-01T00:00:00Z`, as seconds since that instant.

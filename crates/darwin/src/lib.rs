@@ -95,6 +95,7 @@ pub mod oslog;
 pub mod pam;
 pub mod passthrough;
 pub mod passwd;
+pub mod plist;
 pub mod poll;
 pub mod printf_l;
 pub mod process;
