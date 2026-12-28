@@ -4,10 +4,10 @@
 # from the release crates/prefix/src/specs pins for the rootfs. The hash is the
 # artifact's own, as that release's spec records it.
 let
-  release = 22;
+  release = 23;
   sha256 = {
-    aarch64 = "a8f54effd0776ab622eb01c872a9a2cde0d9f6e06753d0a363cbff38cc7666d7";
-    x86_64 = "20d554c60848744c744c440375864ae287929daada7f677f3e7b0b23cf7e6a2a";
+    aarch64 = "6038b8eed46c03b0dad2ac6ff2fe601747c9963f3288c5e2065a134baf335f96";
+    x86_64 = "028b189c0b5085f82ec4488e18f32df85449b4e812614179bd746423346c965e";
   }.${arch};
   spec = ../crates/prefix/src/specs + "/minidarwin-rootfs-${arch}-r${toString release}.spec.yaml";
 in

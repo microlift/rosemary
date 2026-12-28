@@ -1,0 +1,29 @@
+# minidarwin rootfs spec. Format: docs/rootfs-spec.md
+format: 1
+identity:
+  arch: "x86_64"
+  libsystem: "Libsystem-1356"
+  min_os: "26.0"
+  project: "minidarwin"
+  xnu: "xnu-12377.121.6"
+release:
+  sequence: 23
+  tag: "v23.0.0"
+  commit: "3c65b1225fda0b84df75cc24e61414bd90dba27f"
+  repository: "microlift/minidarwin"
+artifact:
+  name: "minidarwin-rootfs-x86_64-r23.tar.gz"
+  format: "tar+gzip"
+  size: 59622983
+  sha256: "bf0628c43297168c07d4bcc085769ff882c677a4217f464c7c045ca9813e882a"
+  sources:
+    - "https://github.com/microlift/minidarwin/releases/download/v23.0.0/minidarwin-rootfs-x86_64-r23.tar.gz"
+manifest:
+  name: "minidarwin-rootfs-x86_64-r23.manifest.yaml"
+  size: 2092205
+  sha256: "eb366e1099789d984418b564da401cbc816c77ea68b75a15be5d7e6bd06ffe57"
+  tree: "b76082af38cdd4182e71eb9854963f5fb2d3c11edd42e71329db80c43ed1e391"
+  sources:
+    - "https://github.com/microlift/minidarwin/releases/download/v23.0.0/minidarwin-rootfs-x86_64-r23.manifest.yaml"
+verification:
+  policy: "strict"
