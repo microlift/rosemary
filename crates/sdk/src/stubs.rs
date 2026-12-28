@@ -223,22 +223,6 @@ const LIBOBJC: StubOnly = StubOnly {
     ],
 };
 
-const LIBICONV: StubOnly = StubOnly {
-    install_name: "/usr/lib/libiconv.2.dylib",
-    path: "usr/lib/libiconv.tbd",
-    version: Some("7"),
-    targets: BOTH,
-    symbols: &["_iconv", "_iconv_close", "_iconv_open"],
-};
-
-const LIBCURL: StubOnly = StubOnly {
-    install_name: "/usr/lib/libcurl.4.dylib",
-    path: "usr/lib/libcurl.tbd",
-    version: Some("7"),
-    targets: BOTH,
-    symbols: &["_curl_easy_getinfo", "_curl_easy_setopt"],
-};
-
 const HYPERVISOR: StubOnly = StubOnly {
     install_name: "/System/Library/Frameworks/Hypervisor.framework/Versions/A/Hypervisor",
     path: "System/Library/Frameworks/Hypervisor.framework/Hypervisor.tbd",
@@ -293,8 +277,6 @@ pub const STUBS: &[StubOnly] = &[
     LIBSYSTEM_TRACE,
     LIBSYSTEM_SANDBOX,
     LIBOBJC,
-    LIBICONV,
-    LIBCURL,
     HYPERVISOR,
     IOKIT,
     METAL,
