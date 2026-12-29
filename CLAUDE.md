@@ -6,11 +6,11 @@ This file provides guidance to AI agents when working with code in this reposito
 
 Rosemary runs macOS applications across architectures and operating systems. It combines:
 
-* a high-level x86-64 emulator built on the Microlift binary lifter/JIT, and
+* a high-level x86-64 and AArch64 emulator built on the Microlift binary lifter/JIT, and
 * a macOS compatibility layer that reimplements Darwin APIs and Apple frameworks on non-macOS hosts.
 
 Both pieces share one Mach-O loader, runtime, ABI bridge, and framework implementation. There are two execution
-backends: `native` (runs a host-architecture slice directly) and `emulated` (recompiles an x86-64 slice through
+backends: `native` (runs a host-architecture slice directly) and `emulated` (recompiles an x86-64 or arm64 slice through
 Microlift). Rosemary picks `native` automatically when a matching slice exists.
 
 ## Build, test, and run
@@ -139,7 +139,7 @@ and AArch64 ABIs differ enough that bridging isn't attempted — most C++ calls 
 * Unit tests live beside the code (`#[cfg(test)]`); integration tests live in the owning crate's `tests/`
   directory.
 * Name tests for observable behavior, e.g. `resolves_lazy_bind`.
-* Guest fixtures compile at test time with `cc -arch x86_64`; a fixture test skipped for lack of that toolchain
+* Guest fixtures compile at test time with `cc -arch x86_64` or `cc -arch arm64`; a fixture test skipped for lack of that toolchain
   is not equivalent to real coverage — don't treat a green run on such a host as confirming the fixture path.
 * Most LLDB tests need a Mach-O guest and skip on Linux. `lldb_symbolicates_a_published_region` is the exception
   (covers the ELF symbol file) and runs everywhere. On macOS, LLDB tests need

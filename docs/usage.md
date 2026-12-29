@@ -20,7 +20,7 @@ Binaries and apps installed in the prefix take priority over host filesystem pat
 
 ## Compiling ahead of time
 
-The `emulated` backend keeps an on-disk cache of x86-64 code compiled ahead of time
+The `emulated` backend keeps an on-disk cache of guest code compiled ahead of time
 (see `docs/aot.md`). Cached code runs straight from the cache files' own pages, so it
 takes no memory of the process's own, and a region is published only when the run
 first reaches it. A run that finds an image of its program uncached, or that earlier
@@ -119,7 +119,7 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | `ROSEMARY_PROC_TRANSLATED` | `1` | (emulated) Tell an x86-64 guest it runs under Rosetta 2, as on an Apple silicon Mac: `sysctl.proc_translated` reads 1, and the commpage and the process's `P_TRANSLATED` flag say so too. Set to `0` to hide all three, as on an Intel Mac. A program that chooses what to download by architecture, such as Roblox's installer, otherwise fetches an arm64-only build, which an x86-64 host cannot run. |
 | `ROSEMARY_CALL_RETURN` | `0` | Enable Microlift native call return support. Can improve performance in some applications - disabled by default as measurements were inconclusive and it is additional, complex code surface. |
 | `ROSEMARY_SIDE_STACK` | `0` | (emulated, AArch64 hosts) Predict guest returns with the CPU's own return predictor: each guest call is a host `bl` that also records its return address on a per-thread side stack, and each return is a `ret`. Replaces `ROSEMARY_CALL_RETURN` and `ROSEMARY_HOST_FRAMES`. Needs pinned links and link cells. Faster where returns are hard to predict, but slower on many small or deeply nested calls, so it is off by default. With `ROSEMARY_STATS`, also counts how many returns matched, which changes the generated code: take timings without it, and expect a separate code cache. |
-| `ROSEMARY_PINNED_REGS` | host-dependent | (emulated) Replace the entire set of guest registers carried across links. Use comma-separated GPR names, `flags` for lazy flags, and `xmm0` through `xmm15` for vectors. AArch64 defaults to all 16 GPRs and flags, plus all 16 XMM registers in vector mode (`fast` or `all` with NEON) unless host call frames are on. With the full XMM set in numerical order, scalar regions can leave vectors in the context across host calls. To disable XMM pinning alone, use `rsp,rdi,rax,rbp,rsi,rdx,rcx,rbx,r8,r9,r10,r11,r12,r13,r14,r15,flags`. Explicit XMM pinning requires vector mode. An invalid or oversized set disables pinned links. |
+| `ROSEMARY_PINNED_REGS` | host-dependent | (emulated) Replace the entire set of guest registers carried across links. Use comma-separated GPR names, `flags` for lazy flags, and `xmm0` through `xmm15` for vectors. An arm64 guest's registers are `sp`, `x0` through `x30` and `v0` through `v31`. AArch64 defaults to all 16 GPRs and flags, plus all 16 XMM registers in vector mode (`fast` or `all` with NEON) unless host call frames are on. With the full XMM set in numerical order, scalar regions can leave vectors in the context across host calls. To disable XMM pinning alone, use `rsp,rdi,rax,rbp,rsi,rdx,rcx,rbx,r8,r9,r10,r11,r12,r13,r14,r15,flags`. Explicit XMM pinning requires vector mode. An invalid or oversized set disables pinned links. |
 | `ROSEMARY_NO_LAZY_FLAGS` | `0` | (emulated, AArch64 hosts) Carry guest flags across links in the context instead of in three pinned registers holding the operation that last wrote them. Lazy flags are on whenever the host has registers left after pinning all sixteen integer registers. `ROSEMARY_PINNED_REGS` also accepts `flags` to pin them explicitly. |
 | `ROSEMARY_NO_FAULT_STATES` | `0` | (emulated) Stop recording where the guest's registers are at each instruction that can fault. Without the record, a `SIGSEGV` or `SIGBUS` in translated code never reaches the guest's own handler, which runtimes such as Mono and the JVM rely on to raise null-reference exceptions. Expect a separate code cache. |
 | `ROSEMARY_TRACE_GUEST_FAULTS` | `0` | (emulated) Print each memory fault in translated code that is delivered to the guest's handler, with how many registers could not be located. |
@@ -327,7 +327,7 @@ section above.
 Rosemary has two execution modes currently:
 
 * native - which runs the app natively if it has a slice for your CPU
-* emulated - which runs the app under Microlift's x86-64 recompilation.
+* emulated - which recompiles the app's x86-64 or arm64 code through Microlift.
 
 If not specified at the CLI, Rosemary will automatically try to see if there is a slice available in the app for your native architecture and run it without getting Microlift involved. Otherwise, it will check if it has an emulated implementation for the architecture.
 
@@ -339,8 +339,14 @@ If not specified at the CLI, Rosemary will automatically try to see if there is 
   automatically again.
 * `--emulated=x86-64-strict` - every executed Mach-O must have an x86-64 slice; one without
   fails to launch.
+* `--emulated=arm64` and `--emulated=arm64-strict` - the same for arm64 and arm64e slices, for
+  running Apple silicon software on another CPU.
 
-ARM emulation is not supported yet, but the groundwork is laid for it.
+A prefix for arm64 programs is made with `rosemary prefix create --arch aarch64`.
+
+arm64 emulation is newer than x86-64 emulation. It runs command-line programs such as Bash and
+Zsh; an instruction Microlift does not lift stops the program and is named (see Microlift's
+`docs/aarch64.md`).
 
 ## Built-in OpenGL
 
