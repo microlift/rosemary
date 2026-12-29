@@ -2428,9 +2428,27 @@ unsafe extern "C" fn frame_rect_for_content_style(
     frame_for_content(rect, inset_in_frame(receiver, style_mask, false))
 }
 
+/// SDL ignores size requests while maximized. No resize event will correct a
+/// pending frame, and the screen's visible frame can include desktop panels
+/// and host decorations that are outside the drawable.
+fn refit_if_maximized(receiver: Id) -> bool {
+    let window = window_of(receiver);
+    if window.sdl.is_null()
+        || sdl3::video::window_flags(window.sdl) & sdl3::video::flags::MAXIMIZED == 0
+    {
+        return false;
+    }
+    window.size_pending = 0;
+    fit_content_view(receiver);
+    true
+}
+
 unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {
     if is_fullscreen(window_of(receiver).sdl) {
         set_fullscreen_frame(receiver, rect);
+        return;
+    }
+    if refit_if_maximized(receiver) {
         return;
     }
     let rect = host_for_frame(receiver, rect);
@@ -2532,6 +2550,9 @@ unsafe extern "C" fn set_content_size(receiver: Id, _sel: Sel, size: NSSize) {
             height: size.height + inset,
         };
         set_fullscreen_frame(receiver, rect);
+        return;
+    }
+    if refit_if_maximized(receiver) {
         return;
     }
     let window = window_of(receiver);
@@ -3799,6 +3820,9 @@ pub(crate) fn refit_inset(receiver: Id) {
         return;
     }
     window.inset = inset;
+    if refit_if_maximized(receiver) {
+        return;
+    }
     // A full-screen window's size is the screen's: nothing to keep.
     if !is_fullscreen(sdl)
         && let Some((width, height)) = sdl3::video::window_size(sdl)
@@ -5454,6 +5478,56 @@ mod tests {
         assert!(dialog_owner(palette).is_null());
         let bare = made_window(c"NSPanel", style::RESIZABLE);
         assert!(dialog_owner(bare).is_null());
+    }
+
+    #[test]
+    #[ignore = "requires a window manager that maximizes windows"]
+    fn a_maximized_window_keeps_its_host_size_across_titlebar_changes() {
+        let window = made_window(c"NSWindow", style::TITLED | style::RESIZABLE);
+        order_front(window, true);
+        // Ordering can replace the SDL window to apply client decorations.
+        let sdl = window_of(window).sdl;
+        assert!(sdl3::video::maximize_window(sdl));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            crate::event::pump(std::ptr::null_mut());
+            if sdl3::video::window_flags(sdl) & sdl3::video::flags::MAXIMIZED != 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "maximize timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let host = host_frame(window).unwrap();
+        let check_size = || {
+            let actual = unsafe { frame(window, objc::sel::get("frame")) };
+            assert_eq!(
+                actual.size,
+                content_for_frame(host, inset_above_frame(window)).size
+            );
+            let content = crate::view::frame_of(window_of(window).content_view);
+            assert_eq!(
+                content.size,
+                content_for_frame(host, content_inset(window)).size
+            );
+            assert_eq!(window_of(window).size_pending, 0);
+        };
+        let restore = window_of(window).requested;
+        let mut larger = host;
+        larger.size.height += 60.0;
+        for extra in [style::FULL_SIZE_CONTENT, 0] {
+            unsafe {
+                set_style_mask(
+                    window,
+                    objc::sel::get("setStyleMask:"),
+                    style::TITLED | style::RESIZABLE | extra,
+                );
+                set_frame_display(window, objc::sel::get("setFrame:display:"), larger, 1);
+                check_size();
+                set_content_size(window, objc::sel::get("setContentSize:"), larger.size);
+                check_size();
+                assert_eq!(window_of(window).requested, restore);
+            }
+        }
     }
 
     #[test]
