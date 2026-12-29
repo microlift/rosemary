@@ -1,6 +1,5 @@
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{AbiError, FunctionAbi, GuestMemory, Lookup, Result};
+use crate::guest::GuestContext;
 
 pub mod atexit;
 /// Not gated: the callback substitution is this runtime's business on either
@@ -50,11 +49,11 @@ pub mod variadic;
 ///
 /// Takes no name: each one is bound to the symbol it serves by [`bind!`], so a
 /// call neither carries nor re-derives it.
-pub type Shim = fn(&mut RegisterContext, &mut dyn GuestMemory) -> Result<()>;
+pub type Shim = fn(&mut dyn GuestContext, &mut dyn GuestMemory) -> Result<()>;
 
 /// A shim that may also call *into* the guest.
 pub type CallbackShim =
-    fn(&mut RegisterContext, &mut dyn GuestMemory, &dyn crate::abi::Callbacks) -> Result<()>;
+    fn(&mut dyn GuestContext, &mut dyn GuestMemory, &dyn crate::abi::Callbacks) -> Result<()>;
 
 /// A shim that is a C function of its import's own signature.
 ///
@@ -89,7 +88,7 @@ impl Function {
     }
 
     /// Run it at an exit.
-    fn call(self, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    fn call(self, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
         // Asked first so a host with no target refuses by name, as an
         // inlined call never could have been made.
         (self.target)()?;
@@ -133,7 +132,7 @@ pub fn function(symbol: &str) -> Option<Function> {
 macro_rules! bind {
     ($name:literal => $f:path) => {{
         fn bound(
-            ctx: &mut ::microlift::arch::x86_64::context::RegisterContext,
+            ctx: &mut dyn $crate::guest::GuestContext,
             mem: &mut dyn $crate::abi::GuestMemory,
         ) -> $crate::abi::Result<()> {
             $f($name, ctx, mem)
@@ -142,7 +141,7 @@ macro_rules! bind {
     }};
     (callback $name:literal => $f:path) => {{
         fn bound(
-            ctx: &mut ::microlift::arch::x86_64::context::RegisterContext,
+            ctx: &mut dyn $crate::guest::GuestContext,
             mem: &mut dyn $crate::abi::GuestMemory,
             callbacks: &dyn $crate::abi::Callbacks,
         ) -> $crate::abi::Result<()> {
@@ -205,7 +204,7 @@ impl Resolved {
     #[inline]
     pub fn call(
         self,
-        ctx: &mut RegisterContext,
+        ctx: &mut dyn GuestContext,
         mem: &mut dyn GuestMemory,
         callbacks: &dyn crate::abi::Callbacks,
     ) -> Result<()> {
@@ -352,11 +351,6 @@ pub fn is_shimmed(symbol: &str) -> bool {
             | "ioctl"
             | "fcntl"
     )
-}
-
-/// Write the guest's `int` return value.
-pub(crate) fn set_int_return(ctx: &mut RegisterContext, value: i32) {
-    ctx.rax = value as i64 as u64;
 }
 
 /// Report a guest pointer that could not be followed.

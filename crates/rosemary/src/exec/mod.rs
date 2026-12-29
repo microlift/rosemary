@@ -3,7 +3,9 @@ pub mod native;
 use std::sync::OnceLock;
 
 use machish::report::LinkReport;
+use machish::spec::MachSpec;
 
+use crate::guest::Arch;
 use crate::vm::VmError;
 
 pub use native::Native;
@@ -88,8 +90,8 @@ pub trait Execution: Sync {
 /// Which backend runs a program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
-    /// Recompile the guest through microlift.
-    Emulated,
+    /// Recompile a guest for this processor through microlift.
+    Emulated(Arch),
     /// Link it against the host's real dylibs and call it.
     Native,
 }
@@ -102,20 +104,25 @@ impl Engine {
     /// single-slice one take the same path.
     pub fn select(bytes: &[u8]) -> Option<Engine> {
         let slices = machish::fat::slices(bytes).ok()?;
-        if slices.iter().any(native::runnable) {
+        if slices.iter().any(|slice| Engine::Native.accepts(slice)) {
             return Some(Engine::Native);
         }
-        slices.iter().any(emulatable).then_some(Engine::Emulated)
+        Self::emulating(bytes)
+    }
+
+    /// The emulated backend for one of `bytes`' slices, if there is one for any of them.
+    pub fn emulating(bytes: &[u8]) -> Option<Engine> {
+        let slices = machish::fat::slices(bytes).ok()?;
+        [Arch::X86_64, Arch::Arm64]
+            .map(Engine::Emulated)
+            .into_iter()
+            .find(|engine| slices.iter().any(|slice| engine.accepts(slice)))
     }
 
     /// Why this backend cannot run `bytes`, as a sentence naming what was found.
     pub fn refusal(self, bytes: &[u8]) -> Option<String> {
         let slices = machish::fat::slices(bytes).ok()?;
-        let accepts: fn(&machish::fat::Slice) -> bool = match self {
-            Engine::Native => native::runnable,
-            Engine::Emulated => emulatable,
-        };
-        if slices.iter().any(accepts) {
+        if slices.iter().any(|slice| self.accepts(slice)) {
             return None;
         }
         if self == Engine::Native
@@ -137,7 +144,7 @@ impl Engine {
 
     pub fn name(self) -> &'static str {
         match self {
-            Engine::Emulated => "emulated",
+            Engine::Emulated(_) => "emulated",
             Engine::Native => "native",
         }
     }
@@ -145,18 +152,55 @@ impl Engine {
     /// What a slice would have to be for this backend to take it.
     fn wants(self) -> &'static str {
         match self {
-            Engine::Emulated => "an x86-64 slice",
+            Engine::Emulated(Arch::X86_64) => "an x86-64 slice",
+            Engine::Emulated(Arch::Arm64) => "an arm64 or arm64e slice",
             Engine::Native if cfg!(target_arch = "aarch64") => "an arm64 or arm64e slice",
             Engine::Native => "an x86-64 slice",
         }
     }
+
+    /// The processor its guests are built for.
+    pub fn arch(self) -> Arch {
+        match self {
+            Engine::Emulated(arch) => arch,
+            Engine::Native if cfg!(target_arch = "aarch64") => Arch::Arm64,
+            Engine::Native => Arch::X86_64,
+        }
+    }
+
+    /// Whether this backend can run `slice`.
+    fn accepts(self, slice: &machish::fat::Slice) -> bool {
+        // On aarch64 Linux Darwin arm64 code reads `TPIDRRO_EL0`, which Linux does not
+        // let userspace write, so native needs Rosemary's kernel module loaded.
+        (self != Engine::Native || darwin::tls::can_enter_darwin())
+            && with_spec!(self, spec => takes(spec, slice))
+    }
 }
 
-/// Whether the lifter can recompile this slice.
-fn emulatable(slice: &machish::fat::Slice) -> bool {
-    use machish::spec::MachSpec;
-    slice.cputype == machish::spec::constants::CPU_TYPE_X86_64
-        && machish::spec::arch::X86_64.accepts_subtype(slice.cpusubtype)
+/// Run `$body` with `$spec` the Mach-O flavor `$engine`'s images are loaded as.
+macro_rules! with_spec {
+    ($engine:expr, $spec:ident => $body:expr) => {
+        match $engine {
+            $crate::exec::Engine::Native => {
+                let $spec = $crate::exec::native::HOST_SPEC;
+                $body
+            }
+            $crate::exec::Engine::Emulated($crate::guest::Arch::X86_64) => {
+                let $spec = ::machish::spec::arch::X86_64;
+                $body
+            }
+            $crate::exec::Engine::Emulated($crate::guest::Arch::Arm64) => {
+                let $spec = ::machish::spec::arch::Arm64;
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_spec;
+
+/// Whether an image of flavor `S` may be this slice.
+fn takes<S: MachSpec>(spec: S, slice: &machish::fat::Slice) -> bool {
+    slice.cputype == S::CPU_TYPE && spec.accepts_subtype(slice.cpusubtype)
 }
 
 /// A slice as a person would name it, `arm64e` included.

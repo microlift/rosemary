@@ -1,11 +1,9 @@
 use core::ffi::c_void;
 
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{Callbacks, GuestMemory, Result};
+use crate::guest::GuestContext;
 
 use super::host::builtin_or_host;
-use super::set_int_return;
 use crate::shims::bind;
 
 /// `kern_return_t IOServiceAddMatchingNotification( IONotificationPortRef, const
@@ -21,7 +19,7 @@ type AddMatchingNotificationFn = unsafe extern "C" fn(
 
 fn add_matching_notification(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     _mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
@@ -30,18 +28,18 @@ fn add_matching_notification(
     let host = unsafe { core::mem::transmute::<u64, AddMatchingNotificationFn>(address) };
 
     // The callback is the fourth argument.
-    let callback = callbacks.substitute(symbol, ctx.rcx)?;
+    let callback = callbacks.substitute(symbol, ctx.arg(3))?;
     let status = unsafe {
         host(
-            ctx.rdi as *mut c_void,
-            ctx.rsi as *const c_void,
-            ctx.rdx as *const c_void,
+            ctx.arg(0) as *mut c_void,
+            ctx.arg(1) as *const c_void,
+            ctx.arg(2) as *const c_void,
             callback as *mut c_void,
-            ctx.r8 as *mut c_void,
-            ctx.r9 as *mut u32,
+            ctx.arg(4) as *mut c_void,
+            ctx.arg(5) as *mut u32,
         )
     };
-    set_int_return(ctx, status);
+    ctx.set_int_ret(status);
     Ok(())
 }
 
@@ -84,7 +82,7 @@ type DispatchCalloutFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_v
 /// something it can call.
 fn dispatch_callout_from_message(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
@@ -92,8 +90,8 @@ fn dispatch_callout_from_message(
     // SAFETY: the declaration from IOKitLib.h, resolved by name.
     let host = unsafe { core::mem::transmute::<u64, DispatchCalloutFn>(address) };
 
-    let size = mem.read_u32(ctx.rsi + MSGH_SIZE as u64, symbol)? as usize;
-    let mut message = mem.read_bytes(ctx.rsi, size.max(HEADER_SIZE), symbol)?;
+    let size = mem.read_u32(ctx.arg(1) + MSGH_SIZE as u64, symbol)? as usize;
+    let mut message = mem.read_bytes(ctx.arg(1), size.max(HEADER_SIZE), symbol)?;
     let Some(slot) = callout_slot(&message) else {
         return Ok(());
     };
@@ -103,9 +101,9 @@ fn dispatch_callout_from_message(
     // SAFETY: a whole message, which the host reads and does not keep.
     unsafe {
         host(
-            ctx.rdi as *mut c_void,
+            ctx.arg(0) as *mut c_void,
             message.as_mut_ptr().cast(),
-            ctx.rdx as *mut c_void,
+            ctx.arg(2) as *mut c_void,
         )
     };
     Ok(())

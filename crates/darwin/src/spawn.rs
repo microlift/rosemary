@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::signal::signal_to_host;
+pub use crate::sysctl::GuestArch;
 
 // All supported hosts export these; `libc` omits declarations on some of them.
 #[cfg(windows)]
@@ -306,29 +307,46 @@ unsafe fn argv_of(argv: *const *const c_char) -> Vec<CString> {
 
 /// How an explicitly emulated process treats the Mach-Os it executes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Emulation {
-    /// As Rosetta 2 does: a child prefers its x86-64 slice, and one without
-    /// any runs natively.
-    X86_64,
-    /// A child must have an x86-64 slice.
-    X86_64Strict,
+pub struct Emulation {
+    /// The slice a child runs, when it has one.
+    pub arch: GuestArch,
+    /// Whether a child without that slice is refused. Otherwise it runs as if nothing
+    /// had been asked for, as an arm64-only child of a Rosetta 2 process does.
+    pub strict: bool,
 }
 
 impl Emulation {
-    /// The driver option that requests this mode.
-    pub const fn option(self) -> &'static CStr {
-        match self {
-            Emulation::X86_64 => c"--emulated=x86-64",
-            Emulation::X86_64Strict => c"--emulated=x86-64-strict",
+    pub const ALL: [Emulation; 4] = [
+        Emulation::new(GuestArch::X86_64, false),
+        Emulation::new(GuestArch::X86_64, true),
+        Emulation::new(GuestArch::Arm64, false),
+        Emulation::new(GuestArch::Arm64, true),
+    ];
+
+    pub const fn new(arch: GuestArch, strict: bool) -> Self {
+        Emulation { arch, strict }
+    }
+
+    /// The driver's name for this mode, which `--emulated=` takes.
+    pub const fn name(self) -> &'static str {
+        match (self.arch, self.strict) {
+            (GuestArch::X86_64, false) => "x86-64",
+            (GuestArch::X86_64, true) => "x86-64-strict",
+            (GuestArch::Arm64, false) => "arm64",
+            (GuestArch::Arm64, true) => "arm64-strict",
         }
+    }
+
+    /// The driver option that requests this mode.
+    fn option(self) -> CString {
+        CString::new(format!("--emulated={}", self.name())).expect("a name without a NUL")
     }
 }
 
-const NOT_EMULATED: u8 = 0;
-const EMULATED_X86_64: u8 = 1;
-const EMULATED_X86_64_STRICT: u8 = 2;
+const NOT_EMULATED: u8 = u8::MAX;
 
-/// The emulation the driver explicitly requested for this process.
+/// The emulation the driver explicitly requested for this process, as its place in
+/// [`Emulation::ALL`].
 static EMULATION: AtomicU8 = AtomicU8::new(NOT_EMULATED);
 
 /// Preserve an explicit `--emulated` choice in child Rosemary launches.
@@ -337,20 +355,13 @@ static EMULATION: AtomicU8 = AtomicU8::new(NOT_EMULATED);
 /// is emulated: automatic backend selection, and a native process an
 /// emulated parent started, stay automatic for children.
 pub fn set_emulation(emulation: Option<Emulation>) {
-    let value = match emulation {
-        None => NOT_EMULATED,
-        Some(Emulation::X86_64) => EMULATED_X86_64,
-        Some(Emulation::X86_64Strict) => EMULATED_X86_64_STRICT,
-    };
-    EMULATION.store(value, Ordering::Relaxed);
+    let place = emulation.and_then(|e| Emulation::ALL.iter().position(|&known| known == e));
+    EMULATION.store(place.map_or(NOT_EMULATED, |n| n as u8), Ordering::Relaxed);
 }
 
 fn emulation() -> Option<Emulation> {
-    match EMULATION.load(Ordering::Relaxed) {
-        EMULATED_X86_64 => Some(Emulation::X86_64),
-        EMULATED_X86_64_STRICT => Some(Emulation::X86_64Strict),
-        _ => None,
-    }
+    let place = EMULATION.load(Ordering::Relaxed);
+    Emulation::ALL.get(usize::from(place)).copied()
 }
 
 /// The runtime's arguments for a child, without the guest's `argv[0]`.
@@ -362,7 +373,7 @@ fn runtime_argv(
 ) -> Vec<CString> {
     let mut rewritten = vec![runtime.to_owned(), c"run".to_owned()];
     if let Some(emulation) = emulation {
-        rewritten.push(emulation.option().to_owned());
+        rewritten.push(emulation.option());
     }
     rewritten.push(path.to_owned());
     rewritten.extend(argv.iter().skip(1).cloned());
@@ -1695,7 +1706,7 @@ mod tests {
                 c"rosemary",
                 c"/guest/helper",
                 &argv,
-                Some(Emulation::X86_64Strict)
+                Some(Emulation::new(GuestArch::X86_64, true))
             ),
             [
                 c"rosemary",

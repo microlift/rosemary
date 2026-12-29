@@ -61,6 +61,14 @@ pub enum GuestArch {
 }
 
 impl GuestArch {
+    /// The architecture as this runtime's options and files spell it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            GuestArch::X86_64 => "x86-64",
+            GuestArch::Arm64 => "arm64",
+        }
+    }
+
     /// `hw.machine`, which is what `uname -m` prints.
     fn machine(self) -> &'static str {
         match self {

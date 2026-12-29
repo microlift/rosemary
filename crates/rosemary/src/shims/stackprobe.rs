@@ -1,28 +1,37 @@
+use microlift::arch::aarch64::context::Aarch64RegisterContext;
 use microlift::arch::x86_64::context::RegisterContext;
 
 use super::bad_pointer;
 use crate::abi::{GuestMemory, Result};
+use crate::guest::{Arch, Guest, GuestContext};
 use crate::shims::bind;
 
 const GUEST_PAGE: u64 = 4096;
 
-/// Probe the pages the guest will occupy after its following `sub rsp, rax`.
+/// Where compilers leave the size of the frame an arm64 function is about to make.
+const ARM64_SIZE: usize = 9;
+
+/// Probe the pages the guest will occupy once it moves its stack pointer down, by `rax`
+/// on x86-64. Every register is the caller's still, and none may change.
 ///
 /// Reading is sufficient.
-pub fn chkstk(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let size = ctx.rax;
+pub fn chkstk(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let size = match ctx.arch() {
+        Arch::X86_64 => RegisterContext::of(ctx).rax,
+        Arch::Arm64 => Aarch64RegisterContext::of(ctx).x[ARM64_SIZE],
+    };
     if size == 0 {
         return Ok(());
     }
 
     let mut distance = GUEST_PAGE;
     while distance < size {
-        probe_at(symbol, ctx.rsp, distance, mem)?;
+        probe_at(symbol, ctx.sp(), distance, mem)?;
         distance = distance
             .checked_add(GUEST_PAGE)
-            .ok_or_else(|| bad_pointer(symbol, ctx.rsp))?;
+            .ok_or_else(|| bad_pointer(symbol, ctx.sp()))?;
     }
-    probe_at(symbol, ctx.rsp, size, mem)
+    probe_at(symbol, ctx.sp(), size, mem)
 }
 
 fn probe_at(symbol: &str, rsp: u64, distance: u64, mem: &mut dyn GuestMemory) -> Result<()> {
@@ -37,7 +46,9 @@ fn probe_at(symbol: &str, rsp: u64, distance: u64, mem: &mut dyn GuestMemory) ->
 pub type Shim = crate::shims::Shim;
 
 pub fn shim_for(name: &str) -> Option<Shim> {
-    (name == "___chkstk_darwin").then_some(bind!("___chkstk_darwin" => chkstk))
+    // arm64 compilers name it with one underscore fewer.
+    matches!(name, "___chkstk_darwin" | "__chkstk_darwin")
+        .then_some(bind!("___chkstk_darwin" => chkstk))
 }
 
 #[cfg(test)]
@@ -71,6 +82,17 @@ mod tests {
         let mut mem = Memory { reads: mem_reads };
         chkstk("___chkstk_darwin", &mut ctx, &mut mem).expect("mapped guest stack");
         assert_eq!(ctx.rax, 8192);
+        assert_eq!(&*mem.reads.borrow(), &[0x1f000, 0x1e000]);
+    }
+
+    #[test]
+    fn an_arm64_frame_is_as_large_as_x9_says() {
+        let mut ctx = Aarch64RegisterContext::new();
+        ctx.x[ARM64_SIZE] = 8192;
+        ctx.sp = 0x20_000;
+        let reads = std::cell::RefCell::new(Vec::new());
+        let mut mem = Memory { reads };
+        chkstk("___chkstk_darwin", &mut ctx, &mut mem).expect("mapped guest stack");
         assert_eq!(&*mem.reads.borrow(), &[0x1f000, 0x1e000]);
     }
 }

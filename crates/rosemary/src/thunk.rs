@@ -12,12 +12,13 @@ use cranelift_codegen::ir::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
-use microlift::arch::x86_64::context::RegisterContext;
 use microlift::backend::CraneliftBackend;
+use microlift::core::aggregate::{Layout, Place, Where};
 use microlift::os::get_host_calling_conv;
 
 use crate::abi::ArgType as T;
-use crate::abi::aggregate::{Aggregate, Eightbyte, GuestClass, HostClass, Shape};
+use crate::abi::aggregate::{Aggregate, Eightbyte, HostClass, Shape};
+use crate::guest::{Guest, GuestContext, VECTOR_ARGS, with_guest};
 use crate::vm::{Vm, VmError};
 
 /// The result slot a trampoline gives [`typed_entry`] to fill: four doubles, the
@@ -30,9 +31,9 @@ const RESULT_BYTES: usize = 32;
 const INDIRECT_BY_POINTER: bool = cfg!(any(target_arch = "aarch64", windows));
 
 /// Integer argument registers the guest's convention uses.
-const GUEST_INT_ARGS: usize = 6;
-/// Vector argument registers the guest's convention uses.
-const GUEST_FP_ARGS: usize = 8;
+fn int_args() -> usize {
+    with_guest!(C => C::new().int_arg_count())
+}
 
 /// One compiled trampoline.
 pub struct Thunk {
@@ -249,6 +250,8 @@ pub struct ThunkSignature {
     /// How each parameter arrives from the *host*, flattened to the scalars the
     /// trampoline's own signature declares.
     host_leaves: Vec<Vec<T>>,
+    /// Where the guest's convention puts them.
+    guest: Layout,
 }
 
 /// Why a callback's shape cannot be carried, in the register a refusal uses.
@@ -305,14 +308,23 @@ impl ThunkSignature {
             if cfg!(target_arch = "aarch64") {
                 return Err("returns an aggregate too large for AAPCS64's registers");
             }
-            if agg.size > RESULT_BYTES {
-                return Err("returns an aggregate larger than this runtime buffers");
-            }
         }
+        if let Some(Shape::Struct(agg)) = &returns
+            && agg.size > RESULT_BYTES
+        {
+            return Err("returns an aggregate larger than this runtime buffers");
+        }
+        let result = returns.clone().unwrap_or(Shape::Scalar(T::None));
+        let shapes: Vec<Shape> = std::iter::once(result)
+            .chain(params.iter().cloned())
+            .collect();
+        let guest = crate::abi::marshal::guest_layout(&shapes)
+            .ok_or("the guest ABI cannot place its arguments")?;
         Ok(ThunkSignature {
             params,
             returns,
             host_leaves,
+            guest,
         })
     }
 
@@ -450,8 +462,8 @@ fn copy_out(
 /// Compile a trampoline that re-enters the guest at `guest_va`, placing arguments by
 /// `signature` rather than by the generic shape.
 ///
-/// The generic thunk takes six integer and eight floating-point registers because it
-/// has no types to work from.
+/// The generic thunk takes every argument register the guest has because it has no types
+/// to work from.
 pub(crate) fn build_typed(guest_va: u64, signature: ThunkSignature) -> Result<Thunk, VmError> {
     build_typed_with_entry(
         guest_va,
@@ -793,11 +805,11 @@ fn typed_function(
     Ok((func, register))
 }
 
-/// The generic trampoline: six integer and eight floating-point arguments, since a
-/// bare function pointer says nothing about its own shape.
+/// The generic trampoline: as many arguments as the guest has registers for, since a bare
+/// function pointer says nothing about its own shape.
 ///
 /// FIXME (ACCURACY): Windows gives a floating-point argument its position's register,
-/// so the eight declared here are only what followed six integers. A callback that takes
+/// so the eight declared here are only what followed the integers. A callback that takes
 /// one sooner needs a [`ThunkSignature`].
 ///
 /// As for
@@ -805,12 +817,13 @@ fn typed_function(
 /// register is left for the guest address.
 fn generic_function(guest: GuestAddress) -> Result<(Function, Option<usize>), String> {
     let conv = get_host_calling_conv();
+    let int_args = int_args();
 
     let mut sig = Signature::new(conv);
-    for _ in 0..GUEST_INT_ARGS {
+    for _ in 0..int_args {
         sig.params.push(AbiParam::new(types::I64));
     }
-    for _ in 0..GUEST_FP_ARGS {
+    for _ in 0..VECTOR_ARGS {
         sig.params.push(AbiParam::new(types::F64));
     }
     let Ok(register) = declare_guest(&mut sig, guest) else {
@@ -827,12 +840,12 @@ fn generic_function(guest: GuestAddress) -> Result<(Function, Option<usize>), St
 
     let ints = b.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
-        (GUEST_INT_ARGS * 8) as u32,
+        (int_args * 8) as u32,
         3,
     ));
     let floats = b.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
-        (GUEST_FP_ARGS * 8) as u32,
+        (VECTOR_ARGS * 8) as u32,
         3,
     ));
 
@@ -842,15 +855,10 @@ fn generic_function(guest: GuestAddress) -> Result<(Function, Option<usize>), St
     b.seal_block(entry);
 
     let params: Vec<_> = b.block_params(entry).to_vec();
-    for (i, &v) in params.iter().take(GUEST_INT_ARGS).enumerate() {
+    for (i, &v) in params.iter().take(int_args).enumerate() {
         b.ins().stack_store(ptr, v, ints, (i * 8) as i32);
     }
-    for (i, &v) in params
-        .iter()
-        .skip(GUEST_INT_ARGS)
-        .take(GUEST_FP_ARGS)
-        .enumerate()
-    {
+    for (i, &v) in params.iter().skip(int_args).take(VECTOR_ARGS).enumerate() {
         b.ins().stack_store(ptr, v, floats, (i * 8) as i32);
     }
 
@@ -877,71 +885,60 @@ fn generic_function(guest: GuestAddress) -> Result<(Function, Option<usize>), St
     Ok((func, register))
 }
 
-/// The guest's argument registers, being filled.
-///
-/// SysV AMD64 allocates them in declaration order and - the rule that matters for
-/// aggregates - moves the *whole* aggregate to memory if the registers it needs are not
-/// all still free.
-#[derive(Default)]
+/// The registers and stack a guest function is called with.
 struct GuestArgs {
     ints: Vec<u64>,
-    sse: Vec<u64>,
+    fps: Vec<u64>,
+    /// Where it is to leave a result, if the convention has a register for that alone.
+    indirect_result: Option<u64>,
     stack: Vec<u8>,
+    /// Aggregates it is given the addresses of.
+    copies: Vec<Vec<u64>>,
 }
 
 impl GuestArgs {
-    fn push_int(&mut self, v: u64) {
-        match self.ints.len() < GUEST_INT_ARGS {
-            true => self.ints.push(v),
-            false => self.stack.extend_from_slice(&v.to_le_bytes()),
+    fn put(&mut self, at: Where, word: u64) {
+        match at {
+            // Both conventions hand registers of a class out in order.
+            Where::Int(_) => self.ints.push(word),
+            Where::Fp(_) => self.fps.push(word),
+            Where::IndirectResult => self.indirect_result = Some(word),
+            Where::Stack(offset) => self.put_bytes(offset, &word.to_le_bytes()),
         }
     }
 
-    fn push_sse(&mut self, bits: u64) {
-        match self.sse.len() < GUEST_FP_ARGS {
-            true => self.sse.push(bits),
-            false => self.stack.extend_from_slice(&bits.to_le_bytes()),
-        }
+    /// Store as much of `bytes` as the stack area holds. What a narrow argument's word
+    /// has past its own slot, the next argument covers.
+    fn put_bytes(&mut self, offset: u64, bytes: &[u8]) {
+        let area = &mut self.stack[offset as usize..];
+        let len = bytes.len().min(area.len());
+        area[..len].copy_from_slice(&bytes[..len]);
     }
 
-    /// Place an aggregate whose bytes are `raw`, by SysV's classification.
-    fn push_aggregate(&mut self, agg: &Aggregate, raw: &[u8]) {
-        let eightbytes = |raw: &[u8], i: usize| {
-            let mut word = [0u8; 8];
-            let start = i * 8;
-            let take = raw.len().saturating_sub(start).min(8);
-            word[..take].copy_from_slice(&raw[start..start + take]);
-            u64::from_le_bytes(word)
-        };
-        match agg.guest_class() {
-            GuestClass::Registers(classes) => {
-                let wanted_int = classes.iter().filter(|c| **c == Eightbyte::Integer).count();
-                let wanted_sse = classes.len() - wanted_int;
-                // All or nothing: see the type note.
-                if self.ints.len() + wanted_int <= GUEST_INT_ARGS
-                    && self.sse.len() + wanted_sse <= GUEST_FP_ARGS
-                {
-                    for (i, class) in classes.iter().enumerate() {
-                        let word = eightbytes(raw, i);
-                        match class {
-                            Eightbyte::Integer => self.ints.push(word),
-                            Eightbyte::Sse => self.sse.push(word),
-                        }
-                    }
-                    return;
+    /// Place an aggregate whose bytes are `raw`.
+    fn put_aggregate(&mut self, place: &Place, raw: &[u8]) {
+        match place {
+            Place::Parts { at, width } => {
+                for (part, at) in raw.chunks(*width).zip(at) {
+                    self.put(*at, word_of(part));
                 }
             }
-            GuestClass::Memory => {}
-        }
-        // On the stack, eight-byte aligned, padded to a whole number of words.
-        while !self.stack.len().is_multiple_of(8) {
-            self.stack.push(0);
-        }
-        self.stack.extend_from_slice(raw);
-        while !self.stack.len().is_multiple_of(8) {
-            self.stack.push(0);
+            Place::Memory { offset, .. } => self.put_bytes(*offset, raw),
+            Place::Pointer(at) => {
+                let copy: Vec<u64> = raw.chunks(8).map(word_of).collect();
+                self.put(*at, copy.as_ptr() as usize as u64);
+                self.copies.push(copy);
+            }
+            Place::Scalar(_) => unreachable!("an aggregate"),
         }
     }
+}
+
+/// At most eight bytes as a word, with zeros above them.
+fn word_of(bytes: &[u8]) -> u64 {
+    let mut word = [0u8; 8];
+    word[..bytes.len()].copy_from_slice(bytes);
+    u64::from_le_bytes(word)
 }
 
 /// Rebuild an aggregate's bytes from the scalars the host's convention delivered.
@@ -1004,69 +1001,60 @@ fn guest_arguments(
     spill: &[u64],
     result_buffer: &mut [u8; RESULT_BYTES],
 ) -> Result<GuestArgs, Unsupported> {
-    let mut args = GuestArgs::default();
-    if let Some(Shape::Struct(agg)) = signature.returns.as_ref()
-        && agg.guest_class() == GuestClass::Memory
-    {
-        if agg.size > RESULT_BYTES {
-            return Err("an aggregate return larger than this runtime buffers");
-        }
+    let mut args = GuestArgs {
+        ints: Vec::new(),
+        fps: Vec::new(),
+        indirect_result: None,
+        stack: vec![0; signature.guest.stack as usize],
+        copies: Vec::new(),
+    };
+    if let Place::Pointer(at) = signature.guest.result {
         // The shared guest/host address space lets a guest return into this
         // local as though the caller had passed a hidden sret pointer.
-        args.push_int(result_buffer.as_mut_ptr() as usize as u64);
+        args.put(at, result_buffer.as_mut_ptr() as usize as u64);
     }
     let mut at = 0usize;
-    for (shape, leaves) in signature.params.iter().zip(&signature.host_leaves) {
+    let parameters = signature.params.iter().zip(&signature.host_leaves);
+    for ((shape, leaves), place) in parameters.zip(&signature.guest.places) {
         let words = spill
             .get(at..at + leaves.len())
             .ok_or("fewer spilled words than the signature describes")?;
         at += leaves.len();
-        match shape {
-            Shape::Scalar(t) if crate::abi::aggregate::is_fp(*t) => args.push_sse(words[0]),
-            Shape::Scalar(_) => args.push_int(words[0]),
-            Shape::Struct(agg) => {
-                let host = agg.host_class()?;
-                let raw = reassemble(agg, host, words);
-                args.push_aggregate(agg, &raw);
+        match (shape, place) {
+            (Shape::Scalar(ty), Place::Scalar(at)) => {
+                args.put(*at, crate::abi::marshal::int_arg(*ty, words[0]));
             }
+            (Shape::Struct(agg), place) => {
+                let raw = reassemble(agg, agg.host_class()?, words);
+                args.put_aggregate(place, &raw);
+            }
+            (Shape::Scalar(_), _) => return Err("a scalar placed as an aggregate"),
         }
     }
     Ok(args)
 }
 
-/// The aggregate a returning guest call left behind, as its own bytes.
-///
-/// `buffer` is what a MEMORY-class return was given to fill; for the register
-/// classes it is untouched and the eightbytes come back by class, `rax`/`rdx` for
-/// the integer ones and `xmm0`/`xmm1` for the SSE ones.
-fn returned_aggregate(agg: &Aggregate, regs: &crate::vm::Returned, buffer: &[u8]) -> Vec<u8> {
-    let classes = match agg.guest_class() {
-        GuestClass::Memory => return buffer[..agg.size.min(buffer.len())].to_vec(),
-        GuestClass::Registers(classes) => classes,
+/// The bytes of what a returning guest call left behind. `buffer` is what a result that
+/// does not fit in registers was given to fill.
+fn returned_bytes(
+    signature: &ThunkSignature,
+    regs: &crate::vm::Returned,
+    buffer: &[u8],
+) -> Vec<u8> {
+    let register = |at: &Where| match at {
+        Where::Int(n) => regs.int[*n],
+        Where::Fp(n) => regs.fp[*n],
+        Where::Stack(_) | Where::IndirectResult => unreachable!("a result register"),
     };
-    let mut raw = vec![0u8; classes.len() * 8];
-    let (mut ints, mut sse) = (0usize, 0usize);
-    for (i, class) in classes.iter().enumerate() {
-        let word = match class {
-            Eightbyte::Integer => {
-                ints += 1;
-                match ints {
-                    1 => regs.rax,
-                    _ => regs.rdx,
-                }
-            }
-            Eightbyte::Sse => {
-                sse += 1;
-                match sse {
-                    1 => regs.xmm0,
-                    _ => regs.xmm1,
-                }
-            }
-        };
-        raw[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    match &signature.guest.result {
+        Place::Scalar(at) => register(at).to_le_bytes().to_vec(),
+        Place::Parts { at, width } => at
+            .iter()
+            .flat_map(|at| register(at).to_le_bytes().into_iter().take(*width))
+            .collect(),
+        Place::Pointer(_) => buffer.to_vec(),
+        Place::Memory { .. } => unreachable!("a result"),
     }
-    raw.truncate(agg.size);
-    raw
 }
 
 /// What a typed trampoline calls. Not public: its only legitimate caller is code this
@@ -1112,44 +1100,15 @@ unsafe extern "C" fn typed_entry(
         }
     };
 
-    let mut ctx = RegisterContext::new();
-    for (slot, &v) in [
-        &mut ctx.rdi,
-        &mut ctx.rsi,
-        &mut ctx.rdx,
-        &mut ctx.rcx,
-        &mut ctx.r8,
-        &mut ctx.r9,
-    ]
-    .into_iter()
-    .zip(&args.ints)
-    {
-        *slot = v;
-    }
-    for (i, &bits) in args.sse.iter().enumerate() {
-        ctx.xmm[i][0] = bits;
-    }
-    // `al` is the count of vector registers used, which a variadic callee reads
-    // and a fixed one ignores. Costs nothing and is what the ABI says.
-    ctx.rax = args.sse.len() as u64;
-
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        vm.call_with_stack(guest_va, ctx, &args.stack)
+        with_guest!(C => {
+            let ctx = guest_context::<C>(&args);
+            vm.call_with_stack(guest_va, ctx, &args.stack)
+        })
     }));
     match result {
         Ok(Ok(regs)) => {
-            // Which register holds the answer is the *return type's* question,
-            // not something to infer from the value.
-            let raw = match signature.returns.as_ref() {
-                Some(Shape::Struct(agg)) => returned_aggregate(agg, &regs, &buffer),
-                other => {
-                    let value = match other.and_then(|s| s.scalar()) {
-                        Some(t) if crate::abi::aggregate::is_fp(t) => regs.xmm0,
-                        _ => regs.rax,
-                    };
-                    value.to_le_bytes().to_vec()
-                }
-            };
+            let raw = returned_bytes(signature, &regs, &buffer);
             let n = raw.len().min(RESULT_BYTES);
             // SAFETY: `out` is the calling trampoline's `RESULT_BYTES` slot, and
             // the members it loads sit at the offsets `return_leaves` named -
@@ -1170,6 +1129,26 @@ unsafe extern "C" fn typed_entry(
             },
         ),
     }
+}
+
+/// The registers `args` puts arguments in.
+fn guest_context<C: Guest>(args: &GuestArgs) -> C {
+    let mut ctx = C::new();
+    for (n, &v) in args.ints.iter().enumerate() {
+        ctx.set_arg(n, v);
+    }
+    for (n, &bits) in args.fps.iter().enumerate() {
+        ctx.set_vector(n, [bits, 0]);
+    }
+    if let Some(at) = args.indirect_result {
+        ctx.set_indirect_result(at);
+    }
+    // SysV has a caller say how many vector registers it used, which a variadic callee
+    // reads and a fixed one ignores.
+    if let Some(ctx) = ctx.x86_64_mut() {
+        ctx.rax = args.fps.len() as u64;
+    }
+    ctx
 }
 
 /// The value a thread this runtime started returns from its entry, when its
@@ -1254,29 +1233,27 @@ unsafe extern "C" fn thunk_entry(guest_va: u64, ints: *const u64, floats: *const
     }
 
     // SAFETY: both point at stack slots the calling thunk just filled, sized
-    // `GUEST_INT_ARGS` and `GUEST_FP_ARGS` words by the same code that emits
-    // the call.
+    // `int_args` and `VECTOR_ARGS` words by the same code that emits the call.
     let (ints, floats) = unsafe {
         (
-            std::slice::from_raw_parts(ints, GUEST_INT_ARGS),
-            std::slice::from_raw_parts(floats, GUEST_FP_ARGS),
+            std::slice::from_raw_parts(ints, int_args()),
+            std::slice::from_raw_parts(floats, VECTOR_ARGS),
         )
     };
 
-    let mut ctx = RegisterContext::new();
-    ctx.rdi = ints[0];
-    ctx.rsi = ints[1];
-    ctx.rdx = ints[2];
-    ctx.rcx = ints[3];
-    ctx.r8 = ints[4];
-    ctx.r9 = ints[5];
-    for (i, &f) in floats.iter().enumerate() {
-        // The low half of `xmm_i`, which is where a `double` argument lives.
-        ctx.xmm[i][0] = f.to_bits();
-    }
-
-    match std::panic::catch_unwind(AssertUnwindSafe(|| vm.call_with(guest_va, ctx))) {
-        Ok(Ok(rax)) => rax,
+    let entered = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        with_guest!(C => {
+            let mut ctx = C::new();
+            ctx.set_args(ints);
+            for (n, f) in floats.iter().enumerate() {
+                // The low half, which is where a `double` argument lives.
+                ctx.set_vector(n, [f.to_bits(), 0]);
+            }
+            vm.call_with(guest_va, ctx)
+        })
+    }));
+    match entered {
+        Ok(Ok(value)) => value,
         // A start routine crosses out through this generic thunk too.
         Ok(Err(e)) if let Some(value) = thread_exit_value(&e) => value,
         Ok(Err(e)) => {
@@ -1299,6 +1276,7 @@ unsafe extern "C" fn thunk_entry(guest_va: u64, ints: *const u64, floats: *const
 #[cfg(test)]
 mod callback_abi_tests {
     use super::*;
+    use crate::abi::aggregate::GuestClass;
 
     #[test]
     fn video_toolbox_signature_has_two_indirect_times() {
@@ -1362,8 +1340,9 @@ mod callback_abi_tests {
         ];
         let mut buffer = [0; RESULT_BYTES];
         let guest = guest_arguments(&signature, &spill, &mut buffer).expect("supported ABI");
+        // The third is a signed `int`.
         assert_eq!(guest.ints, spill[..5]);
-        assert!(guest.sse.is_empty());
+        assert!(guest.fps.is_empty());
         let expected: Vec<u8> = first
             .into_iter()
             .chain(second)
@@ -1375,9 +1354,9 @@ mod callback_abi_tests {
 
     #[test]
     fn a_register_after_two_stack_times_keeps_its_guest_slot() {
-        let mut sig = crate::shims::coremedia::decompression_output_signature();
-        sig.params.push(Shape::Scalar(T::UnsignedDoubleword));
-        sig.host_leaves.push(vec![T::UnsignedDoubleword]);
+        let mut params = crate::shims::coremedia::decompression_output_signature().params;
+        params.push(Shape::Scalar(T::UnsignedDoubleword));
+        let sig = ThunkSignature::new(params, None).unwrap();
         let spill = [10, 20, 30, 40, 50, 1, 2, 3, 4, 5, 6, 70];
         let mut buffer = [0; RESULT_BYTES];
         let guest = guest_arguments(&sig, &spill, &mut buffer).unwrap();
@@ -2114,7 +2093,7 @@ mod callback_abi_tests {
         let mut buffer = [0u8; RESULT_BYTES];
         let guest = guest_arguments(&signature, &captured, &mut buffer).unwrap();
         assert_eq!(guest.ints, [0x5e1f, 0xc0de, (-77i64) as u64]);
-        assert!(guest.sse.is_empty());
+        assert!(guest.fps.is_empty());
         let mut expected = Vec::new();
         expected.extend_from_slice(&mixed.a.to_le_bytes());
         expected.extend_from_slice(&mixed.b.to_le_bytes());

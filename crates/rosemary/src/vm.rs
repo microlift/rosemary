@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use machish::memory::{MmapSpace, Regions};
 
-use microlift::arch::x86_64::context::RegisterContext;
 use microlift::core::exit::{ExitReason, TransferKind};
 use static_init::dynamic;
 
 use crate::abi::{AbiError, GuestMemory};
 use crate::cache::CodeCache;
+use crate::guest::{self, Guest, GuestContext, with_guest};
 use crate::program::Program;
 use crate::stack::GuestStack;
 use crate::thread::Redirect;
@@ -96,6 +96,7 @@ fn say(err: &VmError) {
 }
 
 /// How often [`Vm::run_loop`] should report the guest's position, if at all.
+#[inline(always)]
 fn trace_interval() -> Option<u64> {
     #[dynamic]
     static EVERY: Option<u64> = {
@@ -116,7 +117,7 @@ pub struct Transfer {
     pub exit: ExitReason,
     pub code: u32,
     /// The guest stack pointer as the region left it.
-    pub rsp: u64,
+    pub sp: u64,
     /// `pc` as `image+offset`, filled in only on the error path.
     pub at: Option<String>,
 }
@@ -129,22 +130,30 @@ impl fmt::Display for Transfer {
         }
         write!(
             f,
-            " by {} (code {:#x}), rsp {:#x}",
-            self.exit, self.code, self.rsp
+            " by {} (code {:#x}), sp {:#x}",
+            self.exit, self.code, self.sp
         )
     }
 }
 
 /// The registers a returning guest call can have left its answer in.
 ///
-/// SysV AMD64 splits a two-eightbyte aggregate across `rax`/`rdx` and
-/// `xmm0`/`xmm1` by class, so a caller that knows only `rax` cannot read one back.
+/// Both conventions split an aggregate across integer or vector registers by class, so
+/// a caller that knows only the first cannot read one back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Returned {
-    pub rax: u64,
-    pub rdx: u64,
-    pub xmm0: u64,
-    pub xmm1: u64,
+    pub int: [u64; 2],
+    /// The low halves of the vector registers.
+    pub fp: [u64; 4],
+}
+
+impl Returned {
+    fn of(ctx: &impl GuestContext) -> Self {
+        Returned {
+            int: std::array::from_fn(|n| ctx.result(n)),
+            fp: std::array::from_fn(|n| ctx.vector(n)[0]),
+        }
+    }
 }
 
 impl fmt::Display for VmError {
@@ -237,6 +246,14 @@ impl From<AbiError> for VmError {
         VmError::Abi(e)
     }
 }
+
+/// Bytes below the stack pointer that a leaf function may use, in both conventions.
+const RED_ZONE: u64 = 128;
+
+/// What both conventions keep the stack pointer a multiple of at a call.
+const STACK_ALIGNMENT: u64 = 16;
+
+const X86_64_ONLY: &str = "an x86-64 instruction";
 
 /// How many host->guest callbacks may nest before the runtime calls it runaway.
 pub const MAX_DEPTH: usize = 64;
@@ -504,7 +521,7 @@ const _: () = {
 fn note_redirect(
     state: &crate::thread::ThreadState,
     redirect: Redirect,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
 ) {
     if redirect == Redirect::Call {
         state.code().note_call(ctx);
@@ -566,7 +583,10 @@ impl Vm {
 
         // Every `_Thread_local` in the program becomes addressable here, before
         // a line of guest code runs - an initializer may touch one.
-        crate::tls::register(&program.report, crate::exec::Engine::Emulated);
+        crate::tls::register(
+            &program.report,
+            crate::exec::Engine::Emulated(guest::arch()),
+        );
         // Where `@executable_path` points, and where a guest `dlopen` of a bare
         // library name looks.
         crate::dyld::set_executable_path(exe_path, program.report.root().map_or(0, |i| i.slide));
@@ -749,7 +769,7 @@ impl Vm {
         crate::thread::current().map_or((0, 0, 0, 0), |t| t.main_args())
     }
 
-    /// The `rsp` an `LC_UNIXTHREAD` entry point is entered with - the word holding
+    /// The stack pointer an `LC_UNIXTHREAD` entry point is entered with - the word holding
     /// `argc`, with `argv`, `envp` and `apple` laid out above it.
     ///
     /// Same thread restriction as [`Vm::main_args`], and for the same reason.
@@ -757,31 +777,21 @@ impl Vm {
         crate::thread::current().and_then(|t| t.kernel_sp())
     }
 
-    /// Call a guest function with up to six integer arguments, and return whatever it
-    /// leaves in `rax`.
+    /// Call a guest function with integer arguments that all go in registers, and return
+    /// its integer result.
     pub fn call(&self, entry: u64, args: &[u64]) -> Result<u64, VmError> {
-        let mut ctx = RegisterContext::new();
-        let regs = [
-            &mut ctx.rdi,
-            &mut ctx.rsi,
-            &mut ctx.rdx,
-            &mut ctx.rcx,
-            &mut ctx.r8,
-        ];
-        for (slot, &arg) in regs.into_iter().zip(args) {
-            *slot = arg;
-        }
-        if let Some(&sixth) = args.get(5) {
-            ctx.r9 = sixth;
-        }
-        self.call_with(entry, ctx)
+        with_guest!(C => {
+            let mut ctx = C::new();
+            ctx.set_args(args);
+            self.call_with(entry, ctx)
+        })
     }
 
     /// As [`Vm::call`], with the whole initial register context supplied - the
     /// form a thunk needs, since it has floating-point arguments to place too.
     #[inline]
-    pub fn call_with(&self, entry: u64, ctx: RegisterContext) -> Result<u64, VmError> {
-        self.call_with_stack(entry, ctx, &[]).map(|r| r.rax)
+    pub fn call_with<C: Guest>(&self, entry: u64, ctx: C) -> Result<u64, VmError> {
+        self.call_with_stack(entry, ctx, &[]).map(|r| r.int[0])
     }
 
     /// As [`Vm::call_with`], with arguments the guest's ABI puts on its *stack*.
@@ -789,10 +799,10 @@ impl Vm {
     /// Registers alone cannot express every call, and the case that forces this is not
     /// exotic: an aggregate SysV classifies MEMORY travels there.
     #[inline]
-    pub fn call_with_stack(
+    pub fn call_with_stack<C: Guest>(
         &self,
         entry: u64,
-        mut ctx: RegisterContext,
+        ctx: C,
         stack: &[u8],
     ) -> Result<Returned, VmError> {
         // A thread the guest spawned reaches here first, through a thunk, with
@@ -800,48 +810,54 @@ impl Vm {
         let state = crate::thread::ensure()?;
 
         // Below the innermost live frame, past the red zone the guest's ABI
-        // lets a leaf function use without adjusting `rsp`.
-        let top = (state.rsp.get() - 128) & !0xf;
-        // Padded to a multiple of sixteen so the return address below it leaves
-        // the callee at the alignment the ABI promises.
-        let padded = (stack.len() as u64).next_multiple_of(16);
-        let args_at = top - padded;
+        // lets a leaf function use without adjusting its stack pointer.
+        let top = (state.rsp.get() - RED_ZONE) & !(STACK_ALIGNMENT - 1);
+        // Padded so that the callee is entered at the alignment the ABI promises.
+        let args_at = top - (stack.len() as u64).next_multiple_of(STACK_ALIGNMENT);
         if !stack.is_empty() {
             self.view
                 .store(args_at, stack)
                 .map_err(|source| VmError::Stack { source })?;
         }
-        let rsp = args_at - 8;
-        state
-            .store_return(rsp, crate::retstub::address(), &mut &self.view)
-            .map_err(|source| VmError::Stack { source })?;
-        self.enter(state, entry, &mut ctx, rsp)
+        self.jump_with_return(entry, ctx, args_at)
     }
 
-    /// Enter guest code at `entry` with `rsp` exactly as given, and **no return
-    /// address**.
-    pub fn jump_to(
+    /// Enter guest code at `entry` as a call made with the stack pointer at `sp` does,
+    /// and run it until it returns.
+    #[inline]
+    pub(crate) fn jump_with_return<C: Guest>(
         &self,
         entry: u64,
-        mut ctx: RegisterContext,
-        rsp: u64,
+        mut ctx: C,
+        sp: u64,
     ) -> Result<Returned, VmError> {
         let state = crate::thread::ensure()?;
-        self.enter(state, entry, &mut ctx, rsp)
+        ctx.set_sp(sp);
+        state
+            .push_call(&mut ctx, crate::retstub::address(), &mut &self.view)
+            .map_err(|source| VmError::Stack { source })?;
+        self.enter(state, entry, &mut ctx)
     }
 
-    /// Run the guest from `entry` with `rsp`, and service its exits until the entry
-    /// this made is finished.
+    /// Enter guest code at `entry` with the stack pointer exactly as given, and **no
+    /// return address**.
+    pub fn jump_to<C: Guest>(&self, entry: u64, mut ctx: C, sp: u64) -> Result<Returned, VmError> {
+        let state = crate::thread::ensure()?;
+        ctx.set_sp(sp);
+        self.enter(state, entry, &mut ctx)
+    }
+
+    /// Run the guest from `entry` on the stack `ctx` names, and service its exits until
+    /// the entry this made is finished.
     ///
     /// Where the per-entry bookkeeping lives - depth, the published register context,
     /// the `setjmp` identity - so that the two ways in, a call with a return address
-    /// and a jump without one, differ only in who wrote the word at `rsp`.
-    fn enter(
+    /// and a jump without one, differ only in whether there is one.
+    fn enter<C: Guest>(
         &self,
         state: &crate::thread::ThreadState,
         entry: u64,
-        ctx: &mut RegisterContext,
-        rsp: u64,
+        ctx: &mut C,
     ) -> Result<Returned, VmError> {
         if state.depth.get() >= MAX_DEPTH {
             return Err(VmError::TooDeep { pc: entry });
@@ -853,23 +869,22 @@ impl Vm {
         let fp_flags = crate::jit::fp_environment()
             .is_native()
             .then(starnix::fp::take_flags);
-        ctx.rsp = rsp;
-        ctx.rip = entry;
-        // The guest reads thread-specific data off `%gs` without calling
+        ctx.set_pc(entry);
+        // The guest reads thread-specific data off a register without calling
         // anything, so the base has to be right before the first region runs and
         // it is a fact about *this* thread - which is why it is set here, in the
         // one place every entry into guest code passes through, rather than
         // wherever a context happens to be built. See [`crate::thread`].
-        ctx.gs_base = crate::thread::tsd_base();
+        ctx.set_thread_pointer(crate::thread::tsd_base());
         // The two events lifted code services *inline*, by calling the host
         // rather than exiting to it: a `syscall`, and an instruction the
-        // recompiler does not lift. Set here for the reason `gs_base` is - this
+        // recompiler does not lift. Set here for the reason the base is - this
         // is the one place every entry into guest code passes through - and
         // because microlift's own defaults abort rather than return.
-        ctx.callbacks = crate::bridge::callbacks();
+        ctx.set_callbacks();
         // The two tables lifted code reads: the block-link rows a probe hashes into
         // and the ring a `call` pushes its return address onto. Facts about *this
-        // thread*, for the same reason and in the same place as `gs_base`, and set
+        // thread*, for the same reason and in the same place, and set
         // through microlift's own `ThreadLinks::attach` so that a field added to the
         // pair is not a store this crate has to remember to add.
         state.code().attach(ctx);
@@ -878,11 +893,11 @@ impl Vm {
         // through. Read from that entry's own context, which is still the published
         // one here - `publish_context` below is what displaces it.
         let outer = state.published_context();
-        microlift::runtime::ThreadLinks::resume_call_return(ctx, outer);
+        microlift::runtime::ThreadLinks::resume_call_return(ctx as &mut dyn GuestContext, outer);
         state.code().resume_side_stack(ctx, outer);
 
         let saved_rsp = state.rsp.get();
-        state.rsp.set(rsp);
+        state.rsp.set(ctx.sp());
         state.depth.set(state.depth.get() + 1);
         // This entry gets an identity of its own, which `setjmp` records and
         // `longjmp` checks.
@@ -902,31 +917,24 @@ impl Vm {
             starnix::fp::restore_flags(flags);
         }
         state.signals().resume(state, in_host);
-        // Everything but `rax` is read from the context the loop just finished
-        // with, which is where the guest left it.
-        result.map(|rax| Returned {
-            rax,
-            rdx: ctx.rdx,
-            xmm0: ctx.xmm[0][0],
-            xmm1: ctx.xmm[1][0],
-        })
+        result.map(|()| Returned::of(ctx))
     }
 
     /// Enter regions and service exits until the call that started this returns.
-    fn run_loop(
+    fn run_loop<C: Guest>(
         &self,
         state: &crate::thread::ThreadState,
-        ctx: &mut RegisterContext,
-    ) -> Result<u64, VmError> {
+        ctx: &mut C,
+    ) -> Result<(), VmError> {
         // How control left the previous region, kept for exactly one step. It is
-        // what makes a lost `rip` diagnosable: see [`Transfer`].
+        // what makes a lost PC diagnosable: see [`Transfer`].
         let mut from: Option<Transfer> = None;
         let mut ticks: u64 = 0;
         loop {
             if state.signals().waiting() {
                 state.signals().deliver(state);
             }
-            let pc = ctx.rip;
+            let pc = ctx.pc();
 
             // `ROSEMARY_TRACE_PC=n` reports where the guest is every `n` region
             // entries, as `image+offset`.
@@ -947,9 +955,9 @@ impl Vm {
                     // exit it leaves by is the difference between "the guest is
                     // spinning" and "this runtime is".
                     eprintln!(
-                        "rosemary: trace {ticks}: {at} rsp={:#x} import_at={by_site:?} \
+                        "rosemary: trace {ticks}: {at} sp={:#x} import_at={by_site:?} \
                          by_target={by_target:?} from={:?}",
-                        ctx.rsp,
+                        ctx.sp(),
                         from.as_ref().map(|f| (f.exit, f.code, f.pc)),
                     );
                 }
@@ -1003,17 +1011,13 @@ impl Vm {
                         if self.service_site_as(site, ctx, true, Some(state))? != Redirect::None {
                             continue;
                         }
-                        let mut ret = [0u8; 8];
-                        self.view
-                            .read(ctx.rsp, &mut ret)
-                            .map_err(|source| VmError::Stack { source })?;
-                        ctx.rsp = ctx.rsp.wrapping_add(8);
+                        let ret = ctx.return_address(&site.symbol, &self.view)?;
+                        ctx.end_call();
                         state.code().note_return(ctx);
-                        let ret = u64::from_le_bytes(ret);
                         if crate::retstub::is_exit(ret) {
-                            return Ok(ctx.rax);
+                            return Ok(());
                         }
-                        ctx.rip = ret;
+                        ctx.set_pc(ret);
                         continue;
                     }
 
@@ -1049,29 +1053,29 @@ impl Vm {
                     lifted
                 }
             };
-            ctx.rip = pc;
+            ctx.set_pc(pc);
             // Where a region that ends in a `ret`, a jump or a call out of
             // itself looks its own successor up, instead of coming back here to
             // have this loop do it.
-            ctx.link_table = state.code().link_table();
+            ctx.set_link_table(state.code().link_table());
             crate::stats::record_entry(missed);
             let exit = match crate::recover::enter(state, &translation, ctx) {
                 Ok(exit) => exit,
                 Err(fault) => {
-                    state.rsp.set(ctx.rsp);
-                    crate::recover::trace(&fault, ctx.rip);
+                    state.rsp.set(ctx.sp());
+                    crate::recover::trace(&fault, ctx.pc());
                     if !crate::siginfo::fault(self, state, ctx, &fault) {
                         return Err(VmError::Fault {
                             signum: fault.signum,
                             addr: fault.addr,
-                            pc: ctx.rip,
+                            pc: ctx.pc(),
                         });
                     }
                     from = None;
                     continue;
                 }
             };
-            state.rsp.set(ctx.rsp);
+            state.rsp.set(ctx.sp());
             // Reaching here at all is what makes this a probe miss: a linked exit
             // continues in guest code and never comes back to this loop.
             let kind = classify(exit, ctx.exit_code);
@@ -1081,14 +1085,14 @@ impl Vm {
                 pc,
                 exit,
                 code: ctx.exit_code,
-                rsp: ctx.rsp,
+                sp: ctx.sp(),
                 // Left empty here: this runs on every exit, and rendering a name
                 // per exit would be a trace. Filled in where it is reported.
                 at: None,
             });
 
-            if let Some(done) = self.step(state, ctx, exit)? {
-                return Ok(done);
+            if self.step(state, ctx, exit)? {
+                return Ok(());
             }
             if let Some(err) = state.pending.borrow_mut().take() {
                 return Err(err);
@@ -1096,37 +1100,37 @@ impl Vm {
         }
     }
 
-    /// Service one VM exit. `Ok(Some(v))` means the call is finished with `v`.
+    /// Service one VM exit, answering whether the call is finished.
     ///
     /// ## What each arm assumes about the stack
     ///
     /// Microlift leaves the guest stack exactly as the instruction would have.
-    fn step(
+    fn step<C: Guest>(
         &self,
         state: &crate::thread::ThreadState,
-        ctx: &mut RegisterContext,
+        ctx: &mut C,
         exit: ExitReason,
-    ) -> Result<Option<u64>, VmError> {
+    ) -> Result<bool, VmError> {
         match exit {
-            // The guest returned to the stub this VM pushed and executed the
-            // one `int3` there: the function it called is finished.
-            ExitReason::Breakpoint if crate::retstub::is_exit(ctx.rip) => Ok(Some(ctx.rax)),
+            // The guest returned to the stub this VM named as its caller and executed the
+            // one breakpoint there: the function it called is finished.
+            ExitReason::Breakpoint if crate::retstub::is_exit(ctx.pc()) => Ok(true),
 
             // A signal handler returned.
-            ExitReason::Breakpoint if crate::retstub::is_sigreturn(ctx.rip) => {
+            ExitReason::Breakpoint if crate::retstub::is_sigreturn(ctx.pc()) => {
                 crate::siginfo::sigreturn(state, ctx);
-                Ok(None)
+                Ok(false)
             }
 
             // Control fell out of the *bottom* of the region.
-            ExitReason::None => Ok(None),
+            ExitReason::None => Ok(false),
 
             // Control left the region: a jump, a return into a region not yet
             // translated, or a call to one.
             ExitReason::UnknownJump => match TransferKind::try_from(ctx.exit_code) {
                 Ok(TransferKind::DirectCall) => {
-                    ctx.rip = ctx.imported_function_va;
-                    Ok(None)
+                    ctx.set_pc(ctx.imported_function_va);
+                    Ok(false)
                 }
                 // Two of the kinds are not about the guest's control flow at
                 // all - they are the translation saying it cannot serve this
@@ -1135,68 +1139,70 @@ impl Vm {
                 // that address.
                 Ok(TransferKind::RegionTail | TransferKind::NoResumePoint) => {
                     crate::stats::record_tail_exit();
-                    Ok(None)
+                    Ok(false)
                 }
                 // An upgrade replaced the region: the loop catches up and enters the
                 // replacement at the same PC.
-                Ok(TransferKind::Superseded) => Ok(None),
+                Ok(TransferKind::Superseded) => Ok(false),
                 // A tail `jmp` through a register or a memory operand, whose
                 // target may be **one of this runtime's own thunks**.
                 Ok(TransferKind::IndirectJump) => {
-                    if !self.program.is_guest_address(ctx.rip) {
-                        if let Some(guest) = self.guest_behind_thunk(ctx.rip) {
-                            ctx.rip = guest;
+                    if !self.program.is_guest_address(ctx.pc()) {
+                        if let Some(guest) = self.guest_behind_thunk(ctx.pc()) {
+                            ctx.set_pc(guest);
                         }
                     }
-                    Ok(None)
+                    Ok(false)
                 }
-                Ok(_) => Ok(None),
+                Ok(_) => Ok(false),
                 Err(()) => Err(VmError::Trap {
                     reason: exit,
                     code: ctx.exit_code,
-                    pc: ctx.rip,
+                    pc: ctx.pc(),
                 }),
             },
 
             ExitReason::ImportedFunctionCall => {
                 let redirect = self.service_import(ctx.imported_function_va, ctx, Some(state))?;
                 note_redirect(state, redirect, ctx);
-                Ok(None)
+                Ok(false)
             }
 
             ExitReason::IndirectCall => {
                 let redirect = self.dispatch_indirect(ctx, Some(state))?;
                 note_redirect(state, redirect, ctx);
-                Ok(None)
+                Ok(false)
             }
 
             // The guest asked what CPU it is running on.
             ExitReason::Cpuid => {
+                let ctx = ctx.x86_64_mut().expect(X86_64_ONLY);
                 let [eax, ebx, ecx, edx] = darwin::cpu::cpuid(ctx.rax as u32, ctx.rcx as u32);
                 // `CPUID` writes the 32-bit registers, which zero-extend.
                 ctx.rax = eax as u64;
                 ctx.rbx = ebx as u64;
                 ctx.rcx = ecx as u64;
                 ctx.rdx = edx as u64;
-                Ok(None)
+                Ok(false)
             }
 
             // The guest read the time-stamp counter.
             ExitReason::Rdtsc => {
+                let ctx = ctx.x86_64_mut().expect(X86_64_ONLY);
                 let tsc = darwin::cpu::time_stamp_counter();
                 // `RDTSC` writes `edx:eax`, which zero-extend.
                 ctx.rax = tsc & u64::from(u32::MAX);
                 ctx.rdx = tsc >> u32::BITS;
-                Ok(None)
+                Ok(false)
             }
 
             // An instruction that raises a signal, or one nothing here services.
             _ => match crate::siginfo::trap(self, state, ctx, exit) {
-                true => Ok(None),
+                true => Ok(false),
                 false => Err(VmError::Trap {
                     reason: exit,
                     code: ctx.exit_code,
-                    pc: ctx.rip,
+                    pc: ctx.pc(),
                 }),
             },
         }
@@ -1206,7 +1212,7 @@ impl Vm {
     pub(crate) fn service_import(
         &self,
         import_va: u64,
-        ctx: &mut RegisterContext,
+        ctx: &mut dyn GuestContext,
         state: Option<&crate::thread::ThreadState>,
     ) -> Result<Redirect, VmError> {
         let Some(site) = self.program.import_at(import_va) else {
@@ -1219,10 +1225,10 @@ impl Vm {
     }
 
     /// [`Vm::dispatch_indirect`] from a fast-call bridge.
-    pub(crate) fn dispatch_indirect_bridged(
+    pub(crate) fn dispatch_indirect_bridged<C: Guest>(
         &self,
         target: u64,
-        ctx: &mut RegisterContext,
+        ctx: &mut C,
         state: Option<&crate::thread::ThreadState>,
     ) -> Result<Redirect, VmError> {
         // `dispatch_indirect` reads the callee from the context, and microlift
@@ -1235,7 +1241,7 @@ impl Vm {
     fn service_site_as(
         &self,
         site: &crate::program::ImportSite,
-        ctx: &mut RegisterContext,
+        ctx: &mut dyn GuestContext,
         jumped: bool,
         state: Option<&crate::thread::ThreadState>,
     ) -> Result<Redirect, VmError> {
@@ -1272,7 +1278,7 @@ impl Vm {
     fn call_site(
         &self,
         site: &crate::program::ImportSite,
-        ctx: &mut RegisterContext,
+        ctx: &mut dyn GuestContext,
     ) -> Result<(), VmError> {
         // Every question below is a string lookup or a region search whose answer
         // never changes for a site, so it is asked once and kept on the site.
@@ -1290,7 +1296,7 @@ impl Vm {
     /// Continue the guest at `target` as if the import just serviced had tail-called
     /// it, for a shim that must not leave a host frame behind - see
     /// `objc::dispatch::exception_throw`.
-    pub(crate) fn tail_call(&self, target: u64, ctx: &mut RegisterContext) -> Result<(), VmError> {
+    pub(crate) fn tail_call(&self, target: u64, ctx: &mut dyn GuestContext) -> Result<(), VmError> {
         self.transfer_to_guest(target, ctx)
     }
 
@@ -1299,20 +1305,12 @@ impl Vm {
     /// Only meaningful during a slow import: a fast one never synchronizes the
     /// context.
     pub(crate) fn import_return_address(&self) -> Option<u64> {
-        let state = crate::thread::current()?;
-        let ctx = state.published_context()?;
-        // A call exits with `rip` at its resume point; a jump leaves the
-        // return address its caller pushed on the stack.
-        if !state.entered_by_jump() {
-            return Some(ctx.rip);
-        }
-        let mut ret = [0u8; 8];
-        self.view.read(ctx.rsp, &mut ret).ok()?;
-        Some(u64::from_le_bytes(ret))
+        let ctx = crate::thread::current()?.published_context()?;
+        ctx.import_return("<import>", &self.view).ok()
     }
 
     /// Continue the guest at `target`, as the intercepted transfer would have.
-    fn transfer_to_guest(&self, target: u64, ctx: &mut RegisterContext) -> Result<(), VmError> {
+    fn transfer_to_guest(&self, target: u64, ctx: &mut dyn GuestContext) -> Result<(), VmError> {
         let Some(state) = crate::thread::current() else {
             return Err(AbiError::Refused {
                 symbol: format!("<guest import at {target:#x}>"),
@@ -1320,46 +1318,34 @@ impl Vm {
             }
             .into());
         };
-        if !state.entered_by_jump() {
-            let rsp = ctx.rsp.wrapping_sub(8);
-            state
-                .store_return(rsp, ctx.rip, &mut &self.view)
-                .map_err(|source| VmError::Stack { source })?;
-            ctx.rsp = rsp;
-            state.redirect_call();
-        } else {
-            state.redirect();
-        }
-        ctx.rip = target;
-        // The stack pointer moved without an exit reporting it, and `rip` is
-        // now a destination rather than a resume point.
-        state.rsp.set(ctx.rsp);
-        Ok(())
+        state
+            .transfer(ctx, target, &mut &self.view)
+            .map_err(|source| VmError::Stack { source })
     }
 
-    /// Stand in for the `CALL` microlift declined to perform: push `resume` and
-    /// continue at `target`.
+    /// Stand in for the call microlift declined to perform: continue at `target`, which
+    /// returns to `resume`.
     ///
     /// The push is onto this thread's own guest stack, which is one range it already
     /// knows, so `state` is asked before [`GuestView`] is: the general answer is a
     /// binary search over every mapped region, and after the lookups above it became
     /// cheap this was the largest thing left on the path. A guest that has switched
     /// stacks - a fibre, a `makecontext` - answers no and takes the search.
-    fn enter_guest_callee(
+    fn enter_guest_callee<C: Guest>(
         &self,
         target: u64,
         resume: u64,
-        ctx: &mut RegisterContext,
+        ctx: &mut C,
         state: Option<&crate::thread::ThreadState>,
     ) -> Result<(), VmError> {
-        let rsp = ctx.rsp.wrapping_sub(8);
-        match state {
-            Some(state) => state.store_return(rsp, resume, &mut &self.view),
-            None => self.view.store(rsp, &resume.to_le_bytes()),
+        if let Some(slot) = ctx.begin_call(resume) {
+            match state {
+                Some(state) => state.store_return(slot, resume, &mut &self.view),
+                None => self.view.store(slot, &resume.to_le_bytes()),
+            }
+            .map_err(|source| VmError::Stack { source })?;
         }
-        .map_err(|source| VmError::Stack { source })?;
-        ctx.rsp = rsp;
-        ctx.rip = target;
+        ctx.set_pc(target);
         Ok(())
     }
 
@@ -1368,13 +1354,13 @@ impl Vm {
     /// `state` is this thread's, read once by the caller: the fast path needs it for
     /// the cache and the slow one for the redirect flag, and reading it here as well
     /// would be a second `pthread_getspecific` per call.
-    fn dispatch_indirect(
+    fn dispatch_indirect<C: Guest>(
         &self,
-        ctx: &mut RegisterContext,
+        ctx: &mut C,
         state: Option<&crate::thread::ThreadState>,
     ) -> Result<Redirect, VmError> {
         let callee = ctx.imported_function_va;
-        let resume = ctx.rip;
+        let resume = ctx.pc();
 
         // Where this address went last time, which is where it goes now. Ahead of
         // every lookup below because it stands in for all four of them - see
@@ -1718,7 +1704,7 @@ impl Vm {
 
 impl crate::exec::Execution for Vm {
     fn engine(&self) -> crate::exec::Engine {
-        crate::exec::Engine::Emulated
+        crate::exec::Engine::Emulated(guest::arch())
     }
 
     fn report(&self) -> &machish::report::LinkReport {
@@ -1804,7 +1790,7 @@ impl crate::exec::Execution for Vm {
             let sp = self.kernel_sp().expect(
                 "an LC_UNIXTHREAD program starts on the stack its arguments were laid out on",
             );
-            return Ok(self.jump_to(entry, RegisterContext::new(), sp)?.rax);
+            return with_guest!(C => self.jump_to(entry, C::new(), sp)).map(|r| r.int[0]);
         }
         let (argc, argv, envp, apple) = Vm::main_args(self);
         Vm::call(self, entry, &[argc, argv, envp, apple])

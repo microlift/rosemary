@@ -14,8 +14,6 @@ use std::sync::{Arc, Mutex};
 
 use gimli::write::{Address, Dwarf, EndianVec, LineProgram, LineString, Sections, Unit};
 use gimli::{Encoding, Format, LineEncoding, LittleEndian, constants};
-use iced_x86::{Formatter, IntelFormatter};
-use microlift::arch::x86_64::decode::decode_region;
 use microlift::core::srcloc::GuestCodeMap;
 use static_init::dynamic;
 
@@ -434,7 +432,7 @@ fn listing(image: &str, guest_start: u64, guest_end: u64, bytes: &[u8]) -> Optio
                     },
                 )
                 .collect();
-            let path = directory.join(format!("{safe}.x86-64.s"));
+            let path = directory.join(format!("{safe}.{}.s", crate::guest::arch().name()));
             let file = File::create(&path).ok()?;
             listings.images.entry(name.to_string()).or_insert(Listing {
                 path: Arc::new(path),
@@ -454,14 +452,9 @@ fn listing(image: &str, guest_start: u64, guest_end: u64, bytes: &[u8]) -> Optio
     );
     line += 1;
 
-    let mut formatter = IntelFormatter::new();
-    let mut rendered = String::new();
-
-    for instruction in decode_region(bytes, guest_start) {
-        rendered.clear();
-        formatter.format(&instruction, &mut rendered);
-        let _ = writeln!(text, "{:#018x}  {rendered}", instruction.ip());
-        lines.insert(instruction.ip(), line);
+    for (pc, instruction) in crate::region::disassemble(bytes, guest_start) {
+        let _ = writeln!(text, "{pc:#018x}  {instruction}");
+        lines.insert(pc, line);
         line += 1;
     }
 

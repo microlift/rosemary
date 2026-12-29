@@ -1,11 +1,10 @@
 use std::fmt::Write;
 
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{AbiError, GuestMemory, Result};
+use crate::guest::{Arch, GuestContext};
 
-use super::fenv::{ROUND_DOWN, ROUND_UP, ROUNDING_MODES};
-use super::{bad_pointer, set_int_return};
+use super::bad_pointer;
+use super::fenv::{Rounding, rounding};
 
 /// SysV AMD64 integer argument registers, in order.
 const INT_REGS: usize = 6;
@@ -24,7 +23,7 @@ pub struct VarArgs<'a> {
     symbol: &'a str,
     mem: &'a dyn GuestMemory,
     source: Source<'a>,
-    rounding: u16,
+    rounding: Rounding,
     /// How to render `%@`, for a format string that is an `NSString`.
     object: Option<&'a dyn Fn(u64) -> Vec<u8>>,
 }
@@ -35,7 +34,7 @@ enum Source<'a> {
     /// The guest's own registers and stack, as SysV lays them out: how many of
     /// each register file the walk has consumed, and how far down the stack.
     Registers {
-        ctx: &'a RegisterContext,
+        ctx: &'a dyn GuestContext,
         int: usize,
         fp: usize,
         stack: u64,
@@ -44,8 +43,7 @@ enum Source<'a> {
     /// backend, where the two have the same layout because they are the same ABI.
     List(VaList),
     /// AArch64's variadic tail, which Darwin puts entirely on the stack: a
-    /// pointer, and every argument one eight-byte slot. Only the native backend
-    /// produces one.
+    /// pointer, and every argument one eight-byte slot.
     Stack(u64),
 }
 
@@ -55,34 +53,45 @@ impl<'a> VarArgs<'a> {
     /// stream and format, three for `snprintf`.
     pub fn new(
         symbol: &'a str,
-        ctx: &'a RegisterContext,
+        ctx: &'a dyn GuestContext,
         mem: &'a dyn GuestMemory,
         fixed_int: usize,
     ) -> Self {
-        VarArgs {
-            symbol,
-            mem,
-            source: Source::Registers {
+        let source = match ctx.arch() {
+            Arch::X86_64 => Source::Registers {
                 ctx,
                 int: fixed_int,
                 fp: 0,
                 stack: 0,
             },
-            rounding: ctx.fpu_cw & ROUNDING_MODES,
+            Arch::Arm64 => {
+                let named = fixed_int.saturating_sub(ctx.int_arg_count());
+                Source::Stack(ctx.stack_args().wrapping_add(named as u64 * SLOT))
+            }
+        };
+        VarArgs {
+            symbol,
+            mem,
+            source,
+            rounding: rounding(ctx),
             object: None,
         }
     }
 
-    /// Read arguments from the SysV `va_list` at `addr` rather than from the
-    /// register context.
+    /// Read arguments from the guest's `va_list` rather than from the register
+    /// context. `list` is what a `va_list` parameter holds: SysV passes the address of
+    /// the structure, and Darwin's arm64 ABI the address of the next argument.
     pub fn from_list(
         symbol: &'a str,
-        ctx: &RegisterContext,
+        ctx: &dyn GuestContext,
         mem: &'a dyn GuestMemory,
-        addr: u64,
+        list: u64,
     ) -> Result<Self> {
-        let mut args = VarArgs::from_va_list(symbol, mem, addr)?;
-        args.rounding = ctx.fpu_cw & ROUNDING_MODES;
+        let mut args = match ctx.arch() {
+            Arch::X86_64 => VarArgs::from_va_list(symbol, mem, list)?,
+            Arch::Arm64 => VarArgs::from_stack(symbol, mem, list),
+        };
+        args.rounding = rounding(ctx);
         Ok(args)
     }
 
@@ -94,7 +103,7 @@ impl<'a> VarArgs<'a> {
             symbol,
             mem,
             source: Source::List(VaList::read(symbol, mem, addr)?),
-            rounding: 0,
+            rounding: Rounding::Nearest,
             object: None,
         })
     }
@@ -106,7 +115,7 @@ impl<'a> VarArgs<'a> {
             symbol,
             mem,
             source: Source::Stack(ap),
-            rounding: 0,
+            rounding: Rounding::Nearest,
             object: None,
         }
     }
@@ -130,7 +139,7 @@ impl<'a> VarArgs<'a> {
     /// object's description.
     pub fn with_objects(
         symbol: &'a str,
-        ctx: &'a RegisterContext,
+        ctx: &'a dyn GuestContext,
         mem: &'a dyn GuestMemory,
         fixed_int: usize,
         object: &'a dyn Fn(u64) -> Vec<u8>,
@@ -145,11 +154,11 @@ impl<'a> VarArgs<'a> {
                 ctx, int, stack, ..
             } => {
                 if *int < INT_REGS {
-                    let v = [ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx, ctx.r8, ctx.r9][*int];
+                    let v = ctx.arg(*int);
                     *int += 1;
                     return Ok(v);
                 }
-                let at = ctx.rsp.wrapping_add(*stack);
+                let at = ctx.stack_args().wrapping_add(*stack);
                 *stack += SLOT;
                 at
             }
@@ -180,11 +189,11 @@ impl<'a> VarArgs<'a> {
         let at = match &mut self.source {
             Source::Registers { ctx, fp, stack, .. } => {
                 if *fp < FP_REGS {
-                    let v = ctx.xmm[*fp][0];
+                    let v = ctx.fp_arg(*fp);
                     *fp += 1;
                     return Ok(f64::from_bits(v));
                 }
-                let at = ctx.rsp.wrapping_add(*stack);
+                let at = ctx.stack_args().wrapping_add(*stack);
                 *stack += SLOT;
                 at
             }
@@ -726,7 +735,7 @@ fn format_float(v: f64, conv: u8, spec: &Spec) -> String {
 }
 
 /// Render a finite binary64 value without the sign or hexadecimal prefix.
-fn hexadecimal(v: f64, upper: bool, spec: &Spec, rounding: u16) -> String {
+fn hexadecimal(v: f64, upper: bool, spec: &Spec, rounding: Rounding) -> String {
     const FRACTION_BITS: u32 = f64::MANTISSA_DIGITS - 1;
     const HEX_BITS: u32 = 4;
     const HEX_DIGITS: usize = (FRACTION_BITS / HEX_BITS) as usize;
@@ -762,14 +771,14 @@ fn hexadecimal(v: f64, upper: bool, spec: &Spec, rounding: u16) -> String {
         // Darwin's nearest mode tests the low bit of the second discarded
         // digit when the first is 8. Directed modes test the first digit.
         let round_up = match rounding {
-            ROUND_DOWN => first != 0 && v.is_sign_negative(),
-            ROUND_UP => first != 0 && v.is_sign_positive(),
-            0 => {
+            Rounding::Down => first != 0 && v.is_sign_negative(),
+            Rounding::Up => first != 0 && v.is_sign_positive(),
+            Rounding::Nearest => {
                 let second_odd =
                     first_shift >= HEX_BITS && (significand >> (first_shift - HEX_BITS)) & 1 != 0;
                 first > 8 || (first == 8 && second_odd)
             }
-            _ => false,
+            Rounding::TowardZero => false,
         };
         rounded += u64::from(round_up);
     }
@@ -910,48 +919,48 @@ fn written(ok: bool, out: &[u8]) -> i32 {
 }
 
 /// `int printf(const char *fmt, ...)`
-pub fn printf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rdi, 1)?;
-    set_int_return(ctx, written(write_guest(guest_stdout(), &out), &out));
+pub fn printf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(0), 1)?;
+    ctx.set_int_ret(written(write_guest(guest_stdout(), &out), &out));
     Ok(())
 }
 
 /// `void malloc_printf(const char *fmt, ...)`
 pub fn malloc_printf(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rdi, 1)?;
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(0), 1)?;
     write_guest(guest_stderr(), &out);
     Ok(())
 }
 
 /// `int fprintf(FILE *stream, const char *fmt, ...)`
-pub fn fprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rsi, 2)?;
-    set_int_return(
-        ctx,
-        written(write_guest(ctx.rdi as usize as *mut _, &out), &out),
-    );
+pub fn fprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(1), 2)?;
+    ctx.set_int_ret(written(
+        write_guest(ctx.arg(0) as usize as *mut _, &out),
+        &out,
+    ));
     Ok(())
 }
 
 /// `int sprintf(char *dst, const char *fmt, ...)`
-pub fn sprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let mut out = format_from(symbol, ctx, &*mem, ctx.rsi, 2)?;
+pub fn sprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let mut out = format_from(symbol, ctx, &*mem, ctx.arg(1), 2)?;
     let written = out.len();
     out.push(0);
-    mem.write(ctx.rdi, &out)
-        .map_err(|_| bad_pointer(symbol, ctx.rdi))?;
-    set_int_return(ctx, written as i32);
+    mem.write(ctx.arg(0), &out)
+        .map_err(|_| bad_pointer(symbol, ctx.arg(0)))?;
+    ctx.set_int_ret(written as i32);
     Ok(())
 }
 
 /// `int snprintf(char *dst, size_t n, const char *fmt, ...)`
-pub fn snprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rdx, 3)?;
-    store_bounded(symbol, ctx, mem, ctx.rdi, ctx.rsi, out)
+pub fn snprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(2), 3)?;
+    store_bounded(symbol, ctx.arg(0), ctx.arg(1), out, ctx, mem)
 }
 
 /// `int snprintf_l(char *dst, size_t n, locale_t loc, const char *fmt, ...)`
@@ -962,23 +971,27 @@ pub fn snprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemo
 /// point, no digit grouping.
 pub fn snprintf_l(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    c_locale_or_refuse(symbol, ctx.rdx)?;
-    let out = format_from(symbol, ctx, &*mem, ctx.rcx, 4)?;
-    store_bounded(symbol, ctx, mem, ctx.rdi, ctx.rsi, out)
+    c_locale_or_refuse(symbol, ctx.arg(2))?;
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(3), 4)?;
+    store_bounded(symbol, ctx.arg(0), ctx.arg(1), out, ctx, mem)
 }
 
 /// `int sprintf_l(char *dst, locale_t loc, const char *fmt, ...)`
-pub fn sprintf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    c_locale_or_refuse(symbol, ctx.rsi)?;
-    let mut out = format_from(symbol, ctx, &*mem, ctx.rdx, 3)?;
+pub fn sprintf_l(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    c_locale_or_refuse(symbol, ctx.arg(1))?;
+    let mut out = format_from(symbol, ctx, &*mem, ctx.arg(2), 3)?;
     let written = out.len();
     out.push(0);
-    mem.write(ctx.rdi, &out)
-        .map_err(|_| bad_pointer(symbol, ctx.rdi))?;
-    set_int_return(ctx, written as i32);
+    mem.write(ctx.arg(0), &out)
+        .map_err(|_| bad_pointer(symbol, ctx.arg(0)))?;
+    ctx.set_int_ret(written as i32);
     Ok(())
 }
 
@@ -998,29 +1011,29 @@ pub(crate) fn c_locale_or_refuse(symbol: &str, loc: u64) -> Result<()> {
 /// `int __sprintf_chk(char *dst, int flag, size_t dstlen, const char *fmt, ...)`
 pub fn sprintf_chk(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rcx, 4)?;
-    store_bounded(symbol, ctx, mem, ctx.rdi, ctx.rdx, out)
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(3), 4)?;
+    store_bounded(symbol, ctx.arg(0), ctx.arg(2), out, ctx, mem)
 }
 
 /// `int __snprintf_chk(char *dst, size_t n, int flag, size_t dstlen, const char *fmt, ...)`
 pub fn snprintf_chk(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.r8, 5)?;
-    let limit = ctx.rsi.min(ctx.rcx);
-    store_bounded(symbol, ctx, mem, ctx.rdi, limit, out)
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(4), 5)?;
+    let limit = ctx.arg(1).min(ctx.arg(3));
+    store_bounded(symbol, ctx.arg(0), limit, out, ctx, mem)
 }
 
 /// Write `out` to `dst`, truncated to `limit` bytes including the terminator, and leave
 /// the length the whole rendering would have had in `rax`.
 pub(crate) fn format_from_list(
     symbol: &str,
-    ctx: &RegisterContext,
+    ctx: &dyn GuestContext,
     mem: &mut dyn GuestMemory,
     fmt_ptr: u64,
     list_ptr: u64,
@@ -1040,28 +1053,28 @@ pub(crate) fn format_from_list(
     Ok(out)
 }
 
-pub fn vprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from_list(symbol, ctx, mem, ctx.rdi, ctx.rsi)?;
-    set_int_return(ctx, written(write_guest(guest_stdout(), &out), &out));
+pub fn vprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from_list(symbol, ctx, mem, ctx.arg(0), ctx.arg(1))?;
+    ctx.set_int_ret(written(write_guest(guest_stdout(), &out), &out));
     Ok(())
 }
 
-pub fn vfprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from_list(symbol, ctx, mem, ctx.rsi, ctx.rdx)?;
-    set_int_return(
-        ctx,
-        written(write_guest(ctx.rdi as usize as *mut _, &out), &out),
-    );
+pub fn vfprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from_list(symbol, ctx, mem, ctx.arg(1), ctx.arg(2))?;
+    ctx.set_int_ret(written(
+        write_guest(ctx.arg(0) as usize as *mut _, &out),
+        &out,
+    ));
     Ok(())
 }
 
-pub fn vsprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let mut out = format_from_list(symbol, ctx, mem, ctx.rsi, ctx.rdx)?;
+pub fn vsprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let mut out = format_from_list(symbol, ctx, mem, ctx.arg(1), ctx.arg(2))?;
     let written = out.len();
     out.push(0);
-    let dst = ctx.rdi;
+    let dst = ctx.arg(0);
     mem.write(dst, &out).map_err(|_| bad_pointer(symbol, dst))?;
-    set_int_return(ctx, written as i32);
+    ctx.set_int_ret(written as i32);
     Ok(())
 }
 
@@ -1071,8 +1084,12 @@ pub fn vsprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemo
 ///
 /// `swprintf` and `snprintf` disagree about truncation, and the difference is
 /// load-bearing rather than pedantic.
-pub fn vswprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (fmt, list_ptr) = (ctx.rdx, ctx.rcx);
+pub fn vswprintf(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let (fmt, list_ptr) = (ctx.arg(2), ctx.arg(3));
     let (out, walked) = {
         let mut args = VarArgs::from_list(symbol, ctx, &*mem, list_ptr)?;
         let fmt = wide_format(&args, fmt)?;
@@ -1084,11 +1101,11 @@ pub fn vswprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMem
     }
 
     let wide = wide_from_utf8(&out);
-    let (dst, limit) = (ctx.rdi, ctx.rsi);
+    let (dst, limit) = (ctx.arg(0), ctx.arg(1));
     // `n` counts wide characters including the terminator, so a rendering of
     // exactly `n` units does not fit.
     if limit == 0 || wide.len() as u64 >= limit {
-        set_int_return(ctx, -1);
+        ctx.set_int_ret(-1);
         return Ok(());
     }
     let mut buf = Vec::with_capacity((wide.len() + 1) * 4);
@@ -1097,41 +1114,49 @@ pub fn vswprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMem
     }
     buf.extend_from_slice(&0u32.to_le_bytes());
     mem.write(dst, &buf).map_err(|_| bad_pointer(symbol, dst))?;
-    set_int_return(ctx, wide.len() as i32);
+    ctx.set_int_ret(wide.len() as i32);
     Ok(())
 }
 
-pub fn vsnprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from_list(symbol, ctx, mem, ctx.rdx, ctx.rcx)?;
-    store_bounded(symbol, ctx, mem, ctx.rdi, ctx.rsi, out)
+pub fn vsnprintf(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let out = format_from_list(symbol, ctx, mem, ctx.arg(2), ctx.arg(3))?;
+    store_bounded(symbol, ctx.arg(0), ctx.arg(1), out, ctx, mem)
 }
 
 /// `__vsnprintf_chk(buf, maxlen, flag, os, fmt, ap)` - the fortified form, whose fourth
 /// argument is the destination's compile-time size.
 pub fn vsnprintf_chk(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let out = format_from_list(symbol, ctx, mem, ctx.r8, ctx.r9)?;
-    let limit = ctx.rsi.min(ctx.rcx);
-    store_bounded(symbol, ctx, mem, ctx.rdi, limit, out)
+    let out = format_from_list(symbol, ctx, mem, ctx.arg(4), ctx.arg(5))?;
+    let limit = ctx.arg(1).min(ctx.arg(3));
+    store_bounded(symbol, ctx.arg(0), limit, out, ctx, mem)
 }
 
 /// `vasprintf(char **ret, const char *fmt, va_list ap)`.
-pub fn vasprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from_list(symbol, ctx, mem, ctx.rsi, ctx.rdx)?;
+pub fn vasprintf(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let out = format_from_list(symbol, ctx, mem, ctx.arg(1), ctx.arg(2))?;
     store_allocated(symbol, ctx, mem, out)
 }
 
 /// `void syslog(int priority, const char *fmt, ...)`, rendered here and handed
 /// to the host's logger whole. The priorities and facilities are the same
 /// numbers on both.
-pub fn syslog(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rsi, 2)?;
+pub fn syslog(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(1), 2)?;
     let text = std::ffi::CString::new(out).unwrap_or_default();
     // SAFETY: a constant format consuming the one NUL-terminated string.
-    unsafe { libc::syslog(ctx.rdi as i32, c"%s".as_ptr(), text.as_ptr()) };
+    unsafe { libc::syslog(ctx.arg(0) as i32, c"%s".as_ptr(), text.as_ptr()) };
     Ok(())
 }
 
@@ -1142,18 +1167,18 @@ pub fn syslog(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory
 #[cfg(not(target_os = "macos"))]
 pub fn os_log_internal(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    if ctx.rcx == 0 {
+    if ctx.arg(3) == 0 {
         return Err(bad_pointer(symbol, 0));
     }
-    let format = darwin::oslog::plain_format(&mem.read_cstr(ctx.rcx, symbol)?);
+    let format = darwin::oslog::plain_format(&mem.read_cstr(ctx.arg(3), symbol)?);
     let mut args = VarArgs::new(symbol, ctx, &*mem, 4);
     let out = render(&format, &mut args)?;
     darwin::oslog::emit(
-        ctx.rsi as *const core::ffi::c_void,
-        ctx.rdx as u8,
+        ctx.arg(1) as *const core::ffi::c_void,
+        ctx.arg(2) as u8,
         &String::from_utf8_lossy(&out),
     );
     Ok(())
@@ -1161,19 +1186,19 @@ pub fn os_log_internal(
 
 /// `int asl_log(aslclient, aslmsg, int level, const char *format, ...)`, sent to the
 /// host's logger as `syslog` would be: ASL's levels are syslog's priorities.
-pub fn asl_log(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rcx, 4)?;
+pub fn asl_log(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(3), 4)?;
     let text = std::ffi::CString::new(out).unwrap_or_default();
-    let priority = (ctx.rdx as i32).clamp(libc::LOG_EMERG, libc::LOG_DEBUG);
+    let priority = (ctx.arg(2) as i32).clamp(libc::LOG_EMERG, libc::LOG_DEBUG);
     // SAFETY: a constant format consuming the one NUL-terminated string.
     unsafe { libc::syslog(priority, c"%s".as_ptr(), text.as_ptr()) };
-    set_int_return(ctx, 0);
+    ctx.set_int_ret(0);
     Ok(())
 }
 
 /// `int asprintf(char **ret, const char *fmt, ...)`
-pub fn asprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rsi, 2)?;
+pub fn asprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(1), 2)?;
     store_allocated(symbol, ctx, mem, out)
 }
 
@@ -1181,7 +1206,7 @@ pub fn asprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemo
 /// `asprintf` pair answers.
 fn store_allocated(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     out: Vec<u8>,
 ) -> Result<()> {
@@ -1189,7 +1214,7 @@ fn store_allocated(
     // anything is written through it.
     let buf = unsafe { libc::malloc(out.len() + 1) };
     if buf.is_null() {
-        set_int_return(ctx, -1);
+        ctx.set_int_ret(-1);
         return Ok(());
     }
     // SAFETY: `buf` has `out.len() + 1` bytes and the two do not overlap.
@@ -1197,20 +1222,20 @@ fn store_allocated(
         std::ptr::copy_nonoverlapping(out.as_ptr(), buf.cast::<u8>(), out.len());
         buf.cast::<u8>().add(out.len()).write(0);
     }
-    let dst = ctx.rdi;
+    let dst = ctx.arg(0);
     mem.write(dst, &(buf as usize as u64).to_le_bytes())
         .map_err(|_| bad_pointer(symbol, dst))?;
-    set_int_return(ctx, out.len() as i32);
+    ctx.set_int_ret(out.len() as i32);
     Ok(())
 }
 
 fn store_bounded(
     symbol: &str,
-    ctx: &mut RegisterContext,
-    mem: &mut dyn GuestMemory,
     dst: u64,
     limit: u64,
     out: Vec<u8>,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     let would_be = out.len();
     if limit > 0 {
@@ -1219,7 +1244,7 @@ fn store_bounded(
         buf.push(0);
         mem.write(dst, &buf).map_err(|_| bad_pointer(symbol, dst))?;
     }
-    set_int_return(ctx, would_be as i32);
+    ctx.set_int_ret(would_be as i32);
     Ok(())
 }
 
@@ -1227,7 +1252,7 @@ fn store_bounded(
 /// registers already spoken for by named parameters.
 pub(crate) fn format_from(
     symbol: &str,
-    ctx: &RegisterContext,
+    ctx: &dyn GuestContext,
     mem: &dyn GuestMemory,
     fmt_ptr: u64,
     fixed_int: usize,

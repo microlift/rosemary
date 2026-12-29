@@ -430,7 +430,8 @@ fn check_at_startup(prefix: &Prefix) {
 /// A warning when the guest's architecture is not the base's. Low stakes while
 /// this runtime's shims answer for the system libraries, but a guest that
 /// `dlopen`s one from `/usr/lib` would find the wrong slice.
-pub fn check_guest_arch(guest_arch: &str) {
+pub fn check_guest_arch(engine: rosemary::exec::Engine) {
+    let guest_arch = rosemary::cxxlib::arch(engine.arch().into());
     let Some(prefix) = prefix::ns::current() else {
         return;
     };
@@ -452,18 +453,12 @@ pub fn check_guest_arch(guest_arch: &str) {
 /// base, else the pinned MiniDarwin base for the guest's architecture, asking
 /// before it is downloaded. There is no third source, so declining is an error.
 pub fn ensure_cxx_runtime(engine: rosemary::exec::Engine) -> Result<(), String> {
-    use rosemary::cxxlib::{self, Flavor};
-    let flavor = match engine {
-        rosemary::exec::Engine::Emulated => Flavor::Intel,
-        rosemary::exec::Engine::Native => cxxlib::HOST,
-    };
+    use rosemary::cxxlib;
+    let flavor = engine.arch().into();
     if cxxlib::locate(flavor).is_ok() {
         return Ok(());
     }
-    let arch = match flavor {
-        Flavor::Intel => "x86_64",
-        Flavor::Arm => "aarch64",
-    };
+    let arch = cxxlib::arch(flavor);
     let chosen = Chosen::pinned(arch).map_err(|e| e.to_string())?;
     let cache = Cache::from_env().ok_or("no $HOME, so there is nowhere to cache a base")?;
     let mut ask = asker(true);

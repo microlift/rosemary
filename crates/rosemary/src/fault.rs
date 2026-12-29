@@ -179,10 +179,8 @@ const RECOVERY_TRIES: u32 = 100_000;
 pub(crate) unsafe fn recover_guest(
     pc: u64,
     host: &impl HostState,
-    ctx: *mut microlift::arch::x86_64::context::RegisterContext,
+    ctx: *mut dyn crate::guest::GuestContext,
 ) -> Option<u32> {
-    use microlift::arch::x86_64::context::RegisterContext;
-
     let mut tries = 0;
     let placed = loop {
         if let Ok(placed) = PLACED.try_lock() {
@@ -197,11 +195,13 @@ pub(crate) unsafe fn recover_guest(
     let entry = covering(&placed, pc)?;
     let offset = u32::try_from(pc.checked_sub(entry.map_base)?).ok()?;
     let base = ctx.cast::<u8>();
+    // SAFETY: live, as the caller says.
+    let size = size_of_val(unsafe { &*ctx });
     let mut unknown = 0;
     let guest_va = entry.faults.recover(offset, host, |field, value| {
         let (start, len) = (field.offset as usize, usize::from(field.bytes));
         match value {
-            Recovered::Value(value) if start + len <= size_of::<RegisterContext>() => {
+            Recovered::Value(value) if start + len <= size => {
                 let bytes = value.to_le_bytes();
                 // SAFETY: inside the context, which the caller says is live.
                 unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(start), len) };
@@ -211,7 +211,7 @@ pub(crate) unsafe fn recover_guest(
         }
     })?;
     // SAFETY: as above.
-    unsafe { (*ctx).rip = guest_va };
+    unsafe { (*ctx).set_pc(guest_va) };
     Some(unknown)
 }
 

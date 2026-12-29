@@ -14,7 +14,7 @@ use crate::program::ImportSite;
 /// The thunk descriptors of an image run under `engine` point at.
 pub(super) fn entry(engine: Engine) -> u64 {
     match engine {
-        Engine::Emulated => guest::entry(),
+        Engine::Emulated(_) => guest::entry(),
         Engine::Native => native_entry(),
     }
 }
@@ -175,38 +175,67 @@ unsafe extern "C" fn tlv_get_addr(_descriptor: *const u8) -> *mut u8 {
     )
 }
 
-/// `tlv_get_addr` as x86-64 *guest* code, for an emulated guest.
+/// `tlv_get_addr` as *guest* code, for an emulated guest.
 ///
 /// The fast path is lifted like any other guest code, so a thread-local read that
-/// hits never leaves the JIT: the descriptor's `call` links to it, `%gs` is the
-/// context's `gs_base`, and the `ret` links back. Only the slow path leaves, by a
-/// direct tail `jmp` to an import address - the shape of a call through `__stubs`,
-/// which is the one microlift matches - so an inline fast import or the marshaller
-/// makes the call and returns to the caller.
+/// hits never leaves the JIT: the descriptor's call links to it, the thread pointer is
+/// the context's, and the return links back. Only the slow path leaves, by a direct
+/// tail jump to an import address, so an inline fast import or the marshaller makes
+/// the call and returns to the caller.
 pub(super) mod guest {
     use super::*;
+    use crate::guest::Arch;
 
-    /// `mov rax, [rdi+8]; mov rax, gs:[rax*8]; test rax, rax; jz slow;
-    /// add rax, [rdi+16]; ret; slow: jmp SLOT`.
-    const CODE: [u8; 28] = [
-        0x48, 0x8B, 0x47, 0x08, // mov rax, [rdi+8]
-        0x65, 0x48, 0x8B, 0x04, 0xC5, 0x00, 0x00, 0x00, 0x00, // mov rax, gs:[rax*8]
-        0x48, 0x85, 0xC0, // test rax, rax
-        0x74, 0x05, // jz slow
-        0x48, 0x03, 0x47, 0x10, // add rax, [rdi+16]
-        0xC3, // ret
-        // slow:
-        0xE9, 0x04, 0x00, 0x00, 0x00, // jmp SLOT
-    ];
+    /// `tlv_get_addr` for one processor.
+    struct Thunk {
+        code: &'static [u8],
+        /// Where the slow path begins, which is the whole of `tlv_get_addr` where keys
+        /// cannot be read off the thread pointer.
+        slow: u64,
+    }
 
-    /// Where `slow:` begins - the whole of `tlv_get_addr` where keys cannot be read
-    /// off the thread pointer.
-    const SLOW: u64 = 23;
+    static X86_64: Thunk = Thunk {
+        code: &[
+            0x48, 0x8B, 0x47, 0x08, // mov rax, [rdi+8]
+            0x65, 0x48, 0x8B, 0x04, 0xC5, 0x00, 0x00, 0x00, 0x00, // mov rax, gs:[rax*8]
+            0x48, 0x85, 0xC0, // test rax, rax
+            0x74, 0x05, // jz slow
+            0x48, 0x03, 0x47, 0x10, // add rax, [rdi+16]
+            0xC3, // ret
+            // slow:
+            0xE9, 0x0C, 0x00, 0x00, 0x00, // jmp SLOT
+        ],
+        slow: 23,
+    };
+
+    /// As the native [`tlv_get_addr`] above.
+    static ARM64: Thunk = Thunk {
+        code: &[
+            0x70, 0xD0, 0x3B, 0xD5, // mrs x16, tpidrro_el0
+            0x10, 0xF2, 0x7D, 0x92, // and x16, x16, #~7
+            0x11, 0x04, 0x40, 0xF9, // ldr x17, [x0, #8]
+            0x10, 0x7A, 0x71, 0xF8, // ldr x16, [x16, x17, lsl #3]
+            0x90, 0x00, 0x00, 0xB4, // cbz x16, slow
+            0x11, 0x08, 0x40, 0xF9, // ldr x17, [x0, #16]
+            0x00, 0x02, 0x11, 0x8B, // add x0, x16, x17
+            0xC0, 0x03, 0x5F, 0xD6, // ret
+            // slow:
+            0x02, 0x00, 0x00, 0x14, // b SLOT
+        ],
+        slow: 32,
+    };
+
+    fn thunk() -> &'static Thunk {
+        match crate::guest::arch() {
+            Arch::X86_64 => &X86_64,
+            Arch::Arm64 => &ARM64,
+        }
+    }
 
     /// The import address the slow path jumps to. Never executed: an import's
     /// address stands for the host function, as a `__stubs` entry's does. It holds
     /// that function's address anyway, for a reader of the page.
-    const SLOT: u64 = 32;
+    const SLOT: u64 = 40;
 
     /// The symbol the slot is imported as. See `abi::table`.
     const SYMBOL: &str = "_rosemary_tlv_allocate";
@@ -223,14 +252,14 @@ pub(super) mod guest {
         let page = page().expect("rosemary: could not map tlv_get_addr");
         match darwin::tls::key::addressable() {
             true => page,
-            false => page + SLOW,
+            false => page + thunk().slow,
         }
     }
 
     /// The page's code, if it exists and holds `va`.
     fn code(va: u64) -> Option<u64> {
         let page = (*PAGE.get()?)?;
-        (va >= page && va < page + CODE.len() as u64).then_some(page)
+        (va >= page && va < page + thunk().code.len() as u64).then_some(page)
     }
 
     /// Whether `va` is `tlv_get_addr`, and so guest code.
@@ -241,8 +270,8 @@ pub(super) mod guest {
     /// The region to lift in order to execute `va`.
     pub fn lift_region(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
         let page = code(va)?;
-        let region = crate::region::region_for(&CODE, page, va, false)?;
-        Some((region, CODE.to_vec()))
+        let region = crate::region::region_for(thunk().code, page, va, false)?;
+        Some((region, thunk().code.to_vec()))
     }
 
     /// `va` as a name, for a diagnostic.
@@ -275,9 +304,8 @@ pub(super) mod guest {
 
     /// Map the page and write the code and the slot.
     ///
-    /// Readable and writable by this runtime and never executable - the guest is
-    /// x86-64 and it is lifted, which is the decision every guest mapping is made
-    /// under.
+    /// Readable and writable by this runtime and never executable - it is lifted, which
+    /// is the decision every guest mapping is made under.
     fn map() -> Option<u64> {
         let size = machish::memory::host_page_size() as usize;
         // SAFETY: an anonymous private mapping of one page at an address of the
@@ -297,11 +325,11 @@ pub(super) mod guest {
         }
         let base = base as *mut u8;
         // SAFETY: the page just mapped, owned by this module, filled before its
-        // address is published. `int3` everywhere else, so a stray jump into it
+        // address is published. Breakpoints everywhere else, so a stray jump into it
         // traps rather than running zeroes.
         unsafe {
-            std::ptr::write_bytes(base, 0xCC, size);
-            std::ptr::copy_nonoverlapping(CODE.as_ptr(), base, CODE.len());
+            crate::retstub::fill(base, size);
+            std::ptr::copy_nonoverlapping(thunk().code.as_ptr(), base, thunk().code.len());
             (base.add(SLOT as usize) as *mut u64)
                 .write(super::super::block::tlv_allocate as *const () as usize as u64);
         }
@@ -314,19 +342,27 @@ pub(super) mod guest {
 
         #[test]
         fn the_slow_path_jumps_to_the_import() {
-            // `jmp rel32` at SLOW is five bytes; its target is the next instruction
-            // plus the displacement.
-            assert_eq!(CODE[SLOW as usize], 0xE9);
-            let disp = i32::from_le_bytes(CODE[SLOW as usize + 1..][..4].try_into().unwrap());
-            assert_eq!(SLOW + 5 + disp as u64, SLOT);
-            assert_eq!(CODE.len() as u64, SLOW + 5);
+            // `jmp rel32` is relative to the next instruction, `b imm26` to itself.
+            let slow = &X86_64.code[X86_64.slow as usize..];
+            assert_eq!((slow[0], slow.len()), (0xE9, 5));
+            let disp = i32::from_le_bytes(slow[1..].try_into().unwrap());
+            assert_eq!(X86_64.slow + 5 + disp as u64, SLOT);
+
+            let slow = &ARM64.code[ARM64.slow as usize..];
+            let word = u32::from_le_bytes(slow.try_into().unwrap());
+            assert_eq!(word >> 26, 0b000101);
+            assert_eq!(ARM64.slow + u64::from(word & 0x03ff_ffff) * 4, SLOT);
         }
 
         #[test]
         fn the_fast_path_branches_to_the_slow_one() {
-            // `jz rel8` at 16 lands on SLOW.
-            assert_eq!(CODE[16], 0x74);
-            assert_eq!(18 + CODE[17] as u64, SLOW);
+            // `jz rel8` at 16.
+            assert_eq!(X86_64.code[16], 0x74);
+            assert_eq!(18 + u64::from(X86_64.code[17]), X86_64.slow);
+            // `cbz` at 16.
+            let word = u32::from_le_bytes(ARM64.code[16..20].try_into().unwrap());
+            assert_eq!(word >> 24, 0xB4);
+            assert_eq!(16 + u64::from((word >> 5) & 0x7ffff) * 4, ARM64.slow);
         }
 
         #[test]

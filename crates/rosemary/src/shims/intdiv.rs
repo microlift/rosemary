@@ -1,6 +1,5 @@
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{AbiError, GuestMemory, Result};
+use crate::guest::GuestContext;
 use crate::shims::bind;
 
 /// One of this module's implementations, in the shape [`crate::shims`] wants.
@@ -25,21 +24,21 @@ pub fn shim_for(name: &str) -> Option<Shim> {
     }
 }
 
-/// The two `__int128` arguments SysV puts in `rdi:rsi` and `rdx:rcx`.
-fn operands(ctx: &RegisterContext) -> (u128, u128) {
-    let a = u128::from(ctx.rdi) | (u128::from(ctx.rsi) << 64);
-    let b = u128::from(ctx.rdx) | (u128::from(ctx.rcx) << 64);
+/// The two `__int128` arguments, each in a pair of integer registers.
+fn operands(ctx: &dyn GuestContext) -> (u128, u128) {
+    let a = u128::from(ctx.arg(0)) | (u128::from(ctx.arg(1)) << 64);
+    let b = u128::from(ctx.arg(2)) | (u128::from(ctx.arg(3)) << 64);
     (a, b)
 }
 
-/// A 128-bit result, in the `rax:rdx` pair SysV returns one in.
-fn result(ctx: &mut RegisterContext, value: u128) {
-    ctx.rax = value as u64;
-    ctx.rdx = (value >> 64) as u64;
+/// A 128-bit result, in the two integer result registers.
+fn result(ctx: &mut dyn GuestContext, value: u128) {
+    ctx.set_ret(value as u64);
+    ctx.set_result(1, (value >> 64) as u64);
 }
 
 /// `unsigned __int128 __udivti3(unsigned __int128 a, unsigned __int128 b)`
-fn udivti3(symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+fn udivti3(symbol: &str, ctx: &mut dyn GuestContext, _mem: &mut dyn GuestMemory) -> Result<()> {
     let (a, b) = operands(ctx);
     let Some(q) = a.checked_div(b) else {
         return Err(would_have_trapped(symbol));
@@ -49,7 +48,7 @@ fn udivti3(symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) 
 }
 
 /// `unsigned __int128 __umodti3(unsigned __int128 a, unsigned __int128 b)`
-fn umodti3(symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+fn umodti3(symbol: &str, ctx: &mut dyn GuestContext, _mem: &mut dyn GuestMemory) -> Result<()> {
     let (a, b) = operands(ctx);
     let Some(r) = a.checked_rem(b) else {
         return Err(would_have_trapped(symbol));
@@ -61,7 +60,7 @@ fn umodti3(symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) 
 /// `__int128 __divti3(__int128 a, __int128 b)` - signed, truncating toward
 /// zero, and `checked_div` refuses the one overflow (`i128::MIN / -1`) for the
 /// same reason `ldiv` does.
-fn divti3(symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+fn divti3(symbol: &str, ctx: &mut dyn GuestContext, _mem: &mut dyn GuestMemory) -> Result<()> {
     let (a, b) = operands(ctx);
     let Some(q) = (a as i128).checked_div(b as i128) else {
         return Err(would_have_trapped(symbol));
@@ -71,7 +70,7 @@ fn divti3(symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -
 }
 
 /// `__int128 __modti3(__int128 a, __int128 b)`
-fn modti3(symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+fn modti3(symbol: &str, ctx: &mut dyn GuestContext, _mem: &mut dyn GuestMemory) -> Result<()> {
     let (a, b) = operands(ctx);
     let Some(r) = (a as i128).checked_rem(b as i128) else {
         return Err(would_have_trapped(symbol));
@@ -83,12 +82,12 @@ fn modti3(symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -
 /// `unsigned __int128 __udivmodti4(unsigned __int128 a, unsigned __int128 b, unsigned
 /// __int128 *rem)` - the quotient returned, the remainder written through the pointer
 /// in `r8`, which is the register after the two pairs.
-fn udivmodti4(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+fn udivmodti4(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
     let (a, b) = operands(ctx);
     let (Some(q), Some(r)) = (a.checked_div(b), a.checked_rem(b)) else {
         return Err(would_have_trapped(symbol));
     };
-    let at = ctx.r8;
+    let at = ctx.arg(4);
     if at != 0 {
         mem.write(at, &r.to_le_bytes())
             .map_err(|_| AbiError::Memory {
@@ -101,25 +100,25 @@ fn udivmodti4(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory
 }
 
 /// `div_t div(int numer, int denom)` - eight bytes, so one eightbyte, so `rax`.
-fn div(symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
-    let (numer, denom) = (ctx.rdi as i32, ctx.rsi as i32);
+fn div(symbol: &str, ctx: &mut dyn GuestContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+    let (numer, denom) = (ctx.arg(0) as i32, ctx.arg(1) as i32);
     let (quot, rem) = match (numer.checked_div(denom), numer.checked_rem(denom)) {
         (Some(q), Some(r)) => (q, r),
         _ => return Err(would_have_trapped(symbol)),
     };
-    ctx.rax = u64::from(quot as u32) | (u64::from(rem as u32) << 32);
+    ctx.set_ret(u64::from(quot as u32) | (u64::from(rem as u32) << 32));
     Ok(())
 }
 
-/// `ldiv_t ldiv(long numer, long denom)` - sixteen bytes, so `rax` and `rdx`.
-fn ldiv(symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
-    let (numer, denom) = (ctx.rdi as i64, ctx.rsi as i64);
+/// `ldiv_t ldiv(long numer, long denom)` - sixteen bytes, so both integer result registers.
+fn ldiv(symbol: &str, ctx: &mut dyn GuestContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+    let (numer, denom) = (ctx.arg(0) as i64, ctx.arg(1) as i64);
     let (quot, rem) = match (numer.checked_div(denom), numer.checked_rem(denom)) {
         (Some(q), Some(r)) => (q, r),
         _ => return Err(would_have_trapped(symbol)),
     };
-    ctx.rax = quot as u64;
-    ctx.rdx = rem as u64;
+    ctx.set_ret(quot as u64);
+    ctx.set_result(1, rem as u64);
     Ok(())
 }
 
@@ -135,6 +134,7 @@ fn would_have_trapped(symbol: &str) -> AbiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use microlift::arch::x86_64::context::RegisterContext;
 
     struct NoMemory;
 

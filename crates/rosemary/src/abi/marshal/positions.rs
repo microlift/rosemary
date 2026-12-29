@@ -1,8 +1,9 @@
 //! Calls in Windows' convention, which gives every argument a slot by its position.
 
 use darwin::rosemary::call::win64;
-use microlift::arch::x86_64::context::RegisterContext;
 use microlift::core::aggregate::{HostClass, Place};
+
+use crate::guest::GuestContext;
 
 use super::super::aggregate::Shape;
 use super::super::{AbiError, ArgType, GuestMemory, Result};
@@ -48,8 +49,7 @@ pub(super) fn gather_args(
     symbol: &str,
     shapes: &[Shape],
     places: &[Place],
-    _sret: bool,
-    ctx: &RegisterContext,
+    ctx: &dyn GuestContext,
     mem: &dyn GuestMemory,
     convert: &dyn Convert,
 ) -> Result<Arguments> {

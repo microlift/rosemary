@@ -1,8 +1,8 @@
+use crate::guest::{Arch, GuestContext};
 use core::fmt;
 
 use machish::memory::AddressSpace;
 
-use microlift::arch::x86_64::context::RegisterContext;
 use microlift::core::abi::CallAbi;
 pub use microlift::function_traits::{DynamicSymbol, FunctionArgumentType as ArgType};
 
@@ -28,8 +28,13 @@ pub fn guest_call_abi() -> CallAbi {
 /// *per intercepted call* purely to ask where the arguments are.
 pub fn guest_call_abi_ref() -> &'static CallAbi {
     #[dynamic]
-    static ABI: CallAbi = CallAbi::sysv_amd64();
-    &ABI
+    static X86_64: CallAbi = CallAbi::sysv_amd64();
+    #[dynamic]
+    static ARM64: CallAbi = CallAbi::apple_aapcs64();
+    match crate::guest::arch() {
+        Arch::X86_64 => &X86_64,
+        Arch::Arm64 => &ARM64,
+    }
 }
 
 /// Anything that stops an intercepted call from being made.
@@ -215,7 +220,7 @@ pub fn call_import(
     symbol: &str,
     tag: u64,
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     call_import_with(symbol, tag, host, ctx, mem, &NoCallbacks)
@@ -226,7 +231,7 @@ pub fn call_import_with(
     symbol: &str,
     tag: u64,
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
@@ -288,7 +293,7 @@ pub fn call_planned(
     plan: Plan,
     symbol: &str,
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
@@ -307,7 +312,7 @@ fn call_route(
     route: Route,
     symbol: &str,
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
@@ -543,7 +548,9 @@ pub fn classify(tag: u64, symbol: &str) -> Classification {
 }
 
 fn can_inline(abi: &FunctionAbi) -> bool {
-    guest_call_abi_ref().can_fast_call(abi.types) && marshal::is_marshallable(abi)
+    !marshal::has_anonymous_arguments(abi)
+        && guest_call_abi_ref().can_fast_call(abi.types)
+        && marshal::is_marshallable(abi)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -622,20 +629,25 @@ pub fn fast_import(
     let provider = provider(site, promotion);
     match promotion.abi {
         PromotedAbi::Scalar(abi) => match extending_signature(abi) {
-            Some(signature) => {
-                FastImport::aggregate(provider, abi.name, promotion.address as usize, signature)
-            }
+            Some(signature) => FastImport::aggregate_with_abi(
+                provider,
+                abi.name,
+                promotion.address as usize,
+                signature,
+                guest_call_abi(),
+            ),
             None => FastImport::new(
                 provider,
                 dynamic_symbol(abi, promotion.address),
                 guest_call_abi(),
             ),
         },
-        PromotedAbi::Aggregate(name, signature) => FastImport::aggregate(
+        PromotedAbi::Aggregate(name, signature) => FastImport::aggregate_with_abi(
             provider,
             name,
             promotion.address as usize,
             signature.clone(),
+            guest_call_abi(),
         ),
     }
 }

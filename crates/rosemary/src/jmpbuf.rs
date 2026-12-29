@@ -1,137 +1,161 @@
+use microlift::arch::aarch64::context::Aarch64RegisterContext;
 use microlift::arch::x86_64::context::RegisterContext;
 
 use crate::abi::{AbiError, GuestMemory, Result};
+use crate::guest::{Arch, GuestContext};
 use crate::shims::bind;
-
-/// Bytes an x86-64 Darwin guest sets aside for a `jmp_buf` (`int[37]`).
-pub const GUEST_JMP_BUF: usize = 148;
 
 /// The magic word a buffer this runtime wrote begins with.
 const MAGIC: u64 = 0x524f_5345_5454_4133; // "ROSEMARY"
 
-/// A guest context, as `setjmp` records it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SavedContext {
-    /// Where the guest resumes: the instruction after the `call _setjmp`.
-    pub rip: u64,
-    pub rsp: u64,
-    pub rbx: u64,
-    pub rbp: u64,
-    pub r12: u64,
-    pub r13: u64,
-    pub r14: u64,
-    pub r15: u64,
-    pub fpu_cw: u16,
-    pub mxcsr: u32,
-    /// The [`crate::thread::ThreadState`] that saved this, as an integer.
-    pub owner: u64,
-    /// Which VM entry was live when this was saved. See [`longjmp_to`].
-    pub entry: u64,
-    /// The signal mask to put back, if this was saved with one.
-    pub mask: Option<u32>,
-}
+/// The words ahead of the registers: [`MAGIC`], the thread, the entry and mask.
+const HEADER: usize = 3;
 
-/// Set in the record's mask word when it holds one.
-const HAS_MASK: u64 = 1 << 32;
+/// `rip`, `rsp`, `rbx`, `rbp`, `r12` to `r15`, and the control words of both units.
+const X86_64_REGISTERS: usize = 9;
+/// `pc`, `sp`, `x19` to `x29`, and `d8` to `d15`.
+const ARM64_REGISTERS: usize = 21;
+const MAX_REGISTERS: usize = ARM64_REGISTERS;
+
+/// How many registers a call preserves.
+fn register_count(arch: Arch) -> usize {
+    match arch {
+        Arch::X86_64 => X86_64_REGISTERS,
+        Arch::Arm64 => ARM64_REGISTERS,
+    }
+}
 
 /// Where the word holding `MXCSR` keeps the x87 control word.
 const FPU_CW_SHIFT: u32 = 32;
 
-/// The magic word plus twelve payload words: well inside what the guest allocated.
-const RECORD: usize = 13 * 8;
-const _: () = assert!(RECORD <= GUEST_JMP_BUF);
+fn x86_64_registers(ctx: &RegisterContext) -> [u64; X86_64_REGISTERS] {
+    let fp_control = u64::from(ctx.fpu_cw) << FPU_CW_SHIFT | u64::from(ctx.mxcsr);
+    [
+        ctx.rip, ctx.rsp, ctx.rbx, ctx.rbp, ctx.r12, ctx.r13, ctx.r14, ctx.r15, fp_control,
+    ]
+}
+
+/// As in Darwin's, the x87 stack ends up empty and its status word clear.
+fn restore_x86_64(ctx: &mut RegisterContext, registers: &[u64; X86_64_REGISTERS]) {
+    let fp_control;
+    [
+        ctx.rip, ctx.rsp, ctx.rbx, ctx.rbp, ctx.r12, ctx.r13, ctx.r14, ctx.r15, fp_control,
+    ] = *registers;
+    ctx.fpu_cw = (fp_control >> FPU_CW_SHIFT) as u16;
+    ctx.fpu_tag = 0;
+    crate::fxsave::set_status_word(ctx, 0);
+    ctx.mxcsr = fp_control as u32;
+}
+
+/// `x19` to `x29`.
+const PRESERVED_X: std::ops::Range<usize> = 19..30;
+/// `v8` to `v15`, whose low halves a call preserves.
+const PRESERVED_V: std::ops::Range<usize> = 8..16;
+
+/// Every register of [`ARM64_REGISTERS`], in that order.
+fn arm64_registers(ctx: &mut Aarch64RegisterContext) -> impl Iterator<Item = &mut u64> {
+    [&mut ctx.pc, &mut ctx.sp]
+        .into_iter()
+        .chain(&mut ctx.x[PRESERVED_X])
+        .chain(ctx.v[PRESERVED_V].iter_mut().map(|v| &mut v[0]))
+}
+
+/// A guest context, as `setjmp` records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedContext {
+    arch: Arch,
+    /// The first [`register_count`] are in use.
+    registers: [u64; MAX_REGISTERS],
+    /// The [`crate::thread::ThreadState`] that saved this, as an integer.
+    owner: u64,
+    /// Which VM entry was live when this was saved. See [`longjmp_to`]. The low half of
+    /// its number, for which an arm64 `jmp_buf` has room.
+    entry: u32,
+    /// The signal mask to put back, if this was saved with one.
+    mask: Option<u32>,
+}
+
+/// Set in the word naming the thread, which is an aligned address, when the record holds
+/// a mask.
+const HAS_MASK: u64 = 1;
 
 impl SavedContext {
     /// Everything `setjmp` must record, taken from a live exit context.
-    pub fn capture(ctx: &RegisterContext, owner: u64, entry: u64, mask: Option<u32>) -> Self {
+    pub fn capture(ctx: &dyn GuestContext, owner: u64, entry: u64, mask: Option<u32>) -> Self {
+        let mut registers = [0; MAX_REGISTERS];
+        if let Some(ctx) = ctx.x86_64() {
+            registers[..X86_64_REGISTERS].copy_from_slice(&x86_64_registers(ctx));
+        } else if let Some(mut ctx) = ctx.aarch64().copied() {
+            for (slot, register) in registers.iter_mut().zip(arm64_registers(&mut ctx)) {
+                *slot = *register;
+            }
+        }
         SavedContext {
-            rip: ctx.rip,
-            rsp: ctx.rsp,
-            rbx: ctx.rbx,
-            rbp: ctx.rbp,
-            r12: ctx.r12,
-            r13: ctx.r13,
-            r14: ctx.r14,
-            r15: ctx.r15,
-            fpu_cw: ctx.fpu_cw,
-            mxcsr: ctx.mxcsr,
+            arch: ctx.arch(),
+            registers,
             owner,
-            entry,
+            entry: entry as u32,
             mask,
         }
     }
 
     /// Put the guest back where [`SavedContext::capture`] found it.
     ///
-    /// Callee-saved registers, the stack and the floating-point environment only.
-    /// As in Darwin's, the x87 stack ends up empty and its status word clear.
-    pub fn restore(&self, ctx: &mut RegisterContext) {
-        ctx.rip = self.rip;
-        ctx.rsp = self.rsp;
-        ctx.rbx = self.rbx;
-        ctx.rbp = self.rbp;
-        ctx.r12 = self.r12;
-        ctx.r13 = self.r13;
-        ctx.r14 = self.r14;
-        ctx.r15 = self.r15;
-        ctx.fpu_cw = self.fpu_cw;
-        ctx.fpu_tag = 0;
-        crate::fxsave::set_status_word(ctx, 0);
-        ctx.mxcsr = self.mxcsr;
-    }
-
-    fn to_bytes(self) -> [u8; RECORD] {
-        let mask = self.mask.map_or(0, |mask| HAS_MASK | u64::from(mask));
-        let fp_control = u64::from(self.fpu_cw) << FPU_CW_SHIFT | u64::from(self.mxcsr);
-        let words = [
-            MAGIC, self.rip, self.rsp, self.rbx, self.rbp, self.r12, self.r13, self.r14, self.r15,
-            fp_control, self.owner, self.entry, mask,
-        ];
-        let mut out = [0u8; RECORD];
-        for (slot, word) in out.chunks_exact_mut(8).zip(words) {
-            slot.copy_from_slice(&word.to_le_bytes());
+    /// The registers a call preserves only, with the x86-64 floating-point environment,
+    /// which Darwin's restores there.
+    pub fn restore(&self, ctx: &mut dyn GuestContext) {
+        if let Some(ctx) = ctx.x86_64_mut() {
+            let registers = self.registers.first_chunk().expect("fewer than the most");
+            restore_x86_64(ctx, registers);
+        } else if let Some(ctx) = ctx.aarch64_mut() {
+            for (register, saved) in arm64_registers(ctx).zip(self.registers) {
+                *register = saved;
+            }
         }
-        out
     }
 
-    fn from_bytes(bytes: &[u8; RECORD]) -> Option<Self> {
-        let mut words = bytes.chunks_exact(8).map(|c| {
-            let mut w = [0u8; 8];
-            w.copy_from_slice(c);
-            u64::from_le_bytes(w)
-        });
+    fn to_bytes(self) -> Vec<u8> {
+        let owner = self.owner | if self.mask.is_some() { HAS_MASK } else { 0 };
+        let entry = u64::from(self.entry) << u32::BITS | u64::from(self.mask.unwrap_or(0));
+        [MAGIC, owner, entry]
+            .into_iter()
+            .chain(self.registers)
+            .take(HEADER + register_count(self.arch))
+            .flat_map(u64::to_le_bytes)
+            .collect()
+    }
+
+    fn from_bytes(arch: Arch, bytes: &[u8]) -> Option<Self> {
+        let mut words = bytes
+            .chunks_exact(size_of::<u64>())
+            .map(|word| u64::from_le_bytes(word.try_into().expect("a whole word")));
         (words.next()? == MAGIC).then_some(())?;
-        let [rip, rsp, rbx, rbp, r12, r13, r14, r15] = std::array::from_fn(|_| words.next());
-        let fp_control = words.next()?;
+        let owner = words.next()?;
+        let entry = words.next()?;
         Some(SavedContext {
-            rip: rip?,
-            rsp: rsp?,
-            rbx: rbx?,
-            rbp: rbp?,
-            r12: r12?,
-            r13: r13?,
-            r14: r14?,
-            r15: r15?,
-            fpu_cw: (fp_control >> FPU_CW_SHIFT) as u16,
-            mxcsr: fp_control as u32,
-            owner: words.next()?,
-            entry: words.next()?,
-            mask: words
-                .next()
-                .map(|word| (word & HAS_MASK != 0).then_some(word as u32))?,
+            arch,
+            registers: std::array::from_fn(|_| words.next().unwrap_or(0)),
+            owner: owner & !HAS_MASK,
+            entry: (entry >> u32::BITS) as u32,
+            mask: (owner & HAS_MASK != 0).then_some(entry as u32),
         })
     }
 }
 
+/// Bytes [`SavedContext`] takes of a guest's `jmp_buf`.
+fn record_size(arch: Arch) -> usize {
+    (HEADER + register_count(arch)) * size_of::<u64>()
+}
+
 /// `int setjmp(jmp_buf)`, which saves the signal mask.
-pub fn setjmp(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+pub fn setjmp(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
     save(symbol, ctx, mem, true)
 }
 
 /// `int _setjmp(jmp_buf)`, which does not.
 pub fn setjmp_without_mask(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     save(symbol, ctx, mem, false)
@@ -142,11 +166,11 @@ pub fn setjmp_without_mask(
 /// Returns zero, as a first return must.
 fn save(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     save_mask: bool,
 ) -> Result<()> {
-    let env = ctx.rdi;
+    let env = ctx.arg(0);
     let Some(state) = crate::thread::current() else {
         return Err(AbiError::Refused {
             symbol: symbol.to_string(),
@@ -154,21 +178,25 @@ fn save(
         });
     };
     let mask = save_mask.then(|| darwin::signal::block(0));
-    let saved = SavedContext::capture(ctx, state as *const _ as u64, state.entry(), mask);
+    let resume = ctx.import_return(symbol, mem)?;
+    let sp = ctx.stack_args();
+    let mut saved = SavedContext::capture(ctx, state as *const _ as u64, state.entry(), mask);
+    // Where the call returns to, which is not where the registers are after a jump here.
+    saved.registers[..2].copy_from_slice(&[resume, sp]);
     mem.write(env, &saved.to_bytes())
         .map_err(|_| AbiError::Memory {
             symbol: symbol.to_string(),
             addr: env,
         })?;
-    ctx.rax = 0;
+    ctx.set_ret(0);
     Ok(())
 }
 
 /// `void longjmp(jmp_buf, int)`, and every spelling of it.
-pub fn longjmp(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let env = ctx.rdi;
+pub fn longjmp(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let env = ctx.arg(0);
     // C.
-    let value = ctx.esi_as_int();
+    let value = int_argument(ctx);
     longjmp_to(symbol, env, if value == 0 { 1 } else { value }, ctx, mem)
 }
 
@@ -177,15 +205,11 @@ fn longjmp_to(
     symbol: &str,
     env: u64,
     value: i32,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let mut bytes = [0u8; RECORD];
-    mem.read(env, &mut bytes).map_err(|_| AbiError::Memory {
-        symbol: symbol.to_string(),
-        addr: env,
-    })?;
-    let Some(saved) = SavedContext::from_bytes(&bytes) else {
+    let bytes = mem.read_bytes(env, record_size(ctx.arch()), symbol)?;
+    let Some(saved) = SavedContext::from_bytes(ctx.arch(), &bytes) else {
         return Err(AbiError::Refused {
             symbol: symbol.to_string(),
             reason: "the jmp_buf was not filled in by a setjmp this runtime serviced",
@@ -209,7 +233,7 @@ fn longjmp_to(
     // A buffer from an outer VM entry names a guest frame that is *below* host
     // frames - the host's `qsort`, or `pthread_once`, with a guest callback
     // above it.
-    if saved.entry != state.entry() {
+    if saved.entry != state.entry() as u32 {
         return Err(AbiError::Refused {
             symbol: symbol.to_string(),
             reason: "longjmp across a host frame the runtime cannot unwind yet (M5)",
@@ -217,12 +241,12 @@ fn longjmp_to(
     }
 
     saved.restore(ctx);
-    ctx.rax = value as i64 as u64;
+    ctx.set_ret(value as i64 as u64);
     // The guest's live stack pointer moved without an exit reporting it, and a
     // host->guest callback entered before the next exit would otherwise start
     // below a frame that no longer exists.
-    state.rsp.set(ctx.rsp);
-    // `rip` is now the destination, not a return address.
+    state.rsp.set(ctx.sp());
+    // The PC is now the destination, not a return address.
     state.redirect();
     // Last, since a signal this unblocks is handled over `ctx`.
     if let Some(mask) = saved.mask {
@@ -232,29 +256,27 @@ fn longjmp_to(
 }
 
 /// `int sigsetjmp(sigjmp_buf, int savemask)`.
-pub fn sigsetjmp(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let save_mask = ctx.esi_as_int() != 0;
+pub fn sigsetjmp(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let save_mask = int_argument(ctx) != 0;
     save(symbol, ctx, mem, save_mask)
 }
 
 /// `void siglongjmp(sigjmp_buf, int)` - [`longjmp`], with the same caveat.
 pub fn siglongjmp(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     longjmp(symbol, ctx, mem)
 }
 
 /// The second argument as the `int` the C declaration says it is.
-trait SecondArgument {
-    fn esi_as_int(&self) -> i32;
-}
-
-impl SecondArgument for RegisterContext {
-    fn esi_as_int(&self) -> i32 {
-        self.rsi as u32 as i32
-    }
+fn int_argument(ctx: &dyn GuestContext) -> i32 {
+    ctx.arg(1) as i32
 }
 
 /// One of this module's implementations, in the shape [`crate::shims`] dispatches.
@@ -277,6 +299,14 @@ pub fn shim_for(name: &str) -> Option<Shim> {
 mod tests {
     use super::*;
 
+    /// Bytes a guest sets aside for a `jmp_buf`: `int[37]` on x86-64, `int[48]` on arm64.
+    fn guest_jmp_buf(arch: Arch) -> usize {
+        match arch {
+            Arch::X86_64 => 148,
+            Arch::Arm64 => 192,
+        }
+    }
+
     /// A flat span of guest memory at a known base.
     ///
     /// Enough for a `jmp_buf` and nothing else, deliberately.
@@ -289,7 +319,7 @@ mod tests {
         fn new(base: u64) -> Self {
             TestMem {
                 base,
-                bytes: vec![0; GUEST_JMP_BUF],
+                bytes: vec![0; guest_jmp_buf(Arch::X86_64)],
             }
         }
 
@@ -342,17 +372,43 @@ mod tests {
         let ctx = ctx_with(0x1_0000_1234, 0x7fff_0000);
         let saved = SavedContext::capture(&ctx, 0x42, 7, Some(0x8000_0001));
         let bytes = saved.to_bytes();
-        assert_eq!(SavedContext::from_bytes(&bytes), Some(saved));
+        assert_eq!(SavedContext::from_bytes(Arch::X86_64, &bytes), Some(saved));
+    }
+
+    #[test]
+    fn a_record_fits_in_the_buffer_the_guest_allocated() {
+        for arch in [Arch::X86_64, Arch::Arm64] {
+            assert!(record_size(arch) <= guest_jmp_buf(arch), "{arch:?}");
+        }
+    }
+
+    #[test]
+    fn an_arm64_record_restores_what_a_call_preserves_and_nothing_else() {
+        let mut ctx = Aarch64RegisterContext::new();
+        ctx.pc = 0x1_0000_1234;
+        ctx.sp = 0x7fff_0000;
+        ctx.x = std::array::from_fn(|n| n as u64);
+        ctx.v = std::array::from_fn(|n| [n as u64, n as u64]);
+        let bytes = SavedContext::capture(&ctx, 0x40, 7, None).to_bytes();
+        let mut live = Aarch64RegisterContext::new();
+        SavedContext::from_bytes(Arch::Arm64, &bytes)
+            .expect("a record")
+            .restore(&mut live);
+        assert_eq!((live.pc, live.sp), (ctx.pc, ctx.sp));
+        assert_eq!(live.x[19..30], ctx.x[19..30]);
+        assert_eq!((live.x[18], live.x[30]), (0, 0));
+        assert_eq!((live.v[8], live.v[15]), ([8, 0], [15, 0]));
+        assert_eq!((live.v[7], live.v[16]), ([0; 2], [0; 2]));
     }
 
     #[test]
     fn a_buffer_no_setjmp_of_ours_wrote_is_not_a_context() {
         // Uninitialised stack, which is what a guest's `jmp_buf` holds before
         // its first `setjmp`. Restoring from it would be a jump to garbage.
-        assert_eq!(SavedContext::from_bytes(&[0u8; RECORD]), None);
+        assert_eq!(SavedContext::from_bytes(Arch::X86_64, &[0; 192]), None);
         let mut bytes = SavedContext::capture(&ctx_with(1, 2), 0, 0, None).to_bytes();
         bytes[0] ^= 1;
-        assert_eq!(SavedContext::from_bytes(&bytes), None);
+        assert_eq!(SavedContext::from_bytes(Arch::X86_64, &bytes), None);
     }
 
     #[test]
@@ -530,6 +586,6 @@ mod tests {
         // A guest passing -1 leaves the high half of `rsi` as whatever the
         // caller had; `int` is the low 32 bits.
         ctx.rsi = 0xdead_beef_ffff_ffff;
-        assert_eq!(ctx.esi_as_int(), -1);
+        assert_eq!(int_argument(&ctx), -1);
     }
 }

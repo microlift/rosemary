@@ -1,7 +1,6 @@
-use microlift::arch::x86_64::context::RegisterContext;
-
 use super::bad_pointer;
 use crate::abi::{GuestMemory, Result};
+use crate::guest::GuestContext;
 use crate::shims::bind;
 
 /// `int proc_pidpath(int pid, void *buffer, uint32_t buffersize)`.
@@ -9,31 +8,31 @@ use crate::shims::bind;
 /// The host implementation would identify the arm64 mirror executable.
 pub fn proc_pidpath(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     let path = if darwin::libc_backend::using_builtin() {
-        darwin::process::describe(ctx.rdi as i32).map(|process| process.path)
+        darwin::process::describe(ctx.arg(0) as i32).map(|process| process.path)
     } else {
         crate::dyld::executable_path()
     };
     let Some(path) = path else {
         darwin::errno::set(libc::ESRCH);
-        crate::shims::set_int_return(ctx, 0);
+        ctx.set_int_ret(0);
         return Ok(());
     };
     let bytes = path.as_bytes();
-    let capacity = ctx.rdx as usize;
-    if ctx.rsi == 0 || capacity <= bytes.len() {
+    let capacity = ctx.arg(2) as usize;
+    if ctx.arg(1) == 0 || capacity <= bytes.len() {
         darwin::errno::set(libc::EINVAL);
-        crate::shims::set_int_return(ctx, 0);
+        ctx.set_int_ret(0);
         return Ok(());
     }
-    mem.write(ctx.rsi, bytes)
-        .map_err(|_| bad_pointer(symbol, ctx.rsi))?;
-    mem.write(ctx.rsi + bytes.len() as u64, &[0])
-        .map_err(|_| bad_pointer(symbol, ctx.rsi + bytes.len() as u64))?;
-    crate::shims::set_int_return(ctx, bytes.len() as i32);
+    mem.write(ctx.arg(1), bytes)
+        .map_err(|_| bad_pointer(symbol, ctx.arg(1)))?;
+    mem.write(ctx.arg(1) + bytes.len() as u64, &[0])
+        .map_err(|_| bad_pointer(symbol, ctx.arg(1) + bytes.len() as u64))?;
+    ctx.set_int_ret(bytes.len() as i32);
     Ok(())
 }
 
@@ -43,10 +42,10 @@ pub fn proc_pidpath(
 /// The guest has no separately protected JIT mapping to toggle.
 pub fn pthread_jit_write_protect_np(
     _symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     _mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    crate::shims::set_int_return(ctx, 0);
+    ctx.set_int_ret(0);
     Ok(())
 }
 
@@ -58,19 +57,16 @@ pub fn pthread_jit_write_protect_np(
 /// the host's would not rewrite a Mach-O anyway.
 pub fn execl_family(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let path = ctx.rdi as usize as *const std::ffi::c_char;
-    let mut argv: Vec<*const std::ffi::c_char> = Vec::new();
+    let path = ctx.arg(0) as usize as *const std::ffi::c_char;
+    // The first argument of the list is named; only the rest are anonymous.
+    let mut argv = vec![ctx.arg(1) as usize as *const std::ffi::c_char];
     let envp = {
-        let mut args = super::printf::VarArgs::new(symbol, ctx, &*mem, 1);
-        loop {
-            let arg = args.next_int()?;
-            argv.push(arg as usize as *const std::ffi::c_char);
-            if arg == 0 {
-                break;
-            }
+        let mut args = super::printf::VarArgs::new(symbol, ctx, &*mem, 2);
+        while argv.last().is_some_and(|arg| !arg.is_null()) {
+            argv.push(args.next_int()? as usize as *const std::ffi::c_char);
         }
         // `execle` carries the environment after the terminating null.
         match symbol {
@@ -87,7 +83,7 @@ pub fn execl_family(
             _ => darwin::spawn::execv(path, argv.as_ptr()),
         }
     };
-    crate::shims::set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 

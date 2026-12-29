@@ -7,10 +7,9 @@ use rosemary::{
     startup,
 };
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::{Args, Parser, Subcommand};
 use darwin::spawn::Emulation;
-use microlift::arch::x86_64::X86_64;
-use microlift::core::lift_to_function;
 
 use mimalloc::MiMalloc;
 
@@ -67,17 +66,14 @@ fn run(
         }
     };
     darwin::spawn::set_emulation(match (backend, engine) {
-        (Backend::Emulated(emulation), Engine::Emulated) => Some(emulation),
+        (Backend::Emulated(emulation), Engine::Emulated(_)) => Some(emulation),
         _ => None,
     });
     if let Err(e) = prefix_cli::ensure_cxx_runtime(engine) {
         eprintln!("rosemary: {path}: {e}");
         return ExitCode::FAILURE;
     }
-    prefix_cli::check_guest_arch(match engine {
-        Engine::Native => prefix::pinned::host_arch(),
-        Engine::Emulated => "x86_64",
-    });
+    prefix_cli::check_guest_arch(engine);
 
     let exec: &'static dyn Execution = match engine {
         // Deliberately leaked: the program's mappings must outlive `main`.
@@ -88,13 +84,16 @@ fn run(
                 return ExitCode::FAILURE;
             }
         },
-        Engine::Emulated => match emulated(path, &argv, policy) {
-            Ok(vm) => vm,
-            Err(e) => {
-                eprintln!("rosemary: {path}: {e}");
-                return ExitCode::FAILURE;
+        Engine::Emulated(arch) => {
+            rosemary::guest::set_arch(arch);
+            match emulated(path, &argv, policy) {
+                Ok(vm) => vm,
+                Err(e) => {
+                    eprintln!("rosemary: {path}: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
-        },
+        }
     };
     rosemary::exec::publish(exec);
     // After loading, which settles the CPU type the guest is listed with, and
@@ -142,13 +141,23 @@ fn choose(path: &str, backend: Backend) -> Result<Engine, String> {
         Backend::Auto => Engine::select(&bytes)
             .ok_or_else(|| "no slice this runtime can run or recompile".to_string()),
         Backend::Native => forced(Engine::Native),
-        Backend::Emulated(Emulation::X86_64Strict) => forced(Engine::Emulated),
         // A translated process on an Apple silicon Mac runs a child's x86-64
         // slice when it has one, and an arm64-only child natively.
-        Backend::Emulated(Emulation::X86_64) => {
-            forced(Engine::Emulated).or_else(|why| forced(Engine::Native).map_err(|_| why))
+        Backend::Emulated(Emulation { arch, strict }) => {
+            forced(Engine::Emulated(arch)).or_else(|why| match strict {
+                true => Err(why),
+                false => Engine::select(&bytes).ok_or(why),
+            })
         }
     }
+}
+
+/// Prepare to load `path` for the emulator, whatever backend a run would choose.
+fn choose_emulated(path: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let engine = Engine::emulating(&bytes).ok_or("no slice this runtime can recompile")?;
+    rosemary::guest::set_arch(engine.arch());
+    prefix_cli::ensure_cxx_runtime(engine)
 }
 
 /// The emulated backend, published for the rest of the process.
@@ -275,22 +284,12 @@ fn imply_builtin_runtime() {
     }
 }
 
-/// The `--emulated` modes.
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum EmulatedMode {
-    #[value(name = "x86-64")]
-    X86_64,
-    #[value(name = "x86-64-strict")]
-    X86_64Strict,
-}
-
-impl From<EmulatedMode> for Emulation {
-    fn from(mode: EmulatedMode) -> Self {
-        match mode {
-            EmulatedMode::X86_64 => Emulation::X86_64,
-            EmulatedMode::X86_64Strict => Emulation::X86_64Strict,
-        }
-    }
+/// Parses the `--emulated` modes.
+fn emulation() -> impl TypedValueParser<Value = Emulation> {
+    PossibleValuesParser::new(Emulation::ALL.map(Emulation::name)).map(|name| {
+        let named = Emulation::ALL.into_iter().find(|mode| mode.name() == name);
+        named.expect("one of the possible values")
+    })
 }
 
 /// How a guest is run; shared by `rosemary run` and the bare form.
@@ -302,17 +301,18 @@ struct RunOptions {
     /// Run the host-architecture slice directly, never through the lifter
     #[arg(long, conflicts_with = "emulated")]
     native: bool,
-    /// Recompile the x86-64 slice through Microlift even when a native slice
-    /// exists. `x86-64` (the default) lets a Mach-O with no x86-64 slice run
-    /// natively, as Rosetta 2 does; `x86-64-strict` refuses it
+    /// Recompile the x86-64 or arm64 slice through Microlift even when a native
+    /// slice exists. `x86-64` (the default) and `arm64` run a Mach-O without that
+    /// slice as if this was not given, as Rosetta 2 does; `-strict` refuses it
     #[arg(
         long,
         value_name = "MODE",
+        value_parser = emulation(),
         num_args = 0..=1,
         require_equals = true,
         default_missing_value = "x86-64"
     )]
-    emulated: Option<EmulatedMode>,
+    emulated: Option<Emulation>,
     /// Enable the built-in Objective-C runtime's fail-fast checks (needs ROSEMARY_OBJC=builtin)
     #[arg(long)]
     objc_debug: bool,
@@ -474,7 +474,7 @@ fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode
     };
     let backend = match (options.native, options.emulated) {
         (true, _) => Backend::Native,
-        (_, Some(mode)) => Backend::Emulated(mode.into()),
+        (_, Some(mode)) => Backend::Emulated(mode),
         _ => Backend::Auto,
     };
     let objc_debug = options.objc_debug;
@@ -649,11 +649,7 @@ fn aot(options: AotOptions) -> ExitCode {
         eprintln!("rosemary: the bundle executable's path is not valid UTF-8");
         return ExitCode::FAILURE;
     };
-    if let Err(e) = choose(path, Backend::Emulated(Emulation::X86_64Strict)) {
-        eprintln!("rosemary: {path}: {e}");
-        return ExitCode::FAILURE;
-    }
-    if let Err(e) = prefix_cli::ensure_cxx_runtime(Engine::Emulated) {
+    if let Err(e) = choose_emulated(path) {
         eprintln!("rosemary: {path}: {e}");
         return ExitCode::FAILURE;
     }
@@ -754,7 +750,7 @@ fn analyze(path: OsString, show_ir: bool, audit_calls: bool) -> ExitCode {
         false => path,
     };
 
-    if let Err(e) = prefix_cli::ensure_cxx_runtime(Engine::Emulated) {
+    if let Err(e) = choose_emulated(&path) {
         eprintln!("rosemary: {path}: {e}");
         return ExitCode::FAILURE;
     }
@@ -868,7 +864,7 @@ fn analyze(path: OsString, show_ir: bool, audit_calls: bool) -> ExitCode {
                     "  entry {entry:#x} in region {start:#x} + {:#x}",
                     bytes.len()
                 );
-                match lift_to_function::<X86_64>(&bytes, start, config) {
+                match rosemary::jit::lift_to_function(&bytes, start, config) {
                     Ok(func) => {
                         println!("  lifted to {} IR block(s)", func.dfg.num_blocks());
                         if show_ir {

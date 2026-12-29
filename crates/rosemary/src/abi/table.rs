@@ -13,6 +13,9 @@ pub struct FunctionAbi {
     pub types: &'static [T],
     /// C-variadic; callable only through [`crate::shims`].
     pub variadic: bool,
+    /// How many parameters C names, for a variadic function whose other arguments
+    /// `types` can list. Some conventions pass the rest differently.
+    pub named: Option<u8>,
     /// Parameter indices containing guest function pointers that need thunks.
     pub callbacks: &'static [u8],
     /// May run guest code other than through its callback arguments, as `dlopen`
@@ -146,7 +149,15 @@ fn by_tag(_tag: u64) -> Option<&'static FunctionAbi> {
 /// `(ret, args...)`, in `DynamicSymbol` order.
 macro_rules! sig {
     ($name:literal, $ret:expr $(, $arg:expr)* $(,)?) => {
-        FunctionAbi { name: $name, types: &[$ret $(, $arg)*], variadic: false, callbacks: &[], reenters_guest: false, reads_caller: false }
+        FunctionAbi { name: $name, types: &[$ret $(, $arg)*], variadic: false, named: None, callbacks: &[], reenters_guest: false, reads_caller: false }
+    };
+}
+
+/// As [`sig`], for a C-variadic function that is only ever called with the arguments
+/// listed, the first `$named` of which C names.
+macro_rules! asig {
+    ($named:literal, $name:literal, $ret:expr $(, $arg:expr)* $(,)?) => {
+        FunctionAbi { named: Some($named), ..sig!($name, $ret $(, $arg)*) }
     };
 }
 
@@ -158,6 +169,7 @@ macro_rules! vsig {
             name: $name,
             types: &[$ret $(, $arg)* , T::VariadicList],
             variadic: true,
+            named: None,
             callbacks: &[],
             reenters_guest: false,
             reads_caller: false,
@@ -173,6 +185,7 @@ macro_rules! cbsig {
             name: $name,
             types: &[$ret $(, $arg)*],
             variadic: false,
+            named: None,
             callbacks: &[$($cb),*],
             reenters_guest: false,
             reads_caller: false,
@@ -188,6 +201,7 @@ macro_rules! rsig {
             name: $name,
             types: &[$ret $(, $arg)*],
             variadic: false,
+            named: None,
             callbacks: &[],
             reenters_guest: true,
             reads_caller: false,
@@ -203,6 +217,7 @@ macro_rules! csig {
             name: $name,
             types: &[$ret $(, $arg)*],
             variadic: false,
+            named: None,
             callbacks: &[],
             reenters_guest: false,
             reads_caller: true,
@@ -2504,6 +2519,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // Clang's stack-clash probe. It has no arguments and no result; it only
     // touches the guest stack before the function's body continues.
     sig!("___chkstk_darwin", V),
+    sig!("__chkstk_darwin", V),
     sig!("_thread_set_tsd_base", V, P),
     // Defined, and refused, by `crate::shims::ldt` under emulation.
     sig!("i386_set_ldt", I32, I32, P, I32),
@@ -4023,12 +4039,12 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("nextafter", F64, F64, F64),
     sig!("nl_langinfo", P, I32),
     sig!("nl_langinfo_l", P, I32, P),
-    // Fixed-arity adapters for x86-64 imports. Native Apple arm64 retains
+    // Fixed-arity adapters for an emulated guest's imports. Native Apple arm64 retains
     // the host's variadic ABI, whose optional arguments are on the stack.
-    sig!("open", I32, P, I32, U32),
+    asig!(2, "open", I32, P, I32, U32),
     // The mode is variadic, read as `open`'s is.
-    sig!("open_dprotected_np", I32, P, I32, I32, I32, U32),
-    sig!("openat", I32, I32, P, I32, U32),
+    asig!(4, "open_dprotected_np", I32, P, I32, I32, I32, U32),
+    asig!(3, "openat", I32, I32, P, I32, U32),
     sig!("opendir", P, P),
     sig!("fdopendir", P, I32),
     sig!("openlog", V, P, I32, I32),
@@ -4305,7 +4321,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("pselect", I32, I32, P, P, P, P, P),
     // The named-semaphore surface. `sem_open` is `open`'s shape exactly.
     sig!("sem_close", I32, P),
-    sig!("sem_open", P, P, I32, U32, U32),
+    asig!(2, "sem_open", P, P, I32, U32, U32),
     sig!("sem_post", I32, P),
     sig!("sem_trywait", I32, P),
     sig!("sem_unlink", I32, P),
@@ -4500,7 +4516,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // The string is the guest's and the shell is the host's, which is exactly
     // what a guest re-launching itself through `open steam://` wants.
     sig!("system", I32, P),
-    sig!("shm_open", I32, P, I32, I32),
+    asig!(2, "shm_open", I32, P, I32, I32),
     sig!("shm_unlink", I32, P),
     sig!("tan", F64, F64),
     sig!("tanf", F32, F32),

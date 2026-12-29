@@ -1,34 +1,35 @@
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{GuestMemory, Result};
-
-use super::set_int_return;
+use crate::guest::GuestContext;
 
 /// Direction bits of a BSD `_IOC` request, and the "no payload" value.
 const IOC_DIRMASK: u64 = 0xe000_0000;
 const IOC_VOID: u64 = 0x2000_0000;
 
 /// `int ioctl(int fd, unsigned long request, ...)`
-pub fn ioctl(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
-    let fd = ctx.rdi as i32;
-    let request = ctx.rsi;
+pub fn ioctl(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let fd = ctx.arg(0) as i32;
+    let request = ctx.arg(1);
     // A `IOC_VOID` request with no payload takes no third argument, so `rdx`
     // holds whatever the guest last left there.
     let takes_argument = request & IOC_DIRMASK != IOC_VOID;
-    let arg = if takes_argument { ctx.rdx } else { 0 };
+    let arg = match takes_argument {
+        true => ctx.variadic_arg(2, 2, symbol, mem)?,
+        false => 0,
+    };
 
     // SAFETY: `ioctl`'s third parameter is a `void *`-sized word on both
     // architectures, and the guest is identity-mapped, so a pointer it passed
     // is a pointer here. Whether the request is meaningful for `fd` is the
     // kernel's judgement, reported through the return value as usual.
     let rc = unsafe { darwin::ioctl::ioctl(fd, request, arg as usize) };
-    set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use microlift::arch::x86_64::context::RegisterContext;
 
     /// No shim on this path reads guest memory: `ioctl`'s payload is passed by
     /// address, untouched.

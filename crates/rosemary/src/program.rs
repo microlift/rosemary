@@ -3,13 +3,13 @@ use std::fmt;
 use std::ops::Range;
 
 use crate::cxxlib::Flavor;
+use crate::guest::{self, Guest, GuestContext, with_guest};
 use machish::loader::Loader;
 use machish::memory::{BufferSpace, Regions};
 use machish::report::LinkReport;
 use machish::resolve::{NativeDylibProvider, SymbolProvider, eager_binding_shims};
-use machish::spec::arch::X86_64;
+use machish::spec::MachSpec;
 
-use microlift::arch::x86_64::context::RegisterContext;
 use microlift::core::exit::MemorySegment;
 use microlift::core::optimize::{Optimization, Optimizations};
 use microlift::core::specialize::Specialization;
@@ -680,6 +680,7 @@ pub(crate) fn announce_strict() {
 impl HostProviders {
     pub(crate) fn new() -> Self {
         let mut native = NativeDylibProvider::system();
+        native.current_only(crate::guest::arch() != crate::guest::Arch::X86_64);
         // Symbols whose Darwin and host ABIs differ, or that would be handed
         // one of `darwin`'s own structures, must not become an address by
         // accident. See `darwin::deny_host_fallback`.
@@ -861,10 +862,22 @@ impl<M: Regions> Program<M> {
         bytes: &[u8],
         path: &str,
         extra: &[&dyn SymbolProvider],
+        memory: M,
+    ) -> Result<Self, ProgramError> {
+        with_guest!(C => Self::load_as(bytes, C::SPEC, path, extra, memory))
+    }
+
+    fn load_as<S: MachSpec + 'static>(
+        bytes: &[u8],
+        spec: S,
+        path: &str,
+        extra: &[&dyn SymbolProvider],
         mut memory: M,
     ) -> Result<Self, ProgramError> {
+        let arch = guest::arch();
+        let flavor = Flavor::from(arch);
         // Vendored libc++ ahead of the filesystem; see [`crate::cxxlib`].
-        let mut source = crate::dyld::GuestSearchPaths(crate::cxxlib::source(Flavor::Intel));
+        let mut source = crate::dyld::GuestSearchPaths(crate::cxxlib::source(flavor));
         let hosts = HostProviders::new();
         let providers = hosts.chain(extra);
 
@@ -872,27 +885,27 @@ impl<M: Regions> Program<M> {
         // and not of this host: `hw.machine` under Rosetta 2 is `x86_64` on an arm64
         // Mac, and a guest reading `arm64` there goes looking for code paths it does
         // not have. See [`darwin::sysctl`].
-        darwin::sysctl::set_guest_arch(darwin::sysctl::GuestArch::X86_64);
+        darwin::sysctl::set_guest_arch(arch);
         darwin::sysctl::set_is_translated(darwin::sysctl::translation_reported());
 
-        let mut loader = Loader::new(X86_64);
+        let mut loader = Loader::new(spec);
         crate::dyld::set_program(path);
         loader.locate_with(crate::dyld::library_file);
-        loader.insert_libraries(crate::dyld::inserted_libraries(bytes, X86_64));
+        loader.insert_libraries(crate::dyld::inserted_libraries(bytes, spec));
         let mut report = loader.link_with(bytes, path, &mut memory, &mut source, &providers)?;
 
         // Before anything reads the report.
-        crate::cxxlib::bind_unwinder_to_the_runtime(&mut report, &mut memory, Flavor::Intel)?;
+        crate::cxxlib::bind_unwinder_to_the_runtime(&mut report, &mut memory, flavor)?;
 
         // And the same for the C++ ABI.
-        crate::cxxlib::bind_cxxabi_to_the_runtime(&mut report, &mut memory, Flavor::Intel)?;
+        crate::cxxlib::bind_cxxabi_to_the_runtime(&mut report, &mut memory, flavor)?;
 
         // And the Objective-C half of the same ABI, which is stated in terms of
         // the addresses the line above settled on.
         crate::cxxlib::bind_objc_exceptions_to_the_runtime_cxxabi(
             &mut report,
             &mut memory,
-            Flavor::Intel,
+            flavor,
         )?;
 
         // And last, because it is stated in terms of what everything above
@@ -912,7 +925,7 @@ impl<M: Regions> Program<M> {
         }
 
         // The root image's `__text` is what the driver lifts.
-        let obj = machish::image::MachObject::parse_any(bytes, X86_64)?;
+        let obj = machish::image::MachObject::parse_any(bytes, spec)?;
         let text_sect = obj
             .section("__TEXT", "__text")
             .ok_or(ProgramError::NoText)?;
@@ -1112,7 +1125,7 @@ impl<M: Regions> Program<M> {
     }
 
     /// Service an `ExitReason::ImportedFunctionCall`.
-    pub fn service_import_call(&mut self, ctx: &mut RegisterContext) -> Result<(), AbiError> {
+    pub fn service_import_call(&mut self, ctx: &mut dyn GuestContext) -> Result<(), AbiError> {
         let va = ctx.imported_function_va;
         let Some(site) = self.imports.get(&va) else {
             return Err(AbiError::NoSignature {

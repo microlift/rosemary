@@ -1,10 +1,9 @@
 use libc::os::error::ErrorExt;
-use microlift::arch::x86_64::context::RegisterContext;
 use static_init::dynamic;
 
 use crate::abi::{GuestMemory, Result};
+use crate::guest::GuestContext;
 
-use super::set_int_return;
 use crate::shims::bind;
 
 /// `MAP_JIT`. Not in the `libc` crate's Darwin bindings, and it is the flag this
@@ -182,10 +181,10 @@ pub(crate) fn host_flags(flags: i32) -> i32 {
 }
 
 /// `void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)`
-fn mmap(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
-    let (addr, len) = (ctx.rdi as usize, ctx.rsi as usize);
-    let (prot, flags) = (ctx.rdx as i32, ctx.rcx as i32);
-    let (fd, off) = (ctx.r8 as i32, ctx.r9 as i64);
+fn mmap(_symbol: &str, ctx: &mut dyn GuestContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+    let (addr, len) = (ctx.arg(0) as usize, ctx.arg(1) as usize);
+    let (prot, flags) = (ctx.arg(2) as i32, ctx.arg(3) as i32);
+    let (fd, off) = (ctx.arg(4) as i32, ctx.arg(5) as i64);
     let (want_prot, want_flags) = (host_prot(prot), host_flags(flags));
 
     // SAFETY: the guest's own request, with executable permission removed. The
@@ -229,7 +228,7 @@ fn mmap(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) ->
             outcome(p as isize)
         );
     }
-    ctx.rax = p as u64;
+    ctx.set_ret(p as u64);
     Ok(())
 }
 
@@ -282,8 +281,8 @@ pub(crate) unsafe fn protect_hook(address: u64, len: u64, prot: i32) -> i32 {
 }
 
 /// `int mprotect(void *addr, size_t len, int prot)`
-fn mprotect(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
-    let (addr, len, prot) = (ctx.rdi as usize, ctx.rsi as usize, ctx.rdx as i32);
+fn mprotect(_symbol: &str, ctx: &mut dyn GuestContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+    let (addr, len, prot) = (ctx.arg(0) as usize, ctx.arg(1) as usize, ctx.arg(2) as i32);
     let want_prot = host_prot(prot);
     let rc = protect(addr, len, prot);
 
@@ -295,7 +294,7 @@ fn mprotect(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory
             outcome(rc as isize)
         );
     }
-    set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 
@@ -304,8 +303,8 @@ fn mprotect(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory
 /// Through [`darwin::vmmap::munmap`] on every host, never the host's own: the
 /// code cache may be copying from an arena on another thread, and only that
 /// route waits for the copy and stops the next one. See [`crate::smc`].
-fn munmap(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
-    let (addr, len) = (ctx.rdi as usize, ctx.rsi as usize);
+fn munmap(_symbol: &str, ctx: &mut dyn GuestContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+    let (addr, len) = (ctx.arg(0) as usize, ctx.arg(1) as usize);
     // SAFETY: the guest's own range.
     let rc = unsafe { darwin::vmmap::munmap(addr as *mut libc::c_void, len) };
 
@@ -315,7 +314,7 @@ fn munmap(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) 
             outcome(rc as isize)
         );
     }
-    set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 

@@ -1,16 +1,18 @@
 use machish::resolve::SyntheticDylib;
 
-use microlift::arch::x86_64::context::RegisterContext;
+use microlift::core::aggregate::{Place, Where};
 use static_init::dynamic;
 
-use crate::abi::aggregate::{self, Aggregate, GuestClass, Leaf, Shape};
+use crate::abi::aggregate::{self, Aggregate, Leaf, Shape};
 use crate::abi::marshal::{self, Convert};
 use crate::abi::{AbiError, ArgType as T, GuestMemory, Result};
+use crate::guest::{Guest, GuestContext, with_guest};
 use crate::vm::Vm;
 
 use super::encoding::{self, Signature};
 use super::host;
 use crate::shims::bind;
+use crate::shims::printf::VarArgs;
 
 /// A runtime entry point the guest may call, and what crosses at it.
 pub(super) struct Runtime {
@@ -667,22 +669,6 @@ impl Send {
     }
 }
 
-/// The SysV AMD64 integer argument registers, in order.
-fn arg_reg(ctx: &RegisterContext, i: usize) -> u64 {
-    [ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx, ctx.r8, ctx.r9][i]
-}
-
-fn set_arg_reg(ctx: &mut RegisterContext, i: usize, v: u64) {
-    *[
-        &mut ctx.rdi,
-        &mut ctx.rsi,
-        &mut ctx.rdx,
-        &mut ctx.rcx,
-        &mut ctx.r8,
-        &mut ctx.r9,
-    ][i] = v;
-}
-
 /// Symbols this runtime answers for, resolved to the host's own implementations.
 pub fn provider() -> SyntheticDylib {
     let mut lib = SyntheticDylib::new("<rosemary objc runtime>");
@@ -867,10 +853,13 @@ pub fn resolve(name: &str) -> Option<Entry> {
 
 impl Entry {
     /// Service one call to the name this entry was resolved from.
-    pub fn call(self, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    pub fn call(self, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
         match self.0 {
             Kind::Exception(f) => f(ctx, mem),
-            Kind::Send(symbol, message) => send(symbol, message, current_vm(symbol)?, ctx, mem),
+            Kind::Send(symbol, message) => {
+                let vm = current_vm(symbol)?;
+                with_guest!(C => send(symbol, message, vm, C::of_mut(ctx), mem))
+            }
             Kind::Runtime(i) => {
                 let symbol = RUNTIME[i].name;
                 call_runtime(symbol, i, current_vm(symbol)?, ctx, mem)
@@ -910,7 +899,7 @@ fn exception_shim(symbol: &str) -> Option<crate::jmpbuf::Shim> {
 /// shim that *called* `__cxa_throw` would put a host frame between the two.
 fn exception_throw(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     let vm = current_vm(symbol)?;
@@ -920,7 +909,7 @@ fn exception_throw(
     };
     // SAFETY: the exception the guest is throwing.
     let object =
-        unsafe { objc::shorthand::preprocess_exception(ctx.rdi as objc::object::Id) } as u64;
+        unsafe { objc::shorthand::preprocess_exception(ctx.arg(0) as objc::object::Id) } as u64;
     let isa = (mem as &dyn GuestMemory).read_u64(object, symbol)?;
     // SAFETY: `objc_host_class` maps a guest class object to the one this
     // runtime registered for it, and leaves anything else alone - so the pointer
@@ -941,19 +930,17 @@ fn exception_throw(
         .resolved_symbol("___cxa_throw")
         .ok_or_else(|| refused("the program has no __cxa_throw"))?;
 
-    let mut inner = RegisterContext::new();
-    inner.rdi = size_of::<u64>() as u64;
     let buffer = vm
-        .call_with(allocate, inner)
+        .call(allocate, &[size_of::<u64>() as u64])
         .map_err(|_| refused("__cxa_allocate_exception did not return"))?;
     mem.write_u64(buffer, object, symbol)?;
 
     // `__cxa_throw(exception, tinfo, destructor)`. No destructor: the object is
     // an `id` the guest still owns, and releasing it here would free something
     // the handler is about to be given.
-    ctx.rdi = buffer;
-    ctx.rsi = ehtype;
-    ctx.rdx = 0;
+    ctx.set_arg(0, buffer);
+    ctx.set_arg(1, ehtype);
+    ctx.set_arg(2, 0);
     vm.tail_call(throw, ctx)
         .map_err(|_| refused("the guest could not be redirected into __cxa_throw"))
 }
@@ -964,7 +951,7 @@ fn exception_throw(
 /// `@throw` allocates holds the `id` itself, and libc++abi hands back the
 /// buffer, so the object is the word inside it. That dereference is the whole
 /// reason this is a shim rather than an alias.
-fn begin_catch(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+fn begin_catch(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
     let vm = current_vm(symbol)?;
     let cxa = vm
         .program
@@ -973,13 +960,11 @@ fn begin_catch(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemor
             symbol: symbol.to_string(),
             reason: "the program has no __cxa_begin_catch to forward to",
         })?;
-    let mut inner = RegisterContext::new();
-    inner.rdi = ctx.rdi;
-    let buffer = vm.call_with(cxa, inner).map_err(|_| AbiError::Refused {
+    let buffer = vm.call(cxa, &[ctx.arg(0)]).map_err(|_| AbiError::Refused {
         symbol: symbol.to_string(),
         reason: "__cxa_begin_catch did not return",
     })?;
-    ctx.rax = (mem as &dyn GuestMemory).read_u64(buffer, symbol)?;
+    ctx.set_ret((mem as &dyn GuestMemory).read_u64(buffer, symbol)?);
     Ok(())
 }
 
@@ -1003,10 +988,10 @@ fn call_runtime(
     symbol: &str,
     i: usize,
     vm: &Vm,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let _debug_context = objc::debug::guest_context(ctx.rip, symbol);
+    let _debug_context = objc::debug::guest_context(ctx.pc(), symbol);
     let entry = &RUNTIME[i];
     let Some(host) = host_address(i) else {
         return Err(AbiError::Unsatisfied {
@@ -1025,7 +1010,7 @@ fn call_runtime(
         receiver_is_block: None,
     };
     // Read before the call, which leaves the argument registers the callee's.
-    let imp_return = ImpReturn::of(i).map(|kind| (kind, ctx.rdi, ctx.rsi));
+    let imp_return = ImpReturn::of(i).map(|kind| (kind, ctx.arg(0), ctx.arg(1)));
     match struct_return_shapes(i) {
         Some((shapes, layout)) => {
             marshal::call_laid_out(symbol, shapes, layout, host, ctx, mem, &convert)?
@@ -1033,7 +1018,7 @@ fn call_runtime(
         None => marshal::call_types(symbol, entry.types, host, ctx, mem, &convert)?,
     }
     if let Some((kind, first, second)) = imp_return {
-        kind.hand_out(symbol, vm, ctx.rax, first, second);
+        kind.hand_out(symbol, vm, ctx.ret(), first, second);
     }
     Ok(())
 }
@@ -1041,7 +1026,8 @@ fn call_runtime(
 /// The general marshaller's description of every [`RUNTIME`] entry with a
 /// struct return - the one return a `&[ArgType]` cannot spell - built once.
 fn struct_return_shapes(i: usize) -> Option<&'static (Vec<Shape>, marshal::Layout)> {
-    #[dynamic]
+    // Not before `main`, which is what says what the guest is.
+    #[dynamic(lazy)]
     static SHAPES: Vec<Option<(Vec<Shape>, marshal::Layout)>> = {
         RUNTIME
             .iter()
@@ -1049,7 +1035,7 @@ fn struct_return_shapes(i: usize) -> Option<&'static (Vec<Shape>, marshal::Layou
                 let leaves = entry.struct_return?;
                 let mut shapes = vec![Shape::Struct(packed(leaves))];
                 shapes.extend(entry.types.iter().skip(1).copied().map(Shape::Scalar));
-                let layout = marshal::Layout::of(&shapes);
+                let layout = marshal::guest_layout(&shapes)?;
                 Some((shapes, layout))
             })
             .collect()
@@ -1162,28 +1148,28 @@ impl Convert for Classes<'_> {
 /// On success either `rip` is the guest `IMP` the message resolved to - the
 /// transfer performed, not a call made - or the host method has run and its
 /// result is in the guest's return register.
-fn send(
+fn send<C: Guest>(
     symbol: &str,
     send: Send,
     vm: &Vm,
-    ctx: &mut RegisterContext,
+    ctx: &mut C,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let _debug_context = objc::debug::guest_context(ctx.rip, symbol);
+    let _debug_context = objc::debug::guest_context(ctx.pc(), symbol);
     let base = send.receiver_reg();
     if send.fixup {
-        let msg_ref = arg_reg(ctx, base + 1);
+        let msg_ref = ctx.arg(base + 1);
         let sel = (mem as &dyn GuestMemory).read_u64(msg_ref.wrapping_add(8), symbol)?;
-        set_arg_reg(ctx, base + 1, sel);
+        ctx.set_arg(base + 1, sel);
     }
-    let sel = arg_reg(ctx, base + 1);
+    let sel = ctx.arg(base + 1);
 
     // Where the receiver is, and where the method search starts, which for a
     // `super` send are two different classes.
     let (receiver, search) = match send.message {
-        Message::Direct => (arg_reg(ctx, base), None),
+        Message::Direct => (ctx.arg(base), None),
         Message::Super { skip_one } => {
-            let sup = arg_reg(ctx, base);
+            let sup = ctx.arg(base);
             let receiver = (mem as &dyn GuestMemory).read_u64(sup, symbol)?;
             let named = (mem as &dyn GuestMemory).read_u64(sup.wrapping_add(8), symbol)?;
             let named = vm.objc_host_class(named) as host::Class;
@@ -1201,8 +1187,7 @@ fn send(
     // Messaging nil is not an error, it is the language: the result is zero, in
     // whichever register the caller reads.
     if receiver == 0 {
-        ctx.rax = 0;
-        ctx.xmm[0] = [0, 0];
+        ctx.clear_results();
         return Ok(());
     }
 
@@ -1222,7 +1207,7 @@ fn send(
     }
 
     // The overlay's seam.
-    overlay_before_send(sel, host_receiver, arg_reg(ctx, base + 2));
+    overlay_before_send(sel, host_receiver, ctx.arg(base + 2));
 
     // SAFETY: `host_receiver` is a pointer the host runtime owns - an object it
     // allocated, or a class it realized - which is what `object_getClass` takes.
@@ -1240,7 +1225,7 @@ fn send(
     let plan = plan_for(symbol, vm, class, sel)?;
     // Only a host implementation can hand an IMP back across the bridge.
     let lookup = match plan.to {
-        Target::Host { .. } => imp_lookup(sel, host_receiver, arg_reg(ctx, base + 2)),
+        Target::Host { .. } => imp_lookup(sel, host_receiver, ctx.arg(base + 2)),
         _ => None,
     };
     deliver(
@@ -1260,7 +1245,7 @@ fn send(
         // SAFETY: `class` is a class the runtime owns and `wanted` the selector the
         // guest asked about, which is what `class_getInstanceMethod` takes.
         let method = unsafe { host::class_getInstanceMethod(class, wanted as host::Sel) };
-        hand_out_current(symbol, vm, ctx.rax, method);
+        hand_out_current(symbol, vm, ctx.ret(), method);
     }
     Ok(())
 }
@@ -1269,7 +1254,7 @@ fn send(
 /// object for it, and `class` the class the method was found from - which, for a
 /// `super` send (`searched`), is not the receiver's.
 #[allow(clippy::too_many_arguments)]
-fn deliver(
+fn deliver<C: Guest>(
     symbol: &str,
     vm: &Vm,
     send: Send,
@@ -1279,7 +1264,7 @@ fn deliver(
     host_receiver: u64,
     class: host::Class,
     searched: bool,
-    ctx: &mut RegisterContext,
+    ctx: &mut C,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     let base = send.receiver_reg();
@@ -1293,9 +1278,9 @@ fn deliver(
                 Target::Guest(_) => "guest",
                 Target::Host { .. } | Target::CountedList(_) => "host",
             },
-            arg_reg(ctx, base + 2),
-            arg_reg(ctx, base + 3),
-            arg_reg(ctx, base + 4),
+            ctx.arg(base + 2),
+            ctx.arg(base + 3),
+            ctx.arg(base + 4),
         );
     }
 
@@ -1305,7 +1290,7 @@ fn deliver(
         // with the `objc_super` structure in `rdi`, and the method is called
         // with the receiver.
         Target::Guest(guest_imp) => {
-            set_arg_reg(ctx, base, receiver);
+            ctx.set_arg(base, receiver);
             return transfer(symbol, ctx, mem, *guest_imp);
         }
         Target::CountedList(list) => {
@@ -1367,7 +1352,7 @@ fn deliver(
     // Everything fallible happens before `rdi` moves, so a refusal leaves the
     // guest context exactly as it was found - the guarantee every other refusal
     // in this project makes.
-    set_arg_reg(ctx, base, host_receiver);
+    ctx.set_arg(base, host_receiver);
     let convert = Classes {
         vm,
         classes: &signature.classes,
@@ -1395,7 +1380,7 @@ fn deliver(
     if let Some(name) = &watching
         && result.is_ok()
     {
-        eprintln!("rosemary: msg -[? {name}] -> {:#x}", ctx.rax);
+        eprintln!("rosemary: msg -[? {name}] -> {:#x}", ctx.ret());
     }
     result
 }
@@ -1488,6 +1473,7 @@ fn plans() -> &'static std::sync::RwLock<Plans> {
 }
 
 /// Resolve one message, from the cache when the class still answers it the same way.
+#[inline(always)]
 fn plan_for(symbol: &str, vm: &Vm, class: host::Class, sel: u64) -> Result<&'static Plan> {
     // The lookup `objc_msgSend` itself performs, so it is answered out of the
     // class's own method cache: 6ns, against 105ns for the
@@ -1559,15 +1545,18 @@ fn host_target(symbol: &str, sel: u64, method: host::Method, imp: u64) -> Result
         (false, _) => Variadic::No,
     };
     let words = word_method(&signature, variadic);
+    let layout =
+        marshal::guest_layout(&signature.shapes).ok_or_else(|| AbiError::Unmarshallable {
+            symbol: symbol.to_string(),
+            reason: "the guest ABI cannot place the method's arguments",
+        })?;
     Ok(Target::Host {
         imp,
         words,
-        stret: matches!(
-            signature.shapes.first(),
-            Some(Shape::Struct(agg)) if agg.guest_class() == GuestClass::Memory
-        ),
+        // AAPCS64 passes the buffer in a register of its own, so its sends are all alike.
+        stret: matches!(layout.result, Place::Pointer(Where::Int(_))),
         variadic,
-        layout: marshal::Layout::of(&signature.shapes),
+        layout,
         signature,
     })
 }
@@ -1601,7 +1590,7 @@ impl HostImp {
     pub fn call(
         &self,
         vm: &Vm,
-        ctx: &mut RegisterContext,
+        ctx: &mut dyn GuestContext,
         mem: &mut dyn GuestMemory,
     ) -> Result<()> {
         const SYMBOL: &str = "a host IMP called directly";
@@ -1614,7 +1603,7 @@ impl HostImp {
             fixup: false,
         };
         let base = send.receiver_reg();
-        let receiver = arg_reg(ctx, base);
+        let receiver = ctx.arg(base);
         let host_receiver = vm.objc_host_class(receiver);
         // Unlike a send, a call with a nil `self` still runs the method.
         let class = match host_receiver {
@@ -1623,8 +1612,8 @@ impl HostImp {
             // object or class the runtime owns.
             _ => unsafe { host::object_getClass(host_receiver as host::Class) },
         };
-        let sel = arg_reg(ctx, base + 1);
-        deliver(
+        let sel = ctx.arg(base + 1);
+        with_guest!(C => deliver(
             SYMBOL,
             vm,
             send,
@@ -1634,9 +1623,9 @@ impl HostImp {
             host_receiver,
             class,
             false,
-            ctx,
+            C::of_mut(ctx),
             mem,
-        )
+        ))
     }
 }
 
@@ -1760,6 +1749,7 @@ impl ImpReturn {
 }
 
 /// Whether `ROSEMARY_TRACE_MSG` asked for this selector, and its name.
+#[inline(always)]
 fn traced(sel: u64) -> Option<String> {
     #[dynamic]
     static WANTED: Vec<String> = {
@@ -1804,9 +1794,9 @@ fn class_of(receiver: u64) -> String {
 }
 
 /// Continue the guest at `target`, as the trampoline would have.
-fn transfer(
+fn transfer<C: Guest>(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut C,
     mem: &mut dyn GuestMemory,
     target: u64,
 ) -> Result<()> {
@@ -1816,26 +1806,12 @@ fn transfer(
             reason: "a message sent outside a running guest thread",
         });
     };
-    if !state.entered_by_jump() {
-        // An intercepted `call`: microlift exits before the push, so the return
-        // address is this runtime's to write.
-        let rsp = ctx.rsp.wrapping_sub(8);
-        state
-            .store_return(rsp, ctx.rip, mem)
-            .map_err(|_| AbiError::Memory {
-                symbol: symbol.to_string(),
-                addr: rsp,
-            })?;
-        ctx.rsp = rsp;
-        state.redirect_call();
-    } else {
-        state.redirect();
-    }
-    ctx.rip = target;
-    // The live stack pointer moved without an exit reporting it, and `rip` is
-    // now a destination rather than a resume point.
-    state.rsp.set(ctx.rsp);
-    Ok(())
+    state
+        .transfer(ctx, target, mem)
+        .map_err(|_| AbiError::Memory {
+            symbol: symbol.to_string(),
+            addr: ctx.sp(),
+        })
 }
 
 /// The method's type encoding, decoded, or a refusal naming what stopped it.
@@ -1918,7 +1894,7 @@ fn render_variadic(
     sel: u64,
     signature: &Signature,
     base: usize,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     // Named, because "a variadic method this cannot render" is a work item and
@@ -1946,11 +1922,11 @@ fn render_variadic(
     let Some(fmt_reg) = params.len().checked_sub(1).map(|i| i + base) else {
         return refuse("a variadic method with no named format argument");
     };
-    if fmt_reg >= SYSV_INT_REGS {
+    if fmt_reg >= ctx.int_arg_count() {
         return refuse("a variadic method whose format is not in an argument register");
     }
     let Some(text) =
-        crate::shims::nslog::render_format(symbol, ctx, &*mem, arg_reg(ctx, fmt_reg), fmt_reg + 1)?
+        crate::shims::nslog::render_format(symbol, ctx, &*mem, ctx.arg(fmt_reg), fmt_reg + 1)?
     else {
         // Not a readable string. Left alone rather than refused: the method
         // will do to it whatever it does to any other argument.
@@ -1959,12 +1935,9 @@ fn render_variadic(
     let Some(replacement) = crate::shims::nslog::escaped_string(&text) else {
         return refuse("the rendered format could not be made into a string");
     };
-    set_arg_reg(ctx, fmt_reg, replacement);
+    ctx.set_arg(fmt_reg, replacement);
     Ok(())
 }
-
-/// The SysV AMD64 integer argument registers there are.
-const SYSV_INT_REGS: usize = 6;
 
 /// How many objects a nil-terminated list may hold before this stops walking.
 ///
@@ -1986,7 +1959,7 @@ fn send_object_list(
     class: host::Class,
     host_receiver: u64,
     base: usize,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     let refuse = |reason: String| {
@@ -2013,24 +1986,12 @@ fn send_object_list(
         }
     }
 
-    // Walk it. `firstObject` is at the last named register; the ellipsis
-    // continues from the next one and spills to the stack after `r9`.
+    // Walk it: `firstObject` is the last named argument, and the ellipsis follows.
     let mut items = Vec::new();
-    let mut reg = base + 2;
-    let mut spill = 0u64;
-    loop {
-        let raw = match reg < SYSV_INT_REGS {
-            true => arg_reg(ctx, reg),
-            false => {
-                let at = ctx.rsp.wrapping_add(spill);
-                spill += 8;
-                (mem as &dyn GuestMemory).read_u64(at, symbol)?
-            }
-        };
-        reg += 1;
-        if raw == 0 {
-            break;
-        }
+    let first = base + 2;
+    let mut rest = VarArgs::new(symbol, ctx, mem, first + 1);
+    let mut raw = ctx.arg(first);
+    while raw != 0 {
         if items.len() == OBJECT_LIST_CAP {
             return refuse(format!(
                 "a list of more than {OBJECT_LIST_CAP} objects with no nil terminator found"
@@ -2039,6 +2000,7 @@ fn send_object_list(
         // A guest class is legal in any of these - `@[SomeClass]` is an array
         // of one object - and is the one pointer that has to be translated.
         items.push(vm.objc_host_class(raw) as *mut std::ffi::c_void);
+        raw = rest.next_int()?;
     }
 
     // The counted twin, looked up on the same class the variadic one was found
@@ -2107,7 +2069,7 @@ fn send_object_list(
             )
         }
     };
-    ctx.rax = result;
+    ctx.set_ret(result);
     Ok(())
 }
 
@@ -2167,6 +2129,7 @@ fn current_vm(symbol: &str) -> Result<&'static Vm> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::abi::aggregate::GuestClass;
 
     #[test]
     fn register_methods_preserve_argument_conversion_boundaries() {

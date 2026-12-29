@@ -4,7 +4,7 @@ use microlift::cranelift_native;
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_codegen::settings::{self, Configurable};
 use microlift::MicroliftError;
-use microlift::arch::x86_64::pin;
+use microlift::arch::{aarch64, x86_64};
 use microlift::backend::CraneliftBackend;
 use microlift::core::callret::CallRetConfig;
 use microlift::core::fpenv::FpEnvironment;
@@ -15,6 +15,8 @@ use microlift::core::sidestack::SideStackConfig;
 use microlift::core::split::SplitConfig;
 use static_init::dynamic;
 
+use crate::guest::{self, Arch, Guest, with_guest};
+
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) mod crypto;
 #[cfg(all(test, target_arch = "aarch64", target_endian = "little"))]
@@ -22,21 +24,20 @@ mod tests_aarch64;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod tso;
 
-/// Lift executable x86 code with the same memory model for the JIT, AOT and liftdump.
+/// Lift executable code with the same memory model for the JIT, AOT and liftdump.
 pub fn lift_region(
     bytes: &[u8],
     ip: u64,
     config: microlift::core::LifterConfig,
 ) -> microlift::Result<microlift::core::LiftedCode> {
-    use microlift::arch::x86_64::X86_64;
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if opt_level().host_specific() {
+    if guest::arch() == Arch::X86_64 && opt_level().host_specific() {
         // Defer Microlift's fence pass so we can distinguish inserted
         // barriers from the guest's explicit memory-ordering instructions.
         let tso = config.total_store_order;
         let mut config = config;
         config.total_store_order = false;
-        let mut code = microlift::core::lift_to_code::<X86_64>(bytes, ip, config)?;
+        let mut code = microlift::core::lift_to_code::<x86_64::X86_64>(bytes, ip, config)?;
         crypto::specialize(&mut code);
         if tso {
             for func in std::iter::once(&mut code.func).chain(&mut code.parts) {
@@ -45,7 +46,18 @@ pub fn lift_region(
         }
         return Ok(code);
     }
-    microlift::core::lift_to_code::<X86_64>(bytes, ip, config)
+    with_guest!(C => {
+        microlift::core::lift_to_code::<<C as Guest>::Isa>(bytes, ip, config)
+    })
+}
+
+/// Lift guest code to one function, for a reader of its IR.
+pub fn lift_to_function(
+    bytes: &[u8],
+    ip: u64,
+    config: microlift::core::LifterConfig,
+) -> microlift::Result<cranelift_codegen::ir::Function> {
+    with_guest!(C => microlift::core::lift_to_function::<<C as Guest>::Isa>(bytes, ip, config))
 }
 
 /// The environment variables this module reads.
@@ -430,7 +442,8 @@ pub fn enter_guest_memory_model() {
     }
 }
 
-/// Whether the guest's memory accesses must keep x86's total store order.
+/// Whether the guest's memory accesses must keep x86's total store order, which an
+/// arm64 guest was not compiled to expect.
 ///
 /// On by default wherever the host is not x86: without it, lock-free guest code that
 /// publishes with plain stores (Unity's job queues, Mono's class setup) races on a
@@ -452,7 +465,7 @@ fn guest_needs_total_store_order() -> bool {
             },
         }
     };
-    *ON
+    guest::arch() == Arch::X86_64 && *ON
 }
 
 /// Who provides the guest's rounding and flush modes and exception flags for SSE:
@@ -460,11 +473,18 @@ fn guest_needs_total_store_order() -> bool {
 ///
 /// Only guest regions are lifted and compiled for it. Host code the JIT makes, such
 /// as a host->guest thunk, runs in the host's environment.
+#[inline(always)]
 pub fn fp_environment() -> FpEnvironment {
     #[dynamic(lazy)]
     static ENVIRONMENT: FpEnvironment = {
         let asked = std::env::var(FP_ENVIRONMENT_ENV).ok();
-        choose_fp_environment(asked.as_deref(), FpEnvironment::host())
+        // `FEAT_AFP` makes the host's modes more like x86's, which is no use to an
+        // arm64 guest: those are its modes already.
+        let host = match (guest::arch(), FpEnvironment::host()) {
+            (Arch::Arm64, FpEnvironment::Native { .. }) => FpEnvironment::Native { afp: false },
+            (_, host) => host,
+        };
+        choose_fp_environment(asked.as_deref(), host)
     };
     *ENVIRONMENT
 }
@@ -762,7 +782,8 @@ fn callret_frames() -> u32 {
 /// the host has room for them too. AArch64 vector mode also pins all XMMs lazily
 /// so scalar host imports can leave them in the context across links.
 pub fn pinned_link_abi() -> Option<PinnedAbi> {
-    #[dynamic]
+    // Not before `main`, which is what says what the guest is.
+    #[dynamic(lazy)]
     static ABI: Option<PinnedAbi> = {
         if !boolean_env(NO_PINNED_LINK_ENV, false, "pinned links stay on") {
             return None;
@@ -786,35 +807,105 @@ pub fn pinned_link_abi() -> Option<PinnedAbi> {
     *ABI
 }
 
-/// Guest registers to pin, most worth pinning first.
-///
-/// Order matters because the list is cut to fit the host: an x86-64 host passes
-/// eight integer values under the pinned convention and an aarch64 one twenty-two,
-/// both counting the context pointer, so an x86-64 host keeps only the front seven.
-///
+/// What of a guest's registers can be pinned.
+struct Pins {
+    /// Integer registers and their names, most worth pinning first.
+    ///
+    /// Order matters because the list is cut to fit the host: an x86-64 host passes
+    /// eight integer values under the pinned convention and an aarch64 one twenty-two,
+    /// both counting the context pointer, so an x86-64 host keeps only the front seven.
+    integers: &'static [(&'static str, PinnedReg)],
+    /// The last flag-writing operation, which takes all three slots or none.
+    flags: [PinnedReg; 3],
+    /// What a vector register's name starts with.
+    vector: &'static str,
+}
+
+/// Lazy vector links carry this many, from the first.
+const LAZY_VECTORS: u16 = 16;
+
 /// The front five are the set this ran with when aarch64 could carry no more.
 /// The rest are in the order x86-64 code uses them: the SysV argument registers,
 /// then the scratch ones, then the callee-saved.
-const PIN_PRIORITY: &[PinnedReg] = &[
-    pin::RSP,
-    pin::RDI,
-    pin::RAX,
-    pin::RBP,
-    pin::RSI,
-    pin::RDX,
-    pin::RCX,
-    pin::RBX,
-    pin::R8,
-    pin::R9,
-    pin::R10,
-    pin::R11,
-    pin::R12,
-    pin::R13,
-    pin::R14,
-    pin::R15,
-];
+const X86_64_PINS: Pins = {
+    use x86_64::pin;
+    Pins {
+        integers: &[
+            ("rsp", pin::RSP),
+            ("rdi", pin::RDI),
+            ("rax", pin::RAX),
+            ("rbp", pin::RBP),
+            ("rsi", pin::RSI),
+            ("rdx", pin::RDX),
+            ("rcx", pin::RCX),
+            ("rbx", pin::RBX),
+            ("r8", pin::R8),
+            ("r9", pin::R9),
+            ("r10", pin::R10),
+            ("r11", pin::R11),
+            ("r12", pin::R12),
+            ("r13", pin::R13),
+            ("r14", pin::R14),
+            ("r15", pin::R15),
+        ],
+        flags: pin::LAZY_FLAGS,
+        vector: "xmm",
+    }
+};
 
-/// As much of [`PIN_PRIORITY`] as this host can carry in registers.
+/// The stack, the first arguments and the frame, then the other argument registers, the
+/// callee-saved ones and the scratch ones, each in the order compilers hand them out.
+const ARM64_PINS: Pins = {
+    const fn x(n: u16) -> PinnedReg {
+        PinnedReg::gpr(n)
+    }
+    Pins {
+        integers: &[
+            ("sp", aarch64::pin::SP),
+            ("x0", x(0)),
+            ("x1", x(1)),
+            ("x8", x(8)),
+            ("x30", aarch64::pin::LR),
+            ("x29", x(29)),
+            ("x2", x(2)),
+            ("x3", x(3)),
+            ("x19", x(19)),
+            ("x20", x(20)),
+            ("x9", x(9)),
+            ("x4", x(4)),
+            ("x5", x(5)),
+            ("x21", x(21)),
+            ("x22", x(22)),
+            ("x10", x(10)),
+            ("x11", x(11)),
+            ("x6", x(6)),
+            ("x7", x(7)),
+            ("x23", x(23)),
+            ("x24", x(24)),
+            ("x12", x(12)),
+            ("x13", x(13)),
+            ("x14", x(14)),
+            ("x15", x(15)),
+            ("x16", x(16)),
+            ("x17", x(17)),
+            ("x25", x(25)),
+            ("x26", x(26)),
+            ("x27", x(27)),
+            ("x28", x(28)),
+        ],
+        flags: aarch64::pin::LAZY_FLAGS,
+        vector: "v",
+    }
+};
+
+fn pins() -> &'static Pins {
+    match guest::arch() {
+        Arch::X86_64 => &X86_64_PINS,
+        Arch::Arm64 => &ARM64_PINS,
+    }
+}
+
+/// As much of [`Pins::integers`] as this host can carry in registers.
 ///
 /// A slot past the host's budget is a *stack* slot in microlift - correct, and
 /// slower than leaving the register in the context - so the default takes what
@@ -826,25 +917,29 @@ fn default_pinned_abi() -> PinnedAbi {
     let slots = match microlift::core::pin::RegisterBudget::for_arch(
         microlift::target_lexicon::Triple::host().architecture,
     ) {
-        // The context pointer is a slot too, and it is the one nobody counts.
-        Some(budget) => (budget.gpr as usize).saturating_sub(1),
+        // The context pointer is a slot too, and it is the one nobody counts. Lazy vectors
+        // take another, to say where the bank is.
+        Some(budget) => (budget.gpr as usize).saturating_sub(1 + usize::from(lazy_xmm_links())),
         None => FALLBACK,
     };
-    let abi = PIN_PRIORITY
+    let pins = pins();
+    let abi = pins
+        .integers
         .iter()
         .take(slots)
-        .fold(PinnedAbi::new(), |abi, &reg| abi.with(reg));
+        .fold(PinnedAbi::new(), |abi, &(_, reg)| abi.with(reg));
     // The flags only take registers nothing in the priority list wanted: a guest
     // register left in the context costs a load per link, the flags a decode only
     // where they are read.
-    let flags_fit = slots >= PIN_PRIORITY.len() + pin::LAZY_FLAGS.len();
+    let flags_fit = slots >= pins.integers.len() + pins.flags.len();
     let abi = if flags_fit && boolean_env(NO_LAZY_FLAGS_ENV, false, "lazy flags stay on") {
-        abi.with_all(pin::LAZY_FLAGS)
+        abi.with_all(pins.flags)
     } else {
         abi
     };
     if lazy_xmm_links() {
-        abi.with_all((0..16).map(pin::xmm)).with_lazy_vectors()
+        abi.with_all((0..LAZY_VECTORS).map(PinnedReg::vector))
+            .with_lazy_vectors()
     } else {
         abi
     }
@@ -858,47 +953,30 @@ fn lazy_xmm_links() -> bool {
 
 /// Parse a `ROSEMARY_PINNED_REGS` list.
 fn parse_pinned_regs(list: &str) -> Option<PinnedAbi> {
+    let pins = pins();
+    let vector = |name: &str| {
+        let n = name.strip_prefix(pins.vector)?.parse::<u16>().ok()?;
+        (n < LAZY_VECTORS).then_some(PinnedReg::vector(n))
+    };
     let mut abi = PinnedAbi::new();
     for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let reg = match name.to_ascii_lowercase().as_str() {
-            "rax" => pin::RAX,
-            "rcx" => pin::RCX,
-            "rdx" => pin::RDX,
-            "rbx" => pin::RBX,
-            "rsp" => pin::RSP,
-            "rbp" => pin::RBP,
-            "rsi" => pin::RSI,
-            "rdi" => pin::RDI,
-            "r8" => pin::R8,
-            "r9" => pin::R9,
-            "r10" => pin::R10,
-            "r11" => pin::R11,
-            "r12" => pin::R12,
-            "r13" => pin::R13,
-            "r14" => pin::R14,
-            "r15" => pin::R15,
-            // All three slots or none; microlift turns pinning off for a subset.
-            "flags" => pin::LAZY_FLAGS[0],
-            other => match other
-                .strip_prefix("xmm")
-                .and_then(|n| n.parse::<u16>().ok())
-            {
-                Some(n) if n < 16 => pin::xmm(n),
-                _ => {
-                    eprintln!(
-                        "rosemary: {PINNED_REGS_ENV} names {other:?}, which is not an \
-                         x86-64 general-purpose or XMM register; pinned links are off"
-                    );
-                    return None;
-                }
-            },
+        let lower = name.to_ascii_lowercase();
+        let integer = pins.integers.iter().find(|(known, _)| *known == lower);
+        // All three slots or none; microlift turns pinning off for a subset.
+        let flags = (lower == "flags").then_some(pins.flags[0]);
+        let Some(reg) = integer.map(|&(_, reg)| reg).or(flags).or(vector(&lower)) else {
+            eprintln!(
+                "rosemary: {PINNED_REGS_ENV} names {name:?}, which is not a register of the \
+                 guest's that can be pinned; pinned links are off"
+            );
+            return None;
         };
         if abi.contains(reg) {
             eprintln!("rosemary: {PINNED_REGS_ENV} names {name} twice; pinned links are off");
             return None;
         }
-        abi = match reg == pin::LAZY_FLAGS[0] {
-            true => abi.with_all(pin::LAZY_FLAGS),
+        abi = match reg == pins.flags[0] {
+            true => abi.with_all(pins.flags),
             false => abi.with(reg),
         };
     }
@@ -919,7 +997,7 @@ fn parse_pinned_regs(list: &str) -> Option<PinnedAbi> {
             .iter()
             .filter(|r| r.class == microlift::core::pin::RegClass::Vector)
             .copied()
-            .eq((0..16).map(pin::xmm))
+            .eq((0..LAZY_VECTORS).map(PinnedReg::vector))
     {
         abi = abi.with_lazy_vectors();
     }
@@ -1101,7 +1179,7 @@ mod tests {
         abi.check_host_budget().unwrap();
         let custom = parse_pinned_regs("rsp,rax").unwrap();
         assert!(!custom.lazy_vectors());
-        assert_eq!(custom.slots(), &[pin::RSP, pin::RAX]);
+        assert_eq!(custom.slots(), &[x86_64::pin::RSP, x86_64::pin::RAX]);
     }
 
     #[test]

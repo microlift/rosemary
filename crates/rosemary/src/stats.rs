@@ -102,10 +102,11 @@ pub fn start_fps_reporter() {
 }
 
 /// Add what a finished entry's regions counted; see `SideStackConfig::count_returns`.
-pub fn record_returns(ctx: &microlift::arch::x86_64::context::RegisterContext) {
+pub fn record_returns(ctx: &dyn crate::guest::GuestContext) {
     if enabled() {
-        MATCHED_RETURNS.fetch_add(ctx.matched_returns, Relaxed);
-        MISSED_RETURNS.fetch_add(ctx.missed_returns, Relaxed);
+        let (matched, missed) = ctx.predicted_returns();
+        MATCHED_RETURNS.fetch_add(matched, Relaxed);
+        MISSED_RETURNS.fetch_add(missed, Relaxed);
     }
 }
 

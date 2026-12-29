@@ -132,7 +132,7 @@ fn forward_rep_movsb_observes_overlapping_writes() {
 }
 
 #[test]
-fn native_rounds_and_portable_helpers_match_software() {
+fn native_crypto_matches_software() {
     let bytes = [
         0x66, 0x0f, 0x38, 0xdb, 0xc1, // aesimc xmm0,xmm1
         0x66, 0x0f, 0x38, 0xde, 0xc2, // aesdec xmm0,xmm2
@@ -159,7 +159,6 @@ fn native_rounds_and_portable_helpers_match_software() {
     let native = super::lift_region(&bytes, IP, config()).unwrap();
     if super::opt_level().host_specific() && !super::crypto::imports().is_empty() {
         assert!(!native.imports.is_empty());
-        assert!(!native.helpers.is_empty());
     }
     let portable = lift_to_code::<X86_64>(&bytes, IP, config()).unwrap();
     assert_eq!(execute(native), execute(portable));

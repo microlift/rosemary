@@ -4,17 +4,17 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use machish::memory::Regions;
 
-use microlift::arch::x86_64::context::RegisterContext;
 use microlift::core::LifterConfig;
 use microlift::core::exit::ExitReason;
 
+use crate::guest::Guest;
 use crate::program::Program;
 use crate::vm::VmError;
 
 /// One lifted, compiled guest region
 pub use microlift::runtime::Translation;
 
-/// Enter `translation`, resuming at `ctx.rip`, and report how it left.
+/// Enter `translation`, resuming at `ctx`'s PC, and report how it left.
 ///
 /// A thin wrapper over [`microlift::runtime::enter`], which is where the sequence
 /// itself lives: the fields an entry owes a region, the call, and the chain of
@@ -24,10 +24,10 @@ pub use microlift::runtime::Translation;
 /// always counted or a profile stops comparing against older ones.
 ///
 /// The exits that *do* need the run loop must never be linked, and they are not.
-pub fn enter(translation: &Translation, ctx: &mut RegisterContext) -> ExitReason {
+pub fn enter<C: Guest>(translation: &Translation, ctx: &mut C) -> ExitReason {
     // SAFETY: `translation` was compiled by this process's own `CodeCache` for this
-    // `RegisterContext` layout and this thread's table geometry, and every row
-    // reachable from `ctx.link_table` names code the cache keeps mapped for the life
+    // context's layout and this thread's table geometry, and every row
+    // reachable from its link table names code the cache keeps mapped for the life
     // of the process - see [`Published::retained`]. That is microlift's trust model,
     // and past the address compare lifted code checks none of it.
     let entered = unsafe {

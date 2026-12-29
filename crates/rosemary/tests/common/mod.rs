@@ -13,20 +13,23 @@ fn fixture_dir() -> PathBuf {
 /// Whether this host can build x86_64 Mach-O binaries.
 pub fn can_build_x86_64() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| {
-        let dir = fixture_dir();
-        let src = dir.join("probe.c");
-        if std::fs::write(&src, "int main(void){return 0;}").is_err() {
-            return false;
-        }
-        Command::new("cc")
-            .args(["-arch", "x86_64", "-o"])
-            .arg(dir.join("probe"))
-            .arg(&src)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    })
+    *OK.get_or_init(|| can_build("x86_64"))
+}
+
+/// Whether this host can build arm64 Mach-O binaries.
+pub fn can_build_arm64() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| can_build("arm64"))
+}
+
+fn can_build(arch: &str) -> bool {
+    compile_for(
+        arch,
+        &format!("probe_{arch}"),
+        "int main(void){return 0;}",
+        &[],
+    )
+    .is_some()
 }
 
 /// The fixture `name`, made by `build` the first time this process asks for it.
@@ -69,20 +72,27 @@ fn build_once(
 /// Compile `source` into an x86_64 Mach-O and return its path.
 pub fn build_x86_64(name: &str, source: &str, extra: &[&str]) -> Option<String> {
     let flags = [&["-arch", "x86_64"], extra].concat();
-    build_once(name, source, &flags, || compile_x86_64(name, source, extra))
+    build_once(name, source, &flags, || {
+        can_build_x86_64().then(|| compile_for("x86_64", name, source, extra))?
+    })
 }
 
-fn compile_x86_64(name: &str, source: &str, extra: &[&str]) -> Option<String> {
-    if !can_build_x86_64() {
-        return None;
-    }
+/// Compile `source` into an arm64 Mach-O and return its path.
+pub fn build_arm64(name: &str, source: &str, extra: &[&str]) -> Option<String> {
+    let flags = [&["-arch", "arm64"], extra].concat();
+    build_once(name, source, &flags, || {
+        can_build_arm64().then(|| compile_for("arm64", name, source, extra))?
+    })
+}
+
+fn compile_for(arch: &str, name: &str, source: &str, extra: &[&str]) -> Option<String> {
     let dir = fixture_dir();
     let src = dir.join(format!("{name}.c"));
     let out = dir.join(name);
     std::fs::write(&src, source).ok()?;
 
     let status = Command::new("cc")
-        .args(["-arch", "x86_64"])
+        .args(["-arch", arch])
         .args(extra)
         .arg("-o")
         .arg(&out)

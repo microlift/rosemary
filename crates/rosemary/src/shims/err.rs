@@ -1,7 +1,6 @@
-use microlift::arch::x86_64::context::RegisterContext;
-
 use super::printf::{format_from, format_from_list, write_guest};
 use crate::abi::{GuestMemory, Result};
+use crate::guest::GuestContext;
 use crate::shims::bind;
 
 /// What follows the message: nothing, or the text for an error number.
@@ -49,7 +48,7 @@ fn report(message: Option<Vec<u8>>, suffix: Suffix) {
 /// The message a variadic form's format renders, or `None` for a null format.
 fn message(
     symbol: &str,
-    ctx: &RegisterContext,
+    ctx: &dyn GuestContext,
     mem: &dyn GuestMemory,
     fmt: u64,
     fixed_int: usize,
@@ -63,7 +62,7 @@ fn message(
 /// The same for a `va_list` form.
 fn message_list(
     symbol: &str,
-    ctx: &RegisterContext,
+    ctx: &dyn GuestContext,
     mem: &mut dyn GuestMemory,
     fmt: u64,
     list: u64,
@@ -81,61 +80,61 @@ fn exit(status: u64) -> ! {
     unsafe { libc::exit(status as i32) }
 }
 
-fn shim(name: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+fn shim(name: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
     match name {
-        "warn" => report(message(name, ctx, mem, ctx.rdi, 1)?, Suffix::Errno),
-        "warnx" => report(message(name, ctx, mem, ctx.rdi, 1)?, Suffix::None),
+        "warn" => report(message(name, ctx, mem, ctx.arg(0), 1)?, Suffix::Errno),
+        "warnx" => report(message(name, ctx, mem, ctx.arg(0), 1)?, Suffix::None),
         "warnc" => report(
-            message(name, ctx, mem, ctx.rsi, 2)?,
-            Suffix::Code(ctx.rdi as i32),
+            message(name, ctx, mem, ctx.arg(1), 2)?,
+            Suffix::Code(ctx.arg(0) as i32),
         ),
         "vwarn" => report(
-            message_list(name, ctx, mem, ctx.rdi, ctx.rsi)?,
+            message_list(name, ctx, mem, ctx.arg(0), ctx.arg(1))?,
             Suffix::Errno,
         ),
         "vwarnx" => report(
-            message_list(name, ctx, mem, ctx.rdi, ctx.rsi)?,
+            message_list(name, ctx, mem, ctx.arg(0), ctx.arg(1))?,
             Suffix::None,
         ),
         "vwarnc" => report(
-            message_list(name, ctx, mem, ctx.rsi, ctx.rdx)?,
-            Suffix::Code(ctx.rdi as i32),
+            message_list(name, ctx, mem, ctx.arg(1), ctx.arg(2))?,
+            Suffix::Code(ctx.arg(0) as i32),
         ),
         "err" => {
-            report(message(name, ctx, mem, ctx.rsi, 2)?, Suffix::Errno);
-            exit(ctx.rdi)
+            report(message(name, ctx, mem, ctx.arg(1), 2)?, Suffix::Errno);
+            exit(ctx.arg(0))
         }
         "errx" => {
-            report(message(name, ctx, mem, ctx.rsi, 2)?, Suffix::None);
-            exit(ctx.rdi)
+            report(message(name, ctx, mem, ctx.arg(1), 2)?, Suffix::None);
+            exit(ctx.arg(0))
         }
         "errc" => {
             report(
-                message(name, ctx, mem, ctx.rdx, 3)?,
-                Suffix::Code(ctx.rsi as i32),
+                message(name, ctx, mem, ctx.arg(2), 3)?,
+                Suffix::Code(ctx.arg(1) as i32),
             );
-            exit(ctx.rdi)
+            exit(ctx.arg(0))
         }
         "verr" => {
             report(
-                message_list(name, ctx, mem, ctx.rsi, ctx.rdx)?,
+                message_list(name, ctx, mem, ctx.arg(1), ctx.arg(2))?,
                 Suffix::Errno,
             );
-            exit(ctx.rdi)
+            exit(ctx.arg(0))
         }
         "verrx" => {
             report(
-                message_list(name, ctx, mem, ctx.rsi, ctx.rdx)?,
+                message_list(name, ctx, mem, ctx.arg(1), ctx.arg(2))?,
                 Suffix::None,
             );
-            exit(ctx.rdi)
+            exit(ctx.arg(0))
         }
         "verrc" => {
             report(
-                message_list(name, ctx, mem, ctx.rdx, ctx.rcx)?,
-                Suffix::Code(ctx.rsi as i32),
+                message_list(name, ctx, mem, ctx.arg(2), ctx.arg(3))?,
+                Suffix::Code(ctx.arg(1) as i32),
             );
-            exit(ctx.rdi)
+            exit(ctx.arg(0))
         }
         _ => unreachable!("err::shim_for answered for {name}"),
     }
