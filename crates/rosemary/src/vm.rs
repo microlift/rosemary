@@ -1892,6 +1892,13 @@ fn thunk_refusal(symbol: &str, e: VmError) -> AbiError {
 }
 
 impl crate::abi::Callbacks for Vm {
+    fn guest_target(&self, va: u64) -> Option<u64> {
+        match self.outbound(va) {
+            Outbound::Guest(guest) => Some(guest),
+            Outbound::Host(_) => None,
+        }
+    }
+
     fn substitute(&self, symbol: &str, va: u64) -> Result<u64, AbiError> {
         match self.outbound(va) {
             Outbound::Host(host) => Ok(host),

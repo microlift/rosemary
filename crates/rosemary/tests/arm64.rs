@@ -157,6 +157,46 @@ fn a_guest_handler_is_installed_and_given_back() {
     agrees_with_the_host("signal", common::SIGNAL_C, &[], &[]);
 }
 
+/// Unblocking inside sigprocmask interrupts the host, outside a guest region.
+/// The VM must deliver the pending signal on the guest's alternate stack.
+#[test]
+fn a_pending_sigchld_reaches_a_one_argument_handler_on_the_guest_stack() {
+    const SOURCE: &str = r#"
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+
+static char stack[SIGSTKSZ];
+static volatile sig_atomic_t handled;
+
+static void note(int sig) {
+    char local;
+    handled = sig == SIGCHLD && (uintptr_t)&local - (uintptr_t)stack < sizeof(stack);
+}
+
+int main(void) {
+    stack_t alt = {.ss_sp = stack, .ss_size = sizeof(stack)};
+    struct sigaction action = {.sa_handler = note, .sa_flags = SA_ONSTACK}, old;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGCHLD);
+    if (sigaltstack(&alt, 0) || sigaction(SIGCHLD, &action, 0) ||
+        sigprocmask(SIG_BLOCK, &set, 0) || pthread_kill(pthread_self(), SIGCHLD) || handled)
+        return 1;
+    if (sigprocmask(SIG_UNBLOCK, &set, 0) || !handled)
+        return 2;
+    if (sigaction(SIGCHLD, 0, &old) || old.sa_flags != SA_ONSTACK || old.sa_handler != note)
+        return 3;
+    return 0;
+}
+"#;
+    let Some(guest) = build_arm64("pending_sigchld_arm64", SOURCE, &["-O1"]) else {
+        skip!("cannot build arm64 fixtures")
+    };
+    let (status, _, err) = run_guest_with(&[TRANSLATED], &guest, &[]);
+    assert_eq!(status, Some(0), "stderr: {err}");
+}
+
 #[test]
 fn a_block_is_called_from_the_host() {
     agrees_with_the_host("block", common::BLOCK_C, &["-fblocks"], &[]);

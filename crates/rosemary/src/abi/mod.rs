@@ -340,6 +340,11 @@ fn call_route(
 
 /// How a guest function pointer becomes something the host can call.
 pub trait Callbacks {
+    /// The guest entry to call directly when no host thunk is needed.
+    fn guest_target(&self, _va: u64) -> Option<u64> {
+        None
+    }
+
     /// What to pass the host in place of the guest's function-pointer argument `va`,
     /// while servicing `symbol`.
     fn substitute(&self, symbol: &str, va: u64) -> Result<u64>;

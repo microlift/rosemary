@@ -1,15 +1,12 @@
 use static_init::dynamic;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use darwin::signal::{Disposition, flag, signum};
+use darwin::signal::{Disposition, flag, flag::SA_SIGINFO, signum};
 
 use crate::abi::{AbiError, Callbacks, GuestMemory, Result};
 use crate::guest::GuestContext;
 use crate::shims::bind;
 use crate::siginfo::AltStack;
-
-/// `sa_flags` bit asking for the three-argument handler. See the module note.
-const SA_SIGINFO: u32 = 0x0040;
 
 /// The dispositions that are not addresses.
 fn is_sentinel(value: u64) -> bool {
@@ -180,6 +177,25 @@ pub(crate) fn reset_if_one_shot(signum: i32, action: &Disposition) {
     }
 }
 
+/// A normal callback thunk would enter the VM at the instruction interrupted,
+/// which may still hold a runtime lock. Host handlers need no VM entry.
+fn install_async(
+    signum: i32,
+    mut action: Disposition,
+    callbacks: &dyn Callbacks,
+) -> Option<Disposition> {
+    if !(1..32).contains(&signum)
+        || is_sentinel(action.handler)
+        || !crate::siginfo::deliverable(signum)
+    {
+        return None;
+    }
+    if action.flags & SA_SIGINFO == 0 {
+        action.handler = callbacks.guest_target(action.handler)?;
+    }
+    Some(crate::siginfo::install(signum, action))
+}
+
 /// `void (*signal(int sig, void (*handler)(int)))(int)`
 pub fn signal(
     symbol: &str,
@@ -188,19 +204,31 @@ pub fn signal(
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
     let signum = ctx.arg(0) as u32 as i32;
-    let handler = outbound(symbol, ctx.arg(1), callbacks)?;
-
+    let handler = ctx.arg(1);
     let installed = (1..32)
         .contains(&signum)
         .then(|| crate::siginfo::installed(signum));
 
-    // SAFETY: `handler` is a function pointer the host will call as arm64 -
-    // which is what `outbound` just guaranteed it is, either a thunk this
-    // runtime compiled or one of the kernel's own sentinels. The signal
-    // *number* is Darwin's, which is why this does not go straight to `libc`.
-    let previous = unsafe { darwin::signal::signal(signum, handler) };
+    // Darwin signal() installs an empty mask and restarts interrupted calls.
+    let action = Disposition {
+        handler,
+        mask: 0,
+        flags: flag::SA_RESTART,
+    };
+    let previous = if let Some(action) = install_async(signum, action, callbacks) {
+        let mut old = Disposition::default();
+        // SAFETY: install supplies the runtime's three-argument handler.
+        match unsafe { darwin::signal::sigaction(signum, Some(action), Some(&mut old)) } {
+            0 => old.handler,
+            _ => u64::MAX,
+        }
+    } else {
+        let handler = outbound(symbol, handler, callbacks)?;
+        // SAFETY: a sentinel or a host-callable handler.
+        unsafe { darwin::signal::signal(signum, handler) }
+    };
     if previous != u64::MAX {
-        note_handler(signum, ctx.arg(1));
+        note_handler(signum, handler);
     }
     ctx.set_ret(if previous == u64::MAX {
         previous
@@ -233,7 +261,7 @@ pub fn sigaction(
             symbol: symbol.to_string(),
             addr: act_va,
         })?;
-        let mut a = SigAction::from_bytes(bytes);
+        let a = SigAction::from_bytes(bytes);
         guest_handler = Some(a.handler);
         let siginfo = a.flags & SA_SIGINFO != 0 && !is_sentinel(a.handler);
         if siginfo && !crate::siginfo::deliverable(signum) {
@@ -256,20 +284,17 @@ pub fn sigaction(
             ctx.set_int_ret(0);
             return Ok(());
         }
-        if !siginfo {
-            a.handler = outbound(symbol, a.handler, callbacks)?;
-        }
         act = Some(a);
     }
     let installed = (1..32)
         .contains(&signum)
         .then(|| crate::siginfo::installed(signum));
-    if let Some(a) = act
-        && a.flags & SA_SIGINFO != 0
-        && !is_sentinel(a.handler)
-        && installed.is_some()
-    {
-        act = Some(crate::siginfo::install(signum, a.into()).into());
+    if let Some(a) = &mut act {
+        if let Some(action) = install_async(signum, (*a).into(), callbacks) {
+            *a = action.into();
+        } else {
+            a.handler = outbound(symbol, a.handler, callbacks)?;
+        }
     }
 
     // A query - or an ordinary installation - for a signal whose last

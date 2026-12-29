@@ -1,7 +1,8 @@
-//! `SA_SIGINFO` handlers, entered with Darwin's structures.
+//! Emulated signal handlers, entered with Darwin's structures.
 //!
-//! Such a handler reads the registers of the code it interrupted and may change
-//! them. This runtime can state them only where the thread is out of translated
+//! Even a one-argument handler must not re-enter a busy compiler or code cache.
+//! An `SA_SIGINFO` handler can also change the registers it interrupted.
+//! This runtime can state them only where the thread is out of translated
 //! code: inside an import, or between two regions. A signal that finds the thread
 //! anywhere else waits for the next such point, which the thread is hurried to.
 //!
@@ -136,7 +137,7 @@ pub(crate) fn install(signum: i32, action: Disposition) -> Disposition {
         mask: action.mask,
         // The alternate stack is the guest's. It holds the guest's frames, and
         // not this runtime's.
-        flags: action.flags & !flag::SA_ONSTACK,
+        flags: (action.flags & !flag::SA_ONSTACK) | flag::SA_SIGINFO,
     }
 }
 
@@ -357,7 +358,11 @@ fn run_on<C: Guest>(
     let at = push(state, ctx, Trap::None, action, info, mask);
 
     let mut args = C::new();
-    set_arguments(&mut args, signum, at);
+    if action.flags & flag::SA_SIGINFO != 0 {
+        set_arguments(&mut args, signum, at);
+    } else {
+        args.set_arg(0, signum as u64);
+    }
     if let Err(err) = vm.jump_with_return(action.handler, args, at) {
         vm.set_pending(err);
         return mask;
