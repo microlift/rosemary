@@ -47,7 +47,7 @@ libc.workspace = true
 static_init.workspace = true
 clap = { version = "4", features = ["derive"] }
 iced-x86 = "1"
-microlift = { git = "https://github.com/microlift/microlift", features = ["disasm", "runtime"], rev = "0d0ba6499f92edab68ab137479dde8a10e121956" }
+microlift = { git = "https://github.com/microlift/microlift", features = ["disasm", "runtime"], rev = "5008ecc95a7e3d1d34ede6c81fe5f441e5d4eee3" }
 # `override` feature disabled on macOS for now because it has a bug where it improperly sets `_malloc_fork` info,
 # causing child processes to get their memory allocator corrupted.
 [target.'cfg(target_os = "macos")'.dependencies]
