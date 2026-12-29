@@ -350,6 +350,18 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
         &["CFStringGetHyphenationLocationBeforeIndex"],
         vec![S(I64), S(P), S(I64), range(), S(U64), S(P), S(P)],
     );
+    add(
+        &["NSStringFromPoint", "NSStringFromSize"],
+        vec![S(P), point()],
+    );
+    add(&["NSStringFromRect"], vec![S(P), rect()]);
+    add(&["NSStringFromRange"], vec![S(P), range()]);
+    add(
+        &["NSPointFromString", "NSSizeFromString"],
+        vec![point(), S(P)],
+    );
+    add(&["NSRectFromString"], vec![rect(), S(P)]);
+    add(&["NSRangeFromString"], vec![range(), S(P)]);
     add(&["NSPointInRect"], vec![S(BOOL), point(), rect()]);
     add(&["NSMouseInRect"], vec![S(BOOL), point(), rect(), S(BOOL)]);
     add(
@@ -2734,6 +2746,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("getwd", P, P),
     sig!("renamex_np", I32, P, P, U32),
     sig!("catopen", P, P, I32),
+    sig!("catgets", P, P, I32, I32, P),
+    sig!("catclose", I32, P),
     // `filesec_t` is opaque; `chmodx_np` and the `statx_np` family take one
     // after the path or descriptor and the `struct stat`.
     sig!("chmodx_np", I32, P, P),
@@ -3042,6 +3056,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("getnameinfo", I32, P, U32, P, U32, P, U32, I32),
     sig!("getopt", I32, I32, P, P),
     sig!("getopt_long", I32, I32, P, P, P, P),
+    sig!("getopt_long_only", I32, I32, P, P, P, P),
     sig!("getpagesize", I32),
     sig!("getpeername", I32, I32, P, P),
     sig!("getpeereid", I32, I32, P, P),
@@ -3961,6 +3976,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("memcmp", I32, P, P, U64),
     sig!("memcpy", P, P, P, U64),
     sig!("memmove", P, P, P, U64),
+    sig!("memmem", P, P, U64, P, U64),
+    cbsig!([3], "mergesort", I32, P, U64, U64, P),
+    cbsig!([3], "heapsort", I32, P, U64, U64, P),
     sig!("memset", P, P, I32, U64),
     // `errno_t memset_s(void *s, rsize_t smax, int c, rsize_t n)` - Annex K's
     // memset, and the reason a program uses it is that the compiler may not
@@ -4459,6 +4477,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("strtok_r", P, P, P, P),
     sig!("strtol", I64, P, P, I32),
     sig!("strtoll", I64, P, P, I32),
+    sig!("strtoq", I64, P, P, I32),
+    sig!("strtouq", U64, P, P, I32),
     sig!("strtoll_l", I64, P, P, I32, I32),
     sig!("strtonum", I64, P, I64, I64, P),
     sig!("strtoul", U64, P, P, I32),
@@ -4603,6 +4623,15 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("wcrtomb", U64, P, I32, P),
     sig!("wcscoll", I32, P, P),
     sig!("wcscspn", U64, P, P),
+    sig!("wcsftime", U64, P, U64, P, P),
+    sig!("iswblank", I32, I32),
+    sig!("wcswidth", I32, P, U64),
+    sig!("querylocale", P, I32, P),
+    sig!("fcopyfile", I32, I32, I32, P, U32),
+    sig!("setutxent", V),
+    sig!("getutxent", P),
+    sig!("endutxent", V),
+    sig!("macho_arch_name_for_cpu_type", P, I32, I32),
     sig!("wctob", I32, I32),
     sig!("wctype", U64, P),
     sig!("iswctype", I32, U32, U64),
