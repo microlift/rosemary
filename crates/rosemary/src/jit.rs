@@ -40,9 +40,7 @@ pub fn lift_region(
         let mut code = microlift::core::lift_to_code::<x86_64::X86_64>(bytes, ip, config)?;
         crypto::specialize(&mut code);
         if tso {
-            for func in std::iter::once(&mut code.func).chain(&mut code.parts) {
-                tso::order_guest_memory(func, bytes, code.source_map);
-            }
+            tso::order_guest_memory(&mut code, bytes);
         }
         return Ok(code);
     }
