@@ -687,6 +687,18 @@ pub fn audit() -> Audit {
     Audit::default()
 }
 
+// A positive nice value cannot be undone by an unprivileged process.
+// Darwin's background band throttles both CPU and I/O and is reversible.
+pub fn set_background(background: bool) -> io::Result<()> {
+    let priority = if background { libc::PRIO_DARWIN_BG } else { 0 };
+    // SAFETY: targets this process and takes no pointers.
+    if unsafe { libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, priority) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 // `p_comm` is copied from the executable at `exec` and nothing changes it
 // after.
 pub fn set_name(_name: &CStr) -> io::Result<()> {

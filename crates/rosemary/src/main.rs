@@ -394,6 +394,9 @@ enum Command {
     },
     /// Compile a program's x86-64 code into the on-disk code cache without running it
     Aot(AotOptions),
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    AotStatus,
 }
 
 #[derive(Args, Debug)]
@@ -436,6 +439,8 @@ fn main() -> ExitCode {
         Some(Command::Server { args }) => server_cli::command(args.into_iter()),
         Some(Command::Desktop { args }) => desktop_cli::command(args.into_iter()),
         Some(Command::Aot(options)) => aot(options),
+        #[cfg(target_os = "macos")]
+        Some(Command::AotStatus) => rosemary::aot::status::run(),
         Some(Command::Run {
             options,
             mut program,
@@ -661,6 +666,10 @@ fn aot(options: AotOptions) -> ExitCode {
     let panel = !options.detach && !options.no_progress && rosemary::aot::tui::available();
     let board = std::sync::Arc::new(Board::new(path, panel));
     board.set_phase(Phase::Loading, path);
+    #[cfg(target_os = "macos")]
+    if options.detach {
+        rosemary::aot::status::start(board.clone());
+    }
     let display = panel
         .then(|| rosemary::aot::tui::start(board.clone()))
         .flatten();

@@ -15,6 +15,8 @@ pub mod profile;
 pub mod progress;
 pub mod resolve;
 pub mod spawn;
+#[cfg(target_os = "macos")]
+pub mod status;
 pub mod store;
 pub mod tui;
 
