@@ -24,7 +24,9 @@ pub use microlift::runtime::Translation;
 /// always counted or a profile stops comparing against older ones.
 ///
 /// The exits that *do* need the run loop must never be linked, and they are not.
+#[inline]
 pub fn enter<C: Guest>(translation: &Translation, ctx: &mut C) -> ExitReason {
+    crate::jit::order_host_loads();
     // SAFETY: `translation` was compiled by this process's own `CodeCache` for this
     // context's layout and this thread's table geometry, and every row
     // reachable from its link table names code the cache keeps mapped for the life

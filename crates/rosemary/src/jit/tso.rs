@@ -172,16 +172,10 @@ fn address(func: &Function, inst: Inst) -> (Value, i64) {
 
 /// Order the guest memory accesses of every function in `code` as x86 does.
 pub(super) fn order_guest_memory(code: &mut LiftedCode, bytes: &[u8]) {
-    // A link is entered with no load pending, and so is a region the host enters if the
-    // host's own loads are fenced.
-    let entered = match &mut code.entry_thunk {
-        Some(thunk) => {
-            let entry = thunk.layout.entry_block().unwrap();
-            let mut cursor = FuncCursor::new(thunk);
-            cursor.goto_first_inst(entry);
-            cursor.ins().fence();
-            Entered::WithLoadsOrdered
-        }
+    // A link is entered with no load pending, and so is a region the host enters: see
+    // `super::order_host_loads`.
+    let entered = match code.entry_thunk {
+        Some(_) => Entered::WithLoadsOrdered,
         None => Entered::Anywhere,
     };
     for func in std::iter::once(&mut code.func).chain(&mut code.parts) {

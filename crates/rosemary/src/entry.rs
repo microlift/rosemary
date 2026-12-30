@@ -9,7 +9,8 @@
 //! [`run`] puts back the thread's state that they would have.
 //!
 //! FIXME (ACCURACY): floating-point exceptions an arm64 guest raised in translated code
-//! that called the host inline, and had not published yet, are lost with it.
+//! that called the host inline, and had not published yet, are lost with it. So are those
+//! of the code further out, if the jump lands in the first region the entry ran.
 
 use std::cell::Cell;
 

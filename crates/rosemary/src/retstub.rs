@@ -1,4 +1,5 @@
-use static_init::dynamic;
+use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::guest::Arch;
 
@@ -13,9 +14,20 @@ pub(crate) fn breakpoint() -> &'static [u8] {
 }
 
 /// The page, mapped once on the first call into guest code.
-// Not before `main`, which is what says what the guest is.
-#[dynamic(lazy)]
-static STUB: u64 = map().expect("rosemary: could not map the guest return stub");
+///
+/// Zero until then. Read around every call the host makes into the guest, which a
+/// `#[dynamic(lazy)]` checks at more cost.
+static STUB: AtomicU64 = AtomicU64::new(0);
+
+#[cold]
+fn map_once() -> u64 {
+    static MAPPED: Once = Once::new();
+    MAPPED.call_once(|| {
+        let stub = map().expect("rosemary: could not map the guest return stub");
+        STUB.store(stub, Ordering::Release);
+    });
+    STUB.load(Ordering::Acquire)
+}
 
 /// The address every entry into guest code returns to.
 ///
@@ -23,15 +35,19 @@ static STUB: u64 = map().expect("rosemary: could not map the guest return stub")
 ///
 /// Panics if the page cannot be mapped, which is a process that cannot run a single
 /// guest call - there is no return address to give it and nothing further to try.
+#[inline]
 pub fn address() -> u64 {
-    *STUB
+    match STUB.load(Ordering::Acquire) {
+        0 => map_once(),
+        stub => stub,
+    }
 }
 
 /// Whether `va` is the return stub - that is, whether a breakpoint there is the
 /// end of a call this runtime made.
 #[inline(always)]
 pub fn is_exit(va: u64) -> bool {
-    *STUB == va
+    address() == va
 }
 
 /// The address a signal handler entered by [`crate::siginfo::trap`] returns to,
@@ -40,7 +56,7 @@ pub fn is_exit(va: u64) -> bool {
 /// FIXME (ACCURACY): it has no unwind information, so an exception thrown by the
 /// handler does not reach the code the signal interrupted.
 pub fn sigreturn() -> u64 {
-    *STUB + breakpoint().len() as u64
+    address() + breakpoint().len() as u64
 }
 
 pub fn is_sigreturn(va: u64) -> bool {

@@ -74,14 +74,30 @@ pub(crate) fn enter<C: Guest>(
     translation: &Translation,
     ctx: &mut C,
 ) -> Result<ExitReason, Fault> {
-    if !crate::signal::handles_faults() || !crate::jit::fault_states() {
-        // An outer entry's landing is behind host frames this entry must not skip.
-        let outer = state.landing.replace(std::ptr::null_mut());
-        let exit = crate::cache::enter(translation, ctx);
-        state.landing.set(outer);
-        return Ok(exit);
+    if !watches() {
+        return Ok(enter_unwatched(state, translation, ctx));
     }
     enter_slow(state, translation, ctx)
+}
+
+/// Whether a fault in translated code may be the guest's to handle.
+#[inline]
+pub(crate) fn watches() -> bool {
+    crate::signal::handles_faults() && crate::jit::fault_states()
+}
+
+/// [`enter`] while nothing [`watches`].
+#[inline]
+pub(crate) fn enter_unwatched<C: Guest>(
+    state: &ThreadState,
+    translation: &Translation,
+    ctx: &mut C,
+) -> ExitReason {
+    // An outer entry's landing is behind host frames this entry must not skip.
+    let outer = state.landing.replace(std::ptr::null_mut());
+    let exit = crate::cache::enter(translation, ctx);
+    state.landing.set(outer);
+    exit
 }
 
 #[inline(never)]

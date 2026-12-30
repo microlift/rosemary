@@ -1,8 +1,8 @@
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ffi::c_void;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Once};
 
 use microlift::core::link::{BlockLinkConfig, BlockLinkEntry};
 use microlift::runtime::ThreadLinks;
@@ -280,9 +280,13 @@ impl ThreadState {
     /// Publish `ctx` as this thread's live guest context, returning whatever
     /// was published before so a nested entry can restore it.
     pub(crate) fn publish_context<C: Guest>(&self, ctx: *mut C) -> u64 {
+        // Not a swap, which costs more: only this thread writes it, and a signal handler
+        // puts back what it found.
+        let previous = self.published.context.load(Ordering::Relaxed);
         self.published
             .context
-            .swap(ctx as usize as u64, Ordering::Release)
+            .store(ctx as usize as u64, Ordering::Release);
+        previous
     }
 
     /// Restore what [`ThreadState::publish_context`] displaced.
@@ -681,6 +685,12 @@ impl CodeWindow {
         }
     }
 
+    /// Whether [`catch_up`](Self::catch_up) has anything to do.
+    #[inline]
+    pub(crate) fn behind(&self) -> bool {
+        crate::smc::retracted_any(self.seen.get())
+    }
+
     #[cold]
     fn retract(&self, retired: &[u64]) {
         if let Ok(mut slots) = self.slots.try_borrow_mut() {
@@ -768,24 +778,39 @@ impl CodeWindow {
 /// JIT. A raw key has no such flag: the value stays readable until the thread ends.
 /// The destructor frees a *secondary* thread's stack, so a guest that spawns and joins
 /// in a loop does not accumulate an 8 MiB reservation per thread.
-#[dynamic]
-static KEY: libc::pthread_key_t = {
-    let mut key: libc::pthread_key_t = 0;
-    // SAFETY: `key` is a live local of the right type, and `release` matches
-    // the destructor signature libpthread calls it with.
-    let rc = unsafe { libc::pthread_key_create(&mut key, Some(release)) };
-    assert_eq!(
-        rc, 0,
-        "pthread_key_create failed; the runtime cannot run a guest thread"
-    );
-    key
-};
+///
+/// [`NO_KEY`] until one is made. Read around every call between host and guest, which a
+/// `#[dynamic]` checks at more cost.
+static KEY: AtomicU64 = AtomicU64::new(NO_KEY);
+
+/// Wider than any key, zero being a valid one on some hosts.
+const NO_KEY: u64 = u64::MAX;
+
+#[cold]
+fn make_key() -> libc::pthread_key_t {
+    static MADE: Once = Once::new();
+    MADE.call_once(|| {
+        let mut key: libc::pthread_key_t = 0;
+        // SAFETY: `key` is a live local of the right type, and `release` matches
+        // the destructor signature libpthread calls it with.
+        let rc = unsafe { libc::pthread_key_create(&mut key, Some(release)) };
+        assert_eq!(
+            rc, 0,
+            "pthread_key_create failed; the runtime cannot run a guest thread"
+        );
+        KEY.store(key as u64, Ordering::Release);
+    });
+    KEY.load(Ordering::Acquire) as libc::pthread_key_t
+}
 
 /// The pthread key `ThreadState` hangs off - not [`key`], which identifies the thread
 /// itself.
 #[inline(always)]
 fn tsd_key() -> libc::pthread_key_t {
-    *KEY
+    match KEY.load(Ordering::Acquire) {
+        NO_KEY => make_key(),
+        key => key as libc::pthread_key_t,
+    }
 }
 
 /// Free a finished thread's state. Never called on the main thread.

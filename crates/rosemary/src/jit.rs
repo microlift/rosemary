@@ -415,6 +415,22 @@ pub fn total_store_order() -> bool {
     guest_needs_total_store_order() && !hardware_total_store_order()
 }
 
+/// Keep what the host has loaded ahead of every access the guest is about to make, which
+/// `tso::order_guest_memory` leaves to whoever enters its code. The guest's own stores
+/// wait for the host's.
+#[inline(always)]
+pub(crate) fn order_host_loads() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[dynamic(lazy)]
+        static NEEDED: bool = total_store_order();
+        if *NEEDED {
+            // SAFETY: a barrier.
+            unsafe { core::arch::asm!("dmb ishld", options(nostack, preserves_flags)) };
+        }
+    }
+}
+
 /// Whether every guest thread runs under the CPU's own total store order, which
 /// makes the lifter's fences redundant.
 ///

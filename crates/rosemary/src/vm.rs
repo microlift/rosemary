@@ -147,6 +147,52 @@ pub struct Returned {
     pub fp: [u64; 4],
 }
 
+/// How [`Vm::run_region`] left guest code.
+enum Left {
+    /// The call is over.
+    Finished,
+    /// The region entered at `pc` needs something.
+    Region { pc: u64, exit: ExitReason },
+}
+
+/// Whether the guest returned to the stub this VM named as its caller and executed the
+/// one breakpoint there: the function it called is finished.
+#[inline]
+fn finishes(exit: ExitReason, ctx: &impl Guest) -> bool {
+    matches!(exit, ExitReason::Breakpoint) && crate::retstub::is_exit(ctx.pc())
+}
+
+/// The host's sticky floating-point flags, held for as long as an entry into guest code
+/// needs its own.
+///
+/// Translated code swaps them for the guest's whenever it is entered and left, which is
+/// several times cheaper while the host's are clear. An entry that is one region long, as
+/// most callbacks are, has nothing to gain and leaves them where they are. Under an inline
+/// host call they are an outer guest's.
+struct HostFlags(Option<starnix::fp::Flags>);
+
+impl HostFlags {
+    #[inline]
+    fn hold(&mut self) {
+        if self.0.is_none() {
+            self.take();
+        }
+    }
+
+    #[inline(never)]
+    fn take(&mut self) {
+        if crate::jit::fp_environment().is_native() {
+            self.0 = Some(starnix::fp::take_flags());
+        }
+    }
+
+    fn restore(self) {
+        if let Some(flags) = self.0 {
+            starnix::fp::restore_flags(flags);
+        }
+    }
+}
+
 impl Returned {
     fn of(ctx: &impl GuestContext) -> Self {
         Returned {
@@ -798,7 +844,7 @@ impl Vm {
     ///
     /// Registers alone cannot express every call, and the case that forces this is not
     /// exotic: an aggregate SysV classifies MEMORY travels there.
-    #[inline]
+    #[inline(always)]
     pub fn call_with_stack<C: Guest>(
         &self,
         entry: u64,
@@ -819,7 +865,7 @@ impl Vm {
                 .store(args_at, stack)
                 .map_err(|source| VmError::Stack { source })?;
         }
-        self.jump_with_return(entry, ctx, args_at)
+        self.call_at(state, entry, ctx, args_at)
     }
 
     /// Enter guest code at `entry` as a call made with the stack pointer at `sp` does,
@@ -828,10 +874,20 @@ impl Vm {
     pub(crate) fn jump_with_return<C: Guest>(
         &self,
         entry: u64,
+        ctx: C,
+        sp: u64,
+    ) -> Result<Returned, VmError> {
+        self.call_at(crate::thread::ensure()?, entry, ctx, sp)
+    }
+
+    #[inline]
+    fn call_at<C: Guest>(
+        &self,
+        state: &crate::thread::ThreadState,
+        entry: u64,
         mut ctx: C,
         sp: u64,
     ) -> Result<Returned, VmError> {
-        let state = crate::thread::ensure()?;
         ctx.set_sp(sp);
         state
             .push_call(&mut ctx, crate::retstub::address(), &mut &self.view)
@@ -863,12 +919,7 @@ impl Vm {
             return Err(VmError::TooDeep { pc: entry });
         }
         let in_host = state.signals().enter_guest();
-        // Translated code swaps the host's sticky flags for the guest's at every entry
-        // and exit, which is several times cheaper while the host's are clear. Kept,
-        // because under an inline host call they are an outer guest's.
-        let fp_flags = crate::jit::fp_environment()
-            .is_native()
-            .then(starnix::fp::take_flags);
+        let mut host_flags = HostFlags(None);
         ctx.set_pc(entry);
         // The guest reads thread-specific data off a register without calling
         // anything, so the base has to be right before the first region runs and
@@ -896,6 +947,8 @@ impl Vm {
         microlift::runtime::ThreadLinks::resume_call_return(ctx as &mut dyn GuestContext, outer);
         state.code().resume_side_stack(ctx, outer);
 
+        // The import this may be nested in still has to know how it was reached.
+        let outer_jumped = state.entered_by_jump();
         let saved_rsp = state.rsp.get();
         state.rsp.set(ctx.sp());
         state.depth.set(state.depth.get() + 1);
@@ -908,174 +961,84 @@ impl Vm {
         // Publish the VM for the duration: a thunk called from inside a host
         // function has no other way to find it. See `crate::thunk`.
         let result = crate::thunk::with_current(self, || {
-            crate::entry::run(state, ctx, |ctx| self.run_loop(state, ctx))
+            // Boxed because an error is large, and this is moved from frame to frame.
+            crate::entry::run(state, ctx, |ctx| {
+                self.run(state, ctx, &mut host_flags).map_err(Box::new)
+            })
         });
         crate::stats::record_returns(ctx);
         state.restore_context(outer_context);
         state.leave(outer_entry);
         state.depth.set(state.depth.get() - 1);
         state.rsp.set(saved_rsp);
-        if let Some(flags) = fp_flags {
-            starnix::fp::restore_flags(flags);
-        }
+        state.set_entered_by_jump(outer_jumped);
+        host_flags.restore();
         state.signals().resume(state, in_host);
-        result.map(|()| Returned::of(ctx))
+        match result {
+            Ok(()) => Ok(Returned::of(ctx)),
+            Err(err) => Err(*err),
+        }
     }
 
     /// Enter regions and service exits until the call that started this returns.
+    #[inline]
+    fn run<C: Guest>(
+        &self,
+        state: &crate::thread::ThreadState,
+        ctx: &mut C,
+        host_flags: &mut HostFlags,
+    ) -> Result<(), VmError> {
+        match self.run_first(state, ctx) {
+            Some(Left::Finished) => Ok(()),
+            left => self.run_loop(state, ctx, host_flags, left),
+        }
+    }
+
+    /// Enter the first region of a call as [`run_region`](Self::run_region) would, if this
+    /// thread has it at hand and nothing else is to be done first. Most callbacks are no
+    /// longer than that.
+    #[inline]
+    fn run_first<C: Guest>(&self, state: &crate::thread::ThreadState, ctx: &mut C) -> Option<Left> {
+        if state.signals().waiting()
+            || crate::smc::dirty()
+            || state.code().behind()
+            || crate::recover::watches()
+            || crate::stats::enabled()
+            || trace_interval().is_some()
+        {
+            return None;
+        }
+        let pc = ctx.pc();
+        let translation = state.code().get(pc)?;
+        let exit = crate::recover::enter_unwatched(state, &translation, ctx);
+        if finishes(exit, ctx) {
+            return Some(Left::Finished);
+        }
+        Some(Left::Region { pc, exit })
+    }
+
+    /// [`run`](Self::run), from how the first region was left if it has been entered.
+    #[inline(never)]
     fn run_loop<C: Guest>(
         &self,
         state: &crate::thread::ThreadState,
         ctx: &mut C,
+        host_flags: &mut HostFlags,
+        mut first: Option<Left>,
     ) -> Result<(), VmError> {
         // How control left the previous region, kept for exactly one step. It is
         // what makes a lost PC diagnosable: see [`Transfer`].
         let mut from: Option<Transfer> = None;
         let mut ticks: u64 = 0;
         loop {
-            if state.signals().waiting() {
-                state.signals().deliver(state);
-            }
-            let pc = ctx.pc();
-
-            // `ROSEMARY_TRACE_PC=n` reports where the guest is every `n` region
-            // entries, as `image+offset`.
-            if let Some(every) = trace_interval() {
-                ticks += 1;
-                if ticks.is_multiple_of(every) {
-                    let at = self
-                        .program
-                        .locate(pc)
-                        .unwrap_or_else(|| format!("{pc:#x}"));
-                    // The two lookups are reported because a *livelock* is what
-                    // this exists to find, and a livelock here is always one of
-                    // them matching an address it should not.
-                    let by_site = self.program.import_at(pc).map(|s| s.symbol.as_str());
-                    let by_target = self.program.import_by_target(pc).map(|s| s.symbol.as_str());
-                    // The previous exit is on the line because a livelock is
-                    // always a region that leaves the way it came, and which
-                    // exit it leaves by is the difference between "the guest is
-                    // spinning" and "this runtime is".
-                    eprintln!(
-                        "rosemary: trace {ticks}: {at} sp={:#x} import_at={by_site:?} \
-                         by_target={by_target:?} from={:?}",
-                        ctx.sp(),
-                        from.as_ref().map(|f| (f.exit, f.code, f.pc)),
-                    );
-                }
-            }
-
-            // A write to generated code retires what was lifted from it, here and
-            // in every thread's tables, before anything is looked up. See
-            // [`crate::smc`].
-            if crate::smc::dirty() {
-                self.cache.drain_writes();
-            }
-            state.code().catch_up();
-
-            let mut missed = false;
-            let translation = match state.code().get(pc) {
-                Some(hit) => {
-                    // The window answered, so nothing would otherwise notice that
-                    // this thread can no longer link here. See
-                    // [`CodeWindow::relink`].
-                    state.code().relink(pc, &hit);
-                    hit
-                }
-                None => {
-                    missed = true;
-
-                    // Asked before the import lookups below, and not only to save
-                    // the second lookup on a hit: a translation existing at `pc`
-                    // settles that `pc` is guest code, and the two import questions
-                    // together cost more than this one does. They are a bloom
-                    // filter, a bounds check and a binary search each, on a path the
-                    // guest takes two million times a second - measured at 1.1% of a
-                    // Subnautica steady state against 0.5% for this lookup.
-                    //
-                    // An address can only stop being guest code by becoming an
-                    // import, and every way that happens gives an address that was
-                    // *nothing* beforehand - the same argument [`crate::dispatch`]
-                    // makes for caching a verdict at all.
-                    let known = self.cache.lookup(pc);
-
-                    // Control *jumped* to an import rather than calling one.
-                    let site = match known {
-                        Some(_) => None,
-                        None => self
-                            .program
-                            .import_at(pc)
-                            .or_else(|| self.program.import_by_target(pc)),
-                    };
-                    if let Some(site) = site {
-                        crate::stats::record_tail_import();
-                        ctx.imported_function_va = pc;
-                        if self.service_site_as(site, ctx, true, Some(state))? != Redirect::None {
-                            continue;
-                        }
-                        let ret = ctx.return_address(&site.symbol, &self.view)?;
-                        ctx.end_call();
-                        state.code().note_return(ctx);
-                        if crate::retstub::is_exit(ret) {
-                            return Ok(());
-                        }
-                        ctx.set_pc(ret);
-                        continue;
-                    }
-
-                    // The lock is dropped before guest code runs, which is
-                    // what keeps a callback re-entering the VM on this same
-                    // thread from deadlocking against its own caller.
-                    let lifted = match known {
-                        Some(hit) => hit,
-                        None => self
-                            .cache
-                            .get_or_lift_fresh(&self.program, pc)
-                            .map(|(lifted, fresh)| {
-                                if let Some(fresh) = fresh {
-                                    self.lift_successors(&lifted, &fresh, 1);
-                                    self.queue_upgrade(pc, true);
-                                    // The compiler's own arithmetic. See `enter`.
-                                    let _ = starnix::fp::take_flags();
-                                }
-                                lifted
-                            })
-                            .map_err(|e| match e {
-                                VmError::NoCode { pc, from: None } => VmError::NoCode {
-                                    pc,
-                                    from: from.map(|mut t| {
-                                        t.at = self.program.locate(t.pc);
-                                        t
-                                    }),
-                                },
-                                other => other,
-                            })?,
-                    };
-                    state.code().put(pc, &lifted);
-                    lifted
-                }
+            let left = match first.take() {
+                Some(left) => Some(left),
+                None => self.run_region(state, ctx, host_flags, &mut from, &mut ticks)?,
             };
-            ctx.set_pc(pc);
-            // Where a region that ends in a `ret`, a jump or a call out of
-            // itself looks its own successor up, instead of coming back here to
-            // have this loop do it.
-            ctx.set_link_table(state.code().link_table());
-            crate::stats::record_entry(missed);
-            let exit = match crate::recover::enter(state, &translation, ctx) {
-                Ok(exit) => exit,
-                Err(fault) => {
-                    state.rsp.set(ctx.sp());
-                    crate::recover::trace(&fault, ctx.pc());
-                    if !crate::siginfo::fault(self, state, ctx, &fault) {
-                        return Err(VmError::Fault {
-                            signum: fault.signum,
-                            addr: fault.addr,
-                            pc: ctx.pc(),
-                        });
-                    }
-                    from = None;
-                    continue;
-                }
+            let (pc, exit) = match left {
+                Some(Left::Region { pc, exit }) => (pc, exit),
+                Some(Left::Finished) => return Ok(()),
+                None => continue,
             };
             state.rsp.set(ctx.sp());
             // Reaching here at all is what makes this a probe miss: a linked exit
@@ -1083,6 +1046,10 @@ impl Vm {
             let kind = classify(exit, ctx.exit_code);
             crate::stats::record_exit(kind);
             crate::stats::record_probe_miss(kind);
+            if finishes(exit, ctx) {
+                return Ok(());
+            }
+            host_flags.hold();
             from = Some(Transfer {
                 pc,
                 exit,
@@ -1093,16 +1060,176 @@ impl Vm {
                 at: None,
             });
 
-            if self.step(state, ctx, exit)? {
-                return Ok(());
-            }
+            self.step(state, ctx, exit)?;
             if let Some(err) = state.pending.borrow_mut().take() {
                 return Err(err);
             }
         }
     }
 
-    /// Service one VM exit, answering whether the call is finished.
+    /// Run the region at the guest's PC, or service the import there. `None` if the guest
+    /// has only been moved.
+    #[inline(always)]
+    fn run_region<C: Guest>(
+        &self,
+        state: &crate::thread::ThreadState,
+        ctx: &mut C,
+        host_flags: &mut HostFlags,
+        from: &mut Option<Transfer>,
+        ticks: &mut u64,
+    ) -> Result<Option<Left>, VmError> {
+        if state.signals().waiting() {
+            state.signals().deliver(state);
+        }
+        let pc = ctx.pc();
+
+        // `ROSEMARY_TRACE_PC=n` reports where the guest is every `n` region
+        // entries, as `image+offset`.
+        if let Some(every) = trace_interval() {
+            *ticks += 1;
+            if ticks.is_multiple_of(every) {
+                let at = self
+                    .program
+                    .locate(pc)
+                    .unwrap_or_else(|| format!("{pc:#x}"));
+                // The two lookups are reported because a *livelock* is what
+                // this exists to find, and a livelock here is always one of
+                // them matching an address it should not.
+                let by_site = self.program.import_at(pc).map(|s| s.symbol.as_str());
+                let by_target = self.program.import_by_target(pc).map(|s| s.symbol.as_str());
+                // The previous exit is on the line because a livelock is
+                // always a region that leaves the way it came, and which
+                // exit it leaves by is the difference between "the guest is
+                // spinning" and "this runtime is".
+                eprintln!(
+                    "rosemary: trace {ticks}: {at} sp={:#x} import_at={by_site:?} \
+                     by_target={by_target:?} from={:?}",
+                    ctx.sp(),
+                    from.as_ref().map(|f| (f.exit, f.code, f.pc)),
+                );
+            }
+        }
+
+        // A write to generated code retires what was lifted from it, here and
+        // in every thread's tables, before anything is looked up. See
+        // [`crate::smc`].
+        if crate::smc::dirty() {
+            self.cache.drain_writes();
+        }
+        state.code().catch_up();
+
+        let mut missed = false;
+        let translation = match state.code().get(pc) {
+            Some(hit) => {
+                // The window answered, so nothing would otherwise notice that
+                // this thread can no longer link here. See
+                // [`CodeWindow::relink`]. The host does not link, so its calls
+                // say nothing about that.
+                if from.is_some() {
+                    state.code().relink(pc, &hit);
+                }
+                hit
+            }
+            None => {
+                missed = true;
+                // The compiler does arithmetic of its own.
+                host_flags.hold();
+
+                // Asked before the import lookups below, and not only to save
+                // the second lookup on a hit: a translation existing at `pc`
+                // settles that `pc` is guest code, and the two import questions
+                // together cost more than this one does. They are a bloom
+                // filter, a bounds check and a binary search each, on a path the
+                // guest takes two million times a second - measured at 1.1% of a
+                // Subnautica steady state against 0.5% for this lookup.
+                //
+                // An address can only stop being guest code by becoming an
+                // import, and every way that happens gives an address that was
+                // *nothing* beforehand - the same argument [`crate::dispatch`]
+                // makes for caching a verdict at all.
+                let known = self.cache.lookup(pc);
+
+                // Control *jumped* to an import rather than calling one.
+                let site = match known {
+                    Some(_) => None,
+                    None => self
+                        .program
+                        .import_at(pc)
+                        .or_else(|| self.program.import_by_target(pc)),
+                };
+                if let Some(site) = site {
+                    crate::stats::record_tail_import();
+                    ctx.imported_function_va = pc;
+                    if self.service_site_as(site, ctx, true, Some(state))? != Redirect::None {
+                        return Ok(None);
+                    }
+                    let ret = ctx.return_address(&site.symbol, &self.view)?;
+                    ctx.end_call();
+                    state.code().note_return(ctx);
+                    if crate::retstub::is_exit(ret) {
+                        return Ok(Some(Left::Finished));
+                    }
+                    ctx.set_pc(ret);
+                    return Ok(None);
+                }
+
+                // The lock is dropped before guest code runs, which is
+                // what keeps a callback re-entering the VM on this same
+                // thread from deadlocking against its own caller.
+                let lifted = match known {
+                    Some(hit) => hit,
+                    None => self
+                        .cache
+                        .get_or_lift_fresh(&self.program, pc)
+                        .map(|(lifted, fresh)| {
+                            if let Some(fresh) = fresh {
+                                self.lift_successors(&lifted, &fresh, 1);
+                                self.queue_upgrade(pc, true);
+                                let _ = starnix::fp::take_flags();
+                            }
+                            lifted
+                        })
+                        .map_err(|e| match e {
+                            VmError::NoCode { pc, from: None } => VmError::NoCode {
+                                pc,
+                                from: from.take().map(|mut t| {
+                                    t.at = self.program.locate(t.pc);
+                                    t
+                                }),
+                            },
+                            other => other,
+                        })?,
+                };
+                state.code().put(pc, &lifted);
+                lifted
+            }
+        };
+        ctx.set_pc(pc);
+        // Where a region that ends in a `ret`, a jump or a call out of
+        // itself looks its own successor up, instead of coming back here to
+        // have this loop do it.
+        ctx.set_link_table(state.code().link_table());
+        crate::stats::record_entry(missed);
+        match crate::recover::enter(state, &translation, ctx) {
+            Ok(exit) => Ok(Some(Left::Region { pc, exit })),
+            Err(fault) => {
+                host_flags.hold();
+                state.rsp.set(ctx.sp());
+                crate::recover::trace(&fault, ctx.pc());
+                if !crate::siginfo::fault(self, state, ctx, &fault) {
+                    return Err(VmError::Fault {
+                        signum: fault.signum,
+                        addr: fault.addr,
+                        pc: ctx.pc(),
+                    });
+                }
+                *from = None;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Service one VM exit that does not finish the call.
     ///
     /// ## What each arm assumes about the stack
     ///
@@ -1112,27 +1239,23 @@ impl Vm {
         state: &crate::thread::ThreadState,
         ctx: &mut C,
         exit: ExitReason,
-    ) -> Result<bool, VmError> {
+    ) -> Result<(), VmError> {
         match exit {
-            // The guest returned to the stub this VM named as its caller and executed the
-            // one breakpoint there: the function it called is finished.
-            ExitReason::Breakpoint if crate::retstub::is_exit(ctx.pc()) => Ok(true),
-
             // A signal handler returned.
             ExitReason::Breakpoint if crate::retstub::is_sigreturn(ctx.pc()) => {
                 crate::siginfo::sigreturn(state, ctx);
-                Ok(false)
+                Ok(())
             }
 
             // Control fell out of the *bottom* of the region.
-            ExitReason::None => Ok(false),
+            ExitReason::None => Ok(()),
 
             // Control left the region: a jump, a return into a region not yet
             // translated, or a call to one.
             ExitReason::UnknownJump => match TransferKind::try_from(ctx.exit_code) {
                 Ok(TransferKind::DirectCall) => {
                     ctx.set_pc(ctx.imported_function_va);
-                    Ok(false)
+                    Ok(())
                 }
                 // Two of the kinds are not about the guest's control flow at
                 // all - they are the translation saying it cannot serve this
@@ -1141,13 +1264,13 @@ impl Vm {
                 // that address.
                 Ok(TransferKind::RegionTail | TransferKind::NoResumePoint) => {
                     crate::stats::record_tail_exit();
-                    Ok(false)
+                    Ok(())
                 }
                 // An upgrade replaced the region: the loop catches up and enters the
                 // replacement at the same PC.
                 Ok(TransferKind::Superseded) => {
                     self.cache.lift_loop(&self.program, ctx.pc());
-                    Ok(false)
+                    Ok(())
                 }
                 // A tail `jmp` through a register or a memory operand, whose
                 // target may be **one of this runtime's own thunks**.
@@ -1157,9 +1280,9 @@ impl Vm {
                             ctx.set_pc(guest);
                         }
                     }
-                    Ok(false)
+                    Ok(())
                 }
-                Ok(_) => Ok(false),
+                Ok(_) => Ok(()),
                 Err(()) => Err(VmError::Trap {
                     reason: exit,
                     code: ctx.exit_code,
@@ -1170,13 +1293,13 @@ impl Vm {
             ExitReason::ImportedFunctionCall => {
                 let redirect = self.service_import(ctx.imported_function_va, ctx, Some(state))?;
                 note_redirect(state, redirect, ctx);
-                Ok(false)
+                Ok(())
             }
 
             ExitReason::IndirectCall => {
                 let redirect = self.dispatch_indirect(ctx, Some(state))?;
                 note_redirect(state, redirect, ctx);
-                Ok(false)
+                Ok(())
             }
 
             // The guest asked what CPU it is running on.
@@ -1188,7 +1311,7 @@ impl Vm {
                 ctx.rbx = ebx as u64;
                 ctx.rcx = ecx as u64;
                 ctx.rdx = edx as u64;
-                Ok(false)
+                Ok(())
             }
 
             // The guest read the time-stamp counter.
@@ -1198,12 +1321,12 @@ impl Vm {
                 // `RDTSC` writes `edx:eax`, which zero-extend.
                 ctx.rax = tsc & u64::from(u32::MAX);
                 ctx.rdx = tsc >> u32::BITS;
-                Ok(false)
+                Ok(())
             }
 
             // An instruction that raises a signal, or one nothing here services.
             _ => match crate::siginfo::trap(self, state, ctx, exit) {
-                true => Ok(false),
+                true => Ok(()),
                 false => Err(VmError::Trap {
                     reason: exit,
                     code: ctx.exit_code,
