@@ -3,7 +3,7 @@ use std::sync::Arc;
 use microlift::arch::aarch64::context::{Aarch64Callbacks, Aarch64RegisterContext};
 use microlift::arch::x86_64::context::{RegisterContext, X86_64Callbacks};
 use microlift::core::bridge::{
-    BridgeImport, ImportKind, ImportRegistry, RESUME_CALLED, RESUME_LINKED,
+    BridgeEffects, BridgeImport, ImportKind, ImportRegistry, RESUME_CALLED, RESUME_LINKED, RegMask,
 };
 use microlift::core::exit::{ExitReason, TransferKind};
 
@@ -134,6 +134,34 @@ extern "C" fn import_call<C: Guest>(ctx: *mut C, import_va: u64) -> u32 {
             Ok(redirect) => answer(redirect, state, ctx),
             Err(err) => {
                 vm.set_pending(err);
+                resume(true, ctx)
+            }
+        }
+    })
+}
+
+/// Service a message or a runtime call that may send one, reached through its
+/// [`crate::trampoline`]. A guest method is continued to, and a host one has run when
+/// this returns.
+extern "C" fn objc_call<C: Guest>(ctx: *mut C, import_va: u64) -> u32 {
+    // SAFETY: as in `import_call`.
+    let ctx = unsafe { &mut *ctx };
+    let (Some(vm), Some(state), Some(entry)) = (
+        crate::thunk::current(),
+        crate::thread::current(),
+        crate::trampoline::bridged_import(import_va),
+    ) else {
+        return defer(ctx);
+    };
+    publish_rsp(Some(state), ctx);
+    caught(vm, "<bridged Objective-C call>", || {
+        state.took_redirect();
+        // The jump popped the return address into the PC, as a call that exits leaves it.
+        state.set_entered_by_jump(false);
+        match entry.call_bridged(vm, state, ctx) {
+            Ok(()) => answer(state.take_redirect(), Some(state), ctx),
+            Err(err) => {
+                vm.set_pending(err.into());
                 resume(true, ctx)
             }
         }
@@ -357,6 +385,35 @@ pub fn import_bridge() -> BridgeImport {
     // `Direct`, not `Slot`: this function is one address for the life of the
     // process.
     with_guest!(C => BridgeImport::direct("rosemary-import", entry(import_call::<C>)))
+}
+
+/// The bridge [`crate::trampoline`]s for Objective-C calls jump to.
+///
+/// Only a trampoline may use it. It holds no guest state but the pinned registers, so
+/// everything else is in the context already, and a call defines no flags.
+pub fn objc_bridge() -> BridgeImport {
+    /// `RAX` and `RDX`, or `X0` and `X1`.
+    const X86_64_RESULTS: RegMask = RegMask::gpr(0).with_gpr(2).with_vec(0).with_vec(1);
+    /// An aggregate of up to four floating-point members comes back in `V0` to `V3`.
+    const ARM64_RESULTS: RegMask = RegMask {
+        gprs: 0b11,
+        vecs: 0b1111,
+        ..RegMask::NONE
+    };
+    let reads = RegMask {
+        gprs: u32::MAX,
+        ..RegMask::NONE
+    };
+    let results = match crate::guest::arch() {
+        crate::guest::Arch::X86_64 => X86_64_RESULTS,
+        crate::guest::Arch::Arm64 => ARM64_RESULTS,
+    };
+    // A guest method is entered with its own registers, and an exception lands with all of
+    // its frame's.
+    let effects =
+        BridgeEffects::new(reads, results).with_exit_writes(RegMask::ALL.without_fp_environment());
+    with_guest!(C => BridgeImport::direct("rosemary-objc", entry(objc_call::<C>)))
+        .with_effects(effects)
 }
 
 /// The bridge every unregistered indirect call is dispatched through.

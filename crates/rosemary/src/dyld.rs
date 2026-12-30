@@ -916,7 +916,7 @@ pub fn import_at(va: u64) -> Option<&'static ImportSite> {
     if !heard_of(&IMPORT_FILTER, va) {
         return None;
     }
-    find(|i| i.imports.get(&va))
+    find(|i| i.imports.get(&va)).filter(|site| !site.binding.through_slot)
 }
 
 /// The import of any dynamically loaded image that *resolved to* `host`.

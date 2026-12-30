@@ -172,6 +172,16 @@ fn an_unsatisfied_import_names_itself_when_it_is_called() {
 }
 
 #[test]
+fn a_hot_send_still_reaches_what_the_runtime_would() {
+    let Some(path) = common::objc_hot_sends_fixture() else {
+        skip!("cannot build x86_64 Objective-C fixtures")
+    };
+    if agrees(&path, &[]).is_none() {
+        skip!("cannot run x86_64 binaries natively")
+    }
+}
+
+#[test]
 fn the_slow_import_policy_sends_the_same_messages() {
     let Some(path) = common::objc_messages_fixture("objc_messages_slow", &[]) else {
         skip!("cannot build x86_64 Objective-C fixtures")

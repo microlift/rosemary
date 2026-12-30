@@ -1,10 +1,12 @@
+use std::collections::HashMap;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use microlift::core::bridge::ImportKind;
 use static_init::dynamic;
 
 use crate::guest::Arch;
+use crate::objc::dispatch;
 use crate::program::{AddrMap, ImportSite};
 
 /// `ROSEMARY_TRAMPOLINES=0` turns the whole thing off.
@@ -37,8 +39,47 @@ struct Entry {
     /// lifetime - the same thing [`crate::dyld`] does with a `dlsym` result, and for
     /// the same reason.
     site: &'static ImportSite,
-    /// The call to inline, resolved once when the entry was made.
-    promotion: crate::abi::Promotion,
+    call: Call,
+}
+
+/// What an entry's jump does, resolved once when the entry was made.
+enum Call {
+    /// The host function is called inline.
+    Inline(crate::abi::Promotion),
+    /// [`crate::bridge::objc_bridge`] services it, as [`BRIDGED`] says.
+    Bridged,
+}
+
+impl Call {
+    fn of(site: &ImportSite) -> Option<(Call, Option<dispatch::Entry>)> {
+        match site.promotion() {
+            Some(promotion) => Some((Call::Inline(promotion), None)),
+            None => Some((Call::Bridged, Some(dispatch::bridged(&site.symbol)?))),
+        }
+    }
+}
+
+/// The Objective-C entry point behind each bridged slot, or null. Read on every call,
+/// so without [`STATE`]'s lock.
+static BRIDGED: [AtomicPtr<dispatch::Entry>; SLOTS] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; SLOTS];
+
+fn bridged_slot(slot: usize) -> Option<&'static dispatch::Entry> {
+    let entry = BRIDGED.get(slot)?.load(Ordering::Acquire);
+    // SAFETY: null, or an entry `for_site` leaked.
+    unsafe { entry.as_ref() }
+}
+
+/// The Objective-C entry point a bridged trampoline's import address stands for.
+#[inline]
+pub(crate) fn bridged_import(va: u64) -> Option<&'static dispatch::Entry> {
+    bridged_slot(import_slot(va)?)
+}
+
+/// Whether `va` is a trampoline whose call is not one the lifter can inline at a call
+/// site, which then has to go through it.
+pub(crate) fn is_bridged(va: u64) -> bool {
+    code_slot(va).and_then(bridged_slot).is_some()
 }
 
 /// Everything that needs a lock: allocation, and the two directions of lookup.
@@ -51,6 +92,9 @@ struct State {
     /// Host address to the trampoline that stands for it, so one symbol has one entry
     /// however many times it is asked for.
     by_target: AddrMap<u64>,
+    /// The [`Call::Bridged`] ones, which a host may put at one address under names that
+    /// mean different things: `objc_msgSend_stret` is `objc_msgSend` to an arm64 one.
+    by_name: HashMap<&'static str, u64>,
 }
 
 static STATE: RwLock<Option<State>> = RwLock::new(None);
@@ -156,8 +200,8 @@ fn arena_locked() -> Option<u64> {
 
 /// The trampoline standing for `site`, creating it if this is the first ask.
 ///
-/// `None` - meaning "call it the way you always did" - for every symbol a fast import
-/// cannot express, which is the list in the module note.
+/// `None` - meaning "call it the way you always did" - for every symbol neither a fast
+/// import nor the Objective-C bridge serves.
 pub fn for_site(site: &ImportSite) -> Option<u64> {
     if !enabled() || site.resolved == 0 {
         return None;
@@ -167,7 +211,7 @@ pub fn for_site(site: &ImportSite) -> Option<u64> {
     if crate::trace::watching(&site.symbol) {
         return None;
     }
-    let promotion = site.promotion()?;
+    let (call, bridged) = Call::of(site)?;
 
     let mut guard = STATE.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, so the reservation happens once however many threads
@@ -176,8 +220,13 @@ pub fn for_site(site: &ImportSite) -> Option<u64> {
     let state = guard.get_or_insert_with(|| State {
         entries: Vec::new(),
         by_target: AddrMap::default(),
+        by_name: HashMap::new(),
     });
-    if let Some(&existing) = state.by_target.get(&site.resolved) {
+    let existing = match call {
+        Call::Inline(_) => state.by_target.get(&site.resolved),
+        Call::Bridged => state.by_name.get(site.symbol.as_str()),
+    };
+    if let Some(&existing) = existing {
         return Some(existing);
     }
     let slot = state.entries.len();
@@ -187,11 +236,17 @@ pub fn for_site(site: &ImportSite) -> Option<u64> {
     }
     let va = base + slot as u64 * STRIDE;
     write_jump(va);
-    state.entries.push(Entry {
-        site: Box::leak(Box::new(site.clone())),
-        promotion,
-    });
-    state.by_target.insert(site.resolved, va);
+    let site: &'static ImportSite = Box::leak(Box::new(site.clone()));
+    state.entries.push(Entry { site, call });
+    match bridged {
+        Some(bridged) => {
+            BRIDGED[slot].store(Box::leak(Box::new(bridged)), Ordering::Release);
+            state.by_name.insert(&site.symbol, va);
+        }
+        None => {
+            state.by_target.insert(site.resolved, va);
+        }
+    }
     MADE.fetch_add(1, Ordering::Relaxed);
     // Two addresses that meant nothing a moment ago - the stub and the import
     // address behind it. See [`crate::dispatch::invalidate`].
@@ -328,8 +383,9 @@ pub fn lift_region(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
 /// How microlift should reach `va`, if `va` is a trampoline's import address.
 pub fn import_kind(va: u64) -> Option<ImportKind> {
     let slot = import_slot(va)?;
-    with_entry(slot, |entry| {
-        ImportKind::Fast(crate::abi::fast_import(entry.site, &entry.promotion))
+    with_entry(slot, |entry| match &entry.call {
+        Call::Inline(promotion) => ImportKind::Fast(crate::abi::fast_import(entry.site, promotion)),
+        Call::Bridged => ImportKind::Bridge(crate::bridge::objc_bridge()),
     })
 }
 

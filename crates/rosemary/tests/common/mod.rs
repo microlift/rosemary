@@ -922,6 +922,180 @@ pub fn objc_messages_fixture(name: &str, extra: &[&str]) -> Option<String> {
     build_x86_64(name, OBJC_MESSAGES_M, &flags)
 }
 
+/// Sends that are hot before what they mean changes, or that end in a jump.
+pub const OBJC_HOT_SENDS_M: &str = r#"
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define HOT 500
+
+typedef struct { double x, y; } Pair;
+typedef struct { long a, b, c, d; } Wide;
+
+static int initialized;
+
+static long replacement(id self, SEL _cmd) { return 100; }
+
+@interface Late : NSObject
++ (long)answer;
+@end
+@implementation Late
+/* Calls out while the send that caused it is still being resolved. */
++ (void)initialize {
+    initialized++;
+    class_addMethod(self, @selector(added), (IMP)replacement, "q@:");
+}
++ (long)answer { return 42 + initialized; }
+@end
+
+@interface A : NSObject
+- (long)value;
+- (long)other;
+- (double)scale:(double)d by:(float)f;
+- (Pair)pair;
+- (Wide)wide:(long)n;
+- (void)jump:(jmp_buf *)out;
+@end
+@implementation A
+- (long)value { return 1; }
+- (long)other { return 2; }
+- (double)scale:(double)d by:(float)f { return d * f; }
+- (Pair)pair { return (Pair){1.5, 2.5}; }
+- (Wide)wide:(long)n { return (Wide){n, n + 1, n + 2, n + 3}; }
+- (void)jump:(jmp_buf *)out { longjmp(*out, 7); }
+@end
+
+@interface B : A
+@end
+@implementation B
+- (long)value { return [super value] + 10; }
+@end
+
+@interface C : A
+@end
+@implementation C
+@end
+
+static long total(A *a) {
+    long sum = 0;
+    for (int i = 0; i < HOT; i++) sum += [a value];
+    return sum;
+}
+
+static int by_value(const void *l, const void *r) {
+    long a = [*(A *const *)l value], b = [*(A *const *)r value];
+    return a < b ? -1 : a > b;
+}
+
+static jmp_buf escape;
+static int calls;
+static int escapes(const void *l, const void *r) {
+    if (++calls == 20) [*(A *const *)l jump:&escape];
+    return by_value(l, r);
+}
+
+static atomic_int stop;
+static void *swizzles(void *arg) {
+    Method m = class_getInstanceMethod([C class], @selector(value));
+    IMP first = method_getImplementation(m);
+    for (int i = 0; i < 20000; i++) method_setImplementation(m, i & 1 ? first : (IMP)replacement);
+    method_setImplementation(m, first);
+    atomic_store(&stop, 1);
+    return NULL;
+}
+static void *sends(void *arg) {
+    long wrong = 0;
+    do {
+        for (int i = 0; i < HOT; i++) {
+            long v = [(A *)arg value];
+            wrong += v != 1 && v != 100;
+        }
+    } while (!atomic_load(&stop));
+    return (void *)wrong;
+}
+
+int main(void) {
+    @autoreleasepool {
+        long sum = 0;
+        for (int i = 0; i < HOT; i++) sum += [Late answer];
+        printf("initialize %d %ld\n", initialized, sum);
+
+        A *a = [A new], *b = [B new], *c = [C new];
+        printf("hot %ld %ld %ld\n", total(a), total(b), total(c));
+
+        class_addMethod([C class], @selector(value), (IMP)replacement, "q@:");
+        printf("added %ld %ld %ld\n", total(a), total(b), total(c));
+        Method value = class_getInstanceMethod([A class], @selector(value));
+        method_exchangeImplementations(value, class_getInstanceMethod([A class], @selector(other)));
+        printf("exchanged %ld %ld %ld\n", total(a), total(b), [a other]);
+        method_setImplementation(value, (IMP)replacement);
+        printf("replaced %ld %ld\n", total(a), total(b));
+        object_setClass(c, [B class]);
+        printf("isa %ld\n", total(c));
+
+        double scaled = 0;
+        Pair pairs = {0, 0};
+        Wide wide = {0};
+        A *nothing = nil;
+        for (int i = 0; i < HOT; i++) {
+            scaled += [a scale:i by:0.5f];
+            Pair p = [a pair];
+            pairs.x += p.x, pairs.y += p.y;
+            Wide w = [a wide:i];
+            wide.a += w.a, wide.d += w.d;
+            Pair none = [nothing pair];
+            scaled += [nothing scale:3 by:3] + none.x + none.y;
+            sum += [nothing value];
+        }
+        printf("values %g %g %g %ld %ld %ld\n", scaled, pairs.x, pairs.y, wide.a, wide.d, sum);
+
+        long equal = 0;
+        NSObject *plain = [NSObject new];
+        for (int i = 0; i < HOT; i++) {
+            equal += [plain isEqual:plain] + [plain isKindOfClass:[A class]];
+            equal += [a class] == [A class] && [a superclass] == [NSObject class];
+            [plain retain], [plain release];
+        }
+        printf("host %ld %lu\n", equal, (unsigned long)[plain retainCount]);
+
+        A *list[64];
+        for (int i = 0; i < 64; i++) list[i] = i % 3 ? a : b;
+        int landed = setjmp(escape);
+        if (!landed) qsort(list, 64, sizeof *list, escapes);
+        printf("landed %d after %d\n", landed, calls);
+        for (int i = 0; i < 64; i++) list[i] = i % 3 ? b : a;
+        qsort(list, 64, sizeof *list, by_value);
+        printf("sorted %ld %ld\n", [list[0] value], [list[63] value]);
+
+        A *shared = [C new];
+        method_setImplementation(class_getInstanceMethod([C class], @selector(value)), (IMP)replacement);
+        pthread_t writer, readers[3];
+        for (int i = 0; i < 3; i++) pthread_create(&readers[i], NULL, sends, shared);
+        pthread_create(&writer, NULL, swizzles, NULL);
+        long wrong = 0;
+        for (int i = 0; i < 3; i++) {
+            void *n;
+            pthread_join(readers[i], &n);
+            wrong += (long)n;
+        }
+        pthread_join(writer, NULL);
+        printf("raced %ld %ld\n", wrong, [shared value]);
+    }
+    return 0;
+}
+"#;
+
+pub const OBJC_HOT_SENDS_FLAGS: &[&str] = &["-x", "objective-c", "-framework", "Foundation"];
+
+pub fn objc_hot_sends_fixture() -> Option<String> {
+    build_x86_64("objc_hot_sends", OBJC_HOT_SENDS_M, OBJC_HOT_SENDS_FLAGS)
+}
+
 pub const OBJC_HOST_AGGREGATE_M: &str = r#"
 #import <Foundation/Foundation.h>
 

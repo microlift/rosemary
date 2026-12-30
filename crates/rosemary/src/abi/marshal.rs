@@ -458,6 +458,24 @@ fn register_call(
     Some(Ok(()))
 }
 
+/// Call `host` with every integer argument register, more than most callees read, which
+/// either convention lets them ignore.
+///
+/// # Safety
+///
+/// `host` takes at most these, and returns a word or nothing.
+#[inline]
+unsafe fn call_words(host: u64, args: [u64; MAX_INT_ARGS]) -> u64 {
+    type RegisterFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+    // SAFETY: the caller's.
+    unsafe {
+        let f: RegisterFn = core::mem::transmute(host as usize as *const ());
+        f(
+            args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
+        )
+    }
+}
+
 #[inline]
 fn invoke_registers(
     host: u64,
@@ -467,16 +485,9 @@ fn invoke_registers(
     convert: &(impl Convert + ?Sized),
     interruptible: bool,
 ) {
-    // Wider than most callees, which either convention lets them ignore.
-    type RegisterFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
-    // SAFETY: as for call_int, with no overflow or floating-point arguments.
-    let f: RegisterFn = unsafe { core::mem::transmute(host as usize as *const ()) };
-    // SAFETY: the signature was checked before converting the arguments.
-    let call = || unsafe {
-        f(
-            args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
-        )
-    };
+    // SAFETY: as for call_int, with no overflow or floating-point arguments, and the
+    // signature was checked before converting them.
+    let call = || unsafe { call_words(host, args) };
     let raw = if interruptible {
         crate::siginfo::during_host_call(call)
     } else {
@@ -533,11 +544,32 @@ impl WordMethod {
         convert: &impl Convert,
     ) -> Result<()> {
         let receiver = convert.argument(symbol, 0, ctx.arg(0))?;
+        self.call_resolved(host, receiver, ctx, |raw| convert.result(raw));
+        Ok(())
+    }
+
+    /// Call `host` with a `receiver` already converted, and what `result` makes of its
+    /// answer.
+    #[inline]
+    pub(crate) fn call_resolved<G: GuestContext + ?Sized>(
+        self,
+        host: u64,
+        receiver: u64,
+        ctx: &mut G,
+        result: impl FnOnce(u64) -> u64,
+    ) {
+        // Every word method has its arguments in registers on both sides.
         let mut args = ctx.int_args();
         args[0] = receiver;
-        args[self.arity..].fill(0);
-        invoke_registers(host, ctx, args, self.ret, convert, false);
-        Ok(())
+        // One at a time: `fill` calls `memset`.
+        for (n, arg) in args.iter_mut().enumerate() {
+            *arg = if n < self.arity { *arg } else { 0 };
+        }
+        // SAFETY: the method's encoding was checked to take and return words.
+        let raw = unsafe { call_words(host, args) };
+        if self.ret != ArgType::None {
+            ctx.set_ret(int_ret(self.ret, result(raw)));
+        }
     }
 }
 

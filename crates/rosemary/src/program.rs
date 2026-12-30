@@ -198,6 +198,10 @@ pub(crate) fn seal_import_slots<'a>(
     };
     for site in sites {
         site.binding.bound = read(site.binding.slot);
+        site.binding.through_slot = site
+            .binding
+            .bound
+            .is_some_and(crate::trampoline::is_bridged);
     }
 }
 
@@ -228,11 +232,17 @@ pub struct SlotBinding {
     /// `None` until [`Program::seal_import_slots`] reads it, and for sites
     /// with no slot of their own.
     pub bound: Option<u64>,
+    /// The slot holds a trampoline that calls have to go through, so neither it nor its
+    /// stub is an import to the lifter: guest code loads the slot, and sees a rebinding.
+    pub through_slot: bool,
 }
 
 impl SlotBinding {
     pub fn at(slot: u64) -> Self {
-        SlotBinding { slot, bound: None }
+        SlotBinding {
+            slot,
+            ..Default::default()
+        }
     }
 }
 
@@ -1061,7 +1071,8 @@ impl<M: Regions> Program<M> {
         // `tlv_get_addr`'s slow path is an import like any other, so the policy
         // that inlines the program's calls inlines it too.
         let tls = crate::tls::import_site();
-        for (va, site) in self.imports.iter().map(|(&va, s)| (va, s)).chain(tls) {
+        let sites = self.imports.iter().map(|(&va, s)| (va, s));
+        for (va, site) in sites.filter(|(_, s)| !s.binding.through_slot).chain(tls) {
             // A fast import is an **absolute native call** the lifter bakes
             // into the translation, so the address had better be native code.
             let promoted = policy
@@ -1285,7 +1296,7 @@ impl<M: Regions> Program<M> {
     /// The import registered at `va`, if any.
     pub fn import_at(&self, va: u64) -> Option<&ImportSite> {
         if let Some(site) = self.may_import(va).then(|| self.imports.get(&va)).flatten() {
-            return Some(site);
+            return (!site.binding.through_slot).then_some(site);
         }
         crate::dyld::import_at(va)
             // And the synthetic addresses a trampoline jumps to.

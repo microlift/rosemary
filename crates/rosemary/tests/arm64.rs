@@ -214,6 +214,16 @@ fn a_block_is_called_from_the_host() {
 }
 
 #[test]
+fn a_hot_send_still_reaches_what_the_runtime_would() {
+    agrees_with_the_host(
+        "objc_hot_sends",
+        common::OBJC_HOT_SENDS_M,
+        common::OBJC_HOT_SENDS_FLAGS,
+        &[],
+    );
+}
+
+#[test]
 fn an_exception_unwinds_guest_frames() {
     agrees_with_the_host(
         "exceptions",
