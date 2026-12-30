@@ -61,6 +61,7 @@ pub fn lift_to_function(
 }
 
 /// The environment variables this module reads.
+pub const CPU_PROFILE_ENV: &str = "ROSEMARY_CPU_PROFILE";
 pub const OPT_ENV: &str = "ROSEMARY_JIT_OPT";
 pub const VERIFY_ENV: &str = "ROSEMARY_JIT_VERIFY";
 pub const DEAD_FLAGS_ENV: &str = "ROSEMARY_DEAD_FLAGS";
@@ -468,6 +469,43 @@ fn guest_needs_total_store_order() -> bool {
     guest::arch() == Arch::X86_64 && *ON
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuProfile {
+    Safe,
+    Performance,
+}
+
+impl CpuProfile {
+    fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "safe" => Self::Safe,
+            "performance" => Self::Performance,
+            _ => {
+                eprintln!("rosemary: unknown {CPU_PROFILE_ENV}={value:?}; using safe");
+                Self::Safe
+            }
+        }
+    }
+
+    fn fp_environment(self, asked: Option<&str>, host: FpEnvironment) -> FpEnvironment {
+        match (self, asked) {
+            (Self::Performance, None) => host,
+            _ => choose_fp_environment(asked, host),
+        }
+    }
+
+    fn skipped_fp_resets(self, asked: Option<&str>) -> Vec<Optimization> {
+        parse_skipped_fp_resets(asked.unwrap_or(match self {
+            Self::Safe => "",
+            Self::Performance => "mxcsr,afp",
+        }))
+    }
+}
+
+#[dynamic(lazy)]
+static CPU_PROFILE: CpuProfile =
+    CpuProfile::parse(&std::env::var(CPU_PROFILE_ENV).unwrap_or_default());
+
 /// Who provides the guest's rounding and flush modes and exception flags for SSE:
 /// the host's own `FPCR` and `FPSR` where it has them.
 ///
@@ -484,7 +522,7 @@ pub fn fp_environment() -> FpEnvironment {
             (Arch::Arm64, FpEnvironment::Native { .. }) => FpEnvironment::Native { afp: false },
             (_, host) => host,
         };
-        choose_fp_environment(asked.as_deref(), host)
+        CPU_PROFILE.fp_environment(asked.as_deref(), host)
     };
     *ENVIRONMENT
 }
@@ -521,9 +559,8 @@ fn choose_fp_environment(asked: Option<&str>, host: FpEnvironment) -> FpEnvironm
 /// guest's modes change what host code computes.
 pub fn skipped_fp_resets() -> &'static [Optimization] {
     #[dynamic(lazy)]
-    static SKIPPED: Vec<Optimization> = std::env::var(SKIP_FP_RESET_ENV)
-        .map(|asked| parse_skipped_fp_resets(&asked))
-        .unwrap_or_default();
+    static SKIPPED: Vec<Optimization> =
+        CPU_PROFILE.skipped_fp_resets(std::env::var(SKIP_FP_RESET_ENV).ok().as_deref());
     &SKIPPED
 }
 
@@ -1168,6 +1205,33 @@ mod tests {
         assert_eq!(choose_fp_environment(Some("AFP"), afp), afp);
         assert_eq!(choose_fp_environment(Some("native"), afp), native);
         assert_eq!(choose_fp_environment(Some("emulated"), afp), Emulated);
+    }
+
+    #[test]
+    fn cpu_profiles_supply_only_unset_fp_options() {
+        use FpEnvironment::{Emulated, Native};
+        use Optimization::{UnsafeSkipAfpReset, UnsafeSkipMxcsrReset};
+        let native = Native { afp: false };
+        let afp = Native { afp: true };
+        let safe = CpuProfile::parse("");
+        assert_eq!(CpuProfile::parse("unknown"), safe);
+        assert_eq!(safe.fp_environment(None, afp), native);
+        assert!(safe.skipped_fp_resets(None).is_empty());
+
+        let performance = CpuProfile::parse("performance");
+        for host in [Emulated, native, afp] {
+            assert_eq!(performance.fp_environment(None, host), host);
+        }
+        assert_eq!(performance.fp_environment(Some("native"), afp), native);
+        assert_eq!(
+            performance.skipped_fp_resets(None),
+            [UnsafeSkipMxcsrReset, UnsafeSkipAfpReset]
+        );
+        assert!(performance.skipped_fp_resets(Some("")).is_empty());
+        assert_eq!(
+            performance.skipped_fp_resets(Some("afp")),
+            [UnsafeSkipAfpReset]
+        );
     }
 
     #[test]
