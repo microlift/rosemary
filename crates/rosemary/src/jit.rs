@@ -728,7 +728,8 @@ pub fn fault_states() -> bool {
 /// Compile a region as one function per entry, so a link to an address runs only the
 /// code that address reaches. On unless [`DIRECT_ENTRIES_ENV`] turns it off.
 pub fn direct_entries() -> Option<SplitConfig> {
-    #[dynamic]
+    // Not before `main`, which is what says what the guest is.
+    #[dynamic(lazy)]
     static CONFIG: Option<SplitConfig> = {
         switch(DIRECT_ENTRIES_ENV, true).then(|| SplitConfig {
             max_shared: direct_entries_shared(),
@@ -739,19 +740,28 @@ pub fn direct_entries() -> Option<SplitConfig> {
 
 /// The most instructions a function made for one entry may share with the others, unless
 /// [`DIRECT_ENTRIES_SHARED_ENV`] says otherwise.
-pub const DIRECT_ENTRIES_SHARED: u32 = 16;
+///
+/// arm64 code gains from longer copies where x86-64 code, which has more accesses to
+/// memory to repeat, loses as often as it gains.
+fn default_direct_entries_shared() -> u32 {
+    match guest::arch() {
+        Arch::X86_64 => 16,
+        Arch::Arm64 => 64,
+    }
+}
 
 /// The limit this run uses. Zero is meaningful: entries that share nothing still split.
 fn direct_entries_shared() -> u32 {
+    let default = default_direct_entries_shared();
     let Ok(value) = std::env::var(DIRECT_ENTRIES_SHARED_ENV) else {
-        return DIRECT_ENTRIES_SHARED;
+        return default;
     };
     value.trim().parse().unwrap_or_else(|_| {
         eprintln!(
             "rosemary: {DIRECT_ENTRIES_SHARED_ENV}={value:?} is not an instruction count; \
-             using {DIRECT_ENTRIES_SHARED}"
+             using {default}"
         );
-        DIRECT_ENTRIES_SHARED
+        default
     })
 }
 
@@ -852,6 +862,8 @@ struct Pins {
     integers: &'static [(&'static str, PinnedReg)],
     /// The last flag-writing operation, which takes all three slots or none.
     flags: [PinnedReg; 3],
+    /// How many of [`Pins::integers`] are worth more than the flags.
+    before_flags: usize,
     /// What a vector register's name starts with.
     vector: &'static str,
 }
@@ -884,12 +896,15 @@ const X86_64_PINS: Pins = {
             ("r15", pin::R15),
         ],
         flags: pin::LAZY_FLAGS,
+        // A register left in the context costs a load per link, the flags a decode only
+        // where they are read.
+        before_flags: 16,
         vector: "xmm",
     }
 };
 
-/// The stack, the first arguments and the frame, then the other argument registers, the
-/// callee-saved ones and the scratch ones, each in the order compilers hand them out.
+/// The stack, the first arguments and the frame, then the argument, callee-saved and
+/// scratch registers compilers hand out first. Measured on awk, perl, zsh and bash.
 const ARM64_PINS: Pins = {
     const fn x(n: u16) -> PinnedReg {
         PinnedReg::gpr(n)
@@ -908,15 +923,15 @@ const ARM64_PINS: Pins = {
             ("x20", x(20)),
             ("x9", x(9)),
             ("x4", x(4)),
-            ("x5", x(5)),
             ("x21", x(21)),
             ("x22", x(22)),
             ("x10", x(10)),
+            ("x23", x(23)),
+            ("x24", x(24)),
+            ("x5", x(5)),
             ("x11", x(11)),
             ("x6", x(6)),
             ("x7", x(7)),
-            ("x23", x(23)),
-            ("x24", x(24)),
             ("x12", x(12)),
             ("x13", x(13)),
             ("x14", x(14)),
@@ -929,6 +944,9 @@ const ARM64_PINS: Pins = {
             ("x28", x(28)),
         ],
         flags: aarch64::pin::LAZY_FLAGS,
+        // Unlike x86-64 code, arm64 code rarely has all its registers live, and most
+        // regions end in a compare and branch.
+        before_flags: 17,
         vector: "v",
     }
 };
@@ -958,20 +976,15 @@ fn default_pinned_abi() -> PinnedAbi {
         None => FALLBACK,
     };
     let pins = pins();
+    let lazy_flags = slots >= pins.before_flags + pins.flags.len()
+        && boolean_env(NO_LAZY_FLAGS_ENV, false, "lazy flags stay on");
+    let flags: &[PinnedReg] = if lazy_flags { &pins.flags } else { &[] };
     let abi = pins
         .integers
         .iter()
-        .take(slots)
-        .fold(PinnedAbi::new(), |abi, &(_, reg)| abi.with(reg));
-    // The flags only take registers nothing in the priority list wanted: a guest
-    // register left in the context costs a load per link, the flags a decode only
-    // where they are read.
-    let flags_fit = slots >= pins.integers.len() + pins.flags.len();
-    let abi = if flags_fit && boolean_env(NO_LAZY_FLAGS_ENV, false, "lazy flags stay on") {
-        abi.with_all(pins.flags)
-    } else {
-        abi
-    };
+        .take(slots - flags.len())
+        .fold(PinnedAbi::new(), |abi, &(_, reg)| abi.with(reg))
+        .with_all(flags.iter().copied());
     if lazy_xmm_links() {
         abi.with_all((0..LAZY_VECTORS).map(PinnedReg::vector))
             .with_lazy_vectors()
