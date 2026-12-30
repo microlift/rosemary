@@ -618,6 +618,16 @@ impl CodeCache {
         }
     }
 
+    /// Lift `pc`, where a thread left replaced code, unless the replacement can be entered
+    /// there. At [`Tier::Final`]: only a loop that runs on leaves anywhere else, and it
+    /// would soon leave cheap code again.
+    pub fn lift_loop<M: Regions>(&self, program: &Program<M>, pc: u64) {
+        if self.lookup(pc).is_none() {
+            // The run loop reports what keeps it from being lifted.
+            let _ = self.lift_and_publish(program, pc, false, Tier::Final);
+        }
+    }
+
     /// Start lifting at [`Tier::Provisional`], now that something will call
     /// [`upgrade`](Self::upgrade). Off unless [`crate::jit::tiered`].
     pub fn start_tiering(&self) {
@@ -632,6 +642,13 @@ impl CodeCache {
     /// Whether the translation at `pc` is still [`Tier::Provisional`].
     pub fn is_provisional(&self, pc: u64) -> bool {
         self.read().provisional.contains(&pc)
+    }
+
+    /// The translation at `pc`, if it is still [`Tier::Provisional`].
+    pub fn provisional(&self, pc: u64) -> Option<Arc<Translation>> {
+        let published = self.read();
+        let provisional = published.provisional.contains(&pc);
+        provisional.then(|| published.cache.peek(pc).cloned())?
     }
 
     /// Replace the [`Tier::Provisional`] translation lifted for `pc` with a
@@ -1004,13 +1021,18 @@ impl CodeCache {
                 Some(snapshot)
             }
         };
+        let mut old = None;
         if replacing {
             published.provisional.remove(&pc);
+            // Unless a neighbour's code answers for `pc` by now.
+            let current = published.cache.peek(pc);
+            old = current.filter(|old| old.image_base == start).cloned();
         }
         // The one call that matters: as well as making the translation findable, this
         // fills in every link cell whose target is already compiled, and every cell
         // *elsewhere* that has been waiting for one of these resume points.
-        let (translation, unreachable) = published.cache.insert_displacing(translation);
+        let (translation, unreachable) =
+            (published.cache).insert_replacing(translation, old.clone());
         published.retained.push(Arc::clone(&translation));
         if tier == Tier::Provisional {
             published.provisional.insert(pc);
@@ -1019,6 +1041,11 @@ impl CodeCache {
         self.inserts.fetch_add(1, Ordering::Release);
         self.index
             .publish(&translation.resume_points, Arc::as_ptr(&translation));
+        for &pc in old.iter().flat_map(|old| &old.resume_points) {
+            if published.cache.peek(pc).is_none() {
+                self.index.retract(pc);
+            }
+        }
         // After the index answers with the replacement: a thread that caught up
         // before then would relink the old code and never be told again.
         let replaced: &[u64] = match replacing {
@@ -1216,6 +1243,11 @@ fn compile_region(
     // so that does not retire the region.
     config.live_immediates = generated;
     config.supersedable = tier.supersedable();
+    // Splitting lifts and compiles much of a region several times over, for code that
+    // may run once.
+    if tier == Tier::Provisional {
+        config.direct_entries = None;
+    }
 
     let lifted = crate::jit::lift_region(bytes, region.range.start, config)?;
     let lift_took = clock.map(|c| c.elapsed());

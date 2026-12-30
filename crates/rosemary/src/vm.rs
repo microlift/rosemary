@@ -1145,7 +1145,10 @@ impl Vm {
                 }
                 // An upgrade replaced the region: the loop catches up and enters the
                 // replacement at the same PC.
-                Ok(TransferKind::Superseded) => Ok(false),
+                Ok(TransferKind::Superseded) => {
+                    self.cache.lift_loop(&self.program, ctx.pc());
+                    Ok(false)
+                }
                 // A tail `jmp` through a register or a memory operand, whose
                 // target may be **one of this runtime's own thunks**.
                 Ok(TransferKind::IndirectJump) => {
@@ -1500,9 +1503,9 @@ impl Vm {
     /// if it was lifted provisionally. See [`crate::jit::tiered`].
     fn queue_upgrade(&self, guest_va: u64, ran: bool) {
         if let Some(vm) = self.as_published()
-            && self.cache.is_provisional(guest_va)
+            && let Some(code) = self.cache.provisional(guest_va)
         {
-            crate::prelift::upgrade(vm, guest_va, ran);
+            crate::prelift::upgrade(vm, guest_va, ran, code);
         }
     }
 
