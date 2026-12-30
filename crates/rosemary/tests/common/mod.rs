@@ -670,21 +670,116 @@ pub const LONGJMP_ACROSS_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 
-static jmp_buf env;
+static jmp_buf outer, middle;
+static int unsorted[4] = {5, 9, 1, 7};
 
-static int by_int(const void *a, const void *b) {
-    if (*(const int *)a == 9) longjmp(env, 5);
-    return 0;
+static int by_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+static int leave(const void *a, const void *b) { (void)a, (void)b; longjmp(outer, 5); }
+static int leave_middle(const void *a, const void *b) { (void)a, (void)b; longjmp(middle, 6); }
+
+/* Another host frame, and then out of both or of the inner one alone. */
+static int nest(const void *a, const void *b) {
+    int v[2] = {2, 1};
+    if (setjmp(middle) == 0) qsort(v, 2, sizeof(int), leave_middle);
+    else qsort(v, 2, sizeof(int), leave);
+    return by_int(a, b);
 }
 
 int main(void) {
-    int v[4] = {5, 9, 1, 7};
-    if (setjmp(env) == 0) {
-        qsort(v, 4, sizeof(int), by_int);
-        printf("no jump\n");
-    } else {
-        printf("jumped out of the comparator\n");
+    /* More than callbacks may nest, so one still counted after its jump shows. */
+    volatile int jumps = 0;
+    for (volatile int i = 0; i < 200; i++) {
+        int *v = unsorted;
+        int came = setjmp(outer);
+        if (came == 0) {
+            qsort(v, 4, sizeof(int), i % 2 ? nest : leave);
+            printf("BUG: the sort returned\n");
+        }
+        jumps += came == 5;
     }
+    printf("jumped %d times\n", jumps);
+    int v[4] = {5, 9, 1, 7};
+    qsort(v, 4, sizeof(int), by_int);
+    printf("sorted %d %d %d %d\n", v[0], v[1], v[2], v[3]);
+    return 0;
+}
+"#;
+
+/// Handlers that leave the host call they interrupted, as a shell's `SIGINT` handler
+/// leaves the `read` of its prompt.
+pub const LONGJMP_FROM_HANDLER_C: &str = r#"
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static sigjmp_buf env;
+static volatile sig_atomic_t handled;
+
+static void leave(int sig) { siglongjmp(env, sig); }
+static void count(int sig) { (void)sig; handled++; }
+
+static pthread_t interrupted;
+
+static void *interrupt(void *arg) {
+    usleep(20000);
+    pthread_kill(interrupted, SIGALRM);
+    return arg;
+}
+
+static pthread_t interrupt_soon(void) {
+    pthread_t thread;
+    interrupted = pthread_self();
+    pthread_create(&thread, 0, interrupt, 0);
+    return thread;
+}
+
+static int blocked(int sig) {
+    sigset_t set;
+    sigprocmask(SIG_BLOCK, 0, &set);
+    return sigismember(&set, sig);
+}
+
+int main(void) {
+    struct sigaction action = {.sa_handler = leave, .sa_flags = SA_RESTART};
+    sigaction(SIGALRM, &action, 0);
+    sigaction(SIGUSR1, &action, 0);
+    static pthread_t thread;
+    int fds[2];
+    char byte;
+    pipe(fds);
+
+    /* Nothing is ever written, and the read would be restarted. */
+    for (volatile int i = 0; i < 3; i++) {
+        int came = sigsetjmp(env, 1);
+        if (came == 0) {
+            thread = interrupt_soon();
+            read(fds[0], &byte, 1);
+            printf("BUG: the read returned\n");
+        }
+        printf("left a read with %d, blocked %d\n", came == SIGALRM, blocked(SIGALRM));
+        pthread_join(thread, 0);
+    }
+
+    volatile int jumps = 0;
+    for (volatile int i = 0; i < 200; i++) {
+        if (sigsetjmp(env, 1) == 0) kill(getpid(), SIGUSR1);
+        else jumps++;
+    }
+    printf("jumped %d times\n", jumps);
+
+    /* Without a mask to restore, the handler's stays. */
+    if (sigsetjmp(env, 0) == 0) kill(getpid(), SIGUSR1);
+    printf("blocked %d\n", blocked(SIGUSR1));
+
+    /* A signal outside a call it may interrupt still waits for one that lets it in. */
+    signal(SIGALRM, count);
+    thread = interrupt_soon();
+    while (!handled) blocked(SIGALRM);
+    pthread_join(thread, 0);
+    write(fds[1], "x", 1);
+    printf("handled %d, read %zd\n", handled, read(fds[0], &byte, 1));
     return 0;
 }
 "#;

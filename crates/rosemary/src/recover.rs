@@ -12,9 +12,7 @@
 //! held. Such a value is dead to the code that faulted, but a handler that resumes
 //! somewhere else may read it.
 
-use std::any::Any;
 use std::ffi::{c_int, c_void};
-use std::panic::AssertUnwindSafe;
 
 use darwin::signal::Code;
 use microlift::core::exit::ExitReason;
@@ -26,20 +24,12 @@ use starnix::signal::Machine;
 use static_init::dynamic;
 
 use crate::guest::{Guest, GuestContext};
+use crate::landing::{self, Point, landed};
 use crate::thread::ThreadState;
 
-/// The host registers [`enter_recoverable`] saves for [`landed`] to put back:
-/// the callee-saved ones, the stack pointer, and on AArch64 `FPCR` and `FPSR`.
-#[cfg(target_arch = "aarch64")]
-const SAVED: usize = 21;
-#[cfg(target_arch = "x86_64")]
-const SAVED: usize = 6;
-
 /// Where a fault in one entry into translated code returns to.
-#[repr(C)]
 pub(crate) struct Landing {
-    /// Written and read only by the assembly below, which knows the layout.
-    saved: [u64; SAVED],
+    point: Point,
     /// The context the entry was made with, which a fault rebuilds.
     ctx: *mut dyn GuestContext,
     /// Set by [`intercept`] before it returns into [`landed`].
@@ -94,45 +84,6 @@ pub(crate) fn enter<C: Guest>(
     enter_slow(state, translation, ctx)
 }
 
-/// What [`body`] is given.
-struct Call<'a, C> {
-    translation: &'a Translation,
-    ctx: *mut C,
-    exit: ExitReason,
-    panic: Option<Box<dyn Any + Send>>,
-}
-
-/// Runs the [`Call`] at `data`, for the assembly, whose convention on x86-64 is System
-/// V's on every host.
-#[cfg(target_arch = "aarch64")]
-type Body = extern "C" fn(*mut c_void);
-#[cfg(target_arch = "x86_64")]
-type Body = extern "sysv64" fn(*mut c_void);
-
-#[cfg(target_arch = "aarch64")]
-extern "C" fn body<C: Guest>(data: *mut c_void) {
-    // SAFETY: `enter_slow` passes its own live `Call`.
-    run(unsafe { &mut *data.cast::<Call<C>>() });
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "sysv64" fn body<C: Guest>(data: *mut c_void) {
-    // SAFETY: as above.
-    run(unsafe { &mut *data.cast::<Call<C>>() });
-}
-
-fn run<C: Guest>(call: &mut Call<C>) {
-    // Caught here because a panic cannot unwind through the assembly frame.
-    // SAFETY: nothing else uses the context until the entry is over.
-    let entered = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        crate::cache::enter(call.translation, unsafe { &mut *call.ctx })
-    }));
-    match entered {
-        Ok(exit) => call.exit = exit,
-        Err(panic) => call.panic = Some(panic),
-    }
-}
-
 #[inline(never)]
 fn enter_slow<C: Guest>(
     state: &ThreadState,
@@ -141,134 +92,26 @@ fn enter_slow<C: Guest>(
 ) -> Result<ExitReason, Fault> {
     let ctx: *mut C = ctx;
     let mut landing = Landing {
-        saved: [0; SAVED],
+        point: Point::new(),
         ctx,
         fault: None,
     };
-    let mut call = Call {
-        translation,
-        ctx,
-        exit: ExitReason::None,
-        panic: None,
-    };
-    let outer = state.landing.replace(&raw mut landing);
-    // SAFETY: `landing` outlives the call, and `body` is called with `call`.
-    let faulted = unsafe {
-        enter_recoverable(
-            &raw mut landing,
-            body::<C>,
-            (&raw mut call).cast::<c_void>(),
-        )
+    let landing = &raw mut landing;
+    let outer = state.landing.replace(landing);
+    let mut exit = ExitReason::None;
+    // SAFETY: `landing` outlives the call, only translated code is skipped, and nothing
+    // else uses the context until the entry is over.
+    let returned = unsafe {
+        landing::returns(&raw mut (*landing).point, || {
+            exit = crate::cache::enter(translation, &mut *ctx);
+        })
     };
     state.landing.set(outer);
-    if let Some(panic) = call.panic {
-        std::panic::resume_unwind(panic);
+    match returned {
+        true => Ok(exit),
+        // SAFETY: as above.
+        false => Err(unsafe { (*landing).fault }.expect("a landing without a fault")),
     }
-    match (faulted, landing.fault) {
-        (0, _) => Ok(call.exit),
-        (_, Some(fault)) => Err(fault),
-        (_, None) => unreachable!("a landing without a fault"),
-    }
-}
-
-// `enter_recoverable(landing, body, data)` calls `body(data)` and answers 0; a
-// fault that [`intercept`] took answers 1 from [`landed`] instead, with the
-// registers `enter_recoverable` saved in `landing`.
-#[cfg(target_arch = "aarch64")]
-#[unsafe(naked)]
-unsafe extern "C" fn enter_recoverable(
-    landing: *mut Landing,
-    body: Body,
-    data: *mut c_void,
-) -> u64 {
-    core::arch::naked_asm!(
-        "stp x29, x30, [sp, #-16]!",
-        "mov x29, sp",
-        "stp x19, x20, [x0, #0]",
-        "stp x21, x22, [x0, #16]",
-        "stp x23, x24, [x0, #32]",
-        "stp x25, x26, [x0, #48]",
-        "stp x27, x28, [x0, #64]",
-        "stp d8, d9, [x0, #80]",
-        "stp d10, d11, [x0, #96]",
-        "stp d12, d13, [x0, #112]",
-        "stp d14, d15, [x0, #128]",
-        "mov x9, sp",
-        "mrs x10, fpcr",
-        "mrs x11, fpsr",
-        "stp x9, x10, [x0, #144]",
-        "str x11, [x0, #160]",
-        "mov x0, x2",
-        "blr x1",
-        "mov x0, #0",
-        "ldp x29, x30, [sp], #16",
-        "ret",
-    )
-}
-
-#[cfg(target_arch = "aarch64")]
-#[unsafe(naked)]
-unsafe extern "C" fn landed(landing: *mut Landing) -> u64 {
-    core::arch::naked_asm!(
-        "ldp x19, x20, [x0, #0]",
-        "ldp x21, x22, [x0, #16]",
-        "ldp x23, x24, [x0, #32]",
-        "ldp x25, x26, [x0, #48]",
-        "ldp x27, x28, [x0, #64]",
-        "ldp d8, d9, [x0, #80]",
-        "ldp d10, d11, [x0, #96]",
-        "ldp d12, d13, [x0, #112]",
-        "ldp d14, d15, [x0, #128]",
-        "ldp x9, x10, [x0, #144]",
-        "ldr x11, [x0, #160]",
-        "mov sp, x9",
-        // Translated code was not left through the exit that puts these back.
-        "msr fpcr, x10",
-        "msr fpsr, x11",
-        "mov x0, #1",
-        "ldp x29, x30, [sp], #16",
-        "ret",
-    )
-}
-
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-unsafe extern "sysv64" fn enter_recoverable(
-    landing: *mut Landing,
-    body: Body,
-    data: *mut c_void,
-) -> u64 {
-    core::arch::naked_asm!(
-        "push rbp",
-        "mov rbp, rsp",
-        "mov [rdi], rbx",
-        "mov [rdi + 8], r12",
-        "mov [rdi + 16], r13",
-        "mov [rdi + 24], r14",
-        "mov [rdi + 32], r15",
-        "mov [rdi + 40], rsp",
-        "mov rdi, rdx",
-        "call rsi",
-        "xor eax, eax",
-        "pop rbp",
-        "ret",
-    )
-}
-
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-unsafe extern "sysv64" fn landed(landing: *mut Landing) -> u64 {
-    core::arch::naked_asm!(
-        "mov rbx, [rdi]",
-        "mov r12, [rdi + 8]",
-        "mov r13, [rdi + 16]",
-        "mov r14, [rdi + 24]",
-        "mov r15, [rdi + 32]",
-        "mov rsp, [rdi + 40]",
-        "mov eax, 1",
-        "pop rbp",
-        "ret",
-    )
 }
 
 /// The interrupted host registers, as microlift's tables name them.
@@ -417,7 +260,7 @@ pub(crate) fn intercept(host: c_int, info: *mut libc::siginfo_t, raw: *mut c_voi
         unknown,
     });
     let to = landed as *const () as u64;
-    let arg = (&raw mut *landing) as u64;
+    let arg = (&raw mut landing.point) as u64;
     #[cfg(target_arch = "aarch64")]
     {
         context.machine.pc = to;

@@ -221,6 +221,7 @@ pub struct ThreadState {
     pub(crate) pending: RefCell<Option<VmError>>,
     /// Which entry into guest code is live on this thread.
     entry: Cell<u64>,
+    entries: crate::entry::Entries,
     /// Whether the call being serviced set `rip` itself instead of returning.
     redirected: Cell<Redirect>,
     /// Whether the import being serviced was reached by a **jump** rather than a call.
@@ -264,6 +265,7 @@ impl ThreadState {
             depth: Cell::new(0),
             pending: RefCell::new(None),
             entry: Cell::new(0),
+            entries: crate::entry::Entries::new(),
             redirected: Cell::new(Redirect::None),
             entered_by_jump: Cell::new(false),
             unwinding: Cell::new(None),
@@ -327,6 +329,11 @@ impl ThreadState {
     /// Restore the entry that was live before [`ThreadState::enter`].
     pub(crate) fn leave(&self, previous: u64) {
         self.entry.set(previous);
+    }
+
+    /// The entries live on this thread, for a jump out of the inner ones.
+    pub(crate) fn entries(&self) -> &crate::entry::Entries {
+        &self.entries
     }
 
     /// The exception being unwound on this thread.

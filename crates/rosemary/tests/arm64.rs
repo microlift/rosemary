@@ -148,6 +148,17 @@ fn a_longjmp_restores_the_callee_saved_registers() {
 }
 
 #[test]
+fn a_longjmp_abandons_the_host_call_it_leaves() {
+    agrees_with_the_host("longjmp_across", common::LONGJMP_ACROSS_C, &[], &[]);
+    agrees_with_the_host(
+        "longjmp_from_handler",
+        common::LONGJMP_FROM_HANDLER_C,
+        &[],
+        &[],
+    );
+}
+
+#[test]
 fn a_va_list_is_walked_as_a_pointer_to_the_stack() {
     agrees_with_the_host("valist", common::VALIST_C, &[], &[]);
 }

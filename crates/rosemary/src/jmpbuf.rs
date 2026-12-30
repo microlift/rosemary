@@ -68,7 +68,7 @@ pub struct SavedContext {
     registers: [u64; MAX_REGISTERS],
     /// The [`crate::thread::ThreadState`] that saved this, as an integer.
     owner: u64,
-    /// Which VM entry was live when this was saved. See [`longjmp_to`]. The low half of
+    /// Which VM entry was live when this was saved. See [`crate::entry`]. The low half of
     /// its number, for which an arm64 `jmp_buf` has room.
     entry: u32,
     /// The signal mask to put back, if this was saved with one.
@@ -208,8 +208,12 @@ fn longjmp_to(
     ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let bytes = mem.read_bytes(env, record_size(ctx.arch()), symbol)?;
-    let Some(saved) = SavedContext::from_bytes(ctx.arch(), &bytes) else {
+    // Freed before a jump that would leak it.
+    let saved = {
+        let bytes = mem.read_bytes(env, record_size(ctx.arch()), symbol)?;
+        SavedContext::from_bytes(ctx.arch(), &bytes)
+    };
+    let Some(saved) = saved else {
         return Err(AbiError::Refused {
             symbol: symbol.to_string(),
             reason: "the jmp_buf was not filled in by a setjmp this runtime serviced",
@@ -222,26 +226,31 @@ fn longjmp_to(
         });
     };
 
-    // Two refusals, and neither is an implementation shortcut that could be
-    // dropped by trying harder here.
     if saved.owner != state as *const _ as u64 {
         return Err(AbiError::Refused {
             symbol: symbol.to_string(),
             reason: "the jmp_buf belongs to another thread",
         });
     }
-    // A buffer from an outer VM entry names a guest frame that is *below* host
-    // frames - the host's `qsort`, or `pthread_once`, with a guest callback
-    // above it.
+    let load = |ctx: &mut dyn GuestContext| {
+        saved.restore(ctx);
+        ctx.set_ret(value as i64 as u64);
+    };
     if saved.entry != state.entry() as u32 {
+        state.entries().jump(saved.entry, |ctx| {
+            load(ctx);
+            // A signal this unblocks waits for the entry's run loop.
+            if let Some(mask) = saved.mask {
+                darwin::signal::set_mask(mask);
+            }
+        });
         return Err(AbiError::Refused {
             symbol: symbol.to_string(),
-            reason: "longjmp across a host frame the runtime cannot unwind yet (M5)",
+            reason: "the jmp_buf belongs to a call from the host that has returned",
         });
     }
 
-    saved.restore(ctx);
-    ctx.set_ret(value as i64 as u64);
+    load(ctx);
     // The guest's live stack pointer moved without an exit reporting it, and a
     // host->guest callback entered before the next exit would otherwise start
     // below a frame that no longer exists.
@@ -489,9 +498,8 @@ mod tests {
     }
 
     #[test]
-    fn a_longjmp_into_an_outer_entry_is_refused_with_its_reason() {
-        // The `setjmp` happens in one entry and the `longjmp` in a nested one -
-        // which is what a guest callback called by the host's `qsort` is.
+    fn a_longjmp_into_an_entry_that_has_ended_is_refused_with_its_reason() {
+        // The `setjmp` happens in a callback the host has since returned from.
         let state = on_a_guest_thread();
         let outer = state.enter();
         let mut mem = TestMem::new(0x2_0000_0000);
@@ -500,7 +508,8 @@ mod tests {
         ctx.rdi = mem.base;
         setjmp("_setjmp", &mut ctx, &mut mem).expect("setjmp");
 
-        let inner = state.enter();
+        state.leave(outer);
+        let later = state.enter();
         let mut jumping = ctx_with(0x1_0000_9999, 0x7fff_0800);
         jumping.rdi = mem.base;
         jumping.rsi = 3;
@@ -508,7 +517,7 @@ mod tests {
         let err = longjmp("_longjmp", &mut jumping, &mut mem).expect_err("should refuse");
 
         assert_eq!(err.symbol(), "_longjmp");
-        assert!(format!("{err}").contains("unwind"), "{err}");
+        assert!(format!("{err}").contains("returned"), "{err}");
         // The guest context is untouched on a refusal, exactly as a missing
         // signature leaves it: a diagnostic, not half a jump.
         assert_eq!(
@@ -517,8 +526,7 @@ mod tests {
         );
         assert!(!state.took_redirect());
 
-        state.leave(inner);
-        state.leave(outer);
+        state.leave(later);
     }
 
     #[test]

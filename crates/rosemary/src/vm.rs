@@ -907,7 +907,9 @@ impl Vm {
         let outer_context = state.publish_context(ctx);
         // Publish the VM for the duration: a thunk called from inside a host
         // function has no other way to find it. See `crate::thunk`.
-        let result = crate::thunk::with_current(self, || self.run_loop(state, ctx));
+        let result = crate::thunk::with_current(self, || {
+            crate::entry::run(state, ctx, |ctx| self.run_loop(state, ctx))
+        });
         crate::stats::record_returns(ctx);
         state.restore_context(outer_context);
         state.leave(outer_entry);
