@@ -852,13 +852,11 @@ pub fn lifter_config_base() -> LifterConfig {
         fault_states: crate::jit::fault_states(),
         // A guest may handle the `SIGFPE` of a divide error. See [`crate::siginfo::trap`].
         // Host code keeps its own floating-point modes unless asked otherwise.
-        optimizations: crate::jit::skipped_fp_resets().iter().fold(
-            Optimizations::all()
-                .without(Optimization::UnsafeImpreciseDivisionExceptions)
-                .without(Optimization::UnsafeSkipMxcsrReset)
-                .without(Optimization::UnsafeSkipAfpReset),
-            |optimizations, &skipped| optimizations.with(skipped),
-        ),
+        optimizations: crate::jit::skipped_fp_resets()
+            .iter()
+            .fold(Optimizations::none(), |optimizations, &skipped| {
+                optimizations.with(skipped)
+            }),
         fp_environment: crate::jit::fp_environment(),
         // `exit_trampoline_address` is left at its default `None`, and that
         // is a decision rather than an omission.
