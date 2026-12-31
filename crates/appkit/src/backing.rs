@@ -2117,6 +2117,10 @@ pub fn forget_window(sdl: sdl3::Window) {
     if let Some(stores) = STORES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         stores.remove(&(sdl as usize));
     }
+    // Views recorded as placed are not composed again into the new store.
+    if let Some(windows) = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        windows.remove(&(sdl as usize));
+    }
     GPU_WINDOWS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -7131,6 +7135,42 @@ mod tests {
             .retain(|(id, _)| *id != bad_view && *id != good_view);
         forget_window(window);
         assert!(!dmabuf_producer_refused(window, bad_view, &bad));
+    }
+
+    #[test]
+    fn a_window_at_a_reused_address_composes_its_unchanged_views() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        crate::bootstrap();
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        let size = NSSize {
+            width: 80.0,
+            height: 60.0,
+        };
+        let origin = NSPoint::default();
+        // SAFETY: a fresh window this test made.
+        let sdl = unsafe {
+            assert!(crate::window::init_with_content_rect_for_tests(
+                window,
+                NSRect { origin, size }
+            ));
+            crate::window::sdl_window(window)
+        };
+        let content = crate::window::content_view_of(window);
+        let placed = placed_rect_for_tests(window, content).unwrap();
+        let (width, height) = (placed.width as u32, placed.height as u32);
+        let red = [0, 0, 255, 255].repeat((width * height) as usize);
+        set_native_view_pixels_for_tests(content, width, height, red);
+        let last_pixel = || {
+            compose_window(window);
+            let stores = STORES.lock().unwrap();
+            let pixels = &stores.as_ref().unwrap()[&(sdl as usize)].pixels;
+            pixels[pixels.len() - 4..].to_vec()
+        };
+        assert_eq!(last_pixel(), [0, 0, 255, 255]);
+        forget_window(sdl);
+        assert_eq!(last_pixel(), [0, 0, 255, 255]);
     }
 
     #[test]
