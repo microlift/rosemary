@@ -330,3 +330,24 @@ fn system_programs_agree_with_the_host() {
         );
     }
 }
+
+#[test]
+fn a_long_double_is_a_double() {
+    const SOURCE: &str = r#"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(int argc, char **argv) {
+    struct { long double value; long after; } out = {0, -1};
+    int exponent;
+    sscanf("2.5", "%Lf", &out.value);
+    printf("%Lf %La %d %ld\n", out.value, out.value, 7, out.after);
+    long double x = strtold("0.75", 0) + argc;
+    printf("%Lg %Lg %Lg", powl(x, 2), fmal(x, x, x), ldexpl(x, 3));
+    printf(" %Lg", frexpl(x, &exponent));
+    printf(" %d\n", exponent);
+}
+"#;
+    agrees_with_the_host("long_double", SOURCE, &["-O1", "-fno-builtin"], &[]);
+}

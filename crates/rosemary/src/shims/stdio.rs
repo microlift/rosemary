@@ -6,7 +6,7 @@ use super::printf::{
     wide_from_utf8, write_guest,
 };
 use crate::abi::{AbiError, GuestMemory, Result};
-use crate::guest::GuestContext;
+use crate::guest::{self, Arch, GuestContext};
 use crate::shims::bind;
 
 /// Where a conversion's arguments are.
@@ -66,7 +66,10 @@ impl darwin::stdio::Destinations for Guest<'_> {
     }
 
     fn long_double(&self) -> darwin::stdio::LongDouble {
-        darwin::stdio::LongDouble::X87
+        match guest::arch() {
+            Arch::X86_64 => darwin::stdio::LongDouble::X87,
+            Arch::Arm64 => darwin::stdio::LongDouble::Double,
+        }
     }
 }
 

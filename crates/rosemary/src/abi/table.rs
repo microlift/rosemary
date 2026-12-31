@@ -3,6 +3,7 @@ use static_init::dynamic;
 use std::sync::Arc;
 
 use super::ArgType as T;
+use crate::guest::{self, Arch};
 
 /// One imported function's microlift signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +99,12 @@ fn data_family(name: &str) -> Option<&'static str> {
 }
 
 fn lookup_exact(name: &str) -> Lookup {
+    if LONG_DOUBLE_IS_DOUBLE
+        && guest::arch() == Arch::Arm64
+        && let Some(abi) = ARM64_LONG_DOUBLE.iter().find(|abi| abi.name == name)
+    {
+        return Lookup::Known(abi);
+    }
     match index().get(name) {
         Some(Described::Known(abi)) => Lookup::Known(abi),
         Some(Described::Aggregate(abi)) => Lookup::Aggregate(abi),
@@ -5578,10 +5585,21 @@ const CONTEXT: &str =
 
 /// The one scalar the two architectures spell differently.
 ///
-/// x86-64 macOS's `long double` is x87's 80-bit extended format; arm64's is IEEE
-/// binary128.
-const LONG_DOUBLE: &str =
-    "takes or returns a long double, which is x87 80-bit on x86-64 and binary128 on arm64";
+/// x86-64 macOS's `long double` is x87's 80-bit extended format; arm64's is a `double`.
+const LONG_DOUBLE: &str = "takes or returns a long double, which is x87 80-bit on x86-64";
+
+/// Whether the host functions an arm64 guest reaches take a `long double` as it does:
+/// arm64 macOS's do, and `darwin` provides them on other arm64 hosts.
+const LONG_DOUBLE_IS_DOUBLE: bool = cfg!(target_arch = "aarch64");
+
+/// The [`LONG_DOUBLE`] refusals, as an arm64 guest calls them.
+static ARM64_LONG_DOUBLE: &[FunctionAbi] = &[
+    sig!("fmal", F64, F64, F64, F64),
+    sig!("frexpl", F64, F64, P),
+    sig!("ldexpl", F64, F64, I32),
+    sig!("powl", F64, F64, F64),
+    sig!("strtold", F64, P, P),
+];
 
 /// Symbols that are described and deliberately not callable, in no particular
 /// order for the same reason as [`SIGNATURES`].
@@ -5768,11 +5786,10 @@ pub static REFUSED: &[(&str, &str)] = &[
     //
     // The only family here where the two architectures disagree about an
     // ordinary scalar. On x86-64 macOS a `long double` is the x87 80-bit
-    // extended format, passed on the stack and returned in `st(0)`; on arm64 it
-    // is IEEE binary128, passed and returned in a `v` register. Neither is a
-    // widening of the other, so these are refused rather than approximated:
-    // narrowing through `double` would lose the eleven bits that are the reason
-    // a program asked for the type.
+    // extended format, passed on the stack and returned in `st(0)`, so these are
+    // refused rather than approximated: narrowing through `double` would lose the
+    // eleven bits that are the reason a program asked for the type. On arm64 it is
+    // a `double`: see [`ARM64_LONG_DOUBLE`].
     ("powl", LONG_DOUBLE),
     ("fmal", LONG_DOUBLE),
     ("ldexpl", LONG_DOUBLE),

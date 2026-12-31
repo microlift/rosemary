@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use crate::abi::{AbiError, GuestMemory, Result};
-use crate::guest::{Arch, GuestContext};
+use crate::guest::{self, Arch, GuestContext};
 
 use super::bad_pointer;
 use super::fenv::{Rounding, rounding};
@@ -582,7 +582,9 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
                 pad_bytes(&mut out, body.as_bytes(), &spec);
             }
             // FIXME (ACCURACY): SysV long doubles require an x87 stack argument.
-            b'a' | b'A' if long_double => out.extend_from_slice(&fmt[start..i]),
+            b'a' | b'A' if long_double && guest::arch() == Arch::X86_64 => {
+                out.extend_from_slice(&fmt[start..i])
+            }
             b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
                 let v = take_fp(args, numbered, position)?;
                 let (prefix, body) = match conv {
