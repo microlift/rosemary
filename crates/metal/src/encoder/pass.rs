@@ -211,7 +211,6 @@ pub(super) fn level_extent(base: u32, level: u32) -> u32 {
 
 // `MTLLoadAction`.
 const MTL_LOAD_ACTION_DONT_CARE: u64 = 0;
-const MTL_LOAD_ACTION_LOAD: u64 = 1;
 const MTL_LOAD_ACTION_CLEAR: u64 = 2;
 
 // `MTLStoreAction`.
@@ -220,13 +219,17 @@ const MTL_STORE_ACTION_STORE: u64 = 1;
 const MTL_STORE_ACTION_MULTISAMPLE_RESOLVE: u64 = 2;
 const MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE: u64 = 3;
 
-// FIXME (ACCURACY): DONT_CARE semantics probably follow the same rule for loads as they
-// do for stores that caused us lots of problems. TODO: should we just remove DONT_CARE here?
+/// What an attachment holds when the pass begins: its old contents, unless
+/// the pass clears it.
+///
+/// Metal's `DontCare` loads too, for the reason `store_op` always stores. A
+/// pass can leave an attachment untouched and a later pass still read it.
+/// Vulkan's `DONT_CARE` makes the old contents undefined, and on a tile-based
+/// GPU the store then writes whatever the tile memory held over them.
 pub(super) fn load_op(metal: u64) -> vk::AttachmentLoadOp {
     match metal {
-        MTL_LOAD_ACTION_LOAD => vk::AttachmentLoadOp::LOAD,
         MTL_LOAD_ACTION_CLEAR => vk::AttachmentLoadOp::CLEAR,
-        _ => vk::AttachmentLoadOp::DONT_CARE,
+        _ => vk::AttachmentLoadOp::LOAD,
     }
 }
 
