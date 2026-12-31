@@ -4,8 +4,8 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use corefoundation::base::{CFIndex, CFTypeRef};
 
@@ -35,9 +35,6 @@ mod flavor_flags {
 
 /// `PasteboardPromiseKeeperProcPtr`.
 type PromiseKeeper = unsafe extern "C" fn(*const c_void, usize, CFTypeRef, *mut c_void) -> i32;
-
-/// Set when the clipboard gets a promise, for [`pump`].
-static CLIPBOARD_PROMISED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// A keeper's own reads must not call it recursively.
@@ -72,8 +69,40 @@ struct Pasteboard {
     owner: Mutex<bool>,
     /// What `PasteboardSetPromiseKeeper` was given: the keeper and its context.
     keeper: Mutex<Option<(PromiseKeeper, usize)>>,
-    /// Final release must wait for a keeper already running on the event thread.
-    callback: Mutex<()>,
+    /// Whether a thread is running the keeper.
+    running: Mutex<bool>,
+    /// Signalled when [`Self::running`] ends.
+    ran: Condvar,
+}
+
+/// How long a read waits for a keeper another thread is running, which may
+/// itself be waiting for the thread that reads.
+const READ_WAIT: Duration = Duration::from_millis(500);
+
+/// The right to run a handle's keeper, which one thread has at a time.
+struct Turn<'a>(&'a Pasteboard);
+
+impl<'a> Turn<'a> {
+    /// `None` if another thread still runs the keeper after `limit`.
+    fn take(board: &'a Pasteboard, limit: Duration) -> Option<Self> {
+        let running = board.running.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut running, waited) = board
+            .ran
+            .wait_timeout_while(running, limit, |running| *running)
+            .unwrap_or_else(|e| e.into_inner());
+        if waited.timed_out() {
+            return None;
+        }
+        *running = true;
+        Some(Self(board))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0.running.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.ran.notify_one();
+    }
 }
 
 static HANDLES: Mutex<BTreeMap<usize, Arc<Pasteboard>>> = Mutex::new(BTreeMap::new());
@@ -99,8 +128,8 @@ unsafe extern "C" fn dealloc(receiver: objc::object::Id, _sel: objc::sel::Sel) {
     if let Some(board) = board_of(receiver.cast()) {
         // Leave the handle registered while the keeper writes back through it.
         resolve_promises(handle);
-        let _guard = (KEEPING.get() != handle)
-            .then(|| board.callback.lock().unwrap_or_else(|e| e.into_inner()));
+        // The guest may free the keeper's context once this returns.
+        let _turn = (KEEPING.get() != handle).then(|| Turn::take(&board, Duration::MAX));
         *board.keeper.lock().unwrap_or_else(|e| e.into_inner()) = None;
         crate::pasteboard::withdraw_promises(handle);
         HANDLES
@@ -155,7 +184,8 @@ pub unsafe extern "C" fn PasteboardCreate(name: CFTypeRef, out: *mut *const c_vo
         seen: Mutex::new(0),
         owner: Mutex::new(false),
         keeper: Mutex::new(None),
-        callback: Mutex::new(()),
+        running: Mutex::new(false),
+        ran: Condvar::new(),
     });
     HANDLES
         .lock()
@@ -374,10 +404,6 @@ pub unsafe extern "C" fn PasteboardPutItemFlavor(
                 return status::NO_PROMISE_KEEPER;
             }
             crate::pasteboard::promise_flavor(&board.board, &flavor, (handle as usize, item));
-            if board.board == crate::pasteboard::CLIPBOARD {
-                CLIPBOARD_PROMISED.store(true, Ordering::Release);
-                crate::event::add_pump_hook(pump);
-            }
         }
     }
     *board.owner.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -447,11 +473,14 @@ pub unsafe extern "C" fn PasteboardCopyName(handle: *const c_void, out: *mut CFT
 }
 
 /// Ask the keeper for the promise a read of `flavor` needs kept first; `None`
-/// when it needs none.
+/// when it needs none. If its keeper is still busy on another thread after
+/// [`READ_WAIT`], this read fails and the promise is left for a later one.
 ///
 /// The promise stays while the keeper runs, so the bytes it puts fulfil it
 /// rather than read as a new copy that bumps the change count.
-fn keep_promise(board: &[u8], flavor: &[u8]) -> Option<i32> {
+// FIXME (ACCURACY): the keeper runs on whichever thread reads, `NSPasteboard`
+// and Carbon alike. Which thread macOS calls it on is not established.
+pub(crate) fn keep_promise(board: &[u8], flavor: &[u8]) -> Option<i32> {
     let promise = crate::pasteboard::promise_for(board, flavor)?;
     call_keeper(&promise, false)
 }
@@ -463,7 +492,12 @@ fn call_keeper(promise: &crate::pasteboard::Promise, resolving: bool) -> Option<
     let (promised, (handle, item)) = promise;
     let promiser = *handle as *const c_void;
     let owner = board_of(promiser)?;
-    let _guard = owner.callback.lock().unwrap_or_else(|e| e.into_inner());
+    // FIXME (ACCURACY): resolving must wait, since the guest may free the
+    // keeper's context afterwards, so it hangs if that keeper waits for it.
+    let limit = if resolving { Duration::MAX } else { READ_WAIT };
+    let Some(_turn) = Turn::take(&owner, limit) else {
+        return Some(status::BAD_FLAVOR);
+    };
     // A reader or a previous keeper may have replaced this promise.
     if crate::pasteboard::promise_for(&owner.board, promised).as_ref() != Some(promise) {
         return None;
@@ -489,19 +523,22 @@ fn call_keeper(promise: &crate::pasteboard::Promise, resolving: bool) -> Option<
     Some(rc)
 }
 
-/// Keep the clipboard's promised text, so that the desktop gets it.
-// FIXME (ACCURACY): the keeper runs on the next pump rather than when something
-// pastes. Lazy fulfilment needs `SDL_SetClipboardData` callbacks.
-// FIXME (ACCURACY): `NSPasteboard` reads do not ask keepers, so they see
-// promised text only after this, and no other promised flavour.
-fn pump() {
-    // A keeper that pumps must leave the promise for the next pump outside it.
-    if KEEPING.get() == 0 && CLIPBOARD_PROMISED.swap(false, Ordering::AcqRel) {
-        keep_promise(
-            crate::pasteboard::CLIPBOARD,
-            crate::pasteboard::STRING.as_bytes(),
-        );
+/// Whether a keeper is running on this thread.
+pub(crate) fn keeping() -> bool {
+    KEEPING.get() != 0
+}
+
+/// A flavour promised on the clipboard, for another program pasting it. `None`
+/// if its keeper fails or stays busy, or the board no longer has it.
+///
+/// SDL asks on the thread servicing its events, in whatever loop that is, so a
+/// paste during a modal session reaches the keeper too.
+pub(crate) fn keep_for_desktop(flavor: &[u8]) -> Option<Vec<u8>> {
+    let clipboard = crate::pasteboard::CLIPBOARD;
+    if keep_promise(clipboard, flavor).is_some_and(|rc| rc != status::NO_ERR) {
+        return None;
     }
+    crate::pasteboard::flavor_data(clipboard, flavor)
 }
 
 /// `OSStatus PasteboardSetPromiseKeeper(PasteboardRef,
@@ -572,6 +609,13 @@ exports::exports! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pasteboard::{CLIPBOARD, change_count_of, flavor_data, publish_pending, put_flavor};
+    use objc::object::Id;
+    use objc::sel::get as sel;
+    use sdl3::clipboard::{TEXT, data_for_test as paste};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::mpsc::channel;
+    use std::time::Instant;
 
     fn string(text: &str) -> CFTypeRef {
         corefoundation::string::from_bytes(text.as_bytes(), false)
@@ -1000,7 +1044,408 @@ mod tests {
             let flavor = string("public.utf16-plain-text");
             PasteboardPutItemFlavor(pb, 0x1234, flavor, std::ptr::null(), 0);
         }
-        pump();
-        assert_eq!(sdl3::clipboard::text().as_deref(), Some(&b"promised"[..]));
+        publish_pending();
+        assert_eq!(paste(TEXT).as_deref(), Some(&b"promised"[..]));
+    }
+
+    const UTF8: &str = "public.utf8-plain-text";
+    const UTF16: &str = "public.utf16-plain-text";
+    const HTML: &str = "public.html";
+    const PNG: &str = "public.png";
+
+    /// What [`counting_keeper`] does, and how often it has finished.
+    struct Kept {
+        during: Box<dyn Fn(*const c_void) + Sync>,
+        result: i32,
+        calls: AtomicUsize,
+    }
+
+    impl Kept {
+        /// Keeps a promise after running `during` with the keeper's handle.
+        fn after(during: impl Fn(*const c_void) + Sync + 'static) -> Self {
+            Self {
+                during: Box::new(during),
+                result: status::NO_ERR,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    unsafe extern "C" fn counting_keeper(
+        pb: *const c_void,
+        item: usize,
+        flavor: CFTypeRef,
+        context: *mut c_void,
+    ) -> i32 {
+        let payload: &[u8] = b"kept";
+        // SAFETY: the test passes a live `Kept`, and the keeper's own arguments.
+        unsafe {
+            let kept = &*(context as *const Kept);
+            (kept.during)(pb);
+            putting_keeper(pb, item, flavor, (&raw const payload) as *mut c_void);
+            kept.calls.fetch_add(1, SeqCst);
+            kept.result
+        }
+    }
+
+    fn promise(pb: *const c_void, flavor: &str) {
+        // SAFETY: a live handle and a string this test made.
+        let rc =
+            unsafe { PasteboardPutItemFlavor(pb, 0x1234, string(flavor), std::ptr::null(), 0) };
+        assert_eq!(rc, status::NO_ERR);
+    }
+
+    fn promise_all(pb: *const c_void, kept: &Kept, flavors: &[&str]) {
+        // SAFETY: a live handle, and a context that outlives every keeper call.
+        unsafe {
+            let context = (&raw const *kept) as *mut c_void;
+            PasteboardSetPromiseKeeper(pb, Some(counting_keeper), context);
+            PasteboardClear(pb);
+        }
+        for flavor in flavors {
+            promise(pb, flavor);
+        }
+    }
+
+    /// The clipboard, or `None` where SDL has no video to hold one, or a child
+    /// process runs the test.
+    fn clipboard() -> Option<*const c_void> {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return None;
+        }
+        crate::bootstrap();
+        if !sdl3::may_pump() || !sdl3::video::init_video() {
+            return None;
+        }
+        let mut pb: *const c_void = std::ptr::null();
+        // SAFETY: a live out-parameter; a null name is the clipboard.
+        unsafe { PasteboardCreate(std::ptr::null(), &raw mut pb) };
+        Some(pb)
+    }
+
+    /// Send a method that takes and answers one object.
+    fn ask(receiver: Id, method: &str, argument: CFTypeRef) -> CFTypeRef {
+        // SAFETY: the signature of every method the tests name.
+        unsafe { objc::msg_send!(receiver, sel(method), argument as Id => Id; Id) as CFTypeRef }
+    }
+
+    /// The `NSPasteboard` of a [`private_board`], with `flavors` promised on it.
+    fn promised_board(which: &str, kept: &Kept, flavors: &[&str]) -> Id {
+        promise_all(private_board(which), kept, flavors);
+        let class = objc::class::ptr(objc::class::lookup(c"NSPasteboard").unwrap()) as Id;
+        let name = string(&format!("rosemary.test.{which}"));
+        ask(class, "pasteboardWithName:", name) as Id
+    }
+
+    fn first_item(board: Id) -> Id {
+        // SAFETY: `-pasteboardItems` answers an array.
+        unsafe {
+            let items = objc::msg_send!(board, sel("pasteboardItems"); Id) as CFTypeRef;
+            corefoundation::collections::array(items).unwrap().values[0] as Id
+        }
+    }
+
+    /// `-stringForType:` on a board or an item.
+    fn string_of(from: Id, ty: &str) -> Option<Vec<u8>> {
+        // SAFETY: a string or nil.
+        unsafe { text(ask(from, "stringForType:", string(ty))) }
+    }
+
+    /// `-dataForType:` on a board or an item.
+    fn data_of(from: Id, ty: &str) -> Option<Vec<u8>> {
+        // SAFETY: a data object or nil.
+        unsafe { corefoundation::collections::data(ask(from, "dataForType:", string(ty))) }.cloned()
+    }
+
+    fn strings_in(array: Id) -> Vec<Option<Vec<u8>>> {
+        // SAFETY: an array of strings.
+        unsafe {
+            let array = corefoundation::collections::array(array as CFTypeRef).unwrap();
+            array.values.iter().map(|&s| text(s)).collect()
+        }
+    }
+
+    fn array_of(value: CFTypeRef) -> CFTypeRef {
+        let policy = corefoundation::callbacks::Policy::from_type_callbacks();
+        corefoundation::collections::new_array(&[value], policy, false)
+    }
+
+    fn string_class() -> Id {
+        array_of(objc::class::ptr(objc::class::lookup(c"NSString").unwrap()) as CFTypeRef) as Id
+    }
+
+    #[test]
+    fn a_board_keeps_promises_for_reads_without_a_change() {
+        let kept = Kept::after(|_| {});
+        let board = promised_board("read-string", &kept, &[UTF8, HTML]);
+        let count = change_count_of(b"rosemary.test.read-string");
+        let read = string_of(board, "NSStringPboardType");
+        assert_eq!(read.as_deref(), Some(&b"kept"[..]));
+        assert_eq!(data_of(board, HTML).as_deref(), Some(&b"kept"[..]));
+        assert_eq!(change_count_of(b"rosemary.test.read-string"), count);
+    }
+
+    #[test]
+    fn a_board_keeps_promised_text_when_strings_are_read_from_it() {
+        let kept = Kept::after(|_| {});
+        let board = promised_board("read-objects", &kept, &[UTF8]);
+        let read = sel("readObjectsForClasses:options:");
+        let nil: Id = std::ptr::null_mut();
+        // SAFETY: the method's signature.
+        let read = unsafe { objc::msg_send!(board, read, string_class() => Id, nil => Id; Id) };
+        assert_eq!(strings_in(read), [Some(b"kept".to_vec())]);
+    }
+
+    #[test]
+    fn an_item_keeps_its_boards_promises() {
+        let kept = Kept::after(|_| {});
+        let board = promised_board("read-item", &kept, &[UTF8, HTML]);
+        let item = first_item(board);
+        assert_eq!(string_of(item, UTF8).as_deref(), Some(&b"kept"[..]));
+        assert_eq!(data_of(item, HTML).as_deref(), Some(&b"kept"[..]));
+    }
+
+    #[test]
+    fn an_item_of_older_contents_keeps_no_promise() {
+        let kept = Kept::after(|_| {});
+        let board = promised_board("read-old-item", &kept, &[UTF8]);
+        let item = first_item(board);
+        promised_board("read-old-item", &kept, &[UTF8]);
+        assert_eq!(string_of(item, UTF8), None);
+        assert_eq!(kept.calls.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn promised_utf16_is_listed_as_text_without_asking_the_keeper() {
+        let kept = Kept::after(|_| {});
+        let board = promised_board("list-text", &kept, &[UTF16]);
+        let utf8 = Some(UTF8.as_bytes().to_vec());
+        for from in [board, first_item(board)] {
+            // SAFETY: the method's signature.
+            let types = unsafe { objc::msg_send!(from, sel("types"); Id) };
+            assert!(strings_in(types).contains(&utf8));
+            let found = ask(from, "availableTypeFromArray:", array_of(string(UTF8)));
+            // SAFETY: a string or nil.
+            assert_eq!(unsafe { text(found) }, utf8);
+        }
+        let can_read = sel("canReadObjectForClasses:options:");
+        let nil: Id = std::ptr::null_mut();
+        // SAFETY: the method's signature.
+        let can_read =
+            unsafe { objc::msg_send!(board, can_read, string_class() => Id, nil => Id; u8) };
+        assert_eq!(can_read, 1);
+        assert_eq!(kept.calls.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn text_and_web_views_are_handed_promised_flavours() {
+        let Some(pb) = clipboard() else { return };
+        let kept = Kept::after(|_| {});
+        promise_all(pb, &kept, &[UTF8, HTML]);
+        let count = change_count_of(CLIPBOARD);
+        let bytes = Some(b"kept".to_vec());
+        assert_eq!(crate::pasteboard::general_text(), bytes);
+        assert_eq!(
+            crate::pasteboard::general_text_and_html(),
+            (count, bytes.clone(), bytes)
+        );
+    }
+
+    #[test]
+    fn a_clipboard_promise_is_kept_only_when_the_desktop_pastes_it() {
+        let Some(pb) = clipboard() else { return };
+        let kept = Kept::after(|_| {});
+        promise_all(pb, &kept, &[UTF8, PNG]);
+        publish_pending();
+        let count = change_count_of(CLIPBOARD);
+        assert_eq!(kept.calls.load(SeqCst), 0, "offering asks no keeper");
+        for _ in 0..2 {
+            assert_eq!(paste(TEXT).as_deref(), Some(&b"kept"[..]));
+        }
+        assert_eq!(kept.calls.load(SeqCst), 1, "one call for one flavour");
+        assert_eq!(paste("image/png").as_deref(), Some(&b"kept"[..]));
+        assert_eq!(change_count_of(CLIPBOARD), count);
+    }
+
+    #[test]
+    fn stored_data_does_not_wait_for_an_outstanding_promise() {
+        let Some(pb) = clipboard() else { return };
+        let kept = Kept::after(|_| {});
+        promise_all(pb, &kept, &[PNG]);
+        put_flavor(CLIPBOARD, UTF8.as_bytes(), b"stored".to_vec());
+        assert_eq!(paste(TEXT).as_deref(), Some(&b"stored"[..]));
+        assert_eq!(paste("image/png"), None);
+        publish_pending();
+        assert_eq!(paste("image/png").as_deref(), Some(&b"kept"[..]));
+    }
+
+    #[test]
+    fn a_newer_desktop_copy_withdraws_a_pending_offer() {
+        let Some(pb) = clipboard() else { return };
+        let kept = Kept::after(|_| {});
+        promise_all(pb, &kept, &[PNG]);
+        assert!(sdl3::clipboard::set_text(b"theirs"));
+        publish_pending();
+        assert!(!sdl3::clipboard::owned());
+        assert_eq!(sdl3::clipboard::text().as_deref(), Some(&b"theirs"[..]));
+    }
+
+    #[test]
+    fn kept_text_another_program_takes_over_is_no_new_copy() {
+        let Some(pb) = clipboard() else { return };
+        let kept = Kept::after(|_| {});
+        promise_all(pb, &kept, &[UTF8, PNG]);
+        publish_pending();
+        let count = change_count_of(CLIPBOARD);
+        let taken = paste(TEXT).expect("the kept text");
+        assert!(sdl3::clipboard::set_text(&taken));
+        assert_eq!(change_count_of(CLIPBOARD), count);
+    }
+
+    #[test]
+    fn a_failing_keeper_gives_the_desktop_nothing() {
+        let Some(pb) = clipboard() else { return };
+        let mut kept = Kept::after(|_| {});
+        kept.result = status::PARAM_ERR;
+        promise_all(pb, &kept, &[PNG]);
+        publish_pending();
+        assert_eq!(paste("image/png"), None);
+        assert_eq!(kept.calls.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn a_keeper_that_pumps_leaves_the_offer_being_pasted() {
+        let Some(pb) = clipboard() else { return };
+        let kept = Kept::after(|_| {
+            put_flavor(CLIPBOARD, UTF8.as_bytes(), b"another".to_vec());
+            publish_pending();
+            assert_eq!(sdl3::clipboard::has_text(), Some(false));
+        });
+        promise_all(pb, &kept, &[PNG]);
+        publish_pending();
+        assert_eq!(paste("image/png").as_deref(), Some(&b"kept"[..]));
+        publish_pending();
+        assert_eq!(paste(TEXT).as_deref(), Some(&b"another"[..]));
+    }
+
+    #[test]
+    fn a_keeper_that_pumps_during_a_local_read_leaves_the_offer() {
+        let Some(pb) = clipboard() else { return };
+        let kept = Kept::after(|pb| {
+            promise(pb, UTF8);
+            publish_pending();
+            assert_eq!(sdl3::clipboard::has_text(), Some(false));
+        });
+        promise_all(pb, &kept, &[PNG]);
+        publish_pending();
+        let read = flavor_data(CLIPBOARD, PNG.as_bytes());
+        assert_eq!(read.as_deref(), Some(&b"kept"[..]));
+        publish_pending();
+        assert_eq!(sdl3::clipboard::has_text(), Some(true));
+    }
+
+    #[test]
+    fn a_nested_paste_gets_stored_data_but_no_promise() {
+        let Some(pb) = clipboard() else { return };
+        let kept = Kept::after(|_| {
+            assert_eq!(paste(TEXT).as_deref(), Some(&b"stored"[..]));
+            let asked = Instant::now();
+            assert_eq!(paste("text/html"), None);
+            assert!(asked.elapsed() < READ_WAIT, "it waited for itself");
+        });
+        promise_all(pb, &kept, &[HTML, PNG]);
+        put_flavor(CLIPBOARD, UTF8.as_bytes(), b"stored".to_vec());
+        publish_pending();
+        assert_eq!(paste("image/png").as_deref(), Some(&b"kept"[..]));
+        assert_eq!(kept.calls.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn a_keeper_that_clears_the_board_withdraws_the_offer_only_afterwards() {
+        let Some(pb) = clipboard() else { return };
+        let kept = Kept::after(|pb| {
+            // SAFETY: the keeper's own live handle.
+            unsafe { PasteboardClear(pb) };
+            assert!(sdl3::clipboard::owned(), "SDL is still reading the offer");
+        });
+        promise_all(pb, &kept, &[HTML, PNG]);
+        publish_pending();
+        assert_eq!(paste("text/html").as_deref(), Some(&b"kept"[..]));
+        publish_pending();
+        assert_eq!(paste("text/html").as_deref(), Some(&b"kept"[..]));
+        assert_eq!(paste("image/png"), None, "the keeper's clear withdrew it");
+        assert_eq!(kept.calls.load(SeqCst), 1);
+    }
+
+    /// Long enough for any step of a test that does not hang.
+    const STEP: Duration = Duration::from_secs(5);
+
+    /// Run `second` while another thread's read of a promise is in its keeper,
+    /// which finishes once `may_finish`. That read gets the promise, from the
+    /// keeper's one call.
+    fn while_keeping<T>(
+        pb: *const c_void,
+        may_finish: impl Fn() -> bool + Sync + 'static,
+        second: impl FnOnce(&Kept) -> T,
+    ) -> T {
+        let name = board_of(pb).unwrap().board.clone();
+        let (started, running) = channel();
+        let kept = Kept::after(move |_| {
+            started.send(()).unwrap();
+            let deadline = Instant::now() + STEP;
+            while !may_finish() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+        });
+        promise_all(pb, &kept, &[HTML]);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| flavor_data(&name, HTML.as_bytes()));
+            running.recv_timeout(STEP).expect("the keeper runs");
+            let second = second(&kept);
+            assert_eq!(first.join().unwrap().as_deref(), Some(&b"kept"[..]));
+            assert_eq!(kept.calls.load(SeqCst), 1);
+            second
+        })
+    }
+
+    /// Whether a second thread is about to wait for `pb`'s keeper: the table, the
+    /// keeping thread and that one each hold the handle's state.
+    fn another_waits(pb: *const c_void) -> impl Fn() -> bool + Sync + 'static {
+        let state = Arc::downgrade(&board_of(pb).unwrap());
+        move || state.strong_count() >= 3
+    }
+
+    #[test]
+    fn a_read_the_keeper_waits_for_gets_nothing_and_leaves_the_promise() {
+        static ANSWERED: AtomicBool = AtomicBool::new(false);
+        let name = b"rosemary.test.keeper-waits";
+        let answered = || ANSWERED.load(SeqCst);
+        while_keeping(private_board("keeper-waits"), answered, |_| {
+            assert_eq!(flavor_data(name, HTML.as_bytes()), None);
+            assert!(crate::pasteboard::promise_for(name, HTML.as_bytes()).is_some());
+            ANSWERED.store(true, SeqCst);
+        });
+    }
+
+    #[test]
+    fn two_readers_of_one_promise_both_get_it_from_one_call() {
+        let pb = private_board("two-readers");
+        let name = b"rosemary.test.two-readers";
+        let (count, second) = while_keeping(pb, another_waits(pb), |_| {
+            (change_count_of(name), flavor_data(name, HTML.as_bytes()))
+        });
+        assert_eq!(second.as_deref(), Some(&b"kept"[..]));
+        assert_eq!(change_count_of(name), count);
+    }
+
+    #[test]
+    fn the_last_release_waits_for_a_keeper_running_elsewhere() {
+        let pb = private_board("release-waits");
+        let finished = while_keeping(pb, another_waits(pb), |kept| {
+            // SAFETY: the test's own reference, and its last.
+            unsafe { corefoundation::api::CFRelease(pb) };
+            kept.calls.load(SeqCst)
+        });
+        assert_eq!(finished, 1, "the guest may free the context now");
     }
 }
