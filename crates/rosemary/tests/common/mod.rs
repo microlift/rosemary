@@ -148,6 +148,90 @@ pub fn spin_fixture() -> Option<String> {
         .clone()
 }
 
+/// Loops that only the one signal sent during each ends: on memory, on a register alone,
+/// and through code too far away to be translated with them.
+pub const SIGNAL_LOOPS_C: &str = r#"
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
+/// Each goes around until its argument is zero.
+void spin(long turns);
+void spin_far(long turns);
+#ifdef __x86_64__
+__asm__(".globl _spin, _spin_far, _spin_back\n"
+        "_spin: testq %rdi, %rdi; jnz _spin; ret\n"
+        "_spin_far: testq %rdi, %rdi; jnz _spin_back; ret\n"
+        ".space 0x100000, 0xcc\n"
+        "_spin_back: jmp _spin_far\n");
+#else
+__asm__(".globl _spin, _spin_far, _spin_back\n"
+        ".p2align 2\n"
+        "_spin: cbnz x0, _spin\n ret\n"
+        "_spin_far: cbnz x0, 1f\n ret\n 1: b _spin_back\n"
+        ".space 0x100000\n"
+        "_spin_back: b _spin_far\n");
+#endif
+
+static volatile sig_atomic_t delivered;
+static volatile int edits;
+
+static void handler(int signo, siginfo_t *info, void *context) {
+    mcontext_t machine = ((ucontext_t *)context)->uc_mcontext;
+    delivered++;
+    if (!edits) return;
+#ifdef __x86_64__
+    machine->__ss.__rdi = 0;
+#else
+    machine->__ss.__x[0] = 0;
+#endif
+}
+
+static void *give_up(void *unused) {
+    sleep(10);
+    _exit(2);
+}
+
+static void *interrupt(void *looping) {
+    usleep(100000);
+    pthread_kill(looping, SIGUSR1);
+    return 0;
+}
+
+static void soon(void) {
+    pthread_t thread;
+    pthread_create(&thread, 0, interrupt, pthread_self());
+}
+
+int main(void) {
+    pthread_t thread;
+    struct sigaction action = {0};
+    setvbuf(stdout, 0, _IONBF, 0);
+    pthread_create(&thread, 0, give_up, 0);
+    action.sa_sigaction = handler;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &action, 0);
+
+    soon();
+    while (!delivered) {}
+    printf("memory %d\n", (int)delivered);
+
+    edits = 1;
+    soon();
+    spin(1);
+    printf("register %d\n", (int)delivered);
+
+    soon();
+    spin_far(1);
+    printf("far %d\n", (int)delivered);
+    return 0;
+}
+"#;
+
+pub const SIGNAL_LOOPS_EXPECTED: &str = "memory 1\nregister 2\nfar 3\n";
+
 pub const LINK_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>

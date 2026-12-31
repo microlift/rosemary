@@ -1209,6 +1209,12 @@ impl Vm {
         // itself looks its own successor up, instead of coming back here to
         // have this loop do it.
         ctx.set_link_table(state.code().link_table());
+        // The reader is a signal handler, which takes the table away again.
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        // One that arrived before the table was set did so for nothing.
+        if state.signals().ready() {
+            return Ok(None);
+        }
         crate::stats::record_entry(missed);
         match crate::recover::enter(state, &translation, ctx) {
             Ok(exit) => Ok(Some(Left::Region { pc, exit })),

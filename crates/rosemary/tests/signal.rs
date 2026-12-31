@@ -1,8 +1,9 @@
 mod common;
 
 use common::{
-    SIGNAL_C, async_siginfo_fixture, build_native, build_x86_64, run_guest, run_guest_env,
-    run_native, siginfo_fixture, signal_fixture, trap_fixture,
+    SIGNAL_C, SIGNAL_LOOPS_C, SIGNAL_LOOPS_EXPECTED, async_siginfo_fixture, build_native,
+    build_x86_64, run_guest, run_guest_env, run_native, siginfo_fixture, signal_fixture,
+    trap_fixture,
 };
 
 const EXPECTED: &str = "\
@@ -360,6 +361,19 @@ int main(int argc, char **argv) {
     {
         let (status, _, err) = run_guest(&path, &[&n.to_string()]);
         assert_eq!(status, Some(0), "{wait}, stderr: {err}");
+    }
+}
+
+#[test]
+fn a_handler_interrupts_a_loop_that_never_leaves_translated_code() {
+    let Some(path) = build_x86_64("signal_loops", SIGNAL_LOOPS_C, &["-O1"]) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    for tiers in ["0", "1"] {
+        let env = [("ROSEMARY_NO_JIT_TIERS", tiers)];
+        let (status, out, err) = run_guest_env(&env, &path, &[]);
+        assert_eq!(out, SIGNAL_LOOPS_EXPECTED, "{tiers}: {err}");
+        assert_eq!(status, Some(0), "{tiers}: {err}");
     }
 }
 

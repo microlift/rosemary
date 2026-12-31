@@ -4,13 +4,11 @@
 //! An `SA_SIGINFO` handler can also change the registers it interrupted.
 //! This runtime can state them only where the thread is out of translated
 //! code: inside an import, or between two regions. A signal that finds the thread
-//! anywhere else waits for the next such point, which the thread is hurried to.
+//! anywhere else waits for the next such point, which the thread is hurried to: without
+//! its link table, translated code leaves at its next exit or turn of a loop.
 //!
 //! An instruction that raises a signal by leaving translated code has stated its
 //! registers on the way out, so [`trap`] enters its handler at once.
-//!
-//! FIXME (ACCURACY): a loop that neither calls an import nor leaves its linked
-//! regions never gets there, so its signals wait until it does.
 
 use std::cell::{Cell, UnsafeCell};
 use std::mem::{MaybeUninit, offset_of};
@@ -205,6 +203,12 @@ impl ThreadSignals {
         self.waiting.load(Ordering::Relaxed) != 0
     }
 
+    /// Whether a signal waits that the thread does not block.
+    #[inline(always)]
+    pub fn ready(&self) -> bool {
+        self.waiting() && self.waiting.load(Ordering::Relaxed) & !darwin::signal::block(0) != 0
+    }
+
     /// The guest is about to run on this thread. Answers with what to
     /// [`resume`](Self::resume) once it has.
     pub fn enter_guest(&self) -> bool {
@@ -230,8 +234,12 @@ impl ThreadSignals {
         self.in_host.set(in_host);
         compiler_fence(Ordering::SeqCst);
         // One that arrived before the line above is not coming again.
-        if in_host && self.waiting() {
-            self.deliver(state);
+        if self.waiting() {
+            match in_host {
+                true => self.deliver(state),
+                // It may have broken the links of an entry that is over by now.
+                false => crate::thread::break_links(),
+            }
         }
     }
 

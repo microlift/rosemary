@@ -3,7 +3,8 @@
 mod common;
 
 use common::{
-    build_arm64, build_native_with, driver_command, host_macho, run_guest_with, run_native_with,
+    SIGNAL_LOOPS_C, SIGNAL_LOOPS_EXPECTED, build_arm64, build_native_with, driver_command,
+    host_macho, run_guest_with, run_native_with,
 };
 
 const TRANSLATED: &str = "--emulated=arm64-strict";
@@ -282,6 +283,16 @@ fn a_handler_sees_and_changes_the_registers_it_interrupted() {
     };
     let (status, out, err) = run_guest_with(&[TRANSLATED], &guest, &[]);
     assert_eq!(out, "7 -> 42\n8 -> 42\n", "stderr: {err}");
+    assert_eq!(status, Some(0), "stderr: {err}");
+}
+
+#[test]
+fn a_handler_interrupts_a_loop_that_never_leaves_translated_code() {
+    let Some(guest) = build_arm64("signal_loops_arm64", SIGNAL_LOOPS_C, &["-O1"]) else {
+        skip!("cannot build arm64 fixtures")
+    };
+    let (status, out, err) = run_guest_with(&[TRANSLATED], &guest, &[]);
+    assert_eq!(out, SIGNAL_LOOPS_EXPECTED, "stderr: {err}");
     assert_eq!(status, Some(0), "stderr: {err}");
 }
 

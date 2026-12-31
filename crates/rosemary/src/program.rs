@@ -11,7 +11,7 @@ use machish::resolve::{NativeDylibProvider, SymbolProvider, eager_binding_shims}
 use machish::spec::MachSpec;
 
 use microlift::core::exit::MemorySegment;
-use microlift::core::optimize::{Optimization, Optimizations};
+use microlift::core::optimize::Optimizations;
 use microlift::core::specialize::Specialization;
 use microlift::core::{AddressMode, Atomic128Mode, LifterConfig, VmResumptionPoints};
 
@@ -832,6 +832,8 @@ pub fn lifter_config_base() -> LifterConfig {
         // window instead of returning to the run loop to have the same
         // address looked up.
         block_link: crate::jit::block_linking().then(crate::thread::link_config),
+        // A signal takes the link table away to stop the guest. See [`crate::siginfo`].
+        interruptible_loops: true,
         inline_link_probes: crate::jit::inline_link_probes(),
         // A cell of its own for every exit whose destination the lift already
         // knows, so a static edge is a load and a branch rather than a hash of an

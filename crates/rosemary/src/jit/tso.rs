@@ -10,22 +10,53 @@ use microlift::cranelift_codegen::entity::EntitySet;
 use microlift::cranelift_codegen::flowgraph::ControlFlowGraph;
 use microlift::cranelift_codegen::ir::{
     AliasRegion, Block, Function, Inst, InstBuilder, InstructionData, Opcode, Type, Value,
-    ValueLabelAssignments, types,
+    ValueDef, ValueLabelAssignments, types,
 };
 
-// Microlift may put a single jump on a back edge to carry block arguments.
-fn back_edge(func: &Function, cfg: &ControlFlowGraph, block: Block) -> Option<Block> {
-    cfg.succ_iter(block).find(|&succ| {
-        if succ == block {
-            return true;
+/// A loop that accesses guest memory in one block only.
+#[derive(Clone, Copy)]
+struct Loop {
+    /// Takes the loop's arguments: that block, or the interrupt check before it.
+    head: Block,
+    /// Goes back to `head`.
+    back: Block,
+}
+
+fn loop_of(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    guest: AliasRegion,
+    block: Block,
+) -> Option<Loop> {
+    let find = |head| back_edge(func, cfg, block, head).map(|back| Loop { head, back });
+    find(block).or_else(|| {
+        cfg.pred_iter(block)
+            .map(|pred| pred.block)
+            .filter(|&head| {
+                !func.layout.block_insts(head).any(|inst| {
+                    func.dfg.insts[inst].alias_region(&func.dfg) == Some(guest)
+                        || settles(func, inst)
+                })
+            })
+            .find_map(find)
+    })
+}
+
+/// The block that goes from `block` to `head`: itself, or the single jump that Microlift may
+/// put there to carry block arguments.
+fn back_edge(func: &Function, cfg: &ControlFlowGraph, block: Block, head: Block) -> Option<Block> {
+    cfg.succ_iter(block).find_map(|succ| {
+        if succ == head {
+            return Some(block);
         }
         let mut insts = func.layout.block_insts(succ);
-        insts
+        (insts
             .next()
             .is_some_and(|i| func.dfg.insts[i].opcode() == Opcode::Jump)
             && insts.next().is_none()
-            && cfg.succ_iter(succ).next() == Some(block)
-            && cfg.pred_iter(succ).count() == 1
+            && cfg.succ_iter(succ).next() == Some(head)
+            && cfg.pred_iter(succ).count() == 1)
+            .then_some(succ)
     })
 }
 
@@ -207,8 +238,9 @@ fn order_function(func: &mut Function, entered: Entered, bytes: &[u8], map: Sour
                     && data.alias_region(&func.dfg) == Some(guest)
             })
             .collect();
-        let back = back_edge(func, &cfg, block);
-        if let Some(back) = back
+        let around = loop_of(func, &cfg, guest, block);
+        if let Some(Loop { head, back }) = around
+            && head == block
             && let Some(store) = string_store(func, &ops, bytes, map)
         {
             string_stores.insert(store);
@@ -219,8 +251,8 @@ fn order_function(func: &mut Function, entered: Entered, bytes: &[u8], map: Sour
                 cursor.ins().fence();
             }
         }
-        if back.is_some_and(|back| {
-            accumulates_in_memory(func, block, back, &ops)
+        if around.is_some_and(|around| {
+            accumulates_in_memory(func, block, around, &ops)
                 || loads_prefer_barriers(func, block, &ops)
         }) {
             continue;
@@ -282,7 +314,7 @@ fn string_store(func: &Function, ops: &[Inst], bytes: &[u8], map: SourceLocMap) 
 ///
 /// No core forwards from a store-release, so such a loop would wait for every store to
 /// reach the cache. An ordinary store and load behind a barrier forward.
-fn accumulates_in_memory(func: &Function, block: Block, back: Block, ops: &[Inst]) -> bool {
+fn accumulates_in_memory(func: &Function, block: Block, around: Loop, ops: &[Inst]) -> bool {
     let stored: Vec<_> = ops
         .iter()
         .filter(|&&i| func.dfg.insts[i].opcode() == Opcode::Store)
@@ -292,18 +324,19 @@ fn accumulates_in_memory(func: &Function, block: Block, back: Block, ops: &[Inst
         let at = address(func, i);
         func.dfg.insts[i].opcode() == Opcode::Load
             && stored.contains(&at)
-            && is_loop_invariant(func, block, back, at.0)
+            && is_loop_invariant(func, block, around, at.0)
     })
 }
 
-fn is_loop_invariant(func: &Function, block: Block, back: Block, value: Value) -> bool {
-    let params = func.dfg.block_params(block);
+fn is_loop_invariant(func: &Function, block: Block, around: Loop, value: Value) -> bool {
+    let Loop { head, back } = around;
+    let params = func.dfg.block_params(head);
     if let Some(index) = params.iter().position(|&param| param == value) {
         let jump = func.layout.last_inst(back).unwrap();
         return func.dfg.insts[jump]
             .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
             .iter()
-            .filter(|dest| dest.block(&func.dfg.value_lists) == block)
+            .filter(|dest| dest.block(&func.dfg.value_lists) == head)
             .all(|dest| {
                 dest.args(&func.dfg.value_lists)
                     .nth(index)
@@ -311,10 +344,12 @@ fn is_loop_invariant(func: &Function, block: Block, back: Block, value: Value) -
                     .is_some_and(|arg| func.dfg.resolve_aliases(arg) == value)
             });
     }
-    func.dfg
-        .value_def(value)
-        .inst()
-        .is_none_or(|def| func.layout.inst_block(def) != Some(block))
+    let defined_in = match func.dfg.value_def(value) {
+        ValueDef::Result(def, _) => func.layout.inst_block(def),
+        ValueDef::Param(def, _) => Some(def),
+        ValueDef::Union(..) => return false,
+    };
+    defined_in != Some(block) && defined_in != Some(head)
 }
 
 /// Give a load the value an earlier store in its block put there, as a store buffer would.
