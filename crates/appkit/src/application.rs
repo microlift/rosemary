@@ -1387,6 +1387,23 @@ fn innermost_modal_window() -> Id {
     })
 }
 
+/// Whether a modal session or an attached sheet keeps the user from `window`.
+pub(crate) fn blocked_by_modal(window: Id) -> bool {
+    if window.is_null() {
+        return false;
+    }
+    if crate::sheet::has_sheet(window) {
+        return true;
+    }
+    let modal = innermost_modal_window();
+    if modal.is_null() || crate::event::answers(window, "worksWhenModal") {
+        return false;
+    }
+    // A sheet on the modal window is part of its session.
+    !std::iter::successors(Some(window), |window| crate::sheet::parent_of(*window))
+        .any(|window| window == modal)
+}
+
 unsafe extern "C" fn modal_window(_receiver: Id, _sel: Sel) -> Id {
     innermost_modal_window()
 }
@@ -1736,6 +1753,21 @@ mod tests {
             assert_eq!(run_modal_session(app, sel, outer), modal_response::CONTINUE);
             end_modal_session(app, sel, outer);
             assert!(modal_window(app, sel).is_null());
+        }
+    }
+
+    #[test]
+    fn a_modal_session_blocks_windows_that_do_not_work_when_modal() {
+        let (main, modal) = (new_window(), new_window());
+        let (app, sel) = (std::ptr::null_mut(), objc::sel::get("modalWindow"));
+        // SAFETY: live windows; `-setWorksWhenModal:` is `void (id, SEL, BOOL)`.
+        unsafe {
+            begin_modal_session(app, sel, modal);
+            assert!(blocked_by_modal(main));
+            assert!(!blocked_by_modal(modal));
+            objc::msg_send!(main, objc::sel::get("setWorksWhenModal:"), 1 => u8; ());
+            assert!(!blocked_by_modal(main));
+            end_modal_session(app, sel, modal);
         }
     }
 

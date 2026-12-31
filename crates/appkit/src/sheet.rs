@@ -2,8 +2,8 @@
 //!
 //! FIXME (ACCURACY): a sheet is its own window placed over the top of its
 //! parent's content, not one slid out from under the title bar, and the parent
-//! goes on taking input. A toolkit that blocks its window-modal parent, as Qt
-//! does, blocks it itself.
+//! goes on taking input other than its close button. A toolkit that blocks its
+//! window-modal parent, as Qt does, blocks it itself.
 
 use std::cell::RefCell;
 
@@ -80,6 +80,10 @@ pub(crate) fn parent_of(sheet: Id) -> Option<Id> {
             .find(|s| s.sheet == sheet as usize)
             .map(|s| s.parent as Id)
     })
+}
+
+pub(crate) fn has_sheet(parent: Id) -> bool {
+    SHEETS.with_borrow(|sheets| sheets.iter().any(|s| s.parent == parent as usize))
 }
 
 /// The sheets attached to `parent`, oldest first.
@@ -260,10 +264,13 @@ mod tests {
         assert_eq!(ask(sheet, "sheetParent"), parent);
         assert_eq!(ask(parent, "attachedSheet"), sheet);
         assert_eq!(ask(sheet, "isVisible") as usize & 0xff, 1);
+        assert!(crate::application::blocked_by_modal(parent));
+        assert!(!crate::application::blocked_by_modal(sheet));
 
         send(parent, "endSheet:", sheet);
         assert_eq!(ask(sheet, "isSheet") as usize & 0xff, 0);
         assert!(ask(parent, "attachedSheet").is_null());
+        assert!(!crate::application::blocked_by_modal(parent));
         objc::arc::release(sheet);
         objc::arc::release(parent);
     }

@@ -70,6 +70,8 @@ pub struct Window {
     /// panel *is* one of these - and one word costs less than a side table
     /// keyed by address.
     becomes_key_only_if_needed: usize,
+    /// `NSPanel`'s `-worksWhenModal`, kept here for the same reason.
+    works_when_modal: usize,
     /// `-setAlphaValue:`, with [`Window::alpha_set`] saying whether it was ever
     /// given one - a fresh window is fully opaque, and zero is a legal alpha, so
     /// the field cannot carry its own default.
@@ -3520,6 +3522,14 @@ unsafe extern "C" fn set_becomes_key_only_if_needed(receiver: Id, _sel: Sel, val
     window_of(receiver).becomes_key_only_if_needed = value as usize;
 }
 
+unsafe extern "C" fn works_when_modal(receiver: Id, _sel: Sel) -> u8 {
+    (window_of(receiver).works_when_modal != 0) as u8
+}
+
+unsafe extern "C" fn set_works_when_modal(receiver: Id, _sel: Sel, value: u8) {
+    window_of(receiver).works_when_modal = value as usize;
+}
+
 unsafe extern "C" fn hides_on_deactivate(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).hides_on_deactivate != 0) as u8
 }
@@ -5175,7 +5185,8 @@ pub(crate) fn install() {
         // A no-op on every macOS since 10.10; Unity 5 still sends it.
         "useOptimizedDrawing:" => ignored_flag, c"v20@0:8c16";
         "setDocumentEdited:" => ignored_flag, c"v20@0:8c16";
-        "setWorksWhenModal:" => ignored_flag, c"v20@0:8c16";
+        "worksWhenModal" => works_when_modal, c"c16@0:8";
+        "setWorksWhenModal:" => set_works_when_modal, c"v20@0:8c16";
         "setResizeIncrements:" => ignored_size, c"v32@0:8{CGSize=dd}16";
         "setTitleWithRepresentedFilename:" => set_title_with_represented_filename, c"v24@0:8@16";
         "representedFilename" => represented_filename, c"@16@0:8";
