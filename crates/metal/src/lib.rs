@@ -9,6 +9,7 @@ mod device;
 mod encoder;
 mod event;
 mod exports;
+mod frame_pace;
 mod gpu;
 mod hash;
 mod heap;
