@@ -3,6 +3,7 @@ use static_init::dynamic;
 use std::sync::Arc;
 
 use super::ArgType as T;
+use crate::guest::{self, Arch};
 
 /// One imported function's microlift signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +14,9 @@ pub struct FunctionAbi {
     pub types: &'static [T],
     /// C-variadic; callable only through [`crate::shims`].
     pub variadic: bool,
+    /// How many parameters C names, for a variadic function whose other arguments
+    /// `types` can list. Some conventions pass the rest differently.
+    pub named: Option<u8>,
     /// Parameter indices containing guest function pointers that need thunks.
     pub callbacks: &'static [u8],
     /// May run guest code other than through its callback arguments, as `dlopen`
@@ -95,6 +99,12 @@ fn data_family(name: &str) -> Option<&'static str> {
 }
 
 fn lookup_exact(name: &str) -> Lookup {
+    if LONG_DOUBLE_IS_DOUBLE
+        && guest::arch() == Arch::Arm64
+        && let Some(abi) = ARM64_LONG_DOUBLE.iter().find(|abi| abi.name == name)
+    {
+        return Lookup::Known(abi);
+    }
     match index().get(name) {
         Some(Described::Known(abi)) => Lookup::Known(abi),
         Some(Described::Aggregate(abi)) => Lookup::Aggregate(abi),
@@ -146,7 +156,15 @@ fn by_tag(_tag: u64) -> Option<&'static FunctionAbi> {
 /// `(ret, args...)`, in `DynamicSymbol` order.
 macro_rules! sig {
     ($name:literal, $ret:expr $(, $arg:expr)* $(,)?) => {
-        FunctionAbi { name: $name, types: &[$ret $(, $arg)*], variadic: false, callbacks: &[], reenters_guest: false, reads_caller: false }
+        FunctionAbi { name: $name, types: &[$ret $(, $arg)*], variadic: false, named: None, callbacks: &[], reenters_guest: false, reads_caller: false }
+    };
+}
+
+/// As [`sig`], for a C-variadic function that is only ever called with the arguments
+/// listed, the first `$named` of which C names.
+macro_rules! asig {
+    ($named:literal, $name:literal, $ret:expr $(, $arg:expr)* $(,)?) => {
+        FunctionAbi { named: Some($named), ..sig!($name, $ret $(, $arg)*) }
     };
 }
 
@@ -158,6 +176,7 @@ macro_rules! vsig {
             name: $name,
             types: &[$ret $(, $arg)* , T::VariadicList],
             variadic: true,
+            named: None,
             callbacks: &[],
             reenters_guest: false,
             reads_caller: false,
@@ -173,6 +192,7 @@ macro_rules! cbsig {
             name: $name,
             types: &[$ret $(, $arg)*],
             variadic: false,
+            named: None,
             callbacks: &[$($cb),*],
             reenters_guest: false,
             reads_caller: false,
@@ -188,6 +208,7 @@ macro_rules! rsig {
             name: $name,
             types: &[$ret $(, $arg)*],
             variadic: false,
+            named: None,
             callbacks: &[],
             reenters_guest: true,
             reads_caller: false,
@@ -203,6 +224,7 @@ macro_rules! csig {
             name: $name,
             types: &[$ret $(, $arg)*],
             variadic: false,
+            named: None,
             callbacks: &[],
             reenters_guest: false,
             reads_caller: true,
@@ -350,6 +372,18 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
         &["CFStringGetHyphenationLocationBeforeIndex"],
         vec![S(I64), S(P), S(I64), range(), S(U64), S(P), S(P)],
     );
+    add(
+        &["NSStringFromPoint", "NSStringFromSize"],
+        vec![S(P), point()],
+    );
+    add(&["NSStringFromRect"], vec![S(P), rect()]);
+    add(&["NSStringFromRange"], vec![S(P), range()]);
+    add(
+        &["NSPointFromString", "NSSizeFromString"],
+        vec![point(), S(P)],
+    );
+    add(&["NSRectFromString"], vec![rect(), S(P)]);
+    add(&["NSRangeFromString"], vec![range(), S(P)]);
     add(&["NSPointInRect"], vec![S(BOOL), point(), rect()]);
     add(&["NSMouseInRect"], vec![S(BOOL), point(), rect(), S(BOOL)]);
     add(
@@ -2492,6 +2526,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // Clang's stack-clash probe. It has no arguments and no result; it only
     // touches the guest stack before the function's body continues.
     sig!("___chkstk_darwin", V),
+    sig!("__chkstk_darwin", V),
     sig!("_thread_set_tsd_base", V, P),
     // Defined, and refused, by `crate::shims::ldt` under emulation.
     sig!("i386_set_ldt", I32, I32, P, I32),
@@ -2734,6 +2769,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("getwd", P, P),
     sig!("renamex_np", I32, P, P, U32),
     sig!("catopen", P, P, I32),
+    sig!("catgets", P, P, I32, I32, P),
+    sig!("catclose", I32, P),
     // `filesec_t` is opaque; `chmodx_np` and the `statx_np` family take one
     // after the path or descriptor and the `struct stat`.
     sig!("chmodx_np", I32, P, P),
@@ -3042,6 +3079,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("getnameinfo", I32, P, U32, P, U32, P, U32, I32),
     sig!("getopt", I32, I32, P, P),
     sig!("getopt_long", I32, I32, P, P, P, P),
+    sig!("getopt_long_only", I32, I32, P, P, P, P),
     sig!("getpagesize", I32),
     sig!("getpeername", I32, I32, P, P),
     sig!("getpeereid", I32, I32, P, P),
@@ -3961,6 +3999,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("memcmp", I32, P, P, U64),
     sig!("memcpy", P, P, P, U64),
     sig!("memmove", P, P, P, U64),
+    sig!("memmem", P, P, U64, P, U64),
+    cbsig!([3], "mergesort", I32, P, U64, U64, P),
+    cbsig!([3], "heapsort", I32, P, U64, U64, P),
     sig!("memset", P, P, I32, U64),
     // `errno_t memset_s(void *s, rsize_t smax, int c, rsize_t n)` - Annex K's
     // memset, and the reason a program uses it is that the compiler may not
@@ -4005,12 +4046,12 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("nextafter", F64, F64, F64),
     sig!("nl_langinfo", P, I32),
     sig!("nl_langinfo_l", P, I32, P),
-    // Fixed-arity adapters for x86-64 imports. Native Apple arm64 retains
+    // Fixed-arity adapters for an emulated guest's imports. Native Apple arm64 retains
     // the host's variadic ABI, whose optional arguments are on the stack.
-    sig!("open", I32, P, I32, U32),
+    asig!(2, "open", I32, P, I32, U32),
     // The mode is variadic, read as `open`'s is.
-    sig!("open_dprotected_np", I32, P, I32, I32, I32, U32),
-    sig!("openat", I32, I32, P, I32, U32),
+    asig!(4, "open_dprotected_np", I32, P, I32, I32, I32, U32),
+    asig!(3, "openat", I32, I32, P, I32, U32),
     sig!("opendir", P, P),
     sig!("fdopendir", P, I32),
     sig!("openlog", V, P, I32, I32),
@@ -4287,7 +4328,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("pselect", I32, I32, P, P, P, P, P),
     // The named-semaphore surface. `sem_open` is `open`'s shape exactly.
     sig!("sem_close", I32, P),
-    sig!("sem_open", P, P, I32, U32, U32),
+    asig!(2, "sem_open", P, P, I32, U32, U32),
     sig!("sem_post", I32, P),
     sig!("sem_trywait", I32, P),
     sig!("sem_unlink", I32, P),
@@ -4459,6 +4500,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("strtok_r", P, P, P, P),
     sig!("strtol", I64, P, P, I32),
     sig!("strtoll", I64, P, P, I32),
+    sig!("strtoq", I64, P, P, I32),
+    sig!("strtouq", U64, P, P, I32),
     sig!("strtoll_l", I64, P, P, I32, I32),
     sig!("strtonum", I64, P, I64, I64, P),
     sig!("strtoul", U64, P, P, I32),
@@ -4480,7 +4523,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // The string is the guest's and the shell is the host's, which is exactly
     // what a guest re-launching itself through `open steam://` wants.
     sig!("system", I32, P),
-    sig!("shm_open", I32, P, I32, I32),
+    asig!(2, "shm_open", I32, P, I32, I32),
     sig!("shm_unlink", I32, P),
     sig!("tan", F64, F64),
     sig!("tanf", F32, F32),
@@ -4603,6 +4646,15 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("wcrtomb", U64, P, I32, P),
     sig!("wcscoll", I32, P, P),
     sig!("wcscspn", U64, P, P),
+    sig!("wcsftime", U64, P, U64, P, P),
+    sig!("iswblank", I32, I32),
+    sig!("wcswidth", I32, P, U64),
+    sig!("querylocale", P, I32, P),
+    sig!("fcopyfile", I32, I32, I32, P, U32),
+    sig!("setutxent", V),
+    sig!("getutxent", P),
+    sig!("endutxent", V),
+    sig!("macho_arch_name_for_cpu_type", P, I32, I32),
     sig!("wctob", I32, I32),
     sig!("wctype", U64, P),
     sig!("iswctype", I32, U32, U64),
@@ -5533,10 +5585,21 @@ const CONTEXT: &str =
 
 /// The one scalar the two architectures spell differently.
 ///
-/// x86-64 macOS's `long double` is x87's 80-bit extended format; arm64's is IEEE
-/// binary128.
-const LONG_DOUBLE: &str =
-    "takes or returns a long double, which is x87 80-bit on x86-64 and binary128 on arm64";
+/// x86-64 macOS's `long double` is x87's 80-bit extended format; arm64's is a `double`.
+const LONG_DOUBLE: &str = "takes or returns a long double, which is x87 80-bit on x86-64";
+
+/// Whether the host functions an arm64 guest reaches take a `long double` as it does:
+/// arm64 macOS's do, and `darwin` provides them on other arm64 hosts.
+const LONG_DOUBLE_IS_DOUBLE: bool = cfg!(target_arch = "aarch64");
+
+/// The [`LONG_DOUBLE`] refusals, as an arm64 guest calls them.
+static ARM64_LONG_DOUBLE: &[FunctionAbi] = &[
+    sig!("fmal", F64, F64, F64, F64),
+    sig!("frexpl", F64, F64, P),
+    sig!("ldexpl", F64, F64, I32),
+    sig!("powl", F64, F64, F64),
+    sig!("strtold", F64, P, P),
+];
 
 /// Symbols that are described and deliberately not callable, in no particular
 /// order for the same reason as [`SIGNATURES`].
@@ -5723,11 +5786,10 @@ pub static REFUSED: &[(&str, &str)] = &[
     //
     // The only family here where the two architectures disagree about an
     // ordinary scalar. On x86-64 macOS a `long double` is the x87 80-bit
-    // extended format, passed on the stack and returned in `st(0)`; on arm64 it
-    // is IEEE binary128, passed and returned in a `v` register. Neither is a
-    // widening of the other, so these are refused rather than approximated:
-    // narrowing through `double` would lose the eleven bits that are the reason
-    // a program asked for the type.
+    // extended format, passed on the stack and returned in `st(0)`, so these are
+    // refused rather than approximated: narrowing through `double` would lose the
+    // eleven bits that are the reason a program asked for the type. On arm64 it is
+    // a `double`: see [`ARM64_LONG_DOUBLE`].
     ("powl", LONG_DOUBLE),
     ("fmal", LONG_DOUBLE),
     ("ldexpl", LONG_DOUBLE),

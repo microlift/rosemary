@@ -17,6 +17,19 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
+#[cfg(not(target_os = "macos"))]
+pub fn set_background(background: bool) -> std::io::Result<()> {
+    const BACKGROUND_NICE: libc::c_int = 19;
+    let nice = if background { BACKGROUND_NICE } else { 0 };
+    // Use the PID since zero can mean just the calling thread.
+    // SAFETY: plain system calls on this process.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::getpid() as _, nice) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

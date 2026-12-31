@@ -141,6 +141,7 @@ pub struct Board {
     /// Since `started`, plus one; zero for no deadline.
     deadline: AtomicU64,
     deadline_reached: AtomicBool,
+    cancelled: AtomicBool,
     images: Mutex<Vec<Arc<ImageBoard>>>,
     workers: Mutex<Vec<Arc<WorkerBoard>>>,
     /// CLIF instructions of large regions compiling, and the most there may be.
@@ -161,6 +162,7 @@ impl Board {
             subject: Mutex::new(String::new()),
             deadline: AtomicU64::new(0),
             deadline_reached: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             images: Mutex::new(Vec::new()),
             workers: Mutex::new(Vec::new()),
             budget_used: AtomicUsize::new(0),
@@ -168,6 +170,15 @@ impl Board {
             deferred: AtomicUsize::new(0),
             events: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Stop this build, discarding parts that have not been committed.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
     }
 
     pub fn detailed(&self) -> bool {

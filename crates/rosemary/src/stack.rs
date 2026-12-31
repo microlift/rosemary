@@ -125,36 +125,23 @@ impl GuestStack {
             .iter()
             .filter_map(|a| CString::new(a.as_bytes()).ok())
             .collect();
-        let apple: Vec<CString> =
-            std::iter::once(CString::new(exe_path).unwrap_or_default()).collect();
+        let exe_path = CString::new(exe_path).unwrap_or_default();
 
-        // Strings first, growing downward from the top, then the arrays that
-        // point at them.
-        let mut cursor = self.top;
-        let write_str = |s: &CString, cursor: &mut u64, this: &mut MmapSpace| {
-            let bytes = s.as_bytes_with_nul();
-            *cursor -= bytes.len() as u64;
-            this.write(*cursor, bytes).map(|()| *cursor)
-        };
-
-        let mut argv_ptrs = Vec::new();
-        for s in &argv {
-            argv_ptrs.push(
-                write_str(s, &mut cursor, space).map_err(|source| VmError::Stack { source })?,
-            );
+        // One ascending block in the kernel's order: the executable's path, `argv`,
+        // `envp`. Programs measure a run of arguments by subtracting its pointers.
+        let mut strings = Vec::new();
+        let mut offsets = Vec::new();
+        for s in std::iter::once(&exe_path).chain(&argv).chain(&env) {
+            offsets.push(strings.len() as u64);
+            strings.extend_from_slice(s.as_bytes_with_nul());
         }
-        let mut env_ptrs = Vec::new();
-        for s in &env {
-            env_ptrs.push(
-                write_str(s, &mut cursor, space).map_err(|source| VmError::Stack { source })?,
-            );
-        }
-        let mut apple_ptrs = Vec::new();
-        for s in &apple {
-            apple_ptrs.push(
-                write_str(s, &mut cursor, space).map_err(|source| VmError::Stack { source })?,
-            );
-        }
+        let mut cursor = self.top - strings.len() as u64;
+        space
+            .write(cursor, &strings)
+            .map_err(|source| VmError::Stack { source })?;
+        let pointers: Vec<u64> = offsets.iter().map(|offset| cursor + offset).collect();
+        let (apple_ptrs, rest) = pointers.split_at(1);
+        let (argv_ptrs, env_ptrs) = rest.split_at(argv.len());
 
         // The three arrays are written end to end, highest first, so `argv`'s
         // terminator is followed by `envp` and `envp`'s by `apple`.
@@ -174,11 +161,11 @@ impl GuestStack {
             this.write(*cursor, &buf).map(|()| *cursor)
         };
 
-        self.apple = write_array(&apple_ptrs, &mut cursor, space)
+        self.apple = write_array(apple_ptrs, &mut cursor, space)
             .map_err(|source| VmError::Stack { source })?;
-        self.envp = write_array(&env_ptrs, &mut cursor, space)
+        self.envp = write_array(env_ptrs, &mut cursor, space)
             .map_err(|source| VmError::Stack { source })?;
-        self.argv = write_array(&argv_ptrs, &mut cursor, space)
+        self.argv = write_array(argv_ptrs, &mut cursor, space)
             .map_err(|source| VmError::Stack { source })?;
         self.argc = argv_ptrs.len() as u64;
 
@@ -296,6 +283,21 @@ mod tests {
         // Free stack starts below the frame, so entering guest code cannot
         // write over the `argc` the entry point has not read yet.
         assert!(stack.initial_rsp() < sp);
+    }
+
+    /// `diff` sizes a buffer for its options as `argv[operand] - argv[1]`.
+    #[test]
+    fn argument_strings_are_packed_in_ascending_order() {
+        let args = ["prog".into(), "one".into(), "two".into()] as [OsString; 3];
+        let stack = GuestStack::new(DEFAULT_STACK, "/tmp/prog", &args).expect("reserved");
+        let (argc, argv, envp, apple) = stack.main_args();
+        let strings: Vec<u64> = (0..argc).map(|n| word(&stack, argv + n * 8)).collect();
+
+        assert_eq!(strings[0] - word(&stack, apple), "/tmp/prog\0".len() as u64);
+        assert_eq!(strings[1] - strings[0], "prog\0".len() as u64);
+        assert_eq!(strings[2] - strings[1], "one\0".len() as u64);
+        let first_variable = word(&stack, envp);
+        assert!(first_variable == 0 || first_variable - strings[2] == "two\0".len() as u64);
     }
 
     /// The alignment padding is chosen from the *total* number of pointers, so it has

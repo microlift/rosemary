@@ -31,6 +31,11 @@ pub fn split_syscall_number(rax: u64) -> (u32, u32) {
     )
 }
 
+/// The inverse of [`split_syscall_number`].
+pub fn join_syscall_number(class: u32, number: u32) -> u64 {
+    u64::from(class << SYSCALL_CLASS_SHIFT | number & SYSCALL_NUMBER_MASK)
+}
+
 /// A raw `syscall` guest code made: `rax` as it was, class bits included, and the
 /// six argument registers. Answers the value for `%rax` or a Darwin `errno`,
 /// leaving the guest's `errno` alone; `None` when nothing here translates it.

@@ -1,6 +1,9 @@
 mod common;
 
-use common::{longjmp_across_fixture, run_guest, run_guest_with, run_native, setjmp_fixture};
+use common::{
+    LONGJMP_FROM_HANDLER_C, build_x86_64, longjmp_across_fixture, run_guest, run_guest_with,
+    run_native, setjmp_fixture,
+};
 
 const EXPECTED: &str = "\
 first return
@@ -104,42 +107,38 @@ fn setjmp_is_never_promoted_to_an_inlined_import() {
     assert_eq!(fast_out, EXPECTED);
 }
 
+/// The host's `qsort` is left where it stands, one deep and two, and what the
+/// callbacks changed on the thread is put back.
 #[test]
-fn a_longjmp_across_a_host_frame_is_refused_by_name() {
-    // The comparator is called by the host's `qsort`, so its `setjmp` lives in
-    // an outer VM entry with host frames in between. Restoring the guest context
-    // there would leave `qsort`'s arm64 frame on the host stack with nothing to
-    // return through it - so the runtime stops and says which case it is. This
-    // is the boundary of what is built, stated as a test rather than a comment,
-    // and it is the test that must *change* when the guest unwinder lands.
-    //
-    // It is also, since imports became bridged calls, the test that holds
-    // [`rosemary::bridge`] honest about parked failures. The comparator's
-    // refusal cannot be returned through the host's `qsort` frame, so it is left
-    // on the thread - and `qsort` itself is now an inline bridged call that
-    // produces no exit for the run loop to notice it at. A bridge that reported
-    // success without looking would let this program sort nothing and exit zero.
+fn a_longjmp_out_of_a_callback_abandons_the_host_call() {
     let Some(path) = longjmp_across_fixture() else {
         skip!("cannot build x86_64 fixtures")
     };
-    let (status, out, err) = run_guest(&path, &[]);
+    for flags in [&["--emulated"][..], &["--slow", "--emulated"]] {
+        let (status, out, err) = run_guest_with(flags, &path, &[]);
+        assert_eq!(
+            out, "jumped 200 times\nsorted 1 5 7 9\n",
+            "{flags:?}, stderr: {err}"
+        );
+        assert_eq!(status, Some(0), "{flags:?}, stderr: {err}");
+    }
+}
 
-    assert_ne!(
-        status,
-        Some(0),
-        "a longjmp across host frames should not succeed: {out}"
-    );
-    assert!(
-        err.contains("longjmp"),
-        "the refusal should name the symbol: {err}"
-    );
-    assert!(
-        err.contains("unwind"),
-        "the refusal should give the reason: {err}"
-    );
-    // And it is a diagnostic, not a fault: the process exited on its own terms.
-    assert!(
-        status.is_some(),
-        "the guest crashed instead of being stopped: {err}"
-    );
+const FROM_HANDLER: &str = "\
+left a read with 1, blocked 0
+left a read with 1, blocked 0
+left a read with 1, blocked 0
+jumped 200 times
+blocked 1
+handled 1, read 1
+";
+
+#[test]
+fn a_siglongjmp_out_of_a_handler_abandons_the_call_it_interrupted() {
+    let Some(path) = build_x86_64("longjmp_from_handler", LONGJMP_FROM_HANDLER_C, &[]) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let (status, out, err) = run_guest(&path, &[]);
+    assert_eq!(out, FROM_HANDLER, "stderr: {err}");
+    assert_eq!(status, Some(0), "stderr: {err}");
 }

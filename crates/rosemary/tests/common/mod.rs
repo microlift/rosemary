@@ -13,20 +13,23 @@ fn fixture_dir() -> PathBuf {
 /// Whether this host can build x86_64 Mach-O binaries.
 pub fn can_build_x86_64() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| {
-        let dir = fixture_dir();
-        let src = dir.join("probe.c");
-        if std::fs::write(&src, "int main(void){return 0;}").is_err() {
-            return false;
-        }
-        Command::new("cc")
-            .args(["-arch", "x86_64", "-o"])
-            .arg(dir.join("probe"))
-            .arg(&src)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    })
+    *OK.get_or_init(|| can_build("x86_64"))
+}
+
+/// Whether this host can build arm64 Mach-O binaries.
+pub fn can_build_arm64() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| can_build("arm64"))
+}
+
+fn can_build(arch: &str) -> bool {
+    compile_for(
+        arch,
+        &format!("probe_{arch}"),
+        "int main(void){return 0;}",
+        &[],
+    )
+    .is_some()
 }
 
 /// The fixture `name`, made by `build` the first time this process asks for it.
@@ -69,20 +72,27 @@ fn build_once(
 /// Compile `source` into an x86_64 Mach-O and return its path.
 pub fn build_x86_64(name: &str, source: &str, extra: &[&str]) -> Option<String> {
     let flags = [&["-arch", "x86_64"], extra].concat();
-    build_once(name, source, &flags, || compile_x86_64(name, source, extra))
+    build_once(name, source, &flags, || {
+        can_build_x86_64().then(|| compile_for("x86_64", name, source, extra))?
+    })
 }
 
-fn compile_x86_64(name: &str, source: &str, extra: &[&str]) -> Option<String> {
-    if !can_build_x86_64() {
-        return None;
-    }
+/// Compile `source` into an arm64 Mach-O and return its path.
+pub fn build_arm64(name: &str, source: &str, extra: &[&str]) -> Option<String> {
+    let flags = [&["-arch", "arm64"], extra].concat();
+    build_once(name, source, &flags, || {
+        can_build_arm64().then(|| compile_for("arm64", name, source, extra))?
+    })
+}
+
+fn compile_for(arch: &str, name: &str, source: &str, extra: &[&str]) -> Option<String> {
     let dir = fixture_dir();
     let src = dir.join(format!("{name}.c"));
     let out = dir.join(name);
     std::fs::write(&src, source).ok()?;
 
     let status = Command::new("cc")
-        .args(["-arch", "x86_64"])
+        .args(["-arch", arch])
         .args(extra)
         .arg("-o")
         .arg(&out)
@@ -137,6 +147,90 @@ pub fn spin_fixture() -> Option<String> {
         .get_or_init(|| build_x86_64("spin", SPIN_C, &["-O1"]))
         .clone()
 }
+
+/// Loops that only the one signal sent during each ends: on memory, on a register alone,
+/// and through code too far away to be translated with them.
+pub const SIGNAL_LOOPS_C: &str = r#"
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
+/// Each goes around until its argument is zero.
+void spin(long turns);
+void spin_far(long turns);
+#ifdef __x86_64__
+__asm__(".globl _spin, _spin_far, _spin_back\n"
+        "_spin: testq %rdi, %rdi; jnz _spin; ret\n"
+        "_spin_far: testq %rdi, %rdi; jnz _spin_back; ret\n"
+        ".space 0x100000, 0xcc\n"
+        "_spin_back: jmp _spin_far\n");
+#else
+__asm__(".globl _spin, _spin_far, _spin_back\n"
+        ".p2align 2\n"
+        "_spin: cbnz x0, _spin\n ret\n"
+        "_spin_far: cbnz x0, 1f\n ret\n 1: b _spin_back\n"
+        ".space 0x100000\n"
+        "_spin_back: b _spin_far\n");
+#endif
+
+static volatile sig_atomic_t delivered;
+static volatile int edits;
+
+static void handler(int signo, siginfo_t *info, void *context) {
+    mcontext_t machine = ((ucontext_t *)context)->uc_mcontext;
+    delivered++;
+    if (!edits) return;
+#ifdef __x86_64__
+    machine->__ss.__rdi = 0;
+#else
+    machine->__ss.__x[0] = 0;
+#endif
+}
+
+static void *give_up(void *unused) {
+    sleep(10);
+    _exit(2);
+}
+
+static void *interrupt(void *looping) {
+    usleep(100000);
+    pthread_kill(looping, SIGUSR1);
+    return 0;
+}
+
+static void soon(void) {
+    pthread_t thread;
+    pthread_create(&thread, 0, interrupt, pthread_self());
+}
+
+int main(void) {
+    pthread_t thread;
+    struct sigaction action = {0};
+    setvbuf(stdout, 0, _IONBF, 0);
+    pthread_create(&thread, 0, give_up, 0);
+    action.sa_sigaction = handler;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &action, 0);
+
+    soon();
+    while (!delivered) {}
+    printf("memory %d\n", (int)delivered);
+
+    edits = 1;
+    soon();
+    spin(1);
+    printf("register %d\n", (int)delivered);
+
+    soon();
+    spin_far(1);
+    printf("far %d\n", (int)delivered);
+    return 0;
+}
+"#;
+
+pub const SIGNAL_LOOPS_EXPECTED: &str = "memory 1\nregister 2\nfar 3\n";
 
 pub const LINK_C: &str = r#"
 #include <stdio.h>
@@ -660,21 +754,116 @@ pub const LONGJMP_ACROSS_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 
-static jmp_buf env;
+static jmp_buf outer, middle;
+static int unsorted[4] = {5, 9, 1, 7};
 
-static int by_int(const void *a, const void *b) {
-    if (*(const int *)a == 9) longjmp(env, 5);
-    return 0;
+static int by_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+static int leave(const void *a, const void *b) { (void)a, (void)b; longjmp(outer, 5); }
+static int leave_middle(const void *a, const void *b) { (void)a, (void)b; longjmp(middle, 6); }
+
+/* Another host frame, and then out of both or of the inner one alone. */
+static int nest(const void *a, const void *b) {
+    int v[2] = {2, 1};
+    if (setjmp(middle) == 0) qsort(v, 2, sizeof(int), leave_middle);
+    else qsort(v, 2, sizeof(int), leave);
+    return by_int(a, b);
 }
 
 int main(void) {
-    int v[4] = {5, 9, 1, 7};
-    if (setjmp(env) == 0) {
-        qsort(v, 4, sizeof(int), by_int);
-        printf("no jump\n");
-    } else {
-        printf("jumped out of the comparator\n");
+    /* More than callbacks may nest, so one still counted after its jump shows. */
+    volatile int jumps = 0;
+    for (volatile int i = 0; i < 200; i++) {
+        int *v = unsorted;
+        int came = setjmp(outer);
+        if (came == 0) {
+            qsort(v, 4, sizeof(int), i % 2 ? nest : leave);
+            printf("BUG: the sort returned\n");
+        }
+        jumps += came == 5;
     }
+    printf("jumped %d times\n", jumps);
+    int v[4] = {5, 9, 1, 7};
+    qsort(v, 4, sizeof(int), by_int);
+    printf("sorted %d %d %d %d\n", v[0], v[1], v[2], v[3]);
+    return 0;
+}
+"#;
+
+/// Handlers that leave the host call they interrupted, as a shell's `SIGINT` handler
+/// leaves the `read` of its prompt.
+pub const LONGJMP_FROM_HANDLER_C: &str = r#"
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static sigjmp_buf env;
+static volatile sig_atomic_t handled;
+
+static void leave(int sig) { siglongjmp(env, sig); }
+static void count(int sig) { (void)sig; handled++; }
+
+static pthread_t interrupted;
+
+static void *interrupt(void *arg) {
+    usleep(20000);
+    pthread_kill(interrupted, SIGALRM);
+    return arg;
+}
+
+static pthread_t interrupt_soon(void) {
+    pthread_t thread;
+    interrupted = pthread_self();
+    pthread_create(&thread, 0, interrupt, 0);
+    return thread;
+}
+
+static int blocked(int sig) {
+    sigset_t set;
+    sigprocmask(SIG_BLOCK, 0, &set);
+    return sigismember(&set, sig);
+}
+
+int main(void) {
+    struct sigaction action = {.sa_handler = leave, .sa_flags = SA_RESTART};
+    sigaction(SIGALRM, &action, 0);
+    sigaction(SIGUSR1, &action, 0);
+    static pthread_t thread;
+    int fds[2];
+    char byte;
+    pipe(fds);
+
+    /* Nothing is ever written, and the read would be restarted. */
+    for (volatile int i = 0; i < 3; i++) {
+        int came = sigsetjmp(env, 1);
+        if (came == 0) {
+            thread = interrupt_soon();
+            read(fds[0], &byte, 1);
+            printf("BUG: the read returned\n");
+        }
+        printf("left a read with %d, blocked %d\n", came == SIGALRM, blocked(SIGALRM));
+        pthread_join(thread, 0);
+    }
+
+    volatile int jumps = 0;
+    for (volatile int i = 0; i < 200; i++) {
+        if (sigsetjmp(env, 1) == 0) kill(getpid(), SIGUSR1);
+        else jumps++;
+    }
+    printf("jumped %d times\n", jumps);
+
+    /* Without a mask to restore, the handler's stays. */
+    if (sigsetjmp(env, 0) == 0) kill(getpid(), SIGUSR1);
+    printf("blocked %d\n", blocked(SIGUSR1));
+
+    /* A signal outside a call it may interrupt still waits for one that lets it in. */
+    signal(SIGALRM, count);
+    thread = interrupt_soon();
+    while (!handled) blocked(SIGALRM);
+    pthread_join(thread, 0);
+    write(fds[1], "x", 1);
+    printf("handled %d, read %zd\n", handled, read(fds[0], &byte, 1));
     return 0;
 }
 "#;
@@ -815,6 +1004,180 @@ pub fn objc_messages_fixture(name: &str, extra: &[&str]) -> Option<String> {
     let mut flags = vec!["-x", "objective-c", "-framework", "Foundation"];
     flags.extend_from_slice(extra);
     build_x86_64(name, OBJC_MESSAGES_M, &flags)
+}
+
+/// Sends that are hot before what they mean changes, or that end in a jump.
+pub const OBJC_HOT_SENDS_M: &str = r#"
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define HOT 500
+
+typedef struct { double x, y; } Pair;
+typedef struct { long a, b, c, d; } Wide;
+
+static int initialized;
+
+static long replacement(id self, SEL _cmd) { return 100; }
+
+@interface Late : NSObject
++ (long)answer;
+@end
+@implementation Late
+/* Calls out while the send that caused it is still being resolved. */
++ (void)initialize {
+    initialized++;
+    class_addMethod(self, @selector(added), (IMP)replacement, "q@:");
+}
++ (long)answer { return 42 + initialized; }
+@end
+
+@interface A : NSObject
+- (long)value;
+- (long)other;
+- (double)scale:(double)d by:(float)f;
+- (Pair)pair;
+- (Wide)wide:(long)n;
+- (void)jump:(jmp_buf *)out;
+@end
+@implementation A
+- (long)value { return 1; }
+- (long)other { return 2; }
+- (double)scale:(double)d by:(float)f { return d * f; }
+- (Pair)pair { return (Pair){1.5, 2.5}; }
+- (Wide)wide:(long)n { return (Wide){n, n + 1, n + 2, n + 3}; }
+- (void)jump:(jmp_buf *)out { longjmp(*out, 7); }
+@end
+
+@interface B : A
+@end
+@implementation B
+- (long)value { return [super value] + 10; }
+@end
+
+@interface C : A
+@end
+@implementation C
+@end
+
+static long total(A *a) {
+    long sum = 0;
+    for (int i = 0; i < HOT; i++) sum += [a value];
+    return sum;
+}
+
+static int by_value(const void *l, const void *r) {
+    long a = [*(A *const *)l value], b = [*(A *const *)r value];
+    return a < b ? -1 : a > b;
+}
+
+static jmp_buf escape;
+static int calls;
+static int escapes(const void *l, const void *r) {
+    if (++calls == 20) [*(A *const *)l jump:&escape];
+    return by_value(l, r);
+}
+
+static atomic_int stop;
+static void *swizzles(void *arg) {
+    Method m = class_getInstanceMethod([C class], @selector(value));
+    IMP first = method_getImplementation(m);
+    for (int i = 0; i < 20000; i++) method_setImplementation(m, i & 1 ? first : (IMP)replacement);
+    method_setImplementation(m, first);
+    atomic_store(&stop, 1);
+    return NULL;
+}
+static void *sends(void *arg) {
+    long wrong = 0;
+    do {
+        for (int i = 0; i < HOT; i++) {
+            long v = [(A *)arg value];
+            wrong += v != 1 && v != 100;
+        }
+    } while (!atomic_load(&stop));
+    return (void *)wrong;
+}
+
+int main(void) {
+    @autoreleasepool {
+        long sum = 0;
+        for (int i = 0; i < HOT; i++) sum += [Late answer];
+        printf("initialize %d %ld\n", initialized, sum);
+
+        A *a = [A new], *b = [B new], *c = [C new];
+        printf("hot %ld %ld %ld\n", total(a), total(b), total(c));
+
+        class_addMethod([C class], @selector(value), (IMP)replacement, "q@:");
+        printf("added %ld %ld %ld\n", total(a), total(b), total(c));
+        Method value = class_getInstanceMethod([A class], @selector(value));
+        method_exchangeImplementations(value, class_getInstanceMethod([A class], @selector(other)));
+        printf("exchanged %ld %ld %ld\n", total(a), total(b), [a other]);
+        method_setImplementation(value, (IMP)replacement);
+        printf("replaced %ld %ld\n", total(a), total(b));
+        object_setClass(c, [B class]);
+        printf("isa %ld\n", total(c));
+
+        double scaled = 0;
+        Pair pairs = {0, 0};
+        Wide wide = {0};
+        A *nothing = nil;
+        for (int i = 0; i < HOT; i++) {
+            scaled += [a scale:i by:0.5f];
+            Pair p = [a pair];
+            pairs.x += p.x, pairs.y += p.y;
+            Wide w = [a wide:i];
+            wide.a += w.a, wide.d += w.d;
+            Pair none = [nothing pair];
+            scaled += [nothing scale:3 by:3] + none.x + none.y;
+            sum += [nothing value];
+        }
+        printf("values %g %g %g %ld %ld %ld\n", scaled, pairs.x, pairs.y, wide.a, wide.d, sum);
+
+        long equal = 0;
+        NSObject *plain = [NSObject new];
+        for (int i = 0; i < HOT; i++) {
+            equal += [plain isEqual:plain] + [plain isKindOfClass:[A class]];
+            equal += [a class] == [A class] && [a superclass] == [NSObject class];
+            [plain retain], [plain release];
+        }
+        printf("host %ld %lu\n", equal, (unsigned long)[plain retainCount]);
+
+        A *list[64];
+        for (int i = 0; i < 64; i++) list[i] = i % 3 ? a : b;
+        int landed = setjmp(escape);
+        if (!landed) qsort(list, 64, sizeof *list, escapes);
+        printf("landed %d after %d\n", landed, calls);
+        for (int i = 0; i < 64; i++) list[i] = i % 3 ? b : a;
+        qsort(list, 64, sizeof *list, by_value);
+        printf("sorted %ld %ld\n", [list[0] value], [list[63] value]);
+
+        A *shared = [C new];
+        method_setImplementation(class_getInstanceMethod([C class], @selector(value)), (IMP)replacement);
+        pthread_t writer, readers[3];
+        for (int i = 0; i < 3; i++) pthread_create(&readers[i], NULL, sends, shared);
+        pthread_create(&writer, NULL, swizzles, NULL);
+        long wrong = 0;
+        for (int i = 0; i < 3; i++) {
+            void *n;
+            pthread_join(readers[i], &n);
+            wrong += (long)n;
+        }
+        pthread_join(writer, NULL);
+        printf("raced %ld %ld\n", wrong, [shared value]);
+    }
+    return 0;
+}
+"#;
+
+pub const OBJC_HOT_SENDS_FLAGS: &[&str] = &["-x", "objective-c", "-framework", "Foundation"];
+
+pub fn objc_hot_sends_fixture() -> Option<String> {
+    build_x86_64("objc_hot_sends", OBJC_HOT_SENDS_M, OBJC_HOT_SENDS_FLAGS)
 }
 
 pub const OBJC_HOST_AGGREGATE_M: &str = r#"

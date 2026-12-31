@@ -2,9 +2,8 @@
 use core::ffi::c_int;
 use core::ffi::c_void;
 
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{Callbacks, GuestMemory, Result};
+use crate::guest::GuestContext;
 use crate::shims::bind;
 
 /// Windows' C library has none, so this is the one a guest's `exit` runs.
@@ -22,13 +21,13 @@ static DSO_HANDLE: u8 = 0;
 /// `int __cxa_atexit(void (*func)(void *), void *arg, void *dso_handle)`
 pub fn cxa_atexit(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     _mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
     // `arg` is passed through untouched.
-    let handler = callbacks.substitute(symbol, ctx.rdi)?;
-    let arg = ctx.rsi as *mut c_void;
+    let handler = callbacks.substitute(symbol, ctx.arg(0))?;
+    let arg = ctx.arg(1) as *mut c_void;
 
     // Ahead of the handler, so stdio's flush runs after it as Darwin's does.
     darwin::stdio::register_cleanup();
@@ -44,7 +43,7 @@ pub fn cxa_atexit(
             &raw const DSO_HANDLE as *const (),
         )
     };
-    super::set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 
@@ -60,11 +59,11 @@ pub fn cxa_atexit(
 /// in, under both ABIs in play here.
 pub fn atexit(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     _mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let handler = callbacks.substitute(symbol, ctx.rdi)?;
+    let handler = callbacks.substitute(symbol, ctx.arg(0))?;
     // Ahead of the handler, so stdio's flush runs after it as Darwin's does.
     darwin::stdio::register_cleanup();
     // SAFETY: as `cxa_atexit`, whose obligations these are.
@@ -75,7 +74,7 @@ pub fn atexit(
             &raw const DSO_HANDLE as *const (),
         )
     };
-    super::set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 
@@ -95,6 +94,7 @@ pub fn shim_for(name: &str) -> Option<Shim> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use microlift::arch::x86_64::context::RegisterContext;
 
     /// A handler that is really callable, because this test's registrations stay in the
     /// *test process's* exit list and run for real when it exits.

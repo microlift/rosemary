@@ -1,10 +1,9 @@
 use core::ffi::c_void;
 
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{Callbacks, GuestMemory, Result};
+use crate::guest::GuestContext;
 
-use super::{bad_pointer, set_int_return};
+use super::bad_pointer;
 use crate::shims::bind;
 
 /// `kAudioUnitProperty_SetRenderCallback`, the one a program that plays audio
@@ -55,12 +54,12 @@ fn carries_a_callback(id: u32) -> bool {
 /// AudioUnitScope, AudioUnitElement, const void *inData, UInt32 inDataSize)`
 pub fn set_property(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let (unit, id, scope) = (ctx.rdi, ctx.rsi as u32, ctx.rdx as u32);
-    let (element, data, size) = (ctx.rcx as u32, ctx.r8, ctx.r9 as u32);
+    let (unit, id, scope) = (ctx.arg(0), ctx.arg(1) as u32, ctx.arg(2) as u32);
+    let (element, data, size) = (ctx.arg(3) as u32, ctx.arg(4), ctx.arg(5) as u32);
 
     // Every other property is bytes, and bytes are identity-mapped.
     if !carries_a_callback(id) || data == 0 {
@@ -78,12 +77,12 @@ pub fn set_property(
                 size,
             )?
         };
-        set_int_return(ctx, rc);
+        ctx.set_int_ret(rc);
         return Ok(());
     }
 
     if size < CALLBACK_STRUCT_SIZE {
-        set_int_return(ctx, INVALID_PROPERTY_VALUE);
+        ctx.set_int_ret(INVALID_PROPERTY_VALUE);
         return Ok(());
     }
 
@@ -111,7 +110,7 @@ pub fn set_property(
             CALLBACK_STRUCT_SIZE,
         )?
     };
-    set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 
@@ -172,6 +171,7 @@ pub fn shim_for(name: &str) -> Option<Shim> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use microlift::arch::x86_64::context::RegisterContext;
 
     /// The shim finds the framework with `RTLD_DEFAULT`, which in a real run is
     /// satisfied by the guest's own import having loaded it.

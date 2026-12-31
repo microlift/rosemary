@@ -38,6 +38,14 @@ use crate::vm::Vm;
 /// file may hold by more than any region is long.
 const ROLLOVER: u64 = microlift::image::file::MAX_TEXT - (256 << 20);
 
+/// The same for cold parts. Darwin validates a whole file on one thread when it is first
+/// mapped ([`warm`]): with several files that overlaps with compiling, all but the last.
+const COLD_ROLLOVER: u64 = 256 << 20;
+
+/// Entries whose regions are selected in parallel before any is accepted. An accepted region
+/// makes some of those selected with it redundant, so more of them wastes work.
+const PLAN_BATCH: usize = 8 * 1024;
+
 /// Regions of at least this many CLIF instructions are large: they compile only
 /// within [`LARGE_BUDGET`].
 const LARGE_REGION: usize = 16 * 1024;
@@ -87,6 +95,9 @@ pub fn build(vm: &Vm, layout: &Layout, options: &Options, board: &Board) -> Vec<
     let mut seen = HashSet::new();
     let mut prepared = Vec::new();
     for report in &vm.program.report.images {
+        if board.cancelled() {
+            return Vec::new();
+        }
         seen.insert(report.path.clone());
         let image = board.image(&report.path);
         let job = prepare(
@@ -101,6 +112,9 @@ pub fn build(vm: &Vm, layout: &Layout, options: &Options, board: &Board) -> Vec<
         prepared.push((report.path.clone(), image, job));
     }
     for path in dlopened(layout) {
+        if board.cancelled() {
+            return Vec::new();
+        }
         // In the order runs opened them, so each binds as it did there.
         board.set_phase(Phase::Discovering, &format!("linking {path}"));
         let image = match crate::dyld::link_without_running(&path) {
@@ -115,6 +129,9 @@ pub fn build(vm: &Vm, layout: &Layout, options: &Options, board: &Board) -> Vec<
         };
         board.set_phase(Phase::Discovering, "");
         for report in &image.report.images {
+            if board.cancelled() {
+                return Vec::new();
+            }
             if !seen.insert(report.path.clone()) {
                 continue;
             }
@@ -130,6 +147,9 @@ pub fn build(vm: &Vm, layout: &Layout, options: &Options, board: &Board) -> Vec<
             prepared.push((report.path.clone(), progress, job));
         }
     }
+    if board.cancelled() {
+        return Vec::new();
+    }
     let jobs: Vec<&Job> = prepared
         .iter()
         .filter_map(|(_, _, job)| job.as_ref().ok())
@@ -138,6 +158,7 @@ pub fn build(vm: &Vm, layout: &Layout, options: &Options, board: &Board) -> Vec<
     board.set_phase(Phase::Finishing, "");
     prepared
         .into_iter()
+        .take_while(|_| !board.cancelled())
         .map(|(path, image, job)| {
             let outcome = match job {
                 Ok(job) => {
@@ -253,8 +274,12 @@ impl Job<'_> {
         }
         let after = part.writer.text_len();
         self.progress.wrote(after.saturating_sub(before));
-        if after >= ROLLOVER {
-            self.commit(&mut stream, Some(worker));
+        let rollover = if hot { ROLLOVER } else { COLD_ROLLOVER };
+        if after >= rollover {
+            let committed = self.commit(&mut stream, Some(worker));
+            // Other threads go on to the next part while this one is warmed.
+            drop(stream);
+            self.committed(committed);
         }
         true
     }
@@ -300,16 +325,17 @@ impl Job<'_> {
     }
 
     /// Writes out and renames into place the part `stream` has open, on `worker`
-    /// when a compiler thread does it.
-    fn commit(&self, stream: &mut Stream, worker: Option<&WorkerBoard>) {
+    /// when a compiler thread does it. Returns its number, for [`Job::committed`].
+    fn commit(&self, stream: &mut Stream, worker: Option<&WorkerBoard>) -> Option<u32> {
+        if self.board.cancelled() {
+            return None;
+        }
         // Part 0 is written even with no region in it: its presence says the image
         // is cached, and a run reads parts only up to the first one missing.
         if stream.open.is_none() && stream.first == Some(0) && !self.open(stream) {
-            return;
+            return None;
         }
-        let Some(part) = stream.open.take() else {
-            return;
-        };
+        let part = stream.open.take()?;
         if let Some(worker) = worker {
             worker.set(Activity::Committing);
         }
@@ -325,22 +351,36 @@ impl Job<'_> {
             .map_err(|e| e.to_string())
             .and_then(|written| {
                 drop(written);
+                if self.board.cancelled() {
+                    return Err("cancelled".into());
+                }
                 part.file.commit().map_err(|e| e.to_string())
             });
         match committed {
             Ok(()) => {
                 stream.written += 1;
-                warm(&self.layout.part(&self.id, number));
-                self.progress.committed(self.board, number == 0);
+                Some(number)
             }
-            Err(e) => stream.error = Some(e),
+            Err(e) => {
+                stream.error = Some(e);
+                None
+            }
+        }
+    }
+
+    /// Warms the part [`Job::commit`] returned, if any, and reports it.
+    fn committed(&self, part: Option<u32>) {
+        if let Some(number) = part {
+            warm(&self.layout.part(&self.id, number));
+            self.progress.committed(self.board, number == 0);
         }
     }
 
     /// The last hot region is written: commit part 0, so runs can use it now.
     fn hot_done(&self, worker: Option<&WorkerBoard>) {
         if self.hot_left.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.commit(&mut self.stream(true), worker);
+            let committed = self.commit(&mut self.stream(true), worker);
+            self.committed(committed);
         }
     }
 
@@ -351,13 +391,15 @@ impl Job<'_> {
         let mut error = None;
         for (index, stream) in self.streams.iter().enumerate() {
             let mut stream = stream.lock().unwrap_or_else(|e| e.into_inner());
-            self.commit(&mut stream, None);
+            let committed = self.commit(&mut stream, None);
+            self.committed(committed);
             parts += stream.written;
             if let Some(e) = stream.error.take() {
                 error = Some(e);
             }
             // A complete build replaces every cold part an earlier one left.
             if index == 1
+                && !self.board.cancelled()
                 && !self.hot_only
                 && regions + refused == self.plan.len()
                 && error.is_none()
@@ -451,7 +493,10 @@ fn prepare<'a>(
         false => Names::default(),
     };
     progress.discovered(entries.order.len(), &entries.by_source());
-    let (plan, hot) = plan(vm, &entries, progress);
+    let (plan, hot) = plan(vm, &entries, options.threads, progress, board);
+    if board.cancelled() {
+        return Err(Outcome::Skipped("cancelled"));
+    }
     progress.planned(plan.len(), hot);
     layout.prune();
     Ok(Job {
@@ -491,41 +536,89 @@ struct Planned {
 /// Selects a region for each entry in order, skipping an entry an earlier region
 /// already declared as a resume point: the run-time cache finds it there. Returns
 /// the plan and how many of its regions are hot.
-fn plan(vm: &Vm, entries: &Entries, progress: &ImageBoard) -> (Vec<Planned>, usize) {
+fn plan(
+    vm: &Vm,
+    entries: &Entries,
+    threads: usize,
+    progress: &ImageBoard,
+    board: &Board,
+) -> (Vec<Planned>, usize) {
     let mut covered = std::collections::HashSet::new();
     let mut out = Vec::new();
     let mut hot = 0;
-    for (n, &pc) in entries.order.iter().enumerate() {
-        progress.examining(n + 1, pc, out.len());
-        if covered.contains(&pc) {
-            continue;
+    for first in (0..entries.order.len()).step_by(PLAN_BATCH) {
+        if board.cancelled() {
+            break;
         }
-        let Some((region, bytes)) = vm.program.lift_region(pc) else {
-            continue;
-        };
-        let range = &region.range;
-        let lo = entries.declared.partition_point(|&a| a < range.start);
-        let hi = entries.declared.partition_point(|&a| a < range.end);
-        let mut resume_points: Vec<u64> = entries.declared[lo..hi]
-            .iter()
-            .copied()
-            .filter(|&a| region.covers(a))
+        let last = entries.order.len().min(first + PLAN_BATCH);
+        let batch: Vec<usize> = (first..last)
+            .filter(|&n| !covered.contains(&entries.order[n]))
             .collect();
-        resume_points.push(pc);
-        resume_points.sort_unstable();
-        resume_points.dedup();
-        covered.extend(resume_points.iter().copied());
-        out.push(Planned {
-            region,
-            source: entries.sources[n],
-            bytes,
-            resume_points,
-        });
-        if n < entries.hot {
-            hot = out.len();
+        for (n, region) in batch.iter().zip(select(vm, entries, &batch, threads)) {
+            let n = *n;
+            let pc = entries.order[n];
+            progress.examining(n + 1, pc, out.len());
+            if covered.contains(&pc) {
+                continue;
+            }
+            let Some((region, bytes)) = region else {
+                continue;
+            };
+            let range = &region.range;
+            let lo = entries.declared.partition_point(|&a| a < range.start);
+            let hi = entries.declared.partition_point(|&a| a < range.end);
+            let mut resume_points: Vec<u64> = entries.declared[lo..hi]
+                .iter()
+                .copied()
+                .filter(|&a| region.covers(a))
+                .collect();
+            resume_points.push(pc);
+            resume_points.sort_unstable();
+            resume_points.dedup();
+            covered.extend(resume_points.iter().copied());
+            out.push(Planned {
+                region,
+                source: entries.sources[n],
+                bytes,
+                resume_points,
+            });
+            if n < entries.hot {
+                hot = out.len();
+            }
         }
     }
     (out, hot)
+}
+
+/// The region at each entry of `batch`, in its order, with the region's code.
+fn select(
+    vm: &Vm,
+    entries: &Entries,
+    batch: &[usize],
+    threads: usize,
+) -> Vec<Option<(crate::region::Region, Vec<u8>)>> {
+    let share = batch.len().div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|scope| {
+        let shares: Vec<_> = batch
+            .chunks(share)
+            .map(|share| {
+                scope.spawn(move || {
+                    share
+                        .iter()
+                        .map(|&n| vm.program.lift_region(entries.order[n]))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        shares
+            .into_iter()
+            .flat_map(|share| {
+                share
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
 }
 
 /// Compiles every planned region of `jobs` on `options.threads` threads: every
@@ -571,11 +664,18 @@ fn compile(vm: &Vm, jobs: &[&Job<'_>], options: &Options, board: &Board) {
                     progress,
                 };
                 while let Some(next) = queue.take(&worker) {
+                    if board.cancelled() {
+                        queue.give(next.cost);
+                        break;
+                    }
                     let job = jobs[next.job];
                     let hot = next.region < job.hot;
                     let written = next.code.is_some_and(|code| {
                         progress.set(Activity::Compiling);
                         let object = worker.compile(code);
+                        if board.cancelled() {
+                            return false;
+                        }
                         progress.set(Activity::Writing);
                         object.is_some_and(|object| job.write(hot, &object, progress))
                     });
@@ -627,6 +727,9 @@ impl Queue<'_> {
     /// once nothing else is left this thread waits for room.
     fn take(&self, worker: &Worker<'_, '_>) -> Option<Lifted> {
         loop {
+            if self.board.cancelled() {
+                return None;
+            }
             if past(self.deadline) {
                 self.board.deadline_reached();
                 return None;
@@ -867,6 +970,24 @@ mod tests {
         let parts = super::super::open(&layout, &id, &config, 0).expect("an empty part loads");
         assert_eq!(parts.len(), 1);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cancelling_an_open_part_preserves_the_previous_cache() {
+        let base = std::env::temp_dir().join(format!("aot-cancel-{}", std::process::id()));
+        let layout = Layout::new(base.clone());
+        let report = ImageReport::default();
+        let board = Board::new("image", false);
+        let job = empty_job(&layout, &report, &board, 0);
+        let path = layout.image(&job.id);
+        std::fs::write(&path, b"previous").unwrap();
+        assert!(job.open(&mut job.stream(true)));
+        board.cancel();
+        job.hot_done(None);
+        drop(job);
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        assert!(super::super::store::try_lock(&path).unwrap().is_some());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

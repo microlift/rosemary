@@ -31,7 +31,10 @@ fn every_descriptor_points_at_tlv_get_addr_with_its_image_s_key() {
         skip!("cannot build x86_64 fixtures")
     };
     let program = rosemary::Program::load_executable(&path, &[]).expect("the fixture links");
-    let registered = rosemary::tls::register(&program.report, rosemary::exec::Engine::Emulated);
+    let registered = rosemary::tls::register(
+        &program.report,
+        rosemary::exec::Engine::Emulated(rosemary::guest::arch()),
+    );
 
     let mut seen = 0;
     for image in &program.report.images {

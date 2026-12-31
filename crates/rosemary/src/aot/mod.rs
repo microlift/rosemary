@@ -15,6 +15,8 @@ pub mod profile;
 pub mod progress;
 pub mod resolve;
 pub mod spawn;
+#[cfg(target_os = "macos")]
+pub mod status;
 pub mod store;
 pub mod tui;
 
@@ -27,6 +29,7 @@ use microlift::core::fingerprint::StableHasher;
 use microlift::runtime::image::{LoadedRegion, MappedImage};
 
 use crate::cache::Tier;
+use crate::guest::{Guest, with_guest};
 
 /// Where the cache lives; `0`, `off` or empty disables it.
 pub const CACHE_ENV: &str = "ROSEMARY_AOT_CACHE";
@@ -70,6 +73,8 @@ pub fn machine() -> &'static str {
 pub fn config() -> &'static str {
     static CONFIG: LazyLock<String> = LazyLock::new(|| {
         let mut hasher = StableHasher::new();
+        // A universal image is one file for every processor it was built for.
+        hasher.str(&format!("{:?}", crate::guest::arch()));
         let lifter = crate::program::lifter_config_base().codegen_fingerprint();
         hasher.str(&format!("{lifter:016x}"));
         if let Ok(isa) = crate::jit::region_isa(Tier::Final) {
@@ -329,7 +334,7 @@ fn usable(config: &LifterConfig, region: &LoadedRegion, moved: u64) -> bool {
 /// The file holding the image a report names at `path`: `path` itself, except for
 /// the C++ runtime, which is loaded under Apple's install names from a base.
 pub fn image_file(path: &str) -> PathBuf {
-    crate::cxxlib::file_of(crate::cxxlib::Flavor::Intel, path).unwrap_or_else(|| path.into())
+    crate::cxxlib::file_of(crate::guest::arch().into(), path).unwrap_or_else(|| path.into())
 }
 
 /// Whether the code `memory` holds for `report` is the code in `bytes`, the file
@@ -342,7 +347,8 @@ pub fn matches_file<M: machish::memory::AddressSpace + ?Sized>(
     report: &machish::report::ImageReport,
     bytes: &[u8],
 ) -> bool {
-    let Ok(thin) = machish::fat::select(bytes, &machish::spec::arch::X86_64) else {
+    let thin = with_guest!(C => machish::fat::select(bytes, &C::SPEC));
+    let Ok(thin) = thin else {
         return false;
     };
     report

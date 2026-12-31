@@ -61,6 +61,14 @@ pub enum GuestArch {
 }
 
 impl GuestArch {
+    /// The architecture as this runtime's options and files spell it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            GuestArch::X86_64 => "x86-64",
+            GuestArch::Arm64 => "arm64",
+        }
+    }
+
     /// `hw.machine`, which is what `uname -m` prints.
     fn machine(self) -> &'static str {
         match self {
@@ -143,12 +151,13 @@ fn reports_translation(value: Option<&std::ffi::OsStr>) -> bool {
 ///
 /// Only Apple silicon has Rosetta, so an Intel Mac answers `ENOENT`; a program
 /// reads that as "native x86-64". An arm64 host is Apple silicon, where
-/// a native process reads 0. A translated guest reads 1 on every host, because
-/// that is what an x86-64 binary sees on the only Macs that translate.
+/// a native process reads 0, as an arm64 guest does on every host. A translated guest
+/// reads 1 on every host, because that is what an x86-64 binary sees on the only Macs
+/// that translate.
 fn proc_translated() -> Option<u32> {
     match is_translated() {
         true => Some(1),
-        false if cfg!(target_arch = "aarch64") => Some(0),
+        false if cfg!(target_arch = "aarch64") || guest_arch() == GuestArch::Arm64 => Some(0),
         false => None,
     }
 }

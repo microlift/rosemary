@@ -10,7 +10,8 @@
     tools/x86bench/x86bench.py codegen [--fex DIR] [--rosetta] [-k GLOB]... [-o out.json]
 
 See README.md beside this file. Engines are `rosetta`, `native`, `rosemary`,
-`rosemary-final` and `rosemary-aot`, or a variant of one:
+`rosemary-final`, `rosemary-aot`, `rosemary-arm64` and `rosemary-arm64-final`,
+or a variant of one:
 
     -e NAME=BASE[,VAR=VALUE...][,rosemary=PATH]
 
@@ -53,6 +54,9 @@ BASE_ENGINES = {
     "rosemary": {"kind": "rosemary", "env": dict(ROSEMARY_BASE_ENV)},
     "rosemary-final": {"kind": "rosemary", "env": dict(ROSEMARY_BASE_ENV, ROSEMARY_NO_JIT_TIERS="1")},
     "rosemary-aot": {"kind": "rosemary-aot", "env": {"ROSEMARY_AOT_BACKGROUND": "0"}},
+    # The arm64 build of the kernels, emulated. Compare with `native`.
+    "rosemary-arm64": {"kind": "rosemary-arm64", "env": dict(ROSEMARY_BASE_ENV)},
+    "rosemary-arm64-final": {"kind": "rosemary-arm64", "env": dict(ROSEMARY_BASE_ENV, ROSEMARY_NO_JIT_TIERS="1")},
 }
 # Variables that change what a run measures; any set in the caller's environment
 # is reported, since it silently applies to every Rosemary engine.
@@ -86,7 +90,16 @@ class Engine:
             if x86_binary == BIN_X86:
                 return [BIN_ARM] + argv[1:]
             return ["arch", "-arm64e"] + argv if is_universal(argv[0]) else None
+        if self.kind == "rosemary-arm64":
+            if x86_binary == BIN_X86:
+                argv = [BIN_ARM] + argv[1:]
+            elif not is_universal(argv[0]):
+                return None
+            return [self.rosemary, "run", "--emulated=arm64"] + argv
         return [self.rosemary, "run", "--emulated"] + argv
+
+    def arch(self):
+        return "arm64" if self.kind in ("native", "rosemary-arm64") else "x86_64"
 
     def environ(self):
         e = dict(os.environ)
@@ -365,7 +378,7 @@ def cmd_run(args):
         subprocess.run(e.command([BIN_X86, "run", "noop"], BIN_X86), stdin=subprocess.DEVNULL,
                        capture_output=True, env=e.environ())
     raw = {k["name"]: {e.name: [] for e in engines} for k in kernels}
-    total = sum(("arm64" if e.kind == "native" else "x86_64") in k["arches"] for k in kernels for e in engines) \
+    total = sum(e.arch() in k["arches"] for k in kernels for e in engines) \
         * args.runs
     done = 0
     for r in range(args.runs):
@@ -374,7 +387,7 @@ def cmd_run(args):
             # work) does not always favour the same engine.
             order = engines[r % len(engines):] + engines[:r % len(engines)]
             for e in order:
-                if ("arm64" if e.kind == "native" else "x86_64") not in k["arches"]:
+                if e.arch() not in k["arches"]:
                     continue
                 res = run_kernel(e, k, args.scale, args.reps, args.timeout)
                 raw[k["name"]][e.name].append(res)

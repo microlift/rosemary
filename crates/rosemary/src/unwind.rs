@@ -3,6 +3,7 @@ use machish::image::lsda::{CallSite, Lsda, LsdaMemory};
 use microlift::arch::x86_64::context::RegisterContext;
 
 use crate::abi::{AbiError, GuestMemory, Result};
+use crate::guest::GuestContext;
 use crate::shims::bind;
 use crate::vm::Vm;
 
@@ -636,9 +637,10 @@ fn pad_of(outcome: Outcome) -> Option<u64> {
 /// Host memory, which the identity mapping makes guest-addressable.
 pub fn allocate_exception(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     _mem: &mut dyn GuestMemory,
 ) -> Result<()> {
+    let ctx = ctx.require_x86_64(symbol)?;
     let size = ctx.rdi;
     let total = size.checked_add(HEADER_SIZE).ok_or(AbiError::Refused {
         symbol: symbol.to_string(),
@@ -659,10 +661,11 @@ pub fn allocate_exception(
 
 /// `void __cxa_free_exception(void *)`
 pub fn free_exception(
-    _symbol: &str,
-    ctx: &mut RegisterContext,
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
     _mem: &mut dyn GuestMemory,
 ) -> Result<()> {
+    let ctx = ctx.require_x86_64(symbol)?;
     let object = ctx.rdi;
     if object >= HEADER_SIZE {
         // SAFETY: the guest hands back exactly what `allocate_exception`
@@ -676,7 +679,8 @@ pub fn free_exception(
 ///
 /// Never returns to its caller: on success `ctx` has been moved to the first
 /// landing pad of the unwind.
-pub fn throw(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+pub fn throw(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let ctx = ctx.require_x86_64(symbol)?;
     let vm = current_vm(symbol)?;
     let state = crate::thread::current().ok_or_else(|| AbiError::Refused {
         symbol: symbol.to_string(),
@@ -725,7 +729,8 @@ pub fn throw(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory)
 }
 
 /// `void _Unwind_Resume(_Unwind_Exception *)`
-pub fn resume(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+pub fn resume(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let ctx = ctx.require_x86_64(symbol)?;
     let vm = current_vm(symbol)?;
     let state = crate::thread::current().ok_or_else(|| AbiError::Refused {
         symbol: symbol.to_string(),
@@ -754,9 +759,10 @@ pub fn resume(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory
 /// `void *__cxa_begin_catch(_Unwind_Exception *)`
 pub fn begin_catch(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
+    let ctx = ctx.require_x86_64(symbol)?;
     let header = ctx.rdi;
     let mut record = ExceptionHeader::read(header, mem).ok_or(AbiError::Memory {
         symbol: symbol.to_string(),
@@ -778,7 +784,8 @@ pub fn begin_catch(
 }
 
 /// `void __cxa_rethrow()`
-pub fn rethrow(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+pub fn rethrow(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let ctx = ctx.require_x86_64(symbol)?;
     let vm = current_vm(symbol)?;
     let state = crate::thread::current().ok_or_else(|| AbiError::Refused {
         symbol: symbol.to_string(),
@@ -815,7 +822,12 @@ pub fn rethrow(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemor
 }
 
 /// `void __cxa_end_catch()`
-pub fn end_catch(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+pub fn end_catch(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let ctx = ctx.require_x86_64(symbol)?;
     let vm = current_vm(symbol)?;
     let state = crate::thread::current().ok_or_else(|| AbiError::Refused {
         symbol: symbol.to_string(),

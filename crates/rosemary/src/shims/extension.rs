@@ -1,6 +1,5 @@
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{GuestMemory, Result};
+use crate::guest::GuestContext;
 use crate::shims::bind;
 use crate::shims::printf::VarArgs;
 
@@ -23,11 +22,11 @@ pub fn shim_for(name: &str) -> Option<Shim> {
 /// native backend's `va_list` walk.
 fn host_call_trampoline(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let addr = ctx.rdi as usize;
-    let argcount = ctx.rsi;
+    let addr = ctx.arg(0) as usize;
+    let argcount = ctx.arg(1);
     let mut tail = VarArgs::new(symbol, ctx, mem, 2);
     let args = (0..argcount)
         .map(|_| tail.next_int().map(|v| v as usize))
@@ -35,6 +34,6 @@ fn host_call_trampoline(
     // SAFETY: the extension API hands the guest host function pointers and
     // makes it responsible for calling them with a matching signature.
     let ret = unsafe { darwin::rosemary::call::call_host(addr, &args) };
-    ctx.rax = ret as u64;
+    ctx.set_ret(ret as u64);
     Ok(())
 }

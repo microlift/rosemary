@@ -2,11 +2,8 @@
 use darwin::ipcname;
 use machish::resolve::SyntheticDylib;
 
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{GuestMemory, Result};
-
-use super::set_int_return;
+use crate::guest::GuestContext;
 
 /// `int open(const char *path, int flags, unsigned mode)`, as the guest's own `open`
 /// with the ellipsis spelled out.
@@ -347,11 +344,11 @@ pub(crate) fn host_substitute(name: &str) -> Option<u64> {
 }
 
 /// `int fcntl(int fd, int cmd, ...)`
-pub fn fcntl(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
-    let fd = ctx.rdi as i32;
-    let cmd = ctx.rsi as i32;
+pub fn fcntl(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let fd = ctx.arg(0) as i32;
+    let cmd = ctx.arg(1) as i32;
     let arg = if takes_third_argument(cmd) {
-        ctx.rdx
+        ctx.variadic_arg(2, 2, symbol, mem)?
     } else {
         0
     };
@@ -361,7 +358,7 @@ pub fn fcntl(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemor
     // take no third argument are passed a zero rather than whatever the guest
     // last left in `rdx`, which is the same care `ioctl` takes for `IOC_VOID`.
     let rc = unsafe { host_fcntl(fd, cmd, arg as usize) };
-    set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 

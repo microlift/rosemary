@@ -535,6 +535,7 @@ static EIGHT_INTS: FunctionAbi = FunctionAbi {
         T::SignedDoubleword,
     ],
     variadic: false,
+    named: None,
 };
 
 unsafe extern "C" fn twelve_ints_two_doubles(
@@ -584,6 +585,7 @@ static TWELVE_INTS: FunctionAbi = FunctionAbi {
         T::DoublePrecisionFp,
     ],
     variadic: false,
+    named: None,
 };
 
 #[test]
@@ -653,6 +655,7 @@ static NARROW_TAIL_4_4_8: FunctionAbi = FunctionAbi {
         T::Pointer,
     ],
     variadic: false,
+    named: None,
 };
 
 /// One narrow argument past the eighth and nothing after it -
@@ -695,6 +698,7 @@ static NARROW_TAIL_4: FunctionAbi = FunctionAbi {
         T::SignedWord,
     ],
     variadic: false,
+    named: None,
 };
 
 #[test]
@@ -805,6 +809,7 @@ static THIRTEEN_INTS: FunctionAbi = FunctionAbi {
         T::SignedDoubleword,
     ],
     variadic: false,
+    named: None,
 };
 
 #[test]
@@ -870,6 +875,7 @@ fn an_overflow_too_wide_to_place_is_still_refused_by_name() {
             T::SignedDoubleword,
         ],
         variadic: false,
+        named: None,
     };
     assert!(!marshal::is_marshallable(&ADJACENT_NARROWS_TOO_LONG));
 }

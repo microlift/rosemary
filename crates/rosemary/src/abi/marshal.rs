@@ -1,11 +1,10 @@
-use iced_x86::Register;
+use crate::guest::{self, Arch, GuestContext, MAX_INT_ARGS};
+use microlift::core::abi::StackArgs;
+pub use microlift::core::aggregate::Layout;
+use microlift::core::aggregate::{ELLIPSIS, Place, Where};
 
-use microlift::arch::x86_64::abi::x86_reg;
-use microlift::arch::x86_64::context::RegisterContext;
-use microlift::core::abi::{ArgLocation, GuestReg};
-
-use super::aggregate::{Eightbyte, GuestClass, Shape};
-use super::{AbiError, ArgType, FunctionAbi, GuestMemory, Result, guest_call_abi_ref};
+use super::aggregate::Shape;
+use super::{AbiError, ArgType, FunctionAbi, GuestMemory, Result};
 
 #[cfg(not(windows))]
 #[path = "marshal/classes.rs"]
@@ -19,11 +18,25 @@ pub fn is_marshallable(abi: &FunctionAbi) -> bool {
     if abi.variadic {
         return false;
     }
-    let Some(placed) = guest_call_abi_ref().place_args(abi.types) else {
-        return false;
-    };
     let ret = abi.types.first().copied().unwrap_or(ArgType::None);
-    host::places(placed.iter().map(|(ty, _)| *ty), ret)
+    host::places(abi.types.iter().skip(1).copied(), ret)
+}
+
+/// Where the guest's convention puts the arguments and result of a call, for a return
+/// shape followed by the parameters'. `None` for a shape it has no rule for here.
+pub fn guest_layout(shapes: &[Shape]) -> Option<Layout> {
+    match guest::arch() {
+        Arch::X86_64 => Some(Layout::sysv_amd64(shapes)),
+        // Apple's variant, which packs the arguments it leaves on the stack.
+        Arch::Arm64 => Layout::aapcs64(shapes, StackArgs::NATURAL),
+    }
+}
+
+fn layout_of(symbol: &str, shapes: &[Shape]) -> Result<Layout> {
+    guest_layout(shapes).ok_or_else(|| AbiError::Unmarshallable {
+        symbol: symbol.to_string(),
+        reason: "the guest ABI cannot place its arguments",
+    })
 }
 
 /// Call `host` with the arguments `ctx` holds, and write the result back.
@@ -31,7 +44,7 @@ pub fn call(
     symbol: &str,
     abi: &FunctionAbi,
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &dyn GuestMemory,
 ) -> Result<()> {
     call_with(symbol, abi, host, ctx, mem, &super::NoCallbacks)
@@ -42,18 +55,29 @@ pub fn call_with(
     symbol: &str,
     abi: &FunctionAbi,
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &dyn GuestMemory,
     callbacks: &dyn super::Callbacks,
 ) -> Result<()> {
-    call_types(
-        symbol,
-        abi.types,
-        host,
-        ctx,
-        mem,
-        &ForCallbacks { abi, callbacks },
-    )
+    let convert = ForCallbacks { abi, callbacks };
+    if !has_anonymous_arguments(abi) {
+        return call_types(symbol, abi.types, host, ctx, mem, &convert);
+    }
+    let shapes = scalars(abi.types);
+    let mut described = shapes.clone();
+    described.insert(1 + usize::from(abi.named.unwrap_or_default()), ELLIPSIS);
+    let layout = layout_of(symbol, &described)?;
+    call_scalars(symbol, &shapes, &layout, host, ctx, mem, &convert)
+}
+
+/// Whether the guest passes some arguments of `abi` as only anonymous ones are, so
+/// that its types alone do not say where they are.
+pub fn has_anonymous_arguments(abi: &FunctionAbi) -> bool {
+    abi.named.is_some() && guest::arch() == Arch::Arm64
+}
+
+fn scalars(types: &[ArgType]) -> Vec<Shape> {
+    types.iter().copied().map(Shape::Scalar).collect()
 }
 
 /// What a value means on the other side of the seam.
@@ -101,61 +125,51 @@ pub fn call_types(
     symbol: &str,
     types: &[ArgType],
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &dyn GuestMemory,
     convert: &dyn Convert,
 ) -> Result<()> {
-    let interruptible = super::INTERRUPTIBLE.contains(&symbol.strip_prefix('_').unwrap_or(symbol));
     if let Some(result) = register_call(
         symbol,
         types.iter().copied().map(Some),
         host,
         ctx,
         convert,
-        interruptible,
+        is_interruptible(symbol),
     ) {
         return result;
     }
-    let guest = guest_call_abi_ref();
-    let placed = guest
-        .place_args(types)
-        .ok_or_else(|| AbiError::Unmarshallable {
-            symbol: symbol.to_string(),
-            reason: "the guest ABI cannot place its arguments",
-        })?;
+    let shapes = scalars(types);
+    let layout = layout_of(symbol, &shapes)?;
+    call_scalars(symbol, &shapes, &layout, host, ctx, mem, convert)
+}
 
-    // Collected first, so a memory failure on the last stack argument still
-    // leaves the guest context untouched.
-    let mut arguments = host::Arguments::new();
-    for (index, (ty, loc)) in placed.iter().enumerate() {
-        // A pointer that means something different on the far side - a guest
-        // function address the host would call as arm64, or a guest class the
-        // host runtime has never realized.
-        let raw = convert.argument(symbol, index, read_location(symbol, ctx, mem, *loc)?)?;
-        arguments.push(symbol, *ty, raw)?;
-    }
+fn is_interruptible(symbol: &str) -> bool {
+    super::INTERRUPTIBLE.contains(&symbol.trim_start_matches('_'))
+}
 
-    let ret = types.first().copied().unwrap_or(ArgType::None);
-    // Chosen after every argument is read and before anything is called, so a
-    // signature whose tail no prototype places costs a named refusal with the
-    // guest context untouched.
-    let ready = arguments.ready(symbol, !is_fp(ret))?;
-    // SAFETY: `host` is a host function address a `SymbolProvider` resolved via
-    // `dlsym`, i.e. a real native C function, of the types the table declares.
-    let call = || unsafe { ready.scalar(host, ret) };
-    let raw = if interruptible {
-        crate::siginfo::during_host_call(call)
-    } else {
-        call()
-    };
-    match ret {
-        // Only the low 32 bits of xmm0 are architecturally defined for a
-        // float return; zeroing the rest is the tidier of two legal answers.
-        ArgType::SinglePrecisionFp => ctx.xmm[0] = [raw & u64::from(u32::MAX), 0],
-        ArgType::DoublePrecisionFp => ctx.xmm[0] = [raw, 0],
-        ArgType::None => {}
-        _ => ctx.rax = int_ret(ret, convert.result(raw)),
-    }
+/// Call `host` with arguments placed by `layout`, none of which are aggregates.
+fn call_scalars(
+    symbol: &str,
+    shapes: &[Shape],
+    layout: &Layout,
+    host: u64,
+    ctx: &mut dyn GuestContext,
+    mem: &dyn GuestMemory,
+    convert: &dyn Convert,
+) -> Result<()> {
+    let interruptible = is_interruptible(symbol);
+    let returned = perform(
+        symbol,
+        shapes,
+        layout,
+        host,
+        ctx,
+        mem,
+        convert,
+        interruptible,
+    )?;
+    write_scalar(ctx, shapes[0].scalar(), returned.scalar, convert);
     Ok(())
 }
 
@@ -163,83 +177,12 @@ fn is_fp(ty: ArgType) -> bool {
     matches!(ty, ArgType::SinglePrecisionFp | ArgType::DoublePrecisionFp)
 }
 
-/// The raw 64 bits the guest left at `loc`.
-fn read_location(
-    symbol: &str,
-    ctx: &RegisterContext,
-    mem: &dyn GuestMemory,
-    loc: ArgLocation,
-) -> Result<u64> {
-    match loc {
-        ArgLocation::IntReg(reg) => int_reg(symbol, ctx, reg),
-        ArgLocation::FpReg(i) => {
-            ctx.xmm
-                .get(usize::from(i))
-                .map(|x| x[0])
-                .ok_or_else(|| AbiError::Unmarshallable {
-                    symbol: symbol.to_string(),
-                    reason: "vector argument register out of range",
-                })
-        }
-        // See the module note: `rsp` is the pre-`CALL` value at an import exit,
-        // which is the base these offsets are measured from.
-        ArgLocation::Stack(off) => mem.read_u64(
-            ctx.rsp
-                .wrapping_add(stack_base())
-                .wrapping_add(u64::from(off)),
-            symbol,
-        ),
-    }
-}
-
-/// Where the guest's outgoing stack arguments begin, relative to `rsp`.
-///
-/// Reading the wrong one does not fault.
-fn stack_base() -> u64 {
-    match crate::thread::current() {
-        Some(state) if state.entered_by_jump() => 8,
-        _ => 0,
-    }
-}
-
-/// Resolve a [`GuestReg`] to the field of the context that holds it.
-///
-/// A `GuestReg` payload *is* an `iced_x86::Register` discriminant, so this goes
-/// through microlift's own accessor rather than matching raw numbers - the
-/// numbering is iced's to change.
-fn int_reg(symbol: &str, ctx: &RegisterContext, reg: GuestReg) -> Result<u64> {
-    let unsupported = || AbiError::Unmarshallable {
-        symbol: symbol.to_string(),
-        reason: "argument in a register the context does not model",
-    };
-    let reg = x86_reg(reg).map_err(|_| unsupported())?;
-    Ok(match reg {
-        Register::RAX => ctx.rax,
-        Register::RCX => ctx.rcx,
-        Register::RDX => ctx.rdx,
-        Register::RBX => ctx.rbx,
-        Register::RSP => ctx.rsp,
-        Register::RBP => ctx.rbp,
-        Register::RSI => ctx.rsi,
-        Register::RDI => ctx.rdi,
-        Register::R8 => ctx.r8,
-        Register::R9 => ctx.r9,
-        Register::R10 => ctx.r10,
-        Register::R11 => ctx.r11,
-        Register::R12 => ctx.r12,
-        Register::R13 => ctx.r13,
-        Register::R14 => ctx.r14,
-        Register::R15 => ctx.r15,
-        _ => return Err(unsupported()),
-    })
-}
-
 /// Narrow the guest's 64-bit register down to the declared argument type, then widen it
 /// back the way the host expects to receive it.
 ///
 /// Apple's arm64 ABI makes the *caller* extend arguments narrower than 32 bits, so this
 /// is not cosmetic.
-fn int_arg(ty: ArgType, raw: u64) -> u64 {
+pub(crate) fn int_arg(ty: ArgType, raw: u64) -> u64 {
     match ty {
         ArgType::SignedByte => raw as u8 as i8 as i64 as u64,
         ArgType::UnsignedByte => u64::from(raw as u8),
@@ -260,10 +203,10 @@ fn fp_arg(ty: ArgType, raw: u64) -> f64 {
     }
 }
 
-/// What the guest should find in `rax`.
+/// What the guest should find in its integer result register.
 ///
-/// x86-64 leaves only the declared width defined (a function returning `int` defines
-/// `eax`), and the host leaves only the declared width defined in `x0`.
+/// Either host leaves only the declared width defined there, and Apple's arm64 ABI has
+/// the *callee* extend a result narrower than 32 bits.
 fn int_ret(ty: ArgType, raw: u64) -> u64 {
     int_arg(ty, raw)
 }
@@ -271,6 +214,7 @@ fn int_ret(ty: ArgType, raw: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use microlift::arch::x86_64::context::RegisterContext;
 
     #[test]
     fn narrow_integer_arguments_are_extended_by_signedness() {
@@ -360,32 +304,25 @@ mod tests {
 /// The most bytes an indirectly-returned aggregate may occupy.
 const MAX_INDIRECT: usize = 256;
 
-pub use microlift::core::aggregate::Layout;
-use microlift::core::aggregate::{Place, Where};
-
 /// The bytes the guest left for one aggregate argument.
 fn read_aggregate(
     symbol: &str,
-    ctx: &RegisterContext,
+    ctx: &dyn GuestContext,
     mem: &dyn GuestMemory,
     place: &Place,
     size: usize,
 ) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; size.next_multiple_of(8)];
-    match place {
-        Place::Memory { offset, .. } => {
-            let at = ctx.rsp.wrapping_add(stack_base()).wrapping_add(*offset);
-            mem.read(at, &mut buf[..size])
-                .map_err(|_| AbiError::Memory {
-                    symbol: symbol.to_string(),
-                    addr: at,
-                })?;
-        }
-        Place::Parts(parts) => {
-            for (i, w) in parts.iter().enumerate() {
+    let at = match place {
+        Place::Memory { offset, .. } => ctx.stack_args().wrapping_add(*offset),
+        Place::Pointer(w) => read_where(symbol, ctx, mem, *w)?,
+        Place::Parts { at, width } => {
+            let mut buf = Vec::with_capacity(at.len() * width);
+            for w in at {
                 let word = read_where(symbol, ctx, mem, *w)?;
-                buf[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+                buf.extend_from_slice(&word.to_le_bytes()[..*width]);
             }
+            buf.truncate(size);
+            return Ok(buf);
         }
         Place::Scalar(_) => {
             return Err(AbiError::Unmarshallable {
@@ -393,19 +330,77 @@ fn read_aggregate(
                 reason: "an aggregate placed as a scalar",
             });
         }
-    }
-    buf.truncate(size);
-    Ok(buf)
+    };
+    mem.read_bytes(at, size, symbol)
 }
 
-fn read_where(symbol: &str, ctx: &RegisterContext, mem: &dyn GuestMemory, w: Where) -> Result<u64> {
+fn read_where(
+    symbol: &str,
+    ctx: &dyn GuestContext,
+    mem: &dyn GuestMemory,
+    w: Where,
+) -> Result<u64> {
     Ok(match w {
-        Where::Int(i) => [ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx, ctx.r8, ctx.r9][i],
-        Where::Sse(i) => ctx.xmm[i][0],
-        Where::Stack(off) => {
-            mem.read_u64(ctx.rsp.wrapping_add(stack_base()).wrapping_add(off), symbol)?
-        }
+        Where::Int(i) => ctx.arg(i),
+        Where::Fp(i) => ctx.fp_arg(i),
+        Where::IndirectResult => ctx.indirect_result(),
+        // A narrower argument leaves the rest of the word to whoever reads it.
+        Where::Stack(off) => mem.read_u64(ctx.stack_args().wrapping_add(off), symbol)?,
     })
+}
+
+/// The arguments of a call being serviced, for a shim whose signature the guest's
+/// convention does not simply put in registers.
+pub struct Arguments<'a> {
+    symbol: &'a str,
+    shapes: Vec<Shape>,
+    layout: Layout,
+    ctx: &'a dyn GuestContext,
+    mem: &'a dyn GuestMemory,
+}
+
+impl<'a> Arguments<'a> {
+    /// Those of a call to `symbol`, which takes `params`.
+    pub fn of(
+        symbol: &'a str,
+        params: Vec<Shape>,
+        ctx: &'a dyn GuestContext,
+        mem: &'a dyn GuestMemory,
+    ) -> Result<Self> {
+        let mut shapes = params;
+        shapes.insert(0, Shape::Scalar(ArgType::None));
+        let layout = layout_of(symbol, &shapes)?;
+        shapes.remove(0);
+        Ok(Arguments {
+            symbol,
+            shapes,
+            layout,
+            ctx,
+            mem,
+        })
+    }
+
+    /// Argument `n`, a scalar.
+    pub fn word(&self, n: usize) -> Result<u64> {
+        let Place::Scalar(at) = self.layout.places[n] else {
+            panic!("argument {n} of {} is an aggregate", self.symbol);
+        };
+        read_where(self.symbol, self.ctx, self.mem, at)
+    }
+
+    /// The bytes of argument `n`, an aggregate.
+    pub fn bytes(&self, n: usize) -> Result<Vec<u8>> {
+        let Shape::Struct(agg) = &self.shapes[n] else {
+            panic!("argument {n} of {} is a scalar", self.symbol);
+        };
+        read_aggregate(
+            self.symbol,
+            self.ctx,
+            self.mem,
+            &self.layout.places[n],
+            agg.size,
+        )
+    }
 }
 
 /// Read `width` bytes at `offset` as the scalar `ty`, zero-padded.
@@ -423,11 +418,12 @@ pub fn call_shapes(
     symbol: &str,
     shapes: &[Shape],
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     convert: &dyn Convert,
 ) -> Result<()> {
-    call_laid_out(symbol, shapes, &Layout::of(shapes), host, ctx, mem, convert)
+    let layout = layout_of(symbol, shapes)?;
+    call_laid_out(symbol, shapes, &layout, host, ctx, mem, convert, false)
 }
 
 // Both ABIs pass these arguments entirely in integer registers.
@@ -435,22 +431,21 @@ fn register_call(
     symbol: &str,
     types: impl ExactSizeIterator<Item = Option<ArgType>> + Clone,
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     convert: &dyn Convert,
     interruptible: bool,
 ) -> Option<Result<()>> {
     let mut types = types;
     let ret = types.next()??;
-    let regs = [ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx, ctx.r8, ctx.r9];
     let integer = |ty| !is_fp(ty) && !matches!(ty, ArgType::None | ArgType::VariadicList);
     // Conversion can install callbacks. Validate the full signature first.
     if (ret != ArgType::None && !integer(ret))
-        || types.len() > regs.len()
+        || types.len() > ctx.int_arg_count()
         || !types.clone().all(|ty| ty.is_some_and(integer))
     {
         return None;
     }
-    let mut args = regs;
+    let mut args = ctx.int_args();
     args[types.len()..].fill(0);
     for (index, ty) in types.flatten().enumerate() {
         let raw = match convert.argument(symbol, index, args[index]) {
@@ -463,27 +458,43 @@ fn register_call(
     Some(Ok(()))
 }
 
+/// Call `host` with every integer argument register, more than most callees read, which
+/// either convention lets them ignore.
+///
+/// # Safety
+///
+/// `host` takes at most these, and returns a word or nothing.
+#[inline]
+unsafe fn call_words(host: u64, args: [u64; MAX_INT_ARGS]) -> u64 {
+    type RegisterFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+    // SAFETY: the caller's.
+    unsafe {
+        let f: RegisterFn = core::mem::transmute(host as usize as *const ());
+        f(
+            args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
+        )
+    }
+}
+
 #[inline]
 fn invoke_registers(
     host: u64,
-    ctx: &mut RegisterContext,
-    args: [u64; 6],
+    ctx: &mut dyn GuestContext,
+    args: [u64; MAX_INT_ARGS],
     ret: ArgType,
     convert: &(impl Convert + ?Sized),
     interruptible: bool,
 ) {
-    type RegisterFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64;
-    // SAFETY: as for call_int, with no overflow or floating-point arguments.
-    let f: RegisterFn = unsafe { core::mem::transmute(host as usize as *const ()) };
-    // SAFETY: the signature was checked before converting the arguments.
-    let call = || unsafe { f(args[0], args[1], args[2], args[3], args[4], args[5]) };
+    // SAFETY: as for call_int, with no overflow or floating-point arguments, and the
+    // signature was checked before converting them.
+    let call = || unsafe { call_words(host, args) };
     let raw = if interruptible {
         crate::siginfo::during_host_call(call)
     } else {
         call()
     };
     if ret != ArgType::None {
-        ctx.rax = int_ret(ret, convert.result(raw));
+        ctx.set_ret(int_ret(ret, convert.result(raw)));
     }
 }
 
@@ -529,31 +540,54 @@ impl WordMethod {
         self,
         symbol: &str,
         host: u64,
-        ctx: &mut RegisterContext,
+        ctx: &mut dyn GuestContext,
         convert: &impl Convert,
     ) -> Result<()> {
-        let receiver = convert.argument(symbol, 0, ctx.rdi)?;
-        let mut args = [receiver, ctx.rsi, 0, 0, 0, 0];
-        for (i, value) in [ctx.rdx, ctx.rcx, ctx.r8, ctx.r9].into_iter().enumerate() {
-            if i + 2 < self.arity {
-                args[i + 2] = value;
-            }
-        }
-        invoke_registers(host, ctx, args, self.ret, convert, false);
+        let receiver = convert.argument(symbol, 0, ctx.arg(0))?;
+        let state = crate::thread::current();
+        self.call_resolved(state, host, receiver, ctx, |raw| convert.result(raw));
         Ok(())
+    }
+
+    /// Call `host` with a `receiver` already converted, and what `result` makes of its
+    /// answer.
+    #[inline]
+    pub(crate) fn call_resolved<G: GuestContext + ?Sized>(
+        self,
+        state: Option<&crate::thread::ThreadState>,
+        host: u64,
+        receiver: u64,
+        ctx: &mut G,
+        result: impl FnOnce(u64) -> u64,
+    ) {
+        // Every word method has its arguments in registers on both sides.
+        let mut args = ctx.int_args();
+        args[0] = receiver;
+        // One at a time: `fill` calls `memset`.
+        for (n, arg) in args.iter_mut().enumerate() {
+            *arg = if n < self.arity { *arg } else { 0 };
+        }
+        // SAFETY: the method's encoding was checked to take and return words.
+        let call = || unsafe { call_words(host, args) };
+        let raw = crate::siginfo::during_host_call_on(state, call);
+        if self.ret != ArgType::None {
+            ctx.set_ret(int_ret(self.ret, result(raw)));
+        }
     }
 }
 
 /// [`call_shapes`], with `layout` already worked out - by [`Layout::of`], from
 /// these same `shapes`.
+#[expect(clippy::too_many_arguments)]
 pub fn call_laid_out(
     symbol: &str,
     shapes: &[Shape],
     layout: &Layout,
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     convert: &dyn Convert,
+    interruptible: bool,
 ) -> Result<()> {
     if let Some(result) = register_call(
         symbol,
@@ -561,119 +595,131 @@ pub fn call_laid_out(
         host,
         ctx,
         convert,
-        false,
+        interruptible,
     ) {
         return result;
     }
-    static VOID: Shape = Shape::Scalar(ArgType::None);
+    let returned = perform(
+        symbol,
+        shapes,
+        layout,
+        host,
+        ctx,
+        &*mem,
+        convert,
+        interruptible,
+    )?;
+    match shapes.first() {
+        Some(Shape::Struct(agg)) => {
+            // The buffer a host returns into is larger than most aggregates.
+            let bytes = &returned.bytes[..agg.size.min(returned.bytes.len())];
+            write_aggregate(ctx, mem, symbol, &layout.result, bytes)
+        }
+        ret => {
+            write_scalar(ctx, ret.and_then(Shape::scalar), returned.scalar, convert);
+            Ok(())
+        }
+    }
+}
+
+/// What a host function returned: the bytes of an aggregate, or the bits of a scalar.
+struct Returned {
+    bytes: Vec<u8>,
+    scalar: u64,
+}
+
+/// Move the arguments across and make the call. Nothing in the guest has changed if this
+/// fails.
+#[expect(clippy::too_many_arguments)]
+fn perform(
+    symbol: &str,
+    shapes: &[Shape],
+    layout: &Layout,
+    host: u64,
+    ctx: &dyn GuestContext,
+    mem: &dyn GuestMemory,
+    convert: &dyn Convert,
+    interruptible: bool,
+) -> Result<Returned> {
     let unmarshallable = |reason: &'static str| AbiError::Unmarshallable {
         symbol: symbol.to_string(),
         reason,
     };
-    // Borrowed, not cloned: an aggregate return owns its leaves.
-    let ret = shapes.first().unwrap_or(&VOID);
     // Classified before anything is read, so an unsupported return costs a
     // diagnostic rather than a half-made call.
-    let ret_host = match ret {
-        Shape::Scalar(_) => None,
-        Shape::Struct(agg) => {
-            if agg.size > MAX_INDIRECT {
-                return Err(unmarshallable(
-                    "an aggregate return larger than this runtime buffers",
-                ));
-            }
-            Some(agg.host_class().map_err(unmarshallable)?)
+    let (scalar, class) = match shapes.first() {
+        Some(Shape::Struct(agg)) if agg.size > MAX_INDIRECT => {
+            return Err(unmarshallable(
+                "an aggregate return larger than this runtime buffers",
+            ));
         }
+        Some(Shape::Struct(agg)) => (None, Some(agg.host_class().map_err(unmarshallable)?)),
+        Some(Shape::Scalar(ty)) => (Some(*ty), None),
+        None => (Some(ArgType::None), None),
     };
+    let arguments = host::gather_args(symbol, shapes, &layout.places, ctx, mem, convert)?;
+    let ready = arguments.ready(symbol, scalar.is_some_and(|ty| !is_fp(ty)))?;
 
-    let Layout { places, sret } = layout;
-    let sret = *sret;
-
-    let arguments = host::gather_args(symbol, shapes, places, sret.is_some(), ctx, &*mem, convert)?;
-    let scalar = ret.scalar();
-    let call = arguments.ready(symbol, scalar.is_some_and(|t| !is_fp(t)))?;
-
-    // Everything that can fail has failed by here.
     // SAFETY: `host` is a native C function - a `dlsym` result or an Objective-C `IMP`
-    // the host runtime owns - and both classes come of the callee's own type encoding.
-    let (out, scalar_ret) = unsafe {
-        match ret_host {
-            Some(class) => (call.aggregate(host, class), 0),
-            None => (
-                Vec::new(),
-                call.scalar(host, scalar.unwrap_or(ArgType::None)),
-            ),
+    // the host runtime owns - of the shapes its declaration or type encoding gives.
+    let call = || unsafe {
+        match class {
+            Some(class) => Returned {
+                bytes: ready.aggregate(host, class),
+                scalar: 0,
+            },
+            None => Returned {
+                bytes: Vec::new(),
+                scalar: ready.scalar(host, scalar.unwrap_or(ArgType::None)),
+            },
         }
     };
-    write_return(ctx, mem, symbol, ret, sret, &out, scalar_ret, convert)
+    Ok(match interruptible {
+        true => crate::siginfo::during_host_call(call),
+        false => call(),
+    })
 }
 
-/// Put the result where the *guest's* convention says it goes.
-#[expect(clippy::too_many_arguments)]
-fn write_return(
-    ctx: &mut RegisterContext,
+/// Put a scalar result where the guest looks for it.
+fn write_scalar(ctx: &mut dyn GuestContext, ty: Option<ArgType>, raw: u64, convert: &dyn Convert) {
+    match ty {
+        None | Some(ArgType::None) => {}
+        // Only the low 32 bits of the register are defined for a float return;
+        // zeroing the rest is the tidier of two legal answers.
+        Some(ArgType::SinglePrecisionFp) => ctx.set_fp_ret(raw & u64::from(u32::MAX)),
+        Some(ArgType::DoublePrecisionFp) => ctx.set_fp_ret(raw),
+        Some(ty) => ctx.set_ret(int_ret(ty, convert.result(raw))),
+    }
+}
+
+/// Put an aggregate result where the *guest's* convention says it goes.
+fn write_aggregate(
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     symbol: &str,
-    ret: &Shape,
-    sret: Option<Where>,
+    place: &Place,
     bytes: &[u8],
-    scalar: u64,
-    convert: &dyn Convert,
 ) -> Result<()> {
-    let agg = match ret {
-        Shape::Scalar(ArgType::SinglePrecisionFp) => {
-            ctx.xmm[0] = [scalar & 0xffff_ffff, 0];
-            return Ok(());
-        }
-        Shape::Scalar(ArgType::DoublePrecisionFp) => {
-            ctx.xmm[0] = [scalar, 0];
-            return Ok(());
-        }
-        Shape::Scalar(ArgType::None) => return Ok(()),
-        Shape::Scalar(ty) => {
-            ctx.rax = int_ret(*ty, convert.result(scalar));
-            return Ok(());
-        }
-        Shape::Struct(agg) => agg,
-    };
-
-    match agg.guest_class() {
-        // The hidden buffer the guest allocated, whose address it passed in the
-        // first integer register and expects back in `rax`.
-        GuestClass::Memory => {
-            let Some(w) = sret else {
-                return Err(AbiError::Unmarshallable {
-                    symbol: symbol.to_string(),
-                    reason: "a memory-class return with no buffer register",
-                });
-            };
-            let dest = read_where(symbol, ctx, mem, w)?;
-            let n = bytes.len().min(agg.size);
-            mem.write(dest, &bytes[..n]).map_err(|_| AbiError::Memory {
-                symbol: symbol.to_string(),
-                addr: dest,
-            })?;
-            ctx.rax = dest;
-        }
-        GuestClass::Registers(classes) => {
-            let (mut n_int, mut n_sse) = (0usize, 0usize);
-            for (i, class) in classes.iter().enumerate() {
-                let word = leaf_bits(bytes, i * 8, 8);
-                match class {
-                    Eightbyte::Integer => {
-                        match n_int {
-                            0 => ctx.rax = word,
-                            _ => ctx.rdx = word,
-                        }
-                        n_int += 1;
-                    }
-                    Eightbyte::Sse => {
-                        ctx.xmm[n_sse] = [word, 0];
-                        n_sse += 1;
-                    }
+    match place {
+        Place::Parts { at, width } => {
+            for (i, w) in at.iter().enumerate() {
+                let word = leaf_bits(bytes, i * width, *width);
+                match w {
+                    Where::Int(n) => ctx.set_result(*n, word),
+                    Where::Fp(n) => ctx.set_vector(*n, [word, 0]),
+                    Where::Stack(_) | Where::IndirectResult => unreachable!("a result register"),
                 }
             }
+            Ok(())
         }
+        // The hidden buffer the guest allocated.
+        Place::Pointer(w) => {
+            let dest = read_where(symbol, ctx, mem, *w)?;
+            mem.write_bytes(dest, bytes, symbol)?;
+            // SysV has the address returned; AAPCS64 leaves the register undefined.
+            ctx.set_ret(dest);
+            Ok(())
+        }
+        Place::Scalar(_) | Place::Memory { .. } => unreachable!("an aggregate's result"),
     }
-    Ok(())
 }

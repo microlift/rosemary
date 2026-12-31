@@ -1,10 +1,9 @@
 use core::ffi::{c_char, c_int};
 
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{Callbacks, GuestMemory, Result};
+use crate::guest::GuestContext;
 
-use super::{bad_pointer, set_int_return};
+use super::bad_pointer;
 use crate::shims::bind;
 
 /// Byte offset of `zalloc` in a `z_stream`.
@@ -100,19 +99,19 @@ fn substitute_allocators(
 /// The version string is deliberately **not** the guest's.
 fn init_with(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
     stream_size: c_int,
     call: impl FnOnce(*mut HostStream, *const c_char) -> c_int,
 ) -> Result<()> {
-    let strm = ctx.rdi;
+    let strm = ctx.arg(0);
     if strm == 0 {
-        set_int_return(ctx, Z_STREAM_ERROR);
+        ctx.set_int_ret(Z_STREAM_ERROR);
         return Ok(());
     }
     if stream_size != Z_STREAM_SIZE {
-        set_int_return(ctx, Z_VERSION_ERROR);
+        ctx.set_int_ret(Z_VERSION_ERROR);
         return Ok(());
     }
     substitute_allocators(symbol, strm, mem, callbacks)?;
@@ -123,18 +122,18 @@ fn init_with(
     // The version string is the host library's own.
     #[cfg_attr(windows, allow(unused_unsafe))]
     let rc = unsafe { call(strm as *mut HostStream, zlibVersion()) };
-    set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 
 /// `int inflateInit_(z_streamp strm, const char *version, int stream_size)`
 pub fn inflate_init(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let size = ctx.rdx as c_int;
+    let size = ctx.arg(2) as c_int;
     init_with(symbol, ctx, mem, callbacks, size, |strm, version| unsafe {
         inflateInit_(strm, version, Z_STREAM_SIZE)
     })
@@ -143,12 +142,12 @@ pub fn inflate_init(
 /// `int inflateInit2_(z_streamp strm, int windowBits, const char *version, int stream_size)`
 pub fn inflate_init2(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let bits = ctx.rsi as c_int;
-    let size = ctx.rcx as c_int;
+    let bits = ctx.arg(1) as c_int;
+    let size = ctx.arg(3) as c_int;
     init_with(symbol, ctx, mem, callbacks, size, |strm, version| unsafe {
         inflateInit2_(strm, bits, version, Z_STREAM_SIZE)
     })
@@ -157,12 +156,12 @@ pub fn inflate_init2(
 /// `int deflateInit_(z_streamp strm, int level, const char *version, int stream_size)`
 pub fn deflate_init(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let level = ctx.rsi as c_int;
-    let size = ctx.rcx as c_int;
+    let level = ctx.arg(1) as c_int;
+    let size = ctx.arg(3) as c_int;
     init_with(symbol, ctx, mem, callbacks, size, |strm, version| unsafe {
         deflateInit_(strm, level, version, Z_STREAM_SIZE)
     })
@@ -171,16 +170,20 @@ pub fn deflate_init(
 /// `int deflateInit2_(z_streamp strm, int level, int method, int windowBits, int
 /// memLevel, int strategy, const char *version, int stream_size)`
 ///
-/// Eight arguments: six in the guest's registers, and the last two on its stack.
+/// Eight arguments, of which SysV leaves the last two on the stack.
 pub fn deflate_init2(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let (level, method) = (ctx.rsi as c_int, ctx.rdx as c_int);
-    let (bits, mem_level, strategy) = (ctx.rcx as c_int, ctx.r8 as c_int, ctx.r9 as c_int);
-    let size = stack_argument(symbol, ctx, mem, 1)? as c_int;
+    let (level, method) = (ctx.arg(1) as c_int, ctx.arg(2) as c_int);
+    let (bits, mem_level, strategy) = (
+        ctx.arg(3) as c_int,
+        ctx.arg(4) as c_int,
+        ctx.arg(5) as c_int,
+    );
+    let size = ctx.call_arg(7, symbol, mem)? as c_int;
     init_with(symbol, ctx, mem, callbacks, size, |strm, version| unsafe {
         deflateInit2_(
             strm,
@@ -193,20 +196,6 @@ pub fn deflate_init2(
             Z_STREAM_SIZE,
         )
     })
-}
-
-/// The `n`th argument the guest spilled to its stack, zero-based.
-fn stack_argument(
-    symbol: &str,
-    ctx: &RegisterContext,
-    mem: &mut dyn GuestMemory,
-    n: u64,
-) -> Result<u64> {
-    let at = ctx.rsp.wrapping_add(8 * n);
-    let mut buf = [0u8; 8];
-    mem.read(at, &mut buf)
-        .map_err(|_| bad_pointer(symbol, at))?;
-    Ok(u64::from_le_bytes(buf))
 }
 
 /// One of this module's implementations, in the shape [`crate::shims`] wants -
@@ -255,6 +244,7 @@ struct ZStream {
 #[cfg(test)]
 mod tests {
     use core::ffi::c_void;
+    use microlift::arch::x86_64::context::RegisterContext;
 
     use super::*;
 

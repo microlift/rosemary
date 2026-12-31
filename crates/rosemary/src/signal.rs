@@ -1,15 +1,12 @@
-use microlift::arch::x86_64::context::RegisterContext;
 use static_init::dynamic;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use darwin::signal::{Disposition, flag, signum};
+use darwin::signal::{Disposition, flag, flag::SA_SIGINFO, signum};
 
 use crate::abi::{AbiError, Callbacks, GuestMemory, Result};
+use crate::guest::GuestContext;
 use crate::shims::bind;
 use crate::siginfo::AltStack;
-
-/// `sa_flags` bit asking for the three-argument handler. See the module note.
-const SA_SIGINFO: u32 = 0x0040;
 
 /// The dispositions that are not addresses.
 fn is_sentinel(value: u64) -> bool {
@@ -122,7 +119,7 @@ fn say_undeliverable(signum: i32) {
     eprintln!(
         "rosemary: sigaction(signal {signum}): SA_SIGINFO handler recorded but not installed \
          - a ucontext_t would need the guest's registers at an interrupted PC, which the \
-         recompiler reports only for ud2, int3 and divide errors; raised any other way, the \
+         recompiler reports only for an instruction that traps; raised any other way, the \
          signal keeps its previous disposition"
     );
 }
@@ -180,29 +177,60 @@ pub(crate) fn reset_if_one_shot(signum: i32, action: &Disposition) {
     }
 }
 
+/// A normal callback thunk would enter the VM at the instruction interrupted,
+/// which may still hold a runtime lock. Host handlers need no VM entry.
+fn install_async(
+    signum: i32,
+    mut action: Disposition,
+    callbacks: &dyn Callbacks,
+) -> Option<Disposition> {
+    if !(1..32).contains(&signum)
+        || is_sentinel(action.handler)
+        || !crate::siginfo::deliverable(signum)
+    {
+        return None;
+    }
+    if action.flags & SA_SIGINFO == 0 {
+        action.handler = callbacks.guest_target(action.handler)?;
+    }
+    Some(crate::siginfo::install(signum, action))
+}
+
 /// `void (*signal(int sig, void (*handler)(int)))(int)`
 pub fn signal(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     _mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let signum = ctx.rdi as u32 as i32;
-    let handler = outbound(symbol, ctx.rsi, callbacks)?;
-
+    let signum = ctx.arg(0) as u32 as i32;
+    let handler = ctx.arg(1);
     let installed = (1..32)
         .contains(&signum)
         .then(|| crate::siginfo::installed(signum));
 
-    // SAFETY: `handler` is a function pointer the host will call as arm64 -
-    // which is what `outbound` just guaranteed it is, either a thunk this
-    // runtime compiled or one of the kernel's own sentinels. The signal
-    // *number* is Darwin's, which is why this does not go straight to `libc`.
-    let previous = unsafe { darwin::signal::signal(signum, handler) };
+    // Darwin signal() installs an empty mask and restarts interrupted calls.
+    let action = Disposition {
+        handler,
+        mask: 0,
+        flags: flag::SA_RESTART,
+    };
+    let previous = if let Some(action) = install_async(signum, action, callbacks) {
+        let mut old = Disposition::default();
+        // SAFETY: install supplies the runtime's three-argument handler.
+        match unsafe { darwin::signal::sigaction(signum, Some(action), Some(&mut old)) } {
+            0 => old.handler,
+            _ => u64::MAX,
+        }
+    } else {
+        let handler = outbound(symbol, handler, callbacks)?;
+        // SAFETY: a sentinel or a host-callable handler.
+        unsafe { darwin::signal::signal(signum, handler) }
+    };
     if previous != u64::MAX {
-        note_handler(signum, ctx.rsi);
+        note_handler(signum, handler);
     }
-    ctx.rax = if previous == u64::MAX {
+    ctx.set_ret(if previous == u64::MAX {
         previous
     } else if let Some(recorded) = take_recorded(signum) {
         recorded.handler
@@ -210,19 +238,19 @@ pub fn signal(
         installed.map_or(previous, |action| action.handler)
     } else {
         inbound(previous, callbacks)
-    };
+    });
     Ok(())
 }
 
 /// `int sigaction(int sig, const struct sigaction *act, struct sigaction *oldact)`
 pub fn sigaction(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let signum = ctx.rdi as u32 as i32;
-    let (act_va, old_va) = (ctx.rsi, ctx.rdx);
+    let signum = ctx.arg(0) as u32 as i32;
+    let (act_va, old_va) = (ctx.arg(1), ctx.arg(2));
 
     // The guest's own struct is never rewritten.
     let mut act = None;
@@ -233,7 +261,7 @@ pub fn sigaction(
             symbol: symbol.to_string(),
             addr: act_va,
         })?;
-        let mut a = SigAction::from_bytes(bytes);
+        let a = SigAction::from_bytes(bytes);
         guest_handler = Some(a.handler);
         let siginfo = a.flags & SA_SIGINFO != 0 && !is_sentinel(a.handler);
         if siginfo && !crate::siginfo::deliverable(signum) {
@@ -253,23 +281,20 @@ pub fn sigaction(
                         addr: old_va,
                     })?;
             }
-            crate::shims::set_int_return(ctx, 0);
+            ctx.set_int_ret(0);
             return Ok(());
-        }
-        if !siginfo {
-            a.handler = outbound(symbol, a.handler, callbacks)?;
         }
         act = Some(a);
     }
     let installed = (1..32)
         .contains(&signum)
         .then(|| crate::siginfo::installed(signum));
-    if let Some(a) = act
-        && a.flags & SA_SIGINFO != 0
-        && !is_sentinel(a.handler)
-        && installed.is_some()
-    {
-        act = Some(crate::siginfo::install(signum, a.into()).into());
+    if let Some(a) = &mut act {
+        if let Some(action) = install_async(signum, (*a).into(), callbacks) {
+            *a = action.into();
+        } else {
+            a.handler = outbound(symbol, a.handler, callbacks)?;
+        }
     }
 
     // A query - or an ordinary installation - for a signal whose last
@@ -298,7 +323,7 @@ pub fn sigaction(
         if let (0, Some(handler)) = (rc, guest_handler) {
             note_handler(signum, handler);
         }
-        crate::shims::set_int_return(ctx, rc);
+        ctx.set_int_ret(rc);
         return Ok(());
     }
 
@@ -330,7 +355,7 @@ pub fn sigaction(
                 addr: old_va,
             })?;
     }
-    crate::shims::set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 
@@ -340,7 +365,7 @@ pub fn sigaction(
 /// own frames must not go on a stack the guest sized for its own.
 pub fn sigaltstack(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     _callbacks: &dyn Callbacks,
 ) -> Result<()> {
@@ -349,7 +374,7 @@ pub fn sigaltstack(
         symbol: symbol.to_string(),
         addr,
     };
-    let (new_va, old_va) = (ctx.rdi, ctx.rsi);
+    let (new_va, old_va) = (ctx.arg(0), ctx.arg(1));
     let mut new = None;
     if new_va != 0 {
         let mut bytes = [0u8; STACK_T_SIZE];
@@ -367,11 +392,11 @@ pub fn sigaltstack(
             reason: "an alternate signal stack outside a running guest thread",
         });
     };
-    let old = match state.signals().set_altstack(ctx.rsp, new) {
+    let old = match state.signals().set_altstack(ctx.sp(), new) {
         Ok(old) => old,
         Err(errno) => {
             darwin::errno::set(errno);
-            crate::shims::set_int_return(ctx, -1);
+            ctx.set_int_ret(-1);
             return Ok(());
         }
     };
@@ -382,14 +407,14 @@ pub fn sigaltstack(
         bytes[16..20].copy_from_slice(&old.flags.to_le_bytes());
         mem.write(old_va, &bytes).map_err(|_| unreadable(old_va))?;
     }
-    crate::shims::set_int_return(ctx, 0);
+    ctx.set_int_ret(0);
     Ok(())
 }
 
 /// `kern_return_t task_set_exception_ports(task, mask, port, behavior, flavor)`
 pub fn task_set_exception_ports(
     _symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     _mem: &mut dyn GuestMemory,
     _callbacks: &dyn Callbacks,
 ) -> Result<()> {
@@ -399,11 +424,11 @@ pub fn task_set_exception_ports(
             "rosemary: task_set_exception_ports(mask {:#x}) accepted but not honoured - a Mach \
              exception message carries this CPU's thread state for a fault inside a translation, \
              not the guest's registers",
-            ctx.rsi as u32
+            ctx.arg(1) as u32
         );
     }
     // KERN_SUCCESS. The guest asked to be told about faults and will not be.
-    ctx.rax = 0;
+    ctx.set_ret(0);
     Ok(())
 }
 
@@ -422,30 +447,29 @@ fn announce_exception_ports(symbol: &str, mask: u32) {
 /// The `..._get_exception_ports` half of the family: `task`, `host`.
 fn get_exception_ports(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     _callbacks: &dyn Callbacks,
 ) -> Result<()> {
     // `masksCnt` is the fourth parameter.
-    write_port_count(symbol, ctx.rcx, mem)?;
-    crate::shims::set_int_return(ctx, 0);
+    write_port_count(symbol, ctx.arg(3), mem)?;
+    ctx.set_int_ret(0);
     Ok(())
 }
 
 /// The `..._swap_exception_ports` half: `task`, `host`, `thread`.
 ///
-/// **Ten parameters**, which puts `masksCnt` - the seventh - past SysV AMD64's six
-/// integer registers and onto the caller's stack.
+/// Ten parameters, of which `masksCnt` is the seventh.
 fn swap_exception_ports(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     _callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    announce_exception_ports(symbol, ctx.rsi as u32);
-    let masks_count = mem.read_u64(ctx.rsp, symbol)?;
+    announce_exception_ports(symbol, ctx.arg(1) as u32);
+    let masks_count = ctx.call_arg(6, symbol, mem)?;
     write_port_count(symbol, masks_count, mem)?;
-    crate::shims::set_int_return(ctx, 0);
+    ctx.set_int_ret(0);
     Ok(())
 }
 
@@ -454,12 +478,12 @@ fn swap_exception_ports(
 /// not have used anyway.
 fn set_exception_ports(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     _mem: &mut dyn GuestMemory,
     _callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    announce_exception_ports(symbol, ctx.rsi as u32);
-    crate::shims::set_int_return(ctx, 0);
+    announce_exception_ports(symbol, ctx.arg(1) as u32);
+    ctx.set_int_ret(0);
     Ok(())
 }
 
@@ -514,6 +538,7 @@ pub fn shim_for(name: &str) -> Option<Shim> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use microlift::arch::x86_64::context::RegisterContext;
 
     /// Records what crossed, and pretends a thunk is the guest address with its
     /// top bit set - enough to tell the two directions apart in an assertion.

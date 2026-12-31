@@ -5,6 +5,7 @@
 mod why {
     pub const STAT: &str = "struct stat is laid out differently";
     pub const PASSWD: &str = "struct passwd is laid out differently";
+    pub const UTMPX: &str = "struct utmpx is laid out differently";
     pub const DIRENT: &str = "struct dirent is laid out differently";
     pub const SIGNAL: &str = "the signal numbers and sigaction layout differ";
     pub const TERMIOS: &str = "struct termios is laid out differently";
@@ -246,6 +247,12 @@ pub const NAMES: &[(&str, &str)] = &[
     ("sysctl", SYSCTL),
     ("sysctlbyname", SYSCTL),
     ("sysctlnametomib", SYSCTL),
+    ("getutxent", UTMPX),
+    ("getutxid", UTMPX),
+    ("getutxline", UTMPX),
+    ("pututxline", UTMPX),
+    ("setutxent", UTMPX),
+    ("endutxent", UTMPX),
     // `struct utsname`'s fields are 256 bytes on Darwin and 65 under glibc, so the
     // buffer the guest passes is not the size the host would fill.
     ("uname", "struct utsname has different field widths"),

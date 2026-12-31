@@ -2,10 +2,11 @@ use std::ffi::c_void;
 use std::sync::LazyLock;
 
 use coremedia::CMTime;
-use microlift::arch::x86_64::context::RegisterContext;
 
 use crate::abi::aggregate::Shape;
+use crate::abi::marshal::Arguments;
 use crate::abi::{ArgType as T, Callbacks, GuestMemory, Result};
+use crate::guest::GuestContext;
 use crate::thunk::ThunkSignature;
 
 use super::host::builtin_or_host;
@@ -24,35 +25,37 @@ unsafe fn entry<F: Copy>(symbol: &str) -> Result<F> {
     Ok(unsafe { core::mem::transmute_copy::<u64, F>(&address) })
 }
 
-/// The `n`th `CMTime` in the guest's stack argument area. The call has not
-/// pushed a return address yet, so the area starts at `rsp`.
-fn time_argument(
-    symbol: &str,
-    ctx: &RegisterContext,
-    mem: &mut dyn GuestMemory,
-    n: u64,
-) -> Result<CMTime> {
-    let at = ctx.rsp.wrapping_add(n * size_of::<CMTime>() as u64);
-    let middle = mem.read_u64(at.wrapping_add(8), symbol)?;
+/// The `n`th argument of a call, a `CMTime` passed by value.
+fn time_argument(arguments: &Arguments, n: usize) -> Result<CMTime> {
+    let bytes = arguments.bytes(n)?;
+    let (words, _) = bytes.as_chunks::<8>();
+    let [value, middle, epoch] = [0, 1, 2].map(|n| u64::from_le_bytes(words[n]));
     Ok(CMTime {
-        value: mem.read_u64(at, symbol)? as i64,
+        value: value as i64,
         timescale: middle as i32,
         flags: (middle >> 32) as u32,
-        epoch: mem.read_u64(at.wrapping_add(16), symbol)? as i64,
+        epoch: epoch as i64,
     })
+}
+
+const POINTER: Shape = Shape::Scalar(T::Pointer);
+
+fn time() -> Shape {
+    crate::abi::table::cm_time()
 }
 
 /// `OSStatus VTCompressionSessionCompleteFrames(VTCompressionSessionRef session,
 /// CMTime completeUntilPresentationTimeStamp)`
 fn complete_frames(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     // SAFETY: the declaration from VTCompressionSession.h.
     let f = unsafe { entry::<extern "C" fn(u64, CMTime) -> i32>(symbol)? };
-    let until = time_argument(symbol, ctx, mem, 0)?;
-    super::set_int_return(ctx, f(ctx.rdi, until));
+    let arguments = Arguments::of(symbol, vec![POINTER, time()], ctx, mem)?;
+    let status = f(arguments.word(0)?, time_argument(&arguments, 1)?);
+    ctx.set_int_ret(status);
     Ok(())
 }
 
@@ -60,30 +63,36 @@ fn complete_frames(
 /// CVImageBufferRef imageBuffer, CMTime presentationTimeStamp, CMTime duration,
 /// CFDictionaryRef frameProperties, void *sourceFrameRefcon, VTEncodeInfoFlags
 /// *infoFlagsOut)`
-///
-/// The two times go on the stack and take no registers, so the last three
-/// arguments are in `rdx`, `rcx` and `r8`.
-fn encode_frame(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+fn encode_frame(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
     type EncodeFrame = extern "C" fn(u64, u64, CMTime, CMTime, u64, u64, u64) -> i32;
     // SAFETY: the declaration from VTCompressionSession.h. The output callback
     // was substituted when the session was created.
     let f = unsafe { entry::<EncodeFrame>(symbol)? };
-    let pts = time_argument(symbol, ctx, mem, 0)?;
-    let duration = time_argument(symbol, ctx, mem, 1)?;
+    let shapes = vec![POINTER, POINTER, time(), time(), POINTER, POINTER, POINTER];
+    let arguments = Arguments::of(symbol, shapes, ctx, mem)?;
+    let buffer = arguments.word(1)?;
     // The encoder is the host's even with the builtin frameworks, and cannot
     // read this runtime's pixel buffers; it is handed a copy the host made.
     let copy = match crate::frameworks::using_builtin() {
         // SAFETY: the guest's buffer argument, null or an object.
-        true => unsafe { corevideo::pixel_buffer::host_copy(ctx.rsi as usize as *const c_void) },
+        true => unsafe { corevideo::pixel_buffer::host_copy(buffer as usize as *const c_void) },
         false => None,
     };
-    let image = copy.map_or(ctx.rsi, |copy| copy as usize as u64);
-    let status = f(ctx.rdi, image, pts, duration, ctx.rdx, ctx.rcx, ctx.r8);
+    let image = copy.map_or(buffer, |copy| copy as usize as u64);
+    let status = f(
+        arguments.word(0)?,
+        image,
+        time_argument(&arguments, 2)?,
+        time_argument(&arguments, 3)?,
+        arguments.word(4)?,
+        arguments.word(5)?,
+        arguments.word(6)?,
+    );
     if let Some(copy) = copy {
         // SAFETY: the reference `host_copy` returned; the encoder took its own.
         unsafe { corefoundation::api::CFRelease(copy) };
     }
-    super::set_int_return(ctx, status);
+    ctx.set_int_ret(status);
     Ok(())
 }
 
@@ -128,14 +137,14 @@ struct OutputCallbackRecord {
 /// into, so the host gets a local copy of the record with its callback thunked.
 fn decompression_session_create(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
     type SessionCreate = extern "C" fn(u64, u64, u64, u64, *const OutputCallbackRecord, u64) -> i32;
     // SAFETY: the declaration from VTDecompressionSession.h.
     let f = unsafe { entry::<SessionCreate>(symbol)? };
-    let record = match ctx.r8 {
+    let record = match ctx.arg(4) {
         0 => None,
         va => Some(OutputCallbackRecord {
             callback: callbacks.substitute_typed(
@@ -148,8 +157,15 @@ fn decompression_session_create(
     };
     // VideoToolbox copies the record during the call, so a local one suffices.
     let record_ptr = record.as_ref().map_or(core::ptr::null(), |r| r as *const _);
-    let status = f(ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx, record_ptr, ctx.r9);
-    super::set_int_return(ctx, status);
+    let status = f(
+        ctx.arg(0),
+        ctx.arg(1),
+        ctx.arg(2),
+        ctx.arg(3),
+        record_ptr,
+        ctx.arg(5),
+    );
+    ctx.set_int_ret(status);
     Ok(())
 }
 

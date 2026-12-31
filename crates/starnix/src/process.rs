@@ -310,6 +310,12 @@ pub fn detach() -> io::Result<()> {
     sys::detach()
 }
 
+/// Puts this process in the background, or restores normal scheduling where
+/// the host supports reversing that change.
+pub fn set_background(background: bool) -> io::Result<()> {
+    sys::set_background(background)
+}
+
 /// The files `pid` is using, or `None` for a process the host does not show
 /// this one. Where the host shows only this process's own, its mappings are
 /// left out.

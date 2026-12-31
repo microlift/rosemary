@@ -30,6 +30,7 @@ impl Resolver {
         for bridge in [
             crate::bridge::import_bridge(),
             crate::bridge::indirect_bridge(),
+            crate::bridge::objc_bridge(),
         ] {
             if let microlift::core::bridge::BridgeTarget::Direct(address) = bridge.target {
                 symbols.insert(bridge.symbol(), address as usize);
