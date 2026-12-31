@@ -1,7 +1,7 @@
 //! A guest and a host, each its own process as in a real session, on SDL's
 //! dummy video driver.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -9,75 +9,19 @@ use super::client::{Connection, ask};
 use super::compose::BACKGROUND;
 use super::protocol::{Message, Reply, Request};
 use super::shared::Shared;
-use super::{Config, ENV, Extent, host, socket_in};
+use super::{Extent, socket_in};
+use crate::isolated::{
+    desktop_directory as directory, launch_desktop, run_here_on_dummy_desktop,
+    run_here_on_dummy_desktop_with,
+};
 use crate::video::{self, Event, HitTestResult, Point, flags};
 use crate::{Rect, Window};
-
-/// Set for the copy of this test binary that is the desktop's host, to the
-/// directory it listens in.
-const HOST: &str = "ROSEMARY_DESKTOP_TEST_HOST";
 
 const RED: [u8; 4] = [0, 0, 0xff, 0xff];
 const BLUE: [u8; 4] = [0xff, 0, 0, 0xff];
 
-fn directory() -> PathBuf {
-    std::env::temp_dir().join(format!("rosemary-desktop-test-{}", std::process::id()))
-}
-
-/// The desktop a test's guest starts: this binary again, running only
-/// [`the_host_serves_until_its_guests_have_gone`].
-fn launch(directory: &Path, extent: Extent) -> std::io::Result<()> {
-    std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "desktop::tests::the_host_serves_until_its_guests_have_gone",
-            "--test-threads=1",
-        ])
-        .env(HOST, directory)
-        .env(ENV, extent.to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(drop)
-}
-
-/// Not a test of its own: the host half of every test below.
-#[test]
-fn the_host_serves_until_its_guests_have_gone() {
-    let Some(directory) = std::env::var_os(HOST) else {
-        return;
-    };
-    let extent = std::env::var(ENV)
-        .expect("an extent")
-        .parse()
-        .expect("a valid one");
-    let directory = PathBuf::from(directory);
-    host::run(&host::Options {
-        directory: directory.clone(),
-        extent,
-        linger: Duration::from_millis(200),
-    })
-    .expect("a desktop");
-    // Its guests are gone, and nobody else was told where it is.
-    let _ = std::fs::remove_dir_all(directory);
-}
-
-/// Whether the calling test should run here: alone in its process, as a
-/// guest pointed at a desktop of its own.
 fn on_a_desktop() -> bool {
-    on_a_desktop_launched_by(launch)
-}
-
-fn on_a_desktop_launched_by(launch: super::Launcher) -> bool {
-    if !crate::isolated::run_here_on_dummy_desktop("320x200") {
-        return false;
-    }
-    super::configure(Config {
-        directory: directory(),
-        launch: Some(launch),
-    });
-    true
+    run_here_on_dummy_desktop("320x200")
 }
 
 fn window(at: (i32, i32), colour: [u8; 4]) -> Window {
@@ -429,13 +373,13 @@ static LAUNCHES: AtomicU32 = AtomicU32::new(0);
 fn launch_on_the_second_try(directory: &Path, extent: Extent) -> std::io::Result<()> {
     match LAUNCHES.fetch_add(1, Ordering::Relaxed) {
         0 => Err(std::io::Error::other("not this time")),
-        _ => launch(directory, extent),
+        _ => launch_desktop(directory, extent),
     }
 }
 
 #[test]
 fn a_guest_that_could_not_join_tries_again_later() {
-    if !on_a_desktop_launched_by(launch_on_the_second_try) {
+    if !run_here_on_dummy_desktop_with("320x200", launch_on_the_second_try) {
         return;
     }
     assert!(video::create_window(c"window", 100, 50, flags::HIDDEN).is_none());
