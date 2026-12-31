@@ -894,7 +894,10 @@ impl<M: Regions> Program<M> {
         // Mac, and a guest reading `arm64` there goes looking for code paths it does
         // not have. See [`darwin::sysctl`].
         darwin::sysctl::set_guest_arch(arch);
-        darwin::sysctl::set_is_translated(darwin::sysctl::translation_reported());
+        // Rosetta 2 translates x86-64 alone.
+        darwin::sysctl::set_is_translated(
+            arch == guest::Arch::X86_64 && darwin::sysctl::translation_reported(),
+        );
 
         let mut loader = Loader::new(spec);
         crate::dyld::set_program(path);

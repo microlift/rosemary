@@ -351,3 +351,23 @@ int main(int argc, char **argv) {
 "#;
     agrees_with_the_host("long_double", SOURCE, &["-O1", "-fno-builtin"], &[]);
 }
+
+#[test]
+fn a_guest_is_not_told_it_is_translated() {
+    const SOURCE: &str = r#"
+#include <stdio.h>
+#include <sys/sysctl.h>
+
+int main(void) {
+    int translated = -1;
+    size_t size = sizeof(translated);
+    int result = sysctlbyname("sysctl.proc_translated", &translated, &size, 0, 0);
+    printf("%d %d\n", result, translated);
+}
+"#;
+    let Some(guest) = build_arm64("translated_arm64", SOURCE, &[]) else {
+        skip!("cannot build arm64 fixtures")
+    };
+    let (_, out, err) = run_guest_with(&[TRANSLATED], &guest, &[]);
+    assert_eq!(out, "0 0\n", "stderr: {err}");
+}
