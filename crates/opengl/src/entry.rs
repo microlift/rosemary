@@ -1,6 +1,7 @@
 //! Entry points whose arguments or effects need changing on the way to the
 //! driver.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ffi::{CStr, c_void};
 use std::sync::Mutex;
@@ -18,6 +19,10 @@ fn enable_mipmap_perf_hack() -> bool {
 pub fn address(name: &str) -> Option<u64> {
     let f = match name {
         "glDrawElements" => draw_elements as *const (),
+        "glBindBuffer" | "glBindBufferARB" => bind_buffer as *const (),
+        "glDeleteBuffers" | "glDeleteBuffersARB" => delete_buffers as *const (),
+        "glPopClientAttrib" => pop_client_attrib as *const (),
+        "glBindVertexArray" => bind_core_vertex_array as *const (),
         "glBindVertexArrayAPPLE" => bind_vertex_array as *const (),
         "glGenVertexArrays" | "glGenVertexArraysAPPLE" => gen_vertex_arrays as *const (),
         "glDeleteVertexArrays" | "glDeleteVertexArraysAPPLE" => delete_vertex_arrays as *const (),
@@ -42,6 +47,7 @@ pub fn address(name: &str) -> Option<u64> {
     Some(f as usize as u64)
 }
 
+const ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
 const ELEMENT_ARRAY_BUFFER_BINDING: u32 = 0x8895;
 const VERTEX_ARRAY_BINDING: u32 = 0x85B5;
 
@@ -53,8 +59,72 @@ static DRAW_ELEMENTS: Entry<unsafe extern "C" fn(u32, i32, u32, *const c_void)> 
     unsafe { Entry::new(c"glDrawElements") };
 static GET_INTEGERV: Entry<unsafe extern "C" fn(u32, *mut i32)> =
     unsafe { Entry::new(c"glGetIntegerv") };
+static BIND_BUFFER: Entry<unsafe extern "C" fn(u32, u32)> = unsafe { Entry::new(c"glBindBuffer") };
+static BIND_VERTEX_ARRAY: Entry<unsafe extern "C" fn(u32)> =
+    unsafe { Entry::new(c"glBindVertexArray") };
+static DELETE_BUFFERS: Entry<unsafe extern "C" fn(i32, *const u32)> =
+    unsafe { Entry::new(c"glDeleteBuffers") };
+static POP_CLIENT_ATTRIB: Entry<unsafe extern "C" fn()> =
+    unsafe { Entry::new(c"glPopClientAttrib") };
 static FLUSH: Entry<unsafe extern "C" fn()> = unsafe { Entry::new(c"glFlush") };
 static FINISH: Entry<unsafe extern "C" fn()> = unsafe { Entry::new(c"glFinish") };
+
+thread_local! {
+    /// The [`sdl3::video::gl_current_epoch`] in which an element array buffer
+    /// was last seen bound on this thread, or 0 when one may not be.
+    ///
+    /// Asking the driver instead makes Mesa's threaded GL finish everything
+    /// queued, which once per draw leaves its thread nothing to do.
+    static ELEMENTS_BOUND_IN: Cell<u64> = const { Cell::new(0) };
+}
+
+fn elements_are_bound() -> bool {
+    ELEMENTS_BOUND_IN.get() == sdl3::video::gl_current_epoch()
+}
+
+fn note_elements(bound: bool) {
+    ELEMENTS_BOUND_IN.set(match bound {
+        true => sdl3::video::gl_current_epoch(),
+        false => 0,
+    });
+}
+
+unsafe extern "C" fn bind_buffer(target: u32, buffer: u32) {
+    if let Some(real) = BIND_BUFFER.get() {
+        // SAFETY: the guest's call, passed on.
+        unsafe { real(target, buffer) };
+        if target == ELEMENT_ARRAY_BUFFER {
+            // A name the driver refuses counts as bound, which costs only the
+            // diagnostic in `draw_elements`.
+            note_elements(buffer != 0);
+        }
+    }
+}
+
+unsafe extern "C" fn bind_core_vertex_array(array: u32) {
+    if let Some(real) = BIND_VERTEX_ARRAY.get() {
+        // SAFETY: the guest's call, passed on.
+        unsafe { real(array) };
+        // The element array buffer is the vertex array's own.
+        note_elements(false);
+    }
+}
+
+unsafe extern "C" fn delete_buffers(count: i32, buffers: *const u32) {
+    if let Some(real) = DELETE_BUFFERS.get() {
+        // SAFETY: the guest's call, passed on.
+        unsafe { real(count, buffers) };
+        note_elements(false);
+    }
+}
+
+unsafe extern "C" fn pop_client_attrib() {
+    if let Some(real) = POP_CLIENT_ATTRIB.get() {
+        // SAFETY: the guest's call, passed on.
+        unsafe { real() };
+        note_elements(false);
+    }
+}
 
 /// Keep a malformed indexed draw from taking the host driver down with it.
 ///
@@ -66,19 +136,22 @@ unsafe extern "C" fn draw_elements(mode: u32, count: i32, kind: u32, indices: *c
     let (Some(draw), Some(get)) = (DRAW_ELEMENTS.get(), GET_INTEGERV.get()) else {
         return;
     };
-    let (mut element, mut vao) = (0, 0);
-    // SAFETY: writable ints, one value each.
-    unsafe {
-        get(ELEMENT_ARRAY_BUFFER_BINDING, &mut element);
-        get(VERTEX_ARRAY_BINDING, &mut vao);
-    }
-    if element == 0 && (indices as usize) < LOWEST_CLIENT_POINTER {
-        eprintln!(
-            "rosemary: OpenGL: glDrawElements has VAO {vao}, no element-array buffer, and \
-             offset {:#x}; draw skipped",
-            indices as usize
-        );
-        return;
+    if (indices as usize) < LOWEST_CLIENT_POINTER && !elements_are_bound() {
+        let mut element = 0;
+        // SAFETY: a writable int.
+        unsafe { get(ELEMENT_ARRAY_BUFFER_BINDING, &mut element) };
+        if element == 0 {
+            let mut vao = 0;
+            // SAFETY: as above.
+            unsafe { get(VERTEX_ARRAY_BINDING, &mut vao) };
+            eprintln!(
+                "rosemary: OpenGL: glDrawElements has VAO {vao}, no element-array buffer, and \
+                 offset {:#x}; draw skipped",
+                indices as usize
+            );
+            return;
+        }
+        note_elements(true);
     }
     // SAFETY: the guest's call, passed on.
     unsafe { draw(mode, count, kind, indices) };
@@ -104,6 +177,7 @@ unsafe extern "C" fn bind_vertex_array(array: u32) {
         // SAFETY: both spellings are `void (GLuint)`.
         let f: unsafe extern "C" fn(u32) = unsafe { std::mem::transmute(entry) };
         unsafe { f(array) };
+        note_elements(false);
     }
 }
 
@@ -172,6 +246,7 @@ unsafe extern "C" fn delete_vertex_arrays(count: i32, arrays: *const u32) {
     // SAFETY: the guest's call, passed on. A name of another context's is
     // unused in this one, which GL ignores.
     unsafe { f(count, arrays) };
+    note_elements(false);
 }
 
 #[cfg(target_os = "macos")]
@@ -216,6 +291,57 @@ unsafe extern "C" fn finish() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_element_buffer_is_forgotten_wherever_its_binding_may_change() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        use sdl3::video;
+        if !video::gl_load_library() {
+            return;
+        }
+        let flags = video::flags::OPENGL | video::flags::HIDDEN;
+        let window = video::create_window(c"test", 1, 1, flags).expect("GL window");
+        let first = video::gl_create_context(window).expect("GL context");
+        let second = video::gl_create_context(window).expect("GL context");
+        let Some(generate) = video::gl_proc_address(c"glGenBuffers") else {
+            return;
+        };
+        let generate: unsafe extern "C" fn(i32, *mut u32) =
+            unsafe { std::mem::transmute(generate) };
+        // SAFETY: GL calls on the current context, with writable locals.
+        unsafe {
+            assert!(video::gl_make_current(window, first));
+            let mut buffer = 0;
+            generate(1, &mut buffer);
+            assert!(!elements_are_bound());
+
+            bind_buffer(ELEMENT_ARRAY_BUFFER, buffer);
+            assert!(elements_are_bound());
+            /// `GL_ARRAY_BUFFER`, whose binding is another.
+            const ARRAY_BUFFER: u32 = 0x8892;
+            bind_buffer(ARRAY_BUFFER, 0);
+            assert!(elements_are_bound());
+
+            assert!(video::gl_make_current(window, second));
+            assert!(!elements_are_bound(), "another context's");
+            assert!(video::gl_make_current(window, first));
+            assert!(!elements_are_bound(), "another thread may have had it");
+
+            bind_buffer(ELEMENT_ARRAY_BUFFER, buffer);
+            bind_buffer(ELEMENT_ARRAY_BUFFER, 0);
+            assert!(!elements_are_bound());
+
+            bind_buffer(ELEMENT_ARRAY_BUFFER, buffer);
+            bind_core_vertex_array(0);
+            assert!(!elements_are_bound());
+
+            bind_buffer(ELEMENT_ARRAY_BUFFER, buffer);
+            delete_buffers(1, &buffer);
+            assert!(!elements_are_bound());
+        }
+    }
 
     #[test]
     fn deleting_another_contexts_vertex_array_leaves_this_ones() {

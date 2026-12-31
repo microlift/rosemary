@@ -4629,6 +4629,7 @@ pub mod video {
             return None;
         }
         let create = api()?.SDL_GL_CreateContext?;
+        gl_current_may_change();
         // SAFETY: a window created with `flags::OPENGL`.
         let context = unsafe { create(window) };
         (!context.is_null()).then_some(context)
@@ -4655,6 +4656,7 @@ pub mod video {
         let Some(f) = api().and_then(|a| a.SDL_GL_DestroyContext) else {
             return;
         };
+        gl_current_may_change();
         // SAFETY: a context this crate created.
         unsafe { f(context) };
     }
@@ -4677,10 +4679,25 @@ pub mod video {
         }
     }
 
+    thread_local! {
+        static GL_CURRENT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    }
+
+    /// A number, never 0, that changes whenever this thread's current context
+    /// may have, or may have been another thread's in between.
+    pub fn gl_current_epoch() -> u64 {
+        GL_CURRENT_EPOCH.get()
+    }
+
+    fn gl_current_may_change() {
+        GL_CURRENT_EPOCH.set(GL_CURRENT_EPOCH.get() + 1);
+    }
+
     pub fn gl_make_current(window: Window, context: GlContext) -> bool {
         let Some(f) = api().and_then(|a| a.SDL_GL_MakeCurrent) else {
             return false;
         };
+        gl_current_may_change();
         // SAFETY: a window and a context this crate created.
         unsafe { f(window, context) }
     }
