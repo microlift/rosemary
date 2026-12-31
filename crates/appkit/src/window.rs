@@ -3019,6 +3019,10 @@ fn order_front(receiver: Id, make_key: bool) {
     window_of(receiver).ordered = ORDERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     // The host may give it the focus later, which the focus event says.
     coreservices::process::set_in_front(has_host_focus());
+    if coming_on_screen {
+        // The pump drops what a hidden window's views ask to redraw.
+        crate::backing::needs_display_in_tree(content_view_of(receiver), 0);
+    }
     trace!(
         "{receiver:p} shown at sdl {:?} size {:?}",
         sdl3::video::window_position(sdl),
