@@ -297,6 +297,7 @@ struct Api {
     SDL_MinimizeWindow: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_MaximizeWindow: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_RestoreWindow: Option<unsafe extern "C" fn(Window) -> bool>,
+    SDL_SyncWindow: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_SetWindowMinimumSize: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_ShowWindowSystemMenu: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_SetWindowHitTest:
@@ -560,6 +561,7 @@ fn api() -> Option<&'static Api> {
             SDL_MinimizeWindow,
             SDL_MaximizeWindow,
             SDL_RestoreWindow,
+            SDL_SyncWindow,
             SDL_SetWindowMinimumSize,
             SDL_ShowWindowSystemMenu,
             SDL_SetWindowHitTest,
@@ -4071,6 +4073,8 @@ pub mod video {
     }
 
     window_call! {
+        // Virtual desktop requests already wait for the host's reply.
+        sync_window => SDL_SyncWindow, |window| crate::desktop::owns(window).then_some(true);
         raise_window => SDL_RaiseWindow, |window| crate::desktop::raise_window(window, true);
         start_text_input => SDL_StartTextInput, crate::desktop::start_text_input;
         stop_text_input => SDL_StopTextInput, crate::desktop::stop_text_input;
