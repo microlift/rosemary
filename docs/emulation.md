@@ -159,7 +159,8 @@ current thread:
   hands to `interp.rs`;
 * this thread's block-link table and return ring;
 * the nesting depth, capped at `MAX_DEPTH` (64) host-to-guest re-entries;
-* a fresh entry identity for `setjmp`/`longjmp`;
+* a fresh entry identity for `setjmp`/`longjmp`, and a point on the host stack for a jump out of a nested entry
+  to land at, which abandons the host frames between the two (`entry.rs`);
 * `thunk::with_current`, which makes this `Vm` reachable from a thunk called inside a host function.
 
 ### The run loop
