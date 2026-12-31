@@ -362,7 +362,7 @@ fn native_fullscreen_oracle() {
                 y: expected.size.height - 23.0
             }
         );
-        assert_eq!(window_of(object).size_pending, 0);
+        assert_eq!(window_of(object).size_pending, 0.0);
         tested += 1;
     }
     assert_eq!(tested, 22);
@@ -993,7 +993,7 @@ fn click_location_follows_a_pending_windowed_resize() {
     unsafe { set_frame(object, objc::sel::get("setFrame:"), taller) };
     assert_ne!(
         window_of(object).size_pending,
-        0,
+        0.0,
         "SDL resized synchronously"
     );
     SENT_EVENTS.with_borrow_mut(Vec::clear);
@@ -1724,7 +1724,7 @@ fn opengl_viewport_is_left_alone_by_a_plain_windowed_resize() {
     grown.size.height += 60.0;
     unsafe { set_frame(object, objc::sel::get("setFrame:"), grown) };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while window_of(object).size_pending != 0 {
+    while window_of(object).size_pending != 0.0 {
         assert!(std::time::Instant::now() < deadline, "resize timed out");
         pump();
         std::thread::sleep(std::time::Duration::from_millis(5));

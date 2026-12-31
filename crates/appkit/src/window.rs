@@ -89,10 +89,11 @@ pub struct Window {
     /// request, so what a guest asked for is not readable back from the window
     /// system - and it is what a window remade as a popup has to be placed at.
     requested: NSRect,
-    /// Nonzero from a `-setFrame:` until SDL reports the window's new size.
+    /// When a `-setFrame:` asked for a size SDL has yet to report, as
+    /// `media_time`, or zero.
     /// SDL answers the old size in between, and AppKit's frame and content
     /// view already have the new one: a program reads them back at once.
-    size_pending: usize,
+    size_pending: f64,
     /// `-setTitlebarAppearsTransparent:`.
     titlebar_transparent: usize,
     /// `-setOpaque:`, stored inverted so that zero is AppKit's `YES`.
@@ -1549,7 +1550,7 @@ fn set_fullscreen_frame(object: Id, rect: NSRect) {
     let window = window_of(object);
     window.fullscreen_frame = rect;
     window.requested = rect;
-    window.size_pending = 0;
+    window.size_pending = 0.0;
     trace!("{object:p} fullscreen logical frame {rect:?}; host {host:?}");
     // Refresh the backing even when SDL's physical fullscreen extent stays
     // unchanged; background and view clips may have changed in place.
@@ -1641,7 +1642,34 @@ pub(crate) fn fit_content_view(object: Id) {
 /// SDL has reported the window's size, so it is the one to answer with again.
 pub(crate) fn size_settled(object: Id) {
     if !object.is_null() {
-        window_of(object).size_pending = 0;
+        window_of(object).size_pending = 0.0;
+    }
+}
+
+/// How long a host may take to report a size it was asked for, in seconds. A
+/// later report still applies.
+const SIZE_REPORT_LIMIT: f64 = 0.1;
+
+/// Report the size a window really has where the host did not take the one
+/// asked for. A tiling compositor refuses without an event, and the content
+/// view would keep the refused size until the user resized the window.
+pub(crate) fn settle_refused_size() {
+    let now = darwin::mach::media_time();
+    // One a turn: the notification may close any window.
+    let Some(object) = all().into_iter().find(|object| {
+        let asked = window_of(*object).size_pending;
+        asked != 0.0 && now - asked >= SIZE_REPORT_LIMIT
+    }) else {
+        return;
+    };
+    size_settled(object);
+    let sdl = window_of(object).sdl;
+    if let Some((width, height)) = sdl3::video::window_size(sdl) {
+        crate::event::deliver(sdl3::video::Event::WindowResized {
+            window: sdl3::video::window_id(sdl),
+            width,
+            height,
+        });
     }
 }
 
@@ -2111,7 +2139,7 @@ unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
     if window.sdl.is_null() {
         return NSRect::default();
     }
-    let (w, h) = match window.size_pending != 0 {
+    let (w, h) = match window.size_pending != 0.0 {
         true => {
             let (_, _, w, h) = crate::geometry::rect_to_sdl(window.requested);
             (w, h)
@@ -2474,7 +2502,7 @@ fn set_host_frame(receiver: Id, rect: NSRect) {
     // A hidden window takes the size at once and reports no resize, and a
     // shown one reports it later: the content view follows now either way.
     if sdl3::video::window_size(sdl) != Some((width.max(1), height.max(1))) {
-        window.size_pending = 1;
+        window.size_pending = darwin::mach::media_time();
     }
     fit_content_view_to(
         receiver,
@@ -2569,7 +2597,7 @@ unsafe extern "C" fn set_content_size(receiver: Id, _sel: Sel, size: NSSize) {
         let (width, height) = ((size.width as i32).max(1), (size.height as i32).max(1));
         sdl3::video::set_window_size(sdl, width, height);
         if sdl3::video::window_size(sdl) != Some((width, height)) {
-            window.size_pending = 1;
+            window.size_pending = darwin::mach::media_time();
         }
         fit_content_view_to(receiver, size);
         autosave_frame(receiver);
@@ -5565,7 +5593,7 @@ mod tests {
                 content.size,
                 content_for_frame(host, content_inset(window)).size
             );
-            assert_eq!(window_of(window).size_pending, 0);
+            assert_eq!(window_of(window).size_pending, 0.0);
         };
         let restore = window_of(window).requested;
         let mut larger = host;
@@ -6248,6 +6276,31 @@ mod tests {
         );
         assert_ne!(creation_flags(0, false, api) & flags::BORDERLESS, 0);
         assert_ne!(creation_flags(0, false, api) & flags::HIDDEN, 0);
+    }
+
+    #[test]
+    fn a_size_the_host_refused_gives_way_to_the_real_one() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        crate::bootstrap();
+        let object = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        let size = NSSize {
+            width: 320.0,
+            height: 240.0,
+        };
+        let origin = NSPoint::default();
+        // SAFETY: a fresh window this test made.
+        assert!(unsafe { init_with_content_rect_for_tests(object, NSRect { origin, size }) });
+        let content = || crate::view::frame_of(content_view_of(object)).size;
+        let real = content();
+        fit_content_view_to(object, NSSize::default());
+        window_of(object).size_pending = darwin::mach::media_time();
+        settle_refused_size();
+        assert_ne!(content(), real, "the host may still answer");
+        window_of(object).size_pending -= SIZE_REPORT_LIMIT;
+        settle_refused_size();
+        assert_eq!(content(), real);
     }
 
     /// A window becomes an OpenGL window only when one is asked for, and
