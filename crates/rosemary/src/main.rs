@@ -152,10 +152,22 @@ fn choose(path: &str, backend: Backend) -> Result<Engine, String> {
     }
 }
 
-/// Prepare to load `path` for the emulator, whatever backend a run would choose.
-fn choose_emulated(path: &str) -> Result<(), String> {
+/// Prepare to load `path` for the emulator, whatever backend a run would choose:
+/// the slice `emulation` asks for, or any there is.
+fn choose_emulated(path: &str, emulation: Option<Emulation>) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let engine = Engine::emulating(&bytes).ok_or("no slice this runtime can recompile")?;
+    let any = || Engine::emulating(&bytes).ok_or("no slice this runtime can recompile");
+    let engine = match emulation {
+        None => any()?,
+        Some(Emulation { arch, strict }) => {
+            let asked = Engine::Emulated(arch);
+            match asked.refusal(&bytes) {
+                None => asked,
+                Some(why) if strict => return Err(why),
+                Some(_) => any()?,
+            }
+        }
+    };
     rosemary::guest::set_arch(engine.arch());
     prefix_cli::ensure_cxx_runtime(engine)
 }
@@ -392,7 +404,7 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
-    /// Compile a program's x86-64 code into the on-disk code cache without running it
+    /// Compile a program's code into the on-disk code cache without running it
     Aot(AotOptions),
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
@@ -403,6 +415,10 @@ enum Command {
 struct AotOptions {
     /// Mach-O executable or .app bundle
     path: OsString,
+    /// Compile the slice a run with this `--emulated` mode executes, rather than the
+    /// x86-64 one when there are both
+    #[arg(long, value_name = "MODE", value_parser = emulation(), require_equals = true)]
+    emulated: Option<Emulation>,
     /// Stop starting new work after this many seconds and write what finished
     #[arg(long, value_name = "SECONDS")]
     deadline: Option<u64>,
@@ -457,7 +473,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             match t.analyze || t.audit || t.ir {
-                true => analyze(path, t.ir, t.audit),
+                true => analyze(path, t.run.emulated, t.ir, t.audit),
                 false => launch(path, &t.run, t.args),
             }
         }
@@ -654,7 +670,7 @@ fn aot(options: AotOptions) -> ExitCode {
         eprintln!("rosemary: the bundle executable's path is not valid UTF-8");
         return ExitCode::FAILURE;
     };
-    if let Err(e) = choose_emulated(path) {
+    if let Err(e) = choose_emulated(path, options.emulated) {
         eprintln!("rosemary: {path}: {e}");
         return ExitCode::FAILURE;
     }
@@ -742,7 +758,12 @@ fn aot(options: AotOptions) -> ExitCode {
 }
 
 /// Load `path` without running it and report what was found.
-fn analyze(path: OsString, show_ir: bool, audit_calls: bool) -> ExitCode {
+fn analyze(
+    path: OsString,
+    emulation: Option<Emulation>,
+    show_ir: bool,
+    audit_calls: bool,
+) -> ExitCode {
     let Some(path) = path.to_str().map(str::to_owned) else {
         eprintln!("rosemary: the program's path is not valid UTF-8");
         return ExitCode::FAILURE;
@@ -759,7 +780,7 @@ fn analyze(path: OsString, show_ir: bool, audit_calls: bool) -> ExitCode {
         false => path,
     };
 
-    if let Err(e) = choose_emulated(&path) {
+    if let Err(e) = choose_emulated(&path, emulation) {
         eprintln!("rosemary: {path}: {e}");
         return ExitCode::FAILURE;
     }

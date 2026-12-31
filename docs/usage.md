@@ -49,7 +49,8 @@ cheaply (a run recompiles what it actually uses, as it does its own code).
 `--hot-only` compiles only that first part; `--only-missing` leaves images that
 already have a cache file alone; `--refresh` builds images with no cache file and
 rebuilds the first part of those whose runs have outgrown it, which is what a
-background build does.
+background build does. A universal binary's x86-64 slice is compiled unless
+`--emulated=arm64` asks for the other.
 
 On a terminal, `rosemary aot` draws a live panel on standard error: each image's
 progress (start-up regions in orange, the rest in blue), the entry points still

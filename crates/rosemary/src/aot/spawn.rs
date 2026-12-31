@@ -67,10 +67,12 @@ pub fn if_stale<M: Regions>(program: &Program<M>, executable: &str) {
     let Ok(rosemary) = std::env::current_exe() else {
         return;
     };
+    let emulation = darwin::spawn::Emulation::new(crate::guest::arch(), true);
     let mut command = Command::new(rosemary);
     command
         .args(["aot", "--detach", "--refresh", "--deadline"])
         .arg(BACKGROUND_DEADLINE_SECONDS)
+        .arg(format!("--emulated={}", emulation.name()))
         .arg(executable)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
