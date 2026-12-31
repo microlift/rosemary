@@ -894,7 +894,7 @@ impl Entry {
                         // Its receiver is the first argument, so nothing is returned in
                         // memory: another spelling is refused below.
                         Resolved::Host(call) if !message.stret => {
-                            call.perform(vm, receiver, ctx);
+                            call.perform(vm, state, receiver, ctx);
                             return Ok(());
                         }
                         Resolved::Host(_) => {}
@@ -1068,7 +1068,7 @@ fn call_runtime(
     let imp_return = ImpReturn::of(i).map(|kind| (kind, ctx.arg(0), ctx.arg(1)));
     match struct_return_shapes(i) {
         Some((shapes, layout)) => {
-            marshal::call_laid_out(symbol, shapes, layout, host, ctx, mem, &convert)?
+            marshal::call_laid_out(symbol, shapes, layout, host, ctx, mem, &convert, false)?
         }
         None => marshal::call_types(symbol, entry.types, host, ctx, mem, &convert)?,
     }
@@ -1423,7 +1423,16 @@ fn deliver<C: Guest>(
     // Named by the *message* when it fails.
     let result = match words {
         Some(method) => method.call(symbol, imp, ctx, &convert),
-        None => marshal::call_laid_out(symbol, &signature.shapes, layout, imp, ctx, mem, &convert),
+        None => marshal::call_laid_out(
+            symbol,
+            &signature.shapes,
+            layout,
+            imp,
+            ctx,
+            mem,
+            &convert,
+            true,
+        ),
     }
     .map_err(|e| {
         // `object_getClass` and `class_getName` are runtime calls rather
@@ -1479,12 +1488,19 @@ struct HostCall {
 
 impl HostCall {
     #[inline]
-    fn perform(&self, vm: &Vm, receiver: u64, ctx: &mut impl Guest) {
+    fn perform(
+        &self,
+        vm: &Vm,
+        state: &crate::thread::ThreadState,
+        receiver: u64,
+        ctx: &mut impl Guest,
+    ) {
+        let result = |raw| match self.returns_object {
+            true => vm.objc_guest_class(raw),
+            false => raw,
+        };
         self.method
-            .call_resolved(self.imp, receiver, ctx, |raw| match self.returns_object {
-                true => vm.objc_guest_class(raw),
-                false => raw,
-            });
+            .call_resolved(Some(state), self.imp, receiver, ctx, result);
     }
 }
 

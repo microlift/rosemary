@@ -294,6 +294,75 @@ int main(void) {
     assert_eq!(status, Some(0), "stderr: {err}");
 }
 
+#[test]
+fn an_ordinary_handler_runs_while_the_thread_waits_forever() {
+    const SOURCE: &str = r#"
+#include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
+#include <objc/message.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+static void quit(int sig) { _exit(sig == SIGTERM ? 0 : 1); }
+
+static void *interrupt(void *waiting) {
+    usleep(200000);
+    pthread_kill(waiting, SIGTERM);
+    sleep(5);
+    _exit(2);
+}
+
+static void tick(CFRunLoopTimerRef timer, void *info) {}
+
+int main(int argc, char **argv) {
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+    pthread_t thread;
+    signal(SIGTERM, quit);
+    pthread_create(&thread, 0, interrupt, pthread_self());
+    CFRunLoopAddTimer(CFRunLoopGetCurrent(),
+                      CFRunLoopTimerCreate(0, CFAbsoluteTimeGetCurrent() + 1000, 0, 0, 0, tick, 0),
+                      kCFRunLoopDefaultMode);
+    switch (atoi(argv[1])) {
+    case 0:
+        pthread_mutex_lock(&mutex);
+        for (;;) pthread_cond_wait(&cond, &mutex);
+    case 1:
+        dispatch_semaphore_wait(dispatch_semaphore_create(0), DISPATCH_TIME_FOREVER);
+        break;
+    case 2:
+        CFRunLoopRun();
+        break;
+    case 3: {
+        id loop = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSRunLoop"),
+                                                  sel_registerName("currentRunLoop"));
+        ((void (*)(id, SEL))objc_msgSend)(loop, sel_registerName("run"));
+    }
+    }
+    return 3;
+}
+"#;
+    let flags = [
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "Foundation",
+        "-lobjc",
+    ];
+    let Some(path) = build_x86_64("signal_during_waits", SOURCE, &flags) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    for (n, wait) in ["condition", "semaphore", "run loop", "message"]
+        .iter()
+        .enumerate()
+    {
+        let (status, _, err) = run_guest(&path, &[&n.to_string()]);
+        assert_eq!(status, Some(0), "{wait}, stderr: {err}");
+    }
+}
+
 /// Faulting loads and stores in translated code: what the handler is told, what it can
 /// change, a Mono-style call on the way back, a fault mid-loop and `siglongjmp` out.
 const FAULT_C: &str = r#"

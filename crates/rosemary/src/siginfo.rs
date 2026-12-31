@@ -154,10 +154,28 @@ pub(crate) fn is_ours(handler: u64) -> bool {
 /// Allow immediate delivery while a guest's host call waits or raises a signal.
 #[inline(always)]
 pub(crate) fn during_host_call<R>(call: impl FnOnce() -> R) -> R {
-    match crate::thread::current().filter(|state| state.context_ptr().is_some()) {
+    during_host_call_on(crate::thread::current(), call)
+}
+
+/// [`during_host_call`] on the thread whose state is already in hand.
+#[inline(always)]
+pub(crate) fn during_host_call_on<R>(state: Option<&ThreadState>, call: impl FnOnce() -> R) -> R {
+    match state.filter(|state| state.context_ptr().is_some()) {
         Some(state) => state.signals().during(state, call),
         None => call(),
     }
+}
+
+/// Run `call`, which takes the runtime's locks, as itself and not as part of the host
+/// call it may be under: a handler that ran then could need the same ones.
+pub(crate) fn outside_host_call<R>(call: impl FnOnce() -> R) -> R {
+    let Some(state) = crate::thread::current() else {
+        return call();
+    };
+    let in_host = state.signals().enter_guest();
+    let result = call();
+    state.signals().resume(state, in_host);
+    result
 }
 
 /// One thread's part in this.

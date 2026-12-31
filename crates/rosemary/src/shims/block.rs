@@ -193,7 +193,8 @@ fn dispatch_sync(
         return Err(bad_pointer(symbol, 0));
     }
     substitute_block(symbol, block, mem, callbacks)?;
-    call_block(symbol, host_or_refuse(symbol)?, &[queue, block]);
+    let host = host_or_refuse(symbol)?;
+    crate::siginfo::during_host_call(|| call_block(symbol, host, &[queue, block]));
     Ok(())
 }
 

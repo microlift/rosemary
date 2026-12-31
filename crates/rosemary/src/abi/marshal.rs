@@ -145,7 +145,7 @@ pub fn call_types(
 }
 
 fn is_interruptible(symbol: &str) -> bool {
-    super::INTERRUPTIBLE.contains(&symbol.strip_prefix('_').unwrap_or(symbol))
+    super::INTERRUPTIBLE.contains(&symbol.trim_start_matches('_'))
 }
 
 /// Call `host` with arguments placed by `layout`, none of which are aggregates.
@@ -423,7 +423,7 @@ pub fn call_shapes(
     convert: &dyn Convert,
 ) -> Result<()> {
     let layout = layout_of(symbol, shapes)?;
-    call_laid_out(symbol, shapes, &layout, host, ctx, mem, convert)
+    call_laid_out(symbol, shapes, &layout, host, ctx, mem, convert, false)
 }
 
 // Both ABIs pass these arguments entirely in integer registers.
@@ -544,7 +544,8 @@ impl WordMethod {
         convert: &impl Convert,
     ) -> Result<()> {
         let receiver = convert.argument(symbol, 0, ctx.arg(0))?;
-        self.call_resolved(host, receiver, ctx, |raw| convert.result(raw));
+        let state = crate::thread::current();
+        self.call_resolved(state, host, receiver, ctx, |raw| convert.result(raw));
         Ok(())
     }
 
@@ -553,6 +554,7 @@ impl WordMethod {
     #[inline]
     pub(crate) fn call_resolved<G: GuestContext + ?Sized>(
         self,
+        state: Option<&crate::thread::ThreadState>,
         host: u64,
         receiver: u64,
         ctx: &mut G,
@@ -566,7 +568,8 @@ impl WordMethod {
             *arg = if n < self.arity { *arg } else { 0 };
         }
         // SAFETY: the method's encoding was checked to take and return words.
-        let raw = unsafe { call_words(host, args) };
+        let call = || unsafe { call_words(host, args) };
+        let raw = crate::siginfo::during_host_call_on(state, call);
         if self.ret != ArgType::None {
             ctx.set_ret(int_ret(self.ret, result(raw)));
         }
@@ -575,6 +578,7 @@ impl WordMethod {
 
 /// [`call_shapes`], with `layout` already worked out - by [`Layout::of`], from
 /// these same `shapes`.
+#[expect(clippy::too_many_arguments)]
 pub fn call_laid_out(
     symbol: &str,
     shapes: &[Shape],
@@ -583,6 +587,7 @@ pub fn call_laid_out(
     ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     convert: &dyn Convert,
+    interruptible: bool,
 ) -> Result<()> {
     if let Some(result) = register_call(
         symbol,
@@ -590,11 +595,20 @@ pub fn call_laid_out(
         host,
         ctx,
         convert,
-        false,
+        interruptible,
     ) {
         return result;
     }
-    let returned = perform(symbol, shapes, layout, host, ctx, &*mem, convert, false)?;
+    let returned = perform(
+        symbol,
+        shapes,
+        layout,
+        host,
+        ctx,
+        &*mem,
+        convert,
+        interruptible,
+    )?;
     match shapes.first() {
         Some(Shape::Struct(agg)) => {
             // The buffer a host returns into is larger than most aggregates.

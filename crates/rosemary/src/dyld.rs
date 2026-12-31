@@ -1054,6 +1054,10 @@ fn running_engine() -> Engine {
 
 /// Load `path` as a guest image, or return the handle it already has.
 pub fn open(path: &str) -> std::result::Result<u64, String> {
+    crate::siginfo::outside_host_call(|| open_locked(path))
+}
+
+fn open_locked(path: &str) -> std::result::Result<u64, String> {
     // A library this runtime *is* has no file, so this has to come before
     // anything that looks for one. See [`synthetic`].
     if let Some(library) = synthetic::find(path) {
