@@ -115,6 +115,8 @@ fn enter_slow<C: Guest>(
     let landing = &raw mut landing;
     let outer = state.landing.replace(landing);
     let mut exit = ExitReason::None;
+    // Under an inline host call they are an outer guest's, and landing clears them.
+    let host_flags = starnix::fp::flags();
     // SAFETY: `landing` outlives the call, only translated code is skipped, and nothing
     // else uses the context until the entry is over.
     let returned = unsafe {
@@ -125,8 +127,11 @@ fn enter_slow<C: Guest>(
     state.landing.set(outer);
     match returned {
         true => Ok(exit),
-        // SAFETY: as above.
-        false => Err(unsafe { (*landing).fault }.expect("a landing without a fault")),
+        false => {
+            starnix::fp::restore_flags(host_flags);
+            // SAFETY: as above.
+            Err(unsafe { (*landing).fault }.expect("a landing without a fault"))
+        }
     }
 }
 
