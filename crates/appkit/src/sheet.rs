@@ -22,6 +22,9 @@ pub const RESPONSE_STOP: i64 = -1000;
 struct Sheet {
     parent: usize,
     sheet: usize,
+    /// Cleared when the sheet is ordered out without being ended. Its parent is
+    /// then free, but a later `-endSheet:` still runs the handler.
+    attached: bool,
     /// Called once, with the code the sheet ended with.
     ended: Box<dyn FnOnce(i64)>,
 }
@@ -33,13 +36,20 @@ thread_local! {
 
 /// Record `sheet` as attached to `parent`; `ended` hears the code it ends with.
 pub(crate) fn attach(parent: Id, sheet: Id, ended: Box<dyn FnOnce(i64)>) {
-    SHEETS.with_borrow_mut(|sheets| {
+    let old = SHEETS.with_borrow_mut(|sheets| {
+        let old = sheets
+            .iter()
+            .position(|s| s.sheet == sheet as usize && !s.attached)
+            .map(|at| sheets.remove(at));
         sheets.push(Sheet {
             parent: parent as usize,
             sheet: sheet as usize,
+            attached: true,
             ended,
-        })
+        });
+        old
     });
+    drop(old);
     crate::event::post_for(parent, WILL_BEGIN);
 }
 
@@ -54,10 +64,27 @@ pub(crate) fn end(sheet: Id, code: i64) -> bool {
     };
     let _held = objc::arc::Held::new(ended.parent as Id);
     send(sheet, "orderOut:", std::ptr::null_mut());
-    crate::event::post_for(ended.parent as Id, DID_END);
+    if ended.attached {
+        crate::event::post_for(ended.parent as Id, DID_END);
+    }
     // Out of the borrow: a handler often begins the next sheet.
     (ended.ended)(code);
     true
+}
+
+/// `window` was ordered out, which frees its parent if it is a sheet.
+pub(crate) fn ordered_out(window: Id) {
+    let parent = SHEETS.with_borrow_mut(|sheets| {
+        let sheet = sheets
+            .iter_mut()
+            .find(|s| s.sheet == window as usize && s.attached)?;
+        sheet.attached = false;
+        Some(sheet.parent as Id)
+    });
+    if let Some(parent) = parent {
+        let _held = objc::arc::Held::new(parent);
+        crate::event::post_for(parent, DID_END);
+    }
 }
 
 /// Drop every attachment `window` is part of, without running the handlers:
@@ -77,13 +104,13 @@ pub(crate) fn parent_of(sheet: Id) -> Option<Id> {
     SHEETS.with_borrow(|sheets| {
         sheets
             .iter()
-            .find(|s| s.sheet == sheet as usize)
+            .find(|s| s.sheet == sheet as usize && s.attached)
             .map(|s| s.parent as Id)
     })
 }
 
 pub(crate) fn has_sheet(parent: Id) -> bool {
-    SHEETS.with_borrow(|sheets| sheets.iter().any(|s| s.parent == parent as usize))
+    !attached_to(parent).is_empty()
 }
 
 /// The sheets attached to `parent`, oldest first.
@@ -91,7 +118,7 @@ fn attached_to(parent: Id) -> Vec<Id> {
     SHEETS.with_borrow(|sheets| {
         sheets
             .iter()
-            .filter(|s| s.parent == parent as usize)
+            .filter(|s| s.parent == parent as usize && s.attached)
             .map(|s| s.sheet as Id)
             .collect()
     })
@@ -176,7 +203,7 @@ unsafe extern "C" fn end_sheet_with_code(_receiver: Id, _sel: Sel, sheet: Id, co
 }
 
 unsafe extern "C" fn is_sheet(receiver: Id, _sel: Sel) -> u8 {
-    parent_of(receiver).is_some() as u8
+    SHEETS.with_borrow(|sheets| sheets.iter().any(|s| s.sheet == receiver as usize)) as u8
 }
 
 unsafe extern "C" fn sheet_parent(receiver: Id, _sel: Sel) -> Id {
@@ -271,6 +298,27 @@ mod tests {
         assert_eq!(ask(sheet, "isSheet") as usize & 0xff, 0);
         assert!(ask(parent, "attachedSheet").is_null());
         assert!(!crate::application::blocked_by_modal(parent));
+        objc::arc::release(sheet);
+        objc::arc::release(parent);
+    }
+
+    #[test]
+    fn a_sheet_ordered_out_frees_its_parent_and_can_still_be_ended() {
+        let (parent, sheet) = (new_window(), new_window());
+        let heard = std::rc::Rc::new(std::cell::Cell::new(None));
+        let into = std::rc::Rc::clone(&heard);
+        attach(parent, sheet, Box::new(move |code| into.set(Some(code))));
+        assert!(crate::application::blocked_by_modal(parent));
+
+        send(sheet, "orderOut:", std::ptr::null_mut());
+        assert!(!crate::application::blocked_by_modal(parent));
+        assert!(ask(parent, "attachedSheet").is_null());
+        assert!(ask(sheet, "sheetParent").is_null());
+        assert_eq!(ask(sheet, "isVisible") as usize & 0xff, 0);
+        assert_eq!(heard.get(), None);
+
+        assert!(end(sheet, 42));
+        assert_eq!(heard.get(), Some(42));
         objc::arc::release(sheet);
         objc::arc::release(parent);
     }

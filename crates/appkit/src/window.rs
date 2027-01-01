@@ -3055,7 +3055,11 @@ mod ordering {
 unsafe extern "C" fn order_window_relative_to(receiver: Id, _sel: Sel, mode: isize, _other: isize) {
     let make_key = KEY_WHEN_ORDERED.replace(std::ptr::null_mut()) == receiver;
     match mode {
-        ordering::OUT => take_off_screen(receiver),
+        ordering::OUT => {
+            let _held = objc::arc::Held::new(receiver);
+            take_off_screen(receiver);
+            crate::sheet::ordered_out(receiver);
+        }
         ordering::ABOVE => order_front(receiver, make_key),
         ordering::BELOW if window_of(receiver).shown == 0 => order_front(receiver, false),
         _ => {}
