@@ -215,6 +215,7 @@ pub struct Gpu {
     host_query_reset: bool,
     /// Whether the device has timeline semaphores, which `MTLEvent`s are.
     pub(crate) timeline_semaphores: bool,
+    pub(crate) supports_bc: bool,
     /// Command pools, descriptor pools and upload chunks whose submission has
     /// retired, kept for the next command buffer. A game commits several
     /// command buffers a frame, and creating and destroying each one's pool,
@@ -1064,6 +1065,7 @@ impl Gpu {
             dynamic_raster,
             host_query_reset,
             timeline_semaphores,
+            supports_bc: features.texture_compression_bc == vk::TRUE,
             contexts: Mutex::new(Vec::new()),
             secondaries: Mutex::new(Vec::new()),
             context_budget: ContextBudget::new(),

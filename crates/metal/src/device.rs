@@ -312,7 +312,7 @@ pub(super) unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> bool {
 /// `-supportsBCTextureCompression`, which the pixel-format table needs in
 /// order to answer a BC format at all.
 pub(super) unsafe extern "C" fn supports_bc(receiver: Id, _sel: Sel) -> bool {
-    gpu_of(receiver).is_some()
+    gpu_of(receiver).map_or(false, |gpu| gpu.supports_bc)
 }
 
 /// `-argumentBuffersSupport`: `MTLArgumentBuffersTier1`, which is the tier
