@@ -1,4 +1,4 @@
-use microlift::arch::x86_64::context::RegisterContext;
+use crate::guest::GuestContext;
 use static_init::dynamic;
 
 /// Whether `ROSEMARY_TRACE_CALL` asked for this symbol.
@@ -25,25 +25,25 @@ fn matches(wanted: &[String], symbol: &str) -> bool {
 }
 
 /// Report the call about to be serviced.
-pub fn entering(symbol: &str, ctx: &RegisterContext) {
+pub fn entering(symbol: &str, ctx: &dyn GuestContext) {
     eprintln!(
         "rosemary: call [{:#x}] at {:#x} {symbol}({:#x}, {:#x}, {:#x}, {:#x})",
         thread_id(),
-        ctx.rip,
-        ctx.rdi,
-        ctx.rsi,
-        ctx.rdx,
-        ctx.rcx,
+        ctx.pc(),
+        ctx.arg(0),
+        ctx.arg(1),
+        ctx.arg(2),
+        ctx.arg(3),
     );
 }
 
 /// Report what the call returned, or that it did not.
-pub fn leaving<T>(symbol: &str, ctx: &RegisterContext, result: &Result<T, crate::abi::AbiError>) {
+pub fn leaving<T>(symbol: &str, ctx: &dyn GuestContext, result: &Result<T, crate::abi::AbiError>) {
     match result {
         Ok(_) => eprintln!(
             "rosemary: call [{:#x}] {symbol} -> {:#x}",
             thread_id(),
-            ctx.rax
+            ctx.ret()
         ),
         Err(e) => eprintln!("rosemary: call [{:#x}] {symbol} !! {e}", thread_id()),
     }

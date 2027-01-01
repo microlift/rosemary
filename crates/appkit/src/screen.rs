@@ -2500,16 +2500,10 @@ pub fn apply_mouse_association() {
 
 /// `bool CGEventSourceKeyState(CGEventSourceStateID, CGKeyCode)`.
 ///
-/// False for every key. This asks the *window server* whether a key is down
-/// right now, independently of the event queue, and there is no window server
-/// here to ask - SDL's keyboard state is this process's own view and answers a
-/// different question, one that is wrong in exactly the case the call exists
-/// for (a key pressed while the program was not focused).
-///
-/// False rather than refused because the return type has no error value: a
-/// caller gets "not pressed", which is the answer for all but one key at any
-/// moment anyway.
+/// FIXME (ACCURACY): a Mac asks the window server, which knows of keys held in
+/// any program. No host tells this process about those, so a key reads as up
+/// while no window here is focused.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn CGEventSourceKeyState(_source: i32, _key: u16) -> u8 {
-    0
+pub unsafe extern "C" fn CGEventSourceKeyState(_source: i32, key: u16) -> u8 {
+    crate::keymap::is_held(key, sdl3::video::key_is_held) as u8
 }

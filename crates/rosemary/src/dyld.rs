@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, OnceLock};
 
 use crate::cxxlib::Flavor;
+use crate::exec::{Engine, with_spec};
 use darwin::library;
 use machish::exports::{ExportTable, ExportValue};
 use machish::image::DependencyKind;
@@ -15,7 +16,6 @@ use machish::memory::{MmapSpace, Regions};
 use machish::report::{ImageReport, LinkReport};
 use machish::resolve::SyntheticDylib;
 use machish::spec::MachSpec;
-use machish::spec::arch::X86_64;
 
 use crate::program::{AddrMap, HostProviders, ImportSite};
 
@@ -160,10 +160,7 @@ impl LinkedExports {
 
     /// As [`LinkedExports::parse`], for the backend now running.
     fn parse_for_engine(bytes: &[u8]) -> Option<Self> {
-        match crate::exec::active()?.engine() {
-            crate::exec::Engine::Native => Self::parse(bytes, crate::exec::native::HOST_SPEC),
-            crate::exec::Engine::Emulated => Self::parse(bytes, X86_64),
-        }
+        with_spec!(crate::exec::active()?.engine(), spec => Self::parse(bytes, spec))
     }
 }
 
@@ -919,7 +916,7 @@ pub fn import_at(va: u64) -> Option<&'static ImportSite> {
     if !heard_of(&IMPORT_FILTER, va) {
         return None;
     }
-    find(|i| i.imports.get(&va))
+    find(|i| i.imports.get(&va)).filter(|site| !site.binding.through_slot)
 }
 
 /// The import of any dynamically loaded image that *resolved to* `host`.
@@ -1049,8 +1046,18 @@ pub fn loaded() -> usize {
     IMAGE_COUNT.load(Ordering::Acquire)
 }
 
+/// The backend running this process, or the one about to: only the emulated backend
+/// loads a program before it is published.
+fn running_engine() -> Engine {
+    crate::exec::active().map_or(Engine::Emulated(crate::guest::arch()), |e| e.engine())
+}
+
 /// Load `path` as a guest image, or return the handle it already has.
 pub fn open(path: &str) -> std::result::Result<u64, String> {
+    crate::siginfo::outside_host_call(|| open_locked(path))
+}
+
+fn open_locked(path: &str) -> std::result::Result<u64, String> {
     // A library this runtime *is* has no file, so this has to come before
     // anything that looks for one. See [`synthetic`].
     if let Some(library) = synthetic::find(path) {
@@ -1070,20 +1077,15 @@ pub fn open(path: &str) -> std::result::Result<u64, String> {
     }
 
     let bytes = machish::Bytes::map(&resolved).map_err(|e| format!("{resolved}: {e}"))?;
-    match crate::exec::active().map(|exec| exec.engine()) {
-        Some(crate::exec::Engine::Native) => open_with(
-            &resolved,
-            bytes,
-            crate::exec::native::HOST_SPEC,
-            crate::cxxlib::HOST,
-        ),
-        Some(crate::exec::Engine::Emulated) => {
-            let handle = open_with(&resolved, bytes, X86_64, Flavor::Intel)?;
-            crate::aot::profile::note_dlopen(&resolved);
-            Ok(handle)
-        }
-        None => Err("no execution backend is active".to_string()),
+    let engine = crate::exec::active()
+        .ok_or("no execution backend is active")?
+        .engine();
+    let flavor = engine.arch().into();
+    let handle = with_spec!(engine, spec => open_with(&resolved, bytes, spec, flavor))?;
+    if engine != Engine::Native {
+        crate::aot::profile::note_dlopen(&resolved);
     }
+    Ok(handle)
 }
 
 /// Load the real images `library` re-exports that nothing has loaded yet, as
@@ -1120,7 +1122,8 @@ pub fn link_without_running(path: &str) -> std::result::Result<&'static Image, S
         return Ok(image);
     }
     let bytes = machish::Bytes::map(&resolved).map_err(|e| format!("{resolved}: {e}"))?;
-    link(&resolved, bytes, X86_64, Flavor::Intel)
+    let arch = crate::guest::arch();
+    with_spec!(Engine::Emulated(arch), spec => link(&resolved, bytes, spec, arch.into()))
 }
 
 /// Give `darwin::images` this loader's answers, which is how `CFBundle` and the
@@ -1205,7 +1208,7 @@ fn open_with<S: MachSpec + 'static>(
 
     // A loaded image's thread-locals are its own, and nothing else registers
     // them.
-    let engine = crate::exec::active().map_or(crate::exec::Engine::Emulated, |e| e.engine());
+    let engine = running_engine();
     crate::tls::register(&leaked.report, engine);
 
     // Before any of this image's code runs, and after it is findable. Asked of
@@ -1842,20 +1845,10 @@ fn rpaths_of(path: &str) -> Vec<String> {
     let Ok(bytes) = machish::Bytes::map(path) else {
         return Vec::new();
     };
-    match crate::exec::active().map(|exec| exec.engine()) {
-        Some(crate::exec::Engine::Native) => {
-            let Ok(object) = MachObject::parse_any(&bytes, crate::exec::native::HOST_SPEC) else {
-                return Vec::new();
-            };
-            object.rpaths().map(rpath_directory).collect()
-        }
-        _ => {
-            let Ok(object) = MachObject::parse_any(&bytes, X86_64) else {
-                return Vec::new();
-            };
-            object.rpaths().map(rpath_directory).collect()
-        }
-    }
+    with_spec!(running_engine(), spec => match MachObject::parse_any(&bytes, spec) {
+        Ok(object) => object.rpaths().map(rpath_directory).collect(),
+        Err(_) => Vec::new(),
+    })
 }
 
 /// Darwin's pseudo-handles, from `<dlfcn.h>`.
@@ -1912,12 +1905,16 @@ fn lookup_from(handle: u64, name: &str, caller: Option<Scope>) -> Option<u64> {
 
 /// `name` behind `handle`, a library the host's loader opened as `path`.
 fn native_lookup(handle: u64, name: &str, path: String) -> Option<u64> {
-    let c = CString::new(name).ok()?;
-    // SAFETY: a handle the host's loader holds open, and a null-terminated name.
-    let found = unsafe { libc::dlsym(handle as usize as *mut libc::c_void, c.as_ptr()) };
-    if found.is_null() {
-        return None;
-    }
+    let find = |name: &str| {
+        let c = CString::new(name).ok()?;
+        // SAFETY: a handle the host's loader holds open, and a null-terminated name.
+        let found = unsafe { libc::dlsym(handle as usize as *mut libc::c_void, c.as_ptr()) };
+        (!found.is_null()).then_some(found)
+    };
+    let found = match crate::guest::arch() {
+        crate::guest::Arch::X86_64 => find(name),
+        crate::guest::Arch::Arm64 => machish::resolve::current_flavour(name, find),
+    }?;
     // Only for a library that links OpenGL, which the host's answer says.
     if crate::gl::owns(name) {
         return crate::gl::symbol(name).map(|addr| remember_native_symbol(addr, name, Some(path)));
@@ -3618,7 +3615,7 @@ pub(crate) mod entry {
         // Emulated, this is reached from the import exit, so the guest's
         // return address is in its context rather than in a register.
         let caller = match crate::exec::active().map(|exec| exec.engine()) {
-            Some(crate::exec::Engine::Emulated) => {
+            Some(crate::exec::Engine::Emulated(_)) => {
                 crate::thunk::current().and_then(|vm| vm.import_return_address())
             }
             _ => Some(return_address),

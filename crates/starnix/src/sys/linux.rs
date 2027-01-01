@@ -11,6 +11,7 @@ use libc::os::fs::MetadataExt;
 use std::ffi::c_int;
 use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -390,14 +391,15 @@ impl Stat {
     }
 }
 
-fn ticks_per_second() -> u64 {
-    static TICKS: OnceLock<u64> = OnceLock::new();
+#[inline]
+fn ticks_per_second() -> NonZeroU64 {
     // SAFETY: `sysconf` only reads its argument.
-    *TICKS.get_or_init(|| (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).max(1) as u64)
+    NonZeroU64::new(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64).unwrap()
 }
 
-fn ticks_to_ns(ticks: u64) -> u64 {
-    ticks.saturating_mul(1_000_000_000) / ticks_per_second()
+#[inline]
+const fn ticks_to_ns(ticks: u64, ticks_per_sec: NonZeroU64) -> u64 {
+    ticks.saturating_mul(1_000_000_000) / ticks_per_sec.get()
 }
 
 /// The wall-clock time the machine booted, in seconds.
@@ -503,6 +505,7 @@ pub fn footprint(pid: i32) -> Option<Footprint> {
 }
 
 pub fn usage(pid: i32) -> Option<Usage> {
+    let ticks_per_second = ticks_per_second();
     let stat = Stat::read(&format!("/proc/{pid}/stat")).ok()?;
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     let footprint = footprint_from(&status);
@@ -518,8 +521,8 @@ pub fn usage(pid: i32) -> Option<Usage> {
         resident_size: footprint.resident_size,
         resident_peak: footprint.resident_peak,
         phys_footprint: footprint.phys_footprint,
-        user_ns: ticks_to_ns(stat.utime),
-        system_ns: ticks_to_ns(stat.stime),
+        user_ns: ticks_to_ns(stat.utime, ticks_per_second),
+        system_ns: ticks_to_ns(stat.stime, ticks_per_second),
         minor_faults: stat.minflt,
         major_faults: stat.majflt,
         voluntary_switches: status_number(&status, "voluntary_ctxt_switches:"),
@@ -532,11 +535,16 @@ pub fn usage(pid: i32) -> Option<Usage> {
         regions,
         read_bytes: io_number("read_bytes:"),
         write_bytes: io_number("write_bytes:"),
-        start_ns: ticks_to_ns(stat.starttime),
+        start_ns: ticks_to_ns(stat.starttime, ticks_per_second),
     })
 }
 
+#[inline]
 pub fn thread(pid: i32, tid: i32) -> Option<Thread> {
+    thread_inner(pid, tid, ticks_per_second())
+}
+
+fn thread_inner(pid: i32, tid: i32, ticks_per_sec: NonZeroU64) -> Option<Thread> {
     let base = format!("/proc/{pid}/task/{tid}");
     let stat = Stat::read(&format!("{base}/stat")).ok()?;
     let name = std::fs::read_to_string(format!("{base}/comm"))
@@ -545,8 +553,8 @@ pub fn thread(pid: i32, tid: i32) -> Option<Thread> {
     Some(Thread {
         tid,
         name,
-        user_ns: ticks_to_ns(stat.utime),
-        system_ns: ticks_to_ns(stat.stime),
+        user_ns: ticks_to_ns(stat.utime, ticks_per_sec),
+        system_ns: ticks_to_ns(stat.stime, ticks_per_sec),
         state: stat.state,
         nice: stat.nice as i32,
     })
@@ -558,6 +566,7 @@ pub fn threads(pid: i32) -> Option<Vec<Thread>> {
     // that exited was listed and no longer reads, so that is the sign to list
     // again and keep what either pass found.
     let mut found = std::collections::BTreeMap::new();
+    let ticks_per_second = ticks_per_second();
     for _ in 0..8 {
         let mut vanished = false;
         for entry in std::fs::read_dir(format!("/proc/{pid}/task"))
@@ -567,7 +576,7 @@ pub fn threads(pid: i32) -> Option<Vec<Thread>> {
             let Some(tid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
                 continue;
             };
-            match thread(pid, tid) {
+            match thread_inner(pid, tid, ticks_per_second) {
                 Some(thread) => {
                     found.insert(tid, thread);
                 }

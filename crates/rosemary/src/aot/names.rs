@@ -2,8 +2,10 @@
 
 use machish::image::{MachObject, SymbolTable};
 use machish::report::ImageReport;
-use machish::spec::arch::X86_64;
+use machish::spec::MachSpec;
 use machish::spec::constants::N_SECT;
+
+use crate::guest::{Guest, with_guest};
 
 /// An image's code symbols and Objective-C methods, by slid address.
 #[derive(Debug, Default)]
@@ -18,6 +20,15 @@ pub struct Names {
 impl Names {
     /// Names in `bytes`, the file of `report`, with `function_starts` unslid.
     pub fn of(bytes: &[u8], report: &ImageReport, function_starts: &[u64]) -> Self {
+        with_guest!(C => Self::of_flavor(bytes, C::SPEC, report, function_starts))
+    }
+
+    fn of_flavor<S: MachSpec>(
+        bytes: &[u8],
+        spec: S,
+        report: &ImageReport,
+        function_starts: &[u64],
+    ) -> Self {
         let slide = report.slide;
         let in_code = |va: u64| {
             report
@@ -26,7 +37,7 @@ impl Names {
                 .any(|s| s.executable && va.wrapping_sub(s.vmaddr) < s.vmsize)
         };
         let mut symbols = Vec::new();
-        if let Ok(obj) = MachObject::parse_any(bytes, X86_64)
+        if let Ok(obj) = MachObject::parse_any(bytes, spec)
             && let Some(symtab) = obj.symtab()
             && let Ok(table) = SymbolTable::new(*obj.view(), symtab, obj.dysymtab())
         {

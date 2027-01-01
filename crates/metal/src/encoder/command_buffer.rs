@@ -244,23 +244,23 @@ fn resolve_snapshots(command: &mut CommandBuffer) -> Option<vk::CommandBuffer> {
     for object in crate::resource::take_modified(command.gpu) {
         // SAFETY: the reference taken when the buffer was marked.
         let body = unsafe { object::body::<Buffer>(object) };
-        if let Some((device, start, end)) = body.take_stale() {
+        let (device, stale) = body.take_stale().expect("only managed buffers are marked");
+        for &(start, end) in stale.as_slice() {
             let length = end - start;
-            match command.reserve_snapshot(length) {
-                Some((buffer, at, target)) => {
-                    // SAFETY: the stale range lies inside the buffer's
-                    // contents, and the reservation holds `length` bytes.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            body.inner.contents.add(start as usize),
-                            target,
-                            length as usize,
-                        )
-                    };
-                    carried.push((buffer, at, device, start, length));
-                }
-                None => gpu::trace("managed buffer upload memory failed"),
-            }
+            let Some((buffer, at, target)) = command.reserve_snapshot(length) else {
+                gpu::trace("managed buffer upload memory failed");
+                continue;
+            };
+            // SAFETY: the stale range lies inside the buffer's contents, and
+            // the reservation holds `length` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    body.inner.contents.add(start as usize),
+                    target,
+                    length as usize,
+                )
+            };
+            carried.push((buffer, at, device, start, length));
         }
         command.retain(object);
         objc::arc::release(object);

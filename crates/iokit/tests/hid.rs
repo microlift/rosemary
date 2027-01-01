@@ -231,8 +231,12 @@ fn a_guest_reads_a_gamepad_through_the_run_loop() {
             0
         );
         assert_ne!(iterator, 0, "the HID service is visible through IORegistry");
-        assert_eq!(iokit::registry::IOIteratorNext(iterator), service);
-        assert_eq!(iokit::registry::IOIteratorNext(iterator), 0);
+        // The host may have controllers of its own.
+        let found = std::iter::from_fn(|| match iokit::registry::IOIteratorNext(iterator) {
+            0 => None,
+            service => Some(service),
+        });
+        assert_eq!(found.filter(|found| *found == service).count(), 1);
         let mut properties: CFTypeRef = std::ptr::null();
         assert_eq!(
             iokit::registry::IORegistryEntryCreateCFProperties(

@@ -1,16 +1,19 @@
+use std::collections::HashMap;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use microlift::core::bridge::ImportKind;
 use static_init::dynamic;
 
+use crate::guest::Arch;
+use crate::objc::dispatch;
 use crate::program::{AddrMap, ImportSite};
 
 /// `ROSEMARY_TRAMPOLINES=0` turns the whole thing off.
 const ENV: &str = "ROSEMARY_TRAMPOLINES";
 
-/// Bytes per entry. Five are used; the rest is `int3` padding, so that a walk
-/// that peeks past the `jmp` reads something that is neither zero nor code.
+/// Bytes per entry. One jump is used; the rest is breakpoints, so that a walk
+/// that peeks past it reads something that is neither zero nor code.
 const STRIDE: u64 = 16;
 
 /// How many symbols may be trampolined.
@@ -36,8 +39,47 @@ struct Entry {
     /// lifetime - the same thing [`crate::dyld`] does with a `dlsym` result, and for
     /// the same reason.
     site: &'static ImportSite,
-    /// The call to inline, resolved once when the entry was made.
-    promotion: crate::abi::Promotion,
+    call: Call,
+}
+
+/// What an entry's jump does, resolved once when the entry was made.
+enum Call {
+    /// The host function is called inline.
+    Inline(crate::abi::Promotion),
+    /// [`crate::bridge::objc_bridge`] services it, as [`BRIDGED`] says.
+    Bridged,
+}
+
+impl Call {
+    fn of(site: &ImportSite) -> Option<(Call, Option<dispatch::Entry>)> {
+        match site.promotion() {
+            Some(promotion) => Some((Call::Inline(promotion), None)),
+            None => Some((Call::Bridged, Some(dispatch::bridged(&site.symbol)?))),
+        }
+    }
+}
+
+/// The Objective-C entry point behind each bridged slot, or null. Read on every call,
+/// so without [`STATE`]'s lock.
+static BRIDGED: [AtomicPtr<dispatch::Entry>; SLOTS] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; SLOTS];
+
+fn bridged_slot(slot: usize) -> Option<&'static dispatch::Entry> {
+    let entry = BRIDGED.get(slot)?.load(Ordering::Acquire);
+    // SAFETY: null, or an entry `for_site` leaked.
+    unsafe { entry.as_ref() }
+}
+
+/// The Objective-C entry point a bridged trampoline's import address stands for.
+#[inline]
+pub(crate) fn bridged_import(va: u64) -> Option<&'static dispatch::Entry> {
+    bridged_slot(import_slot(va)?)
+}
+
+/// Whether `va` is a trampoline whose call is not one the lifter can inline at a call
+/// site, which then has to go through it.
+pub(crate) fn is_bridged(va: u64) -> bool {
+    code_slot(va).and_then(bridged_slot).is_some()
 }
 
 /// Everything that needs a lock: allocation, and the two directions of lookup.
@@ -50,6 +92,9 @@ struct State {
     /// Host address to the trampoline that stands for it, so one symbol has one entry
     /// however many times it is asked for.
     by_target: AddrMap<u64>,
+    /// The [`Call::Bridged`] ones, which a host may put at one address under names that
+    /// mean different things: `objc_msgSend_stret` is `objc_msgSend` to an arm64 one.
+    by_name: HashMap<&'static str, u64>,
 }
 
 static STATE: RwLock<Option<State>> = RwLock::new(None);
@@ -107,8 +152,8 @@ pub fn contains(va: u64) -> bool {
 /// Reserve the arena, once.
 ///
 /// The code half is readable and writable *by this runtime* and never executable - the
-/// guest is x86-64 and this CPU cannot run a byte of it, which is the same decision
-/// every guest mapping is made under.
+/// guest is another processor's and this CPU cannot run a byte of it, which is the same
+/// decision every guest mapping is made under.
 fn arena_locked() -> Option<u64> {
     let base = BASE.load(Ordering::Relaxed);
     if base != 0 {
@@ -140,12 +185,12 @@ fn arena_locked() -> Option<u64> {
             libc::PROT_NONE,
         );
     }
-    // `int3` everywhere, so a decode that runs past an entry's `jmp` reads a
-    // one-byte trap rather than the zeroes [`crate::region`] treats as garbage
-    // and the padding of the *next* entry as an instruction.
+    // Breakpoints everywhere, so a decode that runs past an entry's jump reads a trap
+    // rather than the zeroes [`crate::region`] treats as garbage and the padding of the
+    // *next* entry as an instruction.
     //
     // SAFETY: the code half of the mapping, writable and owned by this module.
-    unsafe { std::ptr::write_bytes(base as usize as *mut u8, 0xCC, HALF as usize) };
+    unsafe { crate::retstub::fill(base as usize as *mut u8, HALF as usize) };
 
     // Released after the fill: a reader that sees a non-zero base must find the
     // bytes already in place.
@@ -155,8 +200,8 @@ fn arena_locked() -> Option<u64> {
 
 /// The trampoline standing for `site`, creating it if this is the first ask.
 ///
-/// `None` - meaning "call it the way you always did" - for every symbol a fast import
-/// cannot express, which is the list in the module note.
+/// `None` - meaning "call it the way you always did" - for every symbol neither a fast
+/// import nor the Objective-C bridge serves.
 pub fn for_site(site: &ImportSite) -> Option<u64> {
     if !enabled() || site.resolved == 0 {
         return None;
@@ -166,7 +211,7 @@ pub fn for_site(site: &ImportSite) -> Option<u64> {
     if crate::trace::watching(&site.symbol) {
         return None;
     }
-    let promotion = site.promotion()?;
+    let (call, bridged) = Call::of(site)?;
 
     let mut guard = STATE.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, so the reservation happens once however many threads
@@ -175,8 +220,13 @@ pub fn for_site(site: &ImportSite) -> Option<u64> {
     let state = guard.get_or_insert_with(|| State {
         entries: Vec::new(),
         by_target: AddrMap::default(),
+        by_name: HashMap::new(),
     });
-    if let Some(&existing) = state.by_target.get(&site.resolved) {
+    let existing = match call {
+        Call::Inline(_) => state.by_target.get(&site.resolved),
+        Call::Bridged => state.by_name.get(site.symbol.as_str()),
+    };
+    if let Some(&existing) = existing {
         return Some(existing);
     }
     let slot = state.entries.len();
@@ -185,12 +235,18 @@ pub fn for_site(site: &ImportSite) -> Option<u64> {
         return None;
     }
     let va = base + slot as u64 * STRIDE;
-    write_jmp(va);
-    state.entries.push(Entry {
-        site: Box::leak(Box::new(site.clone())),
-        promotion,
-    });
-    state.by_target.insert(site.resolved, va);
+    write_jump(va);
+    let site: &'static ImportSite = Box::leak(Box::new(site.clone()));
+    state.entries.push(Entry { site, call });
+    match bridged {
+        Some(bridged) => {
+            BRIDGED[slot].store(Box::leak(Box::new(bridged)), Ordering::Release);
+            state.by_name.insert(&site.symbol, va);
+        }
+        None => {
+            state.by_target.insert(site.resolved, va);
+        }
+    }
     MADE.fetch_add(1, Ordering::Relaxed);
     // Two addresses that meant nothing a moment ago - the stub and the import
     // address behind it. See [`crate::dispatch::invalidate`].
@@ -198,32 +254,38 @@ pub fn for_site(site: &ImportSite) -> Option<u64> {
     Some(va)
 }
 
-/// The `jmp rel32` every entry starts as.
-const JMP: [u8; 5] = {
-    // `HALF` from the start of this entry, less the five bytes the instruction
-    // itself occupies - a constant, since the two halves are the same size.
-    let rel = ((HALF - 5) as u32).to_le_bytes();
-    [0xE9, rel[0], rel[1], rel[2], rel[3]]
-};
-
-/// Encode [`JMP`] at `va`, targeting the import address `HALF` bytes above.
+/// The jump every entry starts as, to the import address [`HALF`] bytes above it.
 ///
-/// The five bytes are written before the slot is published, and no other slot's
-/// bytes are touched, so a concurrent lift of a *different* trampoline reads
-/// only settled memory.
-///
-/// A tail `jmp` rather than `call S; ret`: a `CallAbi`'s `ArgLocation::Stack` offsets
-/// are measured from the guest stack pointer *before the call pushes anything*, so the
-/// seventh integer argument of a SysV call is at `rsp+0`. A `call` here would push a
-/// second return address underneath the arguments and put every one of them eight
+/// A tail jump rather than a call and a return: a `CallAbi`'s `ArgLocation::Stack`
+/// offsets are measured from the guest stack pointer *before the call pushes anything*,
+/// so the seventh integer argument of a SysV call is at `rsp+0`. A `call` here would push
+/// a second return address underneath the arguments and put every one of them eight
 /// bytes off. Microlift pops the return address before the inline call, so a `jmp`
 /// leaves the stack exactly as a direct call site would.
-fn write_jmp(va: u64) {
-    let bytes = JMP;
+fn jump() -> &'static [u8] {
+    /// `jmp rel32`, relative to its own end.
+    const X86_64: [u8; 5] = {
+        let rel = ((HALF - 5) as u32).to_le_bytes();
+        [0xE9, rel[0], rel[1], rel[2], rel[3]]
+    };
+    /// `b`, which counts instructions.
+    const ARM64: [u8; 4] = (0x1400_0000 | (HALF / 4) as u32).to_le_bytes();
+    match crate::guest::arch() {
+        Arch::X86_64 => &X86_64,
+        Arch::Arm64 => &ARM64,
+    }
+}
+
+/// Encode [`jump`] at `va`.
+///
+/// The bytes are written before the slot is published, and no other slot's bytes are
+/// touched, so a concurrent lift of a *different* trampoline reads only settled memory.
+fn write_jump(va: u64) {
+    let bytes = jump();
     // SAFETY: `va` is the start of an unused slot in the code half of the arena
-    // this module mapped read/write, so five bytes from it are in bounds and
-    // owned here. No guest thread can hold this address yet - it is published by
-    // the caller after this returns.
+    // this module mapped read/write, so the jump is in bounds and owned here. No
+    // guest thread can hold this address yet - it is published by the caller after
+    // this returns.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), va as usize as *mut u8, bytes.len()) };
 }
 
@@ -274,9 +336,12 @@ pub fn is_open(va: u64) -> bool {
 
 /// Whether `va` is a trampoline that holds the guest's own code now.
 pub fn patched(va: u64) -> bool {
-    // SAFETY: an open entry is mapped and readable for the life of the process. The
-    // guest may be storing to it, hence the volatile read.
-    is_open(va) && unsafe { std::ptr::read_volatile(va as usize as *const [u8; JMP.len()]) } != JMP
+    let differs = |(at, byte): (usize, &u8)| {
+        // SAFETY: an open entry is mapped and readable for the life of the process. The
+        // guest may be storing to it, hence the volatile read.
+        unsafe { std::ptr::read_volatile((va as usize + at) as *const u8) != *byte }
+    };
+    is_open(va) && jump().iter().enumerate().any(differs)
 }
 
 /// The slot the import address `va` belongs to.
@@ -304,7 +369,7 @@ pub fn lift_region(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
     // SAFETY: `code_slot` placed `va` at the start of a slot inside the code
     // half, so `STRIDE` bytes from it are within the mapping. The slot's five
     // instruction bytes were written before it was published and the rest is
-    // the `int3` fill from `arena`, so nothing here is in flux.
+    // the breakpoints from [`arena_locked`], so nothing here is in flux.
     unsafe {
         std::ptr::copy_nonoverlapping(va as usize as *const u8, bytes.as_mut_ptr(), bytes.len())
     };
@@ -318,8 +383,9 @@ pub fn lift_region(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
 /// How microlift should reach `va`, if `va` is a trampoline's import address.
 pub fn import_kind(va: u64) -> Option<ImportKind> {
     let slot = import_slot(va)?;
-    with_entry(slot, |entry| {
-        ImportKind::Fast(crate::abi::fast_import(entry.site, &entry.promotion))
+    with_entry(slot, |entry| match &entry.call {
+        Call::Inline(promotion) => ImportKind::Fast(crate::abi::fast_import(entry.site, promotion)),
+        Call::Bridged => ImportKind::Bridge(crate::bridge::objc_bridge()),
     })
 }
 

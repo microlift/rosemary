@@ -12,12 +12,9 @@
 //! held. Such a value is dead to the code that faulted, but a handler that resumes
 //! somewhere else may read it.
 
-use std::any::Any;
 use std::ffi::{c_int, c_void};
-use std::panic::AssertUnwindSafe;
 
 use darwin::signal::Code;
-use microlift::arch::x86_64::context::RegisterContext;
 use microlift::core::exit::ExitReason;
 use microlift::core::fault::HostState;
 #[cfg(target_arch = "aarch64")]
@@ -26,22 +23,15 @@ use microlift::runtime::Translation;
 use starnix::signal::Machine;
 use static_init::dynamic;
 
+use crate::guest::{Guest, GuestContext};
+use crate::landing::{self, Point, landed};
 use crate::thread::ThreadState;
 
-/// The host registers [`enter_recoverable`] saves for [`landed`] to put back:
-/// the callee-saved ones, the stack pointer, and on AArch64 `FPCR` and `FPSR`.
-#[cfg(target_arch = "aarch64")]
-const SAVED: usize = 21;
-#[cfg(target_arch = "x86_64")]
-const SAVED: usize = 6;
-
 /// Where a fault in one entry into translated code returns to.
-#[repr(C)]
 pub(crate) struct Landing {
-    /// Written and read only by the assembly below, which knows the layout.
-    saved: [u64; SAVED],
+    point: Point,
     /// The context the entry was made with, which a fault rebuilds.
-    ctx: *mut RegisterContext,
+    ctx: *mut dyn GuestContext,
     /// Set by [`intercept`] before it returns into [`landed`].
     fault: Option<Fault>,
 }
@@ -63,13 +53,13 @@ pub(crate) struct Fault {
 /// Set to report every fault delivered this way.
 pub const TRACE_ENV: &str = "ROSEMARY_TRACE_GUEST_FAULTS";
 
-/// Report `fault`, taken by the guest instruction at `rip`, under [`TRACE_ENV`].
-pub(crate) fn trace(fault: &Fault, rip: u64) {
+/// Report `fault`, taken by the guest instruction at `pc`, under [`TRACE_ENV`].
+pub(crate) fn trace(fault: &Fault, pc: u64) {
     #[dynamic]
     static ON: bool = std::env::var_os(TRACE_ENV).is_some_and(|v| v != "0");
     if *ON {
         eprintln!(
-            "rosemary: guest fault: signal {} at {rip:#x} on {:#x}, {} registers not located",
+            "rosemary: guest fault: signal {} at {pc:#x} on {:#x}, {} registers not located",
             fault.signum, fault.addr, fault.unknown
         );
     }
@@ -77,193 +67,72 @@ pub(crate) fn trace(fault: &Fault, rip: u64) {
 
 /// Enter `translation` with `ctx` as [`crate::cache::enter`] does. `Err` is a
 /// fault the guest handles: `ctx` then holds the registers before the guest
-/// instruction that took it, `rip` included.
+/// instruction that took it, PC included.
 #[inline]
-pub(crate) fn enter(
+pub(crate) fn enter<C: Guest>(
     state: &ThreadState,
     translation: &Translation,
-    ctx: &mut RegisterContext,
+    ctx: &mut C,
 ) -> Result<ExitReason, Fault> {
-    if !crate::signal::handles_faults() || !crate::jit::fault_states() {
-        // An outer entry's landing is behind host frames this entry must not skip.
-        let outer = state.landing.replace(std::ptr::null_mut());
-        let exit = crate::cache::enter(translation, ctx);
-        state.landing.set(outer);
-        return Ok(exit);
+    if !watches() {
+        return Ok(enter_unwatched(state, translation, ctx));
     }
     enter_slow(state, translation, ctx)
 }
 
-/// What [`body`] is given.
-struct Call<'a> {
-    translation: &'a Translation,
-    ctx: *mut RegisterContext,
-    exit: ExitReason,
-    panic: Option<Box<dyn Any + Send>>,
+/// Whether a fault in translated code may be the guest's to handle.
+#[inline]
+pub(crate) fn watches() -> bool {
+    crate::signal::handles_faults() && crate::jit::fault_states()
 }
 
-/// Runs the [`Call`] at `data`, for the assembly, whose convention on x86-64 is System
-/// V's on every host.
-#[cfg(target_arch = "aarch64")]
-type Body = extern "C" fn(*mut c_void);
-#[cfg(target_arch = "x86_64")]
-type Body = extern "sysv64" fn(*mut c_void);
-
-#[cfg(target_arch = "aarch64")]
-extern "C" fn body(data: *mut c_void) {
-    // SAFETY: `enter_slow` passes its own live `Call`.
-    run(unsafe { &mut *data.cast::<Call>() });
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "sysv64" fn body(data: *mut c_void) {
-    // SAFETY: as above.
-    run(unsafe { &mut *data.cast::<Call>() });
-}
-
-fn run(call: &mut Call) {
-    // Caught here because a panic cannot unwind through the assembly frame.
-    // SAFETY: nothing else uses the context until the entry is over.
-    let entered = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        crate::cache::enter(call.translation, unsafe { &mut *call.ctx })
-    }));
-    match entered {
-        Ok(exit) => call.exit = exit,
-        Err(panic) => call.panic = Some(panic),
-    }
+/// [`enter`] while nothing [`watches`].
+#[inline]
+pub(crate) fn enter_unwatched<C: Guest>(
+    state: &ThreadState,
+    translation: &Translation,
+    ctx: &mut C,
+) -> ExitReason {
+    // An outer entry's landing is behind host frames this entry must not skip.
+    let outer = state.landing.replace(std::ptr::null_mut());
+    let exit = crate::cache::enter(translation, ctx);
+    state.landing.set(outer);
+    exit
 }
 
 #[inline(never)]
-fn enter_slow(
+fn enter_slow<C: Guest>(
     state: &ThreadState,
     translation: &Translation,
-    ctx: &mut RegisterContext,
+    ctx: &mut C,
 ) -> Result<ExitReason, Fault> {
-    let ctx: *mut RegisterContext = ctx;
+    let ctx: *mut C = ctx;
     let mut landing = Landing {
-        saved: [0; SAVED],
+        point: Point::new(),
         ctx,
         fault: None,
     };
-    let mut call = Call {
-        translation,
-        ctx,
-        exit: ExitReason::None,
-        panic: None,
+    let landing = &raw mut landing;
+    let outer = state.landing.replace(landing);
+    let mut exit = ExitReason::None;
+    // Under an inline host call they are an outer guest's, and landing clears them.
+    let host_flags = starnix::fp::flags();
+    // SAFETY: `landing` outlives the call, only translated code is skipped, and nothing
+    // else uses the context until the entry is over.
+    let returned = unsafe {
+        landing::returns(&raw mut (*landing).point, || {
+            exit = crate::cache::enter(translation, &mut *ctx);
+        })
     };
-    let outer = state.landing.replace(&raw mut landing);
-    // SAFETY: `landing` outlives the call, and `body` is called with `call`.
-    let faulted =
-        unsafe { enter_recoverable(&raw mut landing, body, (&raw mut call).cast::<c_void>()) };
     state.landing.set(outer);
-    if let Some(panic) = call.panic {
-        std::panic::resume_unwind(panic);
+    match returned {
+        true => Ok(exit),
+        false => {
+            starnix::fp::restore_flags(host_flags);
+            // SAFETY: as above.
+            Err(unsafe { (*landing).fault }.expect("a landing without a fault"))
+        }
     }
-    match (faulted, landing.fault) {
-        (0, _) => Ok(call.exit),
-        (_, Some(fault)) => Err(fault),
-        (_, None) => unreachable!("a landing without a fault"),
-    }
-}
-
-// `enter_recoverable(landing, body, data)` calls `body(data)` and answers 0; a
-// fault that [`intercept`] took answers 1 from [`landed`] instead, with the
-// registers `enter_recoverable` saved in `landing`.
-#[cfg(target_arch = "aarch64")]
-#[unsafe(naked)]
-unsafe extern "C" fn enter_recoverable(
-    landing: *mut Landing,
-    body: Body,
-    data: *mut c_void,
-) -> u64 {
-    core::arch::naked_asm!(
-        "stp x29, x30, [sp, #-16]!",
-        "mov x29, sp",
-        "stp x19, x20, [x0, #0]",
-        "stp x21, x22, [x0, #16]",
-        "stp x23, x24, [x0, #32]",
-        "stp x25, x26, [x0, #48]",
-        "stp x27, x28, [x0, #64]",
-        "stp d8, d9, [x0, #80]",
-        "stp d10, d11, [x0, #96]",
-        "stp d12, d13, [x0, #112]",
-        "stp d14, d15, [x0, #128]",
-        "mov x9, sp",
-        "mrs x10, fpcr",
-        "mrs x11, fpsr",
-        "stp x9, x10, [x0, #144]",
-        "str x11, [x0, #160]",
-        "mov x0, x2",
-        "blr x1",
-        "mov x0, #0",
-        "ldp x29, x30, [sp], #16",
-        "ret",
-    )
-}
-
-#[cfg(target_arch = "aarch64")]
-#[unsafe(naked)]
-unsafe extern "C" fn landed(landing: *mut Landing) -> u64 {
-    core::arch::naked_asm!(
-        "ldp x19, x20, [x0, #0]",
-        "ldp x21, x22, [x0, #16]",
-        "ldp x23, x24, [x0, #32]",
-        "ldp x25, x26, [x0, #48]",
-        "ldp x27, x28, [x0, #64]",
-        "ldp d8, d9, [x0, #80]",
-        "ldp d10, d11, [x0, #96]",
-        "ldp d12, d13, [x0, #112]",
-        "ldp d14, d15, [x0, #128]",
-        "ldp x9, x10, [x0, #144]",
-        "ldr x11, [x0, #160]",
-        "mov sp, x9",
-        // Translated code was not left through the exit that puts these back.
-        "msr fpcr, x10",
-        "msr fpsr, x11",
-        "mov x0, #1",
-        "ldp x29, x30, [sp], #16",
-        "ret",
-    )
-}
-
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-unsafe extern "sysv64" fn enter_recoverable(
-    landing: *mut Landing,
-    body: Body,
-    data: *mut c_void,
-) -> u64 {
-    core::arch::naked_asm!(
-        "push rbp",
-        "mov rbp, rsp",
-        "mov [rdi], rbx",
-        "mov [rdi + 8], r12",
-        "mov [rdi + 16], r13",
-        "mov [rdi + 24], r14",
-        "mov [rdi + 32], r15",
-        "mov [rdi + 40], rsp",
-        "mov rdi, rdx",
-        "call rsi",
-        "xor eax, eax",
-        "pop rbp",
-        "ret",
-    )
-}
-
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-unsafe extern "sysv64" fn landed(landing: *mut Landing) -> u64 {
-    core::arch::naked_asm!(
-        "mov rbx, [rdi]",
-        "mov r12, [rdi + 8]",
-        "mov r13, [rdi + 16]",
-        "mov r14, [rdi + 24]",
-        "mov r15, [rdi + 32]",
-        "mov rsp, [rdi + 40]",
-        "mov eax, 1",
-        "pop rbp",
-        "ret",
-    )
 }
 
 /// The interrupted host registers, as microlift's tables name them.
@@ -321,13 +190,21 @@ impl HostState for Host<'_> {
 }
 
 /// Move the exceptions translated code raised in the host's status register into the
-/// guest's `MXCSR`, as leaving through an exit does.
-fn merge_fp_flags(ctx: &mut RegisterContext, machine: &Machine) {
+/// guest's own, as leaving through an exit does.
+fn merge_fp_flags(ctx: &mut dyn GuestContext, machine: &Machine) {
     #[cfg(target_arch = "aarch64")]
     if let FpEnvironment::Native { afp } = crate::jit::fp_environment()
         && let Some(fpsimd) = &machine.fpsimd
     {
-        ctx.mxcsr |= RegisterContext::fp_environment(afp).guest_flags(fpsimd.fpsr.into());
+        use microlift::arch::aarch64::context::FP_ENVIRONMENT;
+        use microlift::arch::x86_64::context::RegisterContext;
+
+        let raised = fpsimd.fpsr.into();
+        if let Some(ctx) = ctx.x86_64_mut() {
+            ctx.mxcsr |= RegisterContext::fp_environment(afp).guest_flags(raised);
+        } else if let Some(ctx) = ctx.aarch64_mut() {
+            ctx.fpsr |= FP_ENVIRONMENT.guest_flags(raised);
+        }
     }
     #[cfg(not(target_arch = "aarch64"))]
     let _ = (ctx, machine);
@@ -404,7 +281,7 @@ pub(crate) fn intercept(host: c_int, info: *mut libc::siginfo_t, raw: *mut c_voi
         unknown,
     });
     let to = landed as *const () as u64;
-    let arg = (&raw mut *landing) as u64;
+    let arg = (&raw mut landing.point) as u64;
     #[cfg(target_arch = "aarch64")]
     {
         context.machine.pc = to;

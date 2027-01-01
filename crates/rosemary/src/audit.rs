@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use microlift::arch::x86_64::X86_64;
 use microlift::core::{LifterConfig, lift_to_function_with_call_targets};
+
+use crate::guest::{Guest, with_guest};
 
 /// A call target the JIT would follow into rather than recognise.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,7 +66,10 @@ pub fn audit_call_targets(
             analysis_mode: true,
             ..LifterConfig::default()
         };
-        match lift_to_function_with_call_targets::<X86_64>(bytes, f.start, config) {
+        let lifted = with_guest!(C => {
+            lift_to_function_with_call_targets::<<C as Guest>::Isa>(bytes, f.start, config)
+        });
+        match lifted {
             Ok((_func, targets)) => {
                 audit.functions_lifted += 1;
                 // `u64::MAX` is the sentinel analysis mode records for an

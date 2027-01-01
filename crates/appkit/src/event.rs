@@ -1498,7 +1498,7 @@ pub(crate) fn accepts_first_responder(view: Id) -> bool {
     let Some(method) = unsafe { objc::object::class_of(view) }.and_then(|c| c.method(sel)) else {
         return false;
     };
-    if crate::view::is_default_accepts_first_responder(method.implementation()) {
+    if crate::view::is_default_accepts_first_responder(method) {
         return false;
     }
     // SAFETY: `BOOL (id, SEL)`, the class's own implementation.

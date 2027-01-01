@@ -11,7 +11,7 @@ macOS apps on non-macOS systems.
 
 It combines two closely related projects:
 
-* a high-level x86-64 emulator built on the [Microlift](https://github.com/microlift/microlift) binary lifter and JIT
+* a high-level x86-64 and AArch64 emulator built on the [Microlift](https://github.com/microlift/microlift) binary lifter and JIT
 * a macOS compatibility layer that reimplements Darwin APIs and Apple frameworks on non-macOS hosts.
 
 Rosemary aims to make macOS software portable across macOS and non-macOS systems while
@@ -23,11 +23,11 @@ The runtime uses [`machish`](crates/machish) to load and link Mach-O images. Its
 framework crates provide cross-platform implementations of APIs such as
 Objective-C, Foundation, AppKit, CoreAudio, and IOKit. Together these pieces let
 the same runtime execute a host-architecture Mach-O directly or recompile an
-x86-64 image through Microlift.
+x86-64 or arm64 image through Microlift.
 
 Rosemary is designed with the following goals in mind:
 
-* Run x86-64 macOS applications through Microlift on supported host
+* Run x86-64 and arm64 macOS applications through Microlift on supported host
   architectures.
 * Run macOS applications on non-macOS hosts by translating Darwin behavior to
   portable Rust, libc, and SDL3 implementations.
@@ -41,9 +41,10 @@ Rosemary currently has two execution backends:
 
 * `native` loads a slice matching the host CPU, links it to the available native
   or reimplemented libraries, and calls it directly.
-* `emulated` recompiles an x86-64 slice through Microlift. On an x86-64 host,
-  native execution is normally selected because recompiling the same instruction
-  set provides no benefit.
+* `emulated` recompiles an x86-64 or arm64 slice through Microlift. Where the
+  host can run a slice itself, native execution is normally selected because
+  recompiling the same instruction set provides no benefit. arm64 emulation is
+  newer, and so far runs command-line programs.
 
 ## Installing
 

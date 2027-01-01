@@ -1,7 +1,9 @@
-//! Use Arm crypto instructions for Microlift's outlined x86 operations.
+//! Use Arm crypto instructions for Microlift's outlined kernels.
 
-use microlift::arch::x86_64::semantics::{aes::AesKernel, clmul, crc32::Crc32Kernel};
 use microlift::core::LiftedCode;
+use microlift::core::crypto::aes::AesKernel;
+use microlift::core::crypto::clmul;
+use microlift::core::crypto::crc32::{Crc32Kernel, Polynomial};
 use microlift::core::symbol::{HostImport, HostSymbol, RUNTIME_PROVIDER};
 use microlift::cranelift_codegen::ir::{ExternalName, Signature, UserExternalName};
 use static_init::dynamic;
@@ -36,18 +38,40 @@ unsafe extern "C" fn round<const DECRYPT: bool, const LAST: bool>(
 }
 
 #[target_feature(enable = "aes")]
+unsafe extern "C" fn mix<const INVERSE: bool>(lo: u64, hi: u64, _tables: u64) -> Pair {
+    let state = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(lo), vcreate_u64(hi)));
+    let words = vreinterpretq_u64_u8(if INVERSE {
+        vaesimcq_u8(state)
+    } else {
+        vaesmcq_u8(state)
+    });
+    Pair(vgetq_lane_u64::<0>(words), vgetq_lane_u64::<1>(words))
+}
+
+#[target_feature(enable = "aes")]
 unsafe extern "C" fn multiply(a: u64, b: u64) -> Pair {
     let product = vmull_p64(a, b);
     Pair(product as u64, (product >> 64) as u64)
 }
 
 #[target_feature(enable = "crc")]
-unsafe extern "C" fn crc<const BITS: u32>(crc: u32, value: u64, _table: u64) -> u32 {
+unsafe extern "C" fn crc32c<const BITS: u32>(crc: u32, value: u64, _table: u64) -> u32 {
     match BITS {
         8 => __crc32cb(crc, value as u8),
         16 => __crc32ch(crc, value as u16),
         32 => __crc32cw(crc, value as u32),
         64 => __crc32cd(crc, value),
+        _ => unreachable!(),
+    }
+}
+
+#[target_feature(enable = "crc")]
+unsafe extern "C" fn crc32<const BITS: u32>(crc: u32, value: u64, _table: u64) -> u32 {
+    match BITS {
+        8 => __crc32b(crc, value as u8),
+        16 => __crc32h(crc, value as u16),
+        32 => __crc32w(crc, value as u32),
+        64 => __crc32d(crc, value),
         _ => unreachable!(),
     }
 }
@@ -70,6 +94,8 @@ pub(crate) fn imports() -> &'static [HostImport] {
                 (AesKernel::EncLast, round::<false, true> as *const ()),
                 (AesKernel::Dec, round::<true, false> as *const ()),
                 (AesKernel::DecLast, round::<true, true> as *const ()),
+                (AesKernel::MixColumns, mix::<false> as *const ()),
+                (AesKernel::InvMixColumns, mix::<true> as *const ()),
             ] {
                 add(op.symbol(), op.signature(abi), f as usize);
             }
@@ -80,12 +106,18 @@ pub(crate) fn imports() -> &'static [HostImport] {
             );
         }
         if std::arch::is_aarch64_feature_detected!("crc") {
-            for (op, f) in [
-                (Crc32Kernel::Byte, crc::<8> as *const ()),
-                (Crc32Kernel::Word, crc::<16> as *const ()),
-                (Crc32Kernel::Dword, crc::<32> as *const ()),
-                (Crc32Kernel::Qword, crc::<64> as *const ()),
+            use Polynomial::{Castagnoli, Ieee};
+            for (polynomial, bits, f) in [
+                (Castagnoli, 8, crc32c::<8> as *const ()),
+                (Castagnoli, 16, crc32c::<16> as *const ()),
+                (Castagnoli, 32, crc32c::<32> as *const ()),
+                (Castagnoli, 64, crc32c::<64> as *const ()),
+                (Ieee, 8, crc32::<8> as *const ()),
+                (Ieee, 16, crc32::<16> as *const ()),
+                (Ieee, 32, crc32::<32> as *const ()),
+                (Ieee, 64, crc32::<64> as *const ()),
             ] {
+                let op = Crc32Kernel { polynomial, bits };
                 add(op.symbol(), op.signature(abi), f as usize);
             }
         }

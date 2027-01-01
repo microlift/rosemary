@@ -15,7 +15,7 @@
 
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 pub(crate) static COMMITS: Mutex<()> = Mutex::new(());
 
@@ -54,10 +54,34 @@ pub fn guard() -> Guard {
     }
 }
 
+/// The lock if it is free now, or this thread's already, without waiting.
+pub fn try_guard() -> Option<Guard> {
+    let outer = DEPTH.with(|depth| depth.get() == 0);
+    let held = if outer {
+        match COMMITS.try_lock() {
+            Ok(held) => Some(held),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => return None,
+        }
+    } else {
+        None
+    };
+    DEPTH.with(|depth| depth.set(depth.get() + 1));
+    Some(Guard { _held: held })
+}
+
 /// [`guard`] for a call that only services SDL's events, which
 /// [`outside_pump`] may release.
 pub(crate) fn pump_guard() -> Guard {
-    let mut guard = guard();
+    held_by_pump(guard())
+}
+
+/// [`pump_guard`], without waiting for another thread.
+pub(crate) fn try_pump_guard() -> Option<Guard> {
+    try_guard().map(held_by_pump)
+}
+
+fn held_by_pump(mut guard: Guard) -> Guard {
     if let Some(held) = guard._held.take() {
         PUMP.set(Some(ManuallyDrop::new(held)));
     }
@@ -88,6 +112,21 @@ pub(crate) fn outside_pump<T>(body: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn try_guard_never_waits_on_another_thread() {
+        // The lock is the whole process's, and other tests take it.
+        if !crate::isolated::run_here() {
+            return;
+        }
+        let held = guard();
+        let other = std::thread::spawn(|| try_guard().is_none()).join().unwrap();
+        assert!(other, "another thread got the lock this one holds");
+        assert!(try_guard().is_some(), "this thread holds it already");
+        drop(held);
+        let free = std::thread::spawn(|| try_guard().is_some()).join().unwrap();
+        assert!(free, "a free lock was refused");
+    }
 
     #[test]
     fn a_thread_can_take_the_lock_it_holds() {

@@ -1,8 +1,6 @@
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{GuestMemory, Result};
+use crate::guest::GuestContext;
 
-use super::set_int_return;
 use crate::shims::bind;
 
 /// One of this module's implementations, in the shape [`crate::shims`] wants.
@@ -49,18 +47,18 @@ fn no_audio_component(symbol: &str) -> crate::abi::AbiError {
 /// `Component FindNextComponent(Component aComponent, ComponentDescription *looking)`
 fn find_next_component(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     _mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     if builtin() {
         // SAFETY: null or a readable descriptor in guest memory, which is
         // identity-mapped; `coreaudio` copies it and dereferences nothing else.
-        ctx.rax = unsafe {
+        ctx.set_ret(unsafe {
             coreaudio::AudioComponentFindNext(
-                ctx.rdi as *mut core::ffi::c_void,
-                ctx.rsi as *const _,
+                ctx.arg(0) as *mut core::ffi::c_void,
+                ctx.arg(1) as *const _,
             )
-        } as u64;
+        } as u64);
         return Ok(());
     }
     static FOUND: std::sync::OnceLock<Option<FindNextFn>> = std::sync::OnceLock::new();
@@ -70,8 +68,13 @@ fn find_next_component(
     // SAFETY: both arguments are opaque to this runtime - a component handle
     // the previous call returned, and a twenty-byte descriptor in guest memory,
     // which is identity-mapped. Neither is dereferenced here.
-    let found = unsafe { f(ctx.rdi as *mut core::ffi::c_void, ctx.rsi as *const u8) };
-    ctx.rax = found as u64;
+    let found = unsafe {
+        f(
+            ctx.arg(0) as *mut core::ffi::c_void,
+            ctx.arg(1) as *const u8,
+        )
+    };
+    ctx.set_ret(found as u64);
     Ok(())
 }
 
@@ -83,16 +86,16 @@ fn builtin() -> bool {
 /// `OSErr OpenAComponent(Component aComponent, ComponentInstance *ci)`
 fn open_a_component(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     _mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     if builtin() {
         // SAFETY: a component `find_next_component` handed out, and a
         // pointer-sized writable slot in guest memory.
-        set_int_return(ctx, unsafe {
+        ctx.set_int_ret(unsafe {
             coreaudio::AudioComponentInstanceNew(
-                ctx.rdi as *mut core::ffi::c_void,
-                ctx.rsi as *mut *mut core::ffi::c_void,
+                ctx.arg(0) as *mut core::ffi::c_void,
+                ctx.arg(1) as *mut *mut core::ffi::c_void,
             )
         });
         return Ok(());
@@ -103,21 +106,21 @@ fn open_a_component(
     };
     // SAFETY: `rdi` is a component this process's own AudioToolbox handed out,
     // and `rsi` is a pointer-sized slot in guest memory for the instance.
-    let status = unsafe { f(ctx.rdi as *mut u8, ctx.rsi as *mut *mut u8) };
-    set_int_return(ctx, status);
+    let status = unsafe { f(ctx.arg(0) as *mut u8, ctx.arg(1) as *mut *mut u8) };
+    ctx.set_int_ret(status);
     Ok(())
 }
 
 /// `OSErr CloseComponent(ComponentInstance aComponentInstance)`
 fn close_component(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     _mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     if builtin() {
         // SAFETY: an instance `open_a_component` produced.
-        set_int_return(ctx, unsafe {
-            coreaudio::AudioComponentInstanceDispose(ctx.rdi as *mut core::ffi::c_void)
+        ctx.set_int_ret(unsafe {
+            coreaudio::AudioComponentInstanceDispose(ctx.arg(0) as *mut core::ffi::c_void)
         });
         return Ok(());
     }
@@ -127,14 +130,15 @@ fn close_component(
     };
     // SAFETY: the instance `OpenAComponent` produced, which is an
     // `AudioComponentInstance` because this module made it one.
-    let status = unsafe { f(ctx.rdi as *mut u8) };
-    set_int_return(ctx, status);
+    let status = unsafe { f(ctx.arg(0) as *mut u8) };
+    ctx.set_int_ret(status);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use microlift::arch::x86_64::context::RegisterContext;
 
     struct NoMemory;
 

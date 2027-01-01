@@ -154,6 +154,47 @@ int main(void) {
 }
 "#;
 
+/// A flag raised before a message, which translated code sends inline, to a host method
+/// that calls back a guest one that faults and is resumed.
+const FAULT_IN_CALLBACK_M: &str = r#"
+#import <Foundation/Foundation.h>
+#include <fenv.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+
+static char *page;
+static volatile double one = 1, three = 3, result;
+
+static void open_page(int signo, siginfo_t *info, void *context) {
+    mprotect(page, 4096, PROT_READ | PROT_WRITE);
+}
+
+@interface Reader : NSObject
+- (id)read;
+@end
+@implementation Reader
+- (id)read { return *(volatile char *)page ? self : nil; }
+@end
+
+int main(void) {
+    struct sigaction action = {0};
+    Reader *reader = [Reader new];
+    action.sa_sigaction = open_page;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &action, 0);
+    sigaction(SIGBUS, &action, 0);
+    page = mmap(0, 4096, PROT_READ, MAP_ANON | MAP_PRIVATE, -1, 0);
+    [reader performSelector:@selector(read)];
+    mprotect(page, 4096, PROT_NONE);
+    feclearexcept(FE_ALL_EXCEPT);
+    result = one / three;
+    [reader performSelector:@selector(read)];
+    printf("inexact %d\n", fetestexcept(FE_ALL_EXCEPT) == FE_INEXACT);
+}
+"#;
+
 /// The guest's output under `environment`, which it must exit cleanly to give.
 fn output(path: &str, environment: &str) -> String {
     let variables = [("ROSEMARY_FP_ENVIRONMENT", environment)];
@@ -188,6 +229,18 @@ fn a_fault_handler_sees_and_sets_the_live_mxcsr() {
             "seen 5fa0 after 3fa0 up 3fd5555555555556 down 3fd5555555555555\n",
             "{environment}"
         );
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn a_fault_in_a_callback_keeps_the_flags_raised_before_it() {
+    let flags = [STRICT, &["-x", "objective-c", "-framework", "Foundation"]].concat();
+    let Some(path) = build_x86_64("fp-callback-fault", FAULT_IN_CALLBACK_M, &flags) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    for environment in ["native", "afp"] {
+        assert_eq!(output(&path, environment), "inexact 1\n", "{environment}");
     }
 }
 

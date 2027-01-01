@@ -8,9 +8,11 @@ use machish::namespace::{DylibRequest, DylibSource, FetchedDylib};
 use machish::report::BindingRecord;
 use machish::spec::arch::{Arm64, X86_64};
 
+use crate::guest::Arch;
+
 /// Which architecture's C++ runtime a link wants.
 ///
-/// The emulated backend is always [`Flavor::Intel`]; the native backend takes the
+/// The emulated backend takes the guest's processor's; the native backend takes the
 /// host's, because the image it is linking is the host's.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Flavor {
@@ -24,6 +26,15 @@ pub const HOST: Flavor = match cfg!(target_arch = "aarch64") {
     true => Flavor::Arm,
     false => Flavor::Intel,
 };
+
+impl From<Arch> for Flavor {
+    fn from(arch: Arch) -> Self {
+        match arch {
+            Arch::X86_64 => Flavor::Intel,
+            Arch::Arm64 => Flavor::Arm,
+        }
+    }
+}
 
 /// Where the runtime's three images live in a MiniDarwin base, as the guest
 /// spells them. There is no other source: a runtime comes from the prefix, or from
@@ -63,7 +74,7 @@ impl Source {
 }
 
 /// MiniDarwin's spelling of `flavor`'s architecture.
-fn arch(flavor: Flavor) -> &'static str {
+pub fn arch(flavor: Flavor) -> &'static str {
     match flavor {
         Flavor::Intel => "x86_64",
         Flavor::Arm => "aarch64",

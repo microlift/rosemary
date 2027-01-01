@@ -46,6 +46,7 @@ file with every sample, the machine state and the exact binaries used; `report` 
 | `rosemary` | `rosemary run --emulated`, AOT cache off | Default behaviour, tiering included |
 | `rosemary-final` | As `rosemary`, plus `ROSEMARY_NO_JIT_TIERS=1` | Codegen A/B tests: every region compiled once, at the final tier |
 | `rosemary-aot` | As `rosemary`, with a fresh AOT cache built by `rosemary aot` first | What a prepared install sees |
+| `rosemary-arm64`, `rosemary-arm64-final` | As `rosemary` and `rosemary-final`, on the arm64 build | The arm64 guest path; compare with `native` |
 
 A variant adds variables or another binary: `-e NAME=BASE[,VAR=VALUE...][,rosemary=PATH]`.
 

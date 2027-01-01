@@ -7,7 +7,9 @@ use machish::image::lsda::Lsda;
 use machish::image::{MachObject, UnwindInfo};
 use machish::memory::AddressSpace;
 use machish::report::ImageReport;
-use machish::spec::arch::X86_64;
+use machish::spec::MachSpec;
+
+use crate::guest::{Guest, with_guest};
 
 /// The selector a class's `+load` is sent as.
 const LOAD_SELECTOR: &str = "load";
@@ -77,7 +79,11 @@ pub struct Layout {
 impl Layout {
     /// Reads `bytes`, the image's file, as placed at `slide`.
     pub fn parse(bytes: &[u8], slide: u64) -> machish::Result<Self> {
-        let obj = MachObject::parse_any(bytes, X86_64)?;
+        with_guest!(C => Self::parse_as(bytes, C::SPEC, slide))
+    }
+
+    fn parse_as<S: MachSpec>(bytes: &[u8], spec: S, slide: u64) -> machish::Result<Self> {
+        let obj = MachObject::parse_any(bytes, spec)?;
         let function_starts = match obj.section("__TEXT", "__text") {
             Some(text) => machish::image::function_ranges(&obj, text.addr, text.addr + text.size)?
                 .into_iter()

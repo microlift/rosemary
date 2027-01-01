@@ -1,13 +1,12 @@
 use std::ffi::{c_char, c_void};
 
-use microlift::arch::x86_64::context::RegisterContext;
-
+use super::bad_pointer;
 use super::printf::{
     VarArgs, c_locale_or_refuse, format_from, format_from_list, render, wide_format,
     wide_from_utf8, write_guest,
 };
-use super::{bad_pointer, set_int_return};
 use crate::abi::{AbiError, GuestMemory, Result};
+use crate::guest::{self, Arch, GuestContext};
 use crate::shims::bind;
 
 /// Where a conversion's arguments are.
@@ -21,7 +20,7 @@ enum Tail {
 
 fn args<'a>(
     symbol: &'a str,
-    ctx: &'a RegisterContext,
+    ctx: &'a dyn GuestContext,
     mem: &'a dyn GuestMemory,
     tail: Tail,
 ) -> Result<VarArgs<'a>> {
@@ -67,7 +66,10 @@ impl darwin::stdio::Destinations for Guest<'_> {
     }
 
     fn long_double(&self) -> darwin::stdio::LongDouble {
-        darwin::stdio::LongDouble::X87
+        match guest::arch() {
+            Arch::X86_64 => darwin::stdio::LongDouble::X87,
+            Arch::Arm64 => darwin::stdio::LongDouble::Double,
+        }
     }
 }
 
@@ -80,7 +82,7 @@ enum Scanned {
 /// Scan with `format`, storing through the tail's pointers.
 fn scan(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     input: Scanned,
     loc: Option<u64>,
@@ -122,7 +124,7 @@ fn scan(
         }
         assigned
     };
-    set_int_return(ctx, assigned);
+    ctx.set_int_ret(assigned);
     Ok(())
 }
 
@@ -131,8 +133,8 @@ fn stream(at: u64) -> *mut c_void {
 }
 
 /// `int fscanf(FILE *stream, const char *format, ...)`
-pub fn fscanf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (fp, format) = (stream(ctx.rdi), ctx.rsi);
+pub fn fscanf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let (fp, format) = (stream(ctx.arg(0)), ctx.arg(1));
     scan(
         symbol,
         ctx,
@@ -145,8 +147,8 @@ pub fn fscanf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory
 }
 
 /// `int scanf(const char *format, ...)`
-pub fn scanf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let format = ctx.rdi;
+pub fn scanf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let format = ctx.arg(0);
     scan(
         symbol,
         ctx,
@@ -159,8 +161,8 @@ pub fn scanf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory)
 }
 
 /// `int vfscanf(FILE *stream, const char *format, va_list ap)`
-pub fn vfscanf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (fp, format, list) = (stream(ctx.rdi), ctx.rsi, ctx.rdx);
+pub fn vfscanf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let (fp, format, list) = (stream(ctx.arg(0)), ctx.arg(1), ctx.arg(2));
     scan(
         symbol,
         ctx,
@@ -173,8 +175,8 @@ pub fn vfscanf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemor
 }
 
 /// `int vscanf(const char *format, va_list ap)`
-pub fn vscanf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (format, list) = (ctx.rdi, ctx.rsi);
+pub fn vscanf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let (format, list) = (ctx.arg(0), ctx.arg(1));
     scan(
         symbol,
         ctx,
@@ -187,8 +189,8 @@ pub fn vscanf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory
 }
 
 /// `int fscanf_l(FILE *stream, locale_t loc, const char *format, ...)`
-pub fn fscanf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (fp, loc, format) = (stream(ctx.rdi), ctx.rsi, ctx.rdx);
+pub fn fscanf_l(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let (fp, loc, format) = (stream(ctx.arg(0)), ctx.arg(1), ctx.arg(2));
     scan(
         symbol,
         ctx,
@@ -201,8 +203,8 @@ pub fn fscanf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemo
 }
 
 /// `int scanf_l(locale_t loc, const char *format, ...)`
-pub fn scanf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (loc, format) = (ctx.rdi, ctx.rsi);
+pub fn scanf_l(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let (loc, format) = (ctx.arg(0), ctx.arg(1));
     let fp = darwin::stdio::stdin();
     scan(
         symbol,
@@ -216,8 +218,12 @@ pub fn scanf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemor
 }
 
 /// `int vfscanf_l(FILE *stream, locale_t loc, const char *format, va_list ap)`
-pub fn vfscanf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (fp, loc, format, list) = (stream(ctx.rdi), ctx.rsi, ctx.rdx, ctx.rcx);
+pub fn vfscanf_l(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let (fp, loc, format, list) = (stream(ctx.arg(0)), ctx.arg(1), ctx.arg(2), ctx.arg(3));
     scan(
         symbol,
         ctx,
@@ -230,8 +236,8 @@ pub fn vfscanf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMem
 }
 
 /// `int vscanf_l(locale_t loc, const char *format, va_list ap)`
-pub fn vscanf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (loc, format, list) = (ctx.rdi, ctx.rsi, ctx.rdx);
+pub fn vscanf_l(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let (loc, format, list) = (ctx.arg(0), ctx.arg(1), ctx.arg(2));
     let fp = darwin::stdio::stdin();
     scan(
         symbol,
@@ -245,8 +251,8 @@ pub fn vscanf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemo
 }
 
 /// `int sscanf(const char *str, const char *format, ...)`
-pub fn sscanf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (text, format) = (ctx.rdi, ctx.rsi);
+pub fn sscanf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let (text, format) = (ctx.arg(0), ctx.arg(1));
     scan(
         symbol,
         ctx,
@@ -259,8 +265,8 @@ pub fn sscanf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory
 }
 
 /// `int vsscanf(const char *str, const char *format, va_list ap)`
-pub fn vsscanf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (text, format, list) = (ctx.rdi, ctx.rsi, ctx.rdx);
+pub fn vsscanf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let (text, format, list) = (ctx.arg(0), ctx.arg(1), ctx.arg(2));
     scan(
         symbol,
         ctx,
@@ -273,8 +279,8 @@ pub fn vsscanf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemor
 }
 
 /// `int sscanf_l(const char *str, locale_t loc, const char *format, ...)`
-pub fn sscanf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (text, loc, format) = (ctx.rdi, ctx.rsi, ctx.rdx);
+pub fn sscanf_l(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let (text, loc, format) = (ctx.arg(0), ctx.arg(1), ctx.arg(2));
     let text = Scanned::Text(text);
     scan(
         symbol,
@@ -288,58 +294,70 @@ pub fn sscanf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemo
 }
 
 /// `int vsscanf_l(const char *str, locale_t loc, const char *format, va_list ap)`
-pub fn vsscanf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (text, loc, format, list) = (ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx);
+pub fn vsscanf_l(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let (text, loc, format, list) = (ctx.arg(0), ctx.arg(1), ctx.arg(2), ctx.arg(3));
     let text = Scanned::Text(text);
     scan(symbol, ctx, mem, text, Some(loc), format, Tail::List(list))
 }
 
 /// Write a rendering and return its length, or -1 if the stream refused it.
-fn emit(ctx: &mut RegisterContext, fp: *mut c_void, out: &[u8]) {
+fn emit(fp: *mut c_void, out: &[u8], ctx: &mut dyn GuestContext) {
     let ok = write_guest(fp, out) || out.is_empty();
-    set_int_return(ctx, if ok { out.len() as i32 } else { -1 });
+    ctx.set_int_ret(if ok { out.len() as i32 } else { -1 });
 }
 
 /// `int fprintf_l(FILE *stream, locale_t loc, const char *format, ...)`
-pub fn fprintf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    c_locale_or_refuse(symbol, ctx.rsi)?;
-    let out = format_from(symbol, ctx, &*mem, ctx.rdx, 3)?;
-    emit(ctx, stream(ctx.rdi), &out);
+pub fn fprintf_l(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    c_locale_or_refuse(symbol, ctx.arg(1))?;
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(2), 3)?;
+    emit(stream(ctx.arg(0)), &out, ctx);
     Ok(())
 }
 
 /// `int printf_l(locale_t loc, const char *format, ...)`
-pub fn printf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    c_locale_or_refuse(symbol, ctx.rdi)?;
-    let out = format_from(symbol, ctx, &*mem, ctx.rsi, 2)?;
-    emit(ctx, darwin::stdio::stdout(), &out);
+pub fn printf_l(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    c_locale_or_refuse(symbol, ctx.arg(0))?;
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(1), 2)?;
+    emit(darwin::stdio::stdout(), &out, ctx);
     Ok(())
 }
 
 /// `int vfprintf_l(FILE *stream, locale_t loc, const char *format, va_list ap)`
 pub fn vfprintf_l(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    c_locale_or_refuse(symbol, ctx.rsi)?;
-    let out = format_from_list(symbol, ctx, mem, ctx.rdx, ctx.rcx)?;
-    emit(ctx, stream(ctx.rdi), &out);
+    c_locale_or_refuse(symbol, ctx.arg(1))?;
+    let out = format_from_list(symbol, ctx, mem, ctx.arg(2), ctx.arg(3))?;
+    emit(stream(ctx.arg(0)), &out, ctx);
     Ok(())
 }
 
 /// `int vprintf_l(locale_t loc, const char *format, va_list ap)`
-pub fn vprintf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    c_locale_or_refuse(symbol, ctx.rdi)?;
-    let out = format_from_list(symbol, ctx, mem, ctx.rsi, ctx.rdx)?;
-    emit(ctx, darwin::stdio::stdout(), &out);
+pub fn vprintf_l(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    c_locale_or_refuse(symbol, ctx.arg(0))?;
+    let out = format_from_list(symbol, ctx, mem, ctx.arg(1), ctx.arg(2))?;
+    emit(darwin::stdio::stdout(), &out, ctx);
     Ok(())
 }
 
 /// Render a wide format and write it to `fp` as the stream's multibyte text.
 fn wide(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     fp: *mut c_void,
     format: u64,
@@ -357,19 +375,19 @@ fn wide(
     let text = wide_from_utf8(&out);
     // SAFETY: the guest's stream, which the builtin libc opened.
     let ok = unsafe { darwin::stdio::write_wide(fp, &text) };
-    set_int_return(ctx, if ok { text.len() as i32 } else { -1 });
+    ctx.set_int_ret(if ok { text.len() as i32 } else { -1 });
     Ok(())
 }
 
 /// `int fwprintf(FILE *stream, const wchar_t *format, ...)`
-pub fn fwprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (fp, format) = (stream(ctx.rdi), ctx.rsi);
+pub fn fwprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let (fp, format) = (stream(ctx.arg(0)), ctx.arg(1));
     wide(symbol, ctx, mem, fp, format, Tail::Registers(2))
 }
 
 /// `int wprintf(const wchar_t *format, ...)`
-pub fn wprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let format = ctx.rdi;
+pub fn wprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let format = ctx.arg(0);
     wide(
         symbol,
         ctx,
@@ -381,14 +399,18 @@ pub fn wprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemor
 }
 
 /// `int vfwprintf(FILE *stream, const wchar_t *format, va_list ap)`
-pub fn vfwprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (fp, format, list) = (stream(ctx.rdi), ctx.rsi, ctx.rdx);
+pub fn vfwprintf(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let (fp, format, list) = (stream(ctx.arg(0)), ctx.arg(1), ctx.arg(2));
     wide(symbol, ctx, mem, fp, format, Tail::List(list))
 }
 
 /// `int vwprintf(const wchar_t *format, va_list ap)`
-pub fn vwprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (format, list) = (ctx.rdi, ctx.rsi);
+pub fn vwprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let (format, list) = (ctx.arg(0), ctx.arg(1));
     wide(
         symbol,
         ctx,
@@ -429,6 +451,7 @@ pub fn shim_for(name: &str) -> Option<super::Shim> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use microlift::arch::x86_64::context::RegisterContext;
 
     /// Guest memory that is this process's memory, as it is for a guest.
     struct Identity;

@@ -77,7 +77,19 @@ fn observe(sel: u64) {
     }
 }
 
-/// Called for every message the guest sends, before it is dispatched.
+/// Whether [`before_send`] does anything for a message with this selector, now or once the
+/// overlay is armed.
+pub fn watches(sel: u64) -> bool {
+    let selectors = selectors();
+    super::debugging()
+        || sel == selectors.commit
+        || sel == selectors.flush_buffer
+        || selectors.present_drawable.contains(&sel)
+        || selectors.present_self.contains(&sel)
+}
+
+/// Called for every message the guest sends that the overlay [`watches`], and for others,
+/// before it is dispatched.
 #[inline]
 pub fn before_send(sel: u64, receiver: u64, argument: u64) {
     let selectors = selectors();

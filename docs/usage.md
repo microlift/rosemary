@@ -20,12 +20,20 @@ Binaries and apps installed in the prefix take priority over host filesystem pat
 
 ## Compiling ahead of time
 
-The `emulated` backend keeps an on-disk cache of x86-64 code compiled ahead of time
+The `emulated` backend keeps an on-disk cache of guest code compiled ahead of time
 (see `docs/aot.md`). Cached code runs straight from the cache files' own pages, so it
 takes no memory of the process's own, and a region is published only when the run
 first reaches it. A run that finds an image of its program uncached, or that earlier
 runs have since compiled much uncached code for, starts a build in the background, at
 the lowest priority (in the background band on macOS), and does not wait for it.
+
+On macOS, click the CPU icon in the menu bar to see the progress of all
+background builds, including those started with `rosemary aot --detach`.
+**Use Normal Priority for All** takes the current builds out of the background
+band. **Stop All Builds** cancels them and keeps cache files already published.
+The icon disappears when the last build exits. To prevent future automatic
+builds, set `ROSEMARY_AOT_BACKGROUND=0`.
+
 To build or rebuild the cache yourself, which also takes in the code earlier runs
 had to compile on the fly:
 
@@ -41,7 +49,8 @@ cheaply (a run recompiles what it actually uses, as it does its own code).
 `--hot-only` compiles only that first part; `--only-missing` leaves images that
 already have a cache file alone; `--refresh` builds images with no cache file and
 rebuilds the first part of those whose runs have outgrown it, which is what a
-background build does.
+background build does. A universal binary's x86-64 slice is compiled unless
+`--emulated=arm64` asks for the other.
 
 On a terminal, `rosemary aot` draws a live panel on standard error: each image's
 progress (start-up regions in orange, the rest in blue), the entry points still
@@ -113,19 +122,20 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | `ROSEMARY_HV_VCPUS` | host limit | (`rosemary-hv`) Cap the number of pooled vCPUs at this positive integer, up to the host limit. |
 | `ROSEMARY_LIBC` | `native` (macOS), `builtin` (other) | Select the libc shim implementation for guest imports. Guest-aware default modules remain active in both modes. |
 | `ROSEMARY_DEAD_FLAGS` | `0` | Enable Microlift's dead flag elimination pass. Improves performance in some applications, but not by a wide enough margin. **May have semantic accuracy bugs, use with extreme caution**. |
-| `ROSEMARY_TSO` | `1` (non-x86 hosts), `0` (x86 hosts) | Fence guest memory accesses so an AArch64 host keeps x86's total store order. Without it, lock-free guest code that publishes data with plain stores (Mono's class setup, for one) can see another thread's writes out of order; Subnautica aborts in Mono on `ac->rank` while loading the world. Where the host can run a thread under total store order in hardware (Apple silicon on an Asahi Linux kernel with `PR_SET_MEM_MODEL`), every guest thread does so and no fences are emitted; otherwise Rosemary uses barriers and, in tight AArch64 loops, acquire loads and release stores for naturally aligned scalar accesses. macOS offers no way to ask for the hardware mode outside Rosetta, except under the `rosemary-hv` hypervisor companion, whose `rosemary.hv.tso` sysctl Rosemary uses the same way (see `docs/design/hypervisor-companion.md`). `ROSEMARY_STATS` reports which memory model a run used. |
-| `ROSEMARY_FP_ENVIRONMENT` | `native` (AArch64 hosts), `emulated` (other) | (emulated) Who provides `MXCSR` to guest SSE. `native` runs guest code with its rounding and flush modes in the host's `FPCR`, and collects its exception flags from `FPSR`. `afp` also uses FEAT_AFP, on a CPU that has it (Apple M4, for one), which gives the host x86's NaNs, denormal handling and `min`/`max`: scalar SSE gets faster and the last inaccuracies go away, but every call into a host library costs about 20 ns more, and exits from translated code cost more too. `emulated` applies the rounding mode to conversions only, and never flushes denormals or sets a flag. Host code, signal handlers included, keeps its own modes in all three. Expect a separate code cache for each. |
+| `ROSEMARY_TSO` | `1` (non-x86 hosts), `0` (x86 hosts) | Fence guest memory accesses so an AArch64 host keeps x86's total store order. Without it, lock-free guest code that publishes data with plain stores (Mono's class setup, for one) can see another thread's writes out of order; Subnautica aborts in Mono on `ac->rank` while loading the world. Where the host can run a thread under total store order in hardware (Apple silicon on an Asahi Linux kernel with `PR_SET_MEM_MODEL`), every guest thread does so and no fences are emitted; otherwise Rosemary uses acquire loads and release stores, with a barrier instead for a misaligned access, a 16-byte store and the few loops where a barrier is cheaper. macOS offers no way to ask for the hardware mode outside Rosetta, except under the `rosemary-hv` hypervisor companion, whose `rosemary.hv.tso` sysctl Rosemary uses the same way (see `docs/design/hypervisor-companion.md`). `ROSEMARY_STATS` reports which memory model a run used. |
+| `ROSEMARY_CPU_PROFILE` | `safe` | (emulated) `performance` selects `ROSEMARY_FP_ENVIRONMENT=afp` where supported and `ROSEMARY_UNSAFE_SKIP_FP_RESET=mxcsr,afp`. **Unsafe.** Guest floating-point modes can change host calculations. Each explicit setting overrides its profile default. Set `ROSEMARY_UNSAFE_SKIP_FP_RESET=""` to restore both resets. |
+| `ROSEMARY_FP_ENVIRONMENT` | `native` (AArch64 hosts), `emulated` (other) | (emulated) Who provides `MXCSR` to guest SSE. `native` runs guest code with its rounding and flush modes in the host's `FPCR`, and collects its exception flags from `FPSR`. `afp` also uses FEAT_AFP, on a CPU that has it (Apple M4, for one), which gives the host x86's NaNs, denormal handling and `min`/`max`: scalar SSE gets faster and the last inaccuracies go away, but every call into a host library costs about 20 ns more, and exits from translated code cost more too. `emulated` applies the rounding mode to conversions only, and never flushes denormals or sets a flag. With resets enabled, host code keeps its own modes in all three. Expect a separate code cache for each. |
 | `ROSEMARY_UNSAFE_SKIP_FP_RESET` | unset | **Unsafe.** (emulated, `native` or `afp` only) Leave guest floating-point modes in place when host code runs, to save resetting them. A comma-separated list of `mxcsr` (the rounding and flush modes and the exception flags, so a host `libm` rounds as the guest asked, but so does everything else on the thread) and `afp` (FEAT_AFP's modes, under which host scalar code computes different upper vector elements and NaNs). |
 | `ROSEMARY_PROC_TRANSLATED` | `1` | (emulated) Tell an x86-64 guest it runs under Rosetta 2, as on an Apple silicon Mac: `sysctl.proc_translated` reads 1, and the commpage and the process's `P_TRANSLATED` flag say so too. Set to `0` to hide all three, as on an Intel Mac. A program that chooses what to download by architecture, such as Roblox's installer, otherwise fetches an arm64-only build, which an x86-64 host cannot run. |
 | `ROSEMARY_CALL_RETURN` | `0` | Enable Microlift native call return support. Can improve performance in some applications - disabled by default as measurements were inconclusive and it is additional, complex code surface. |
 | `ROSEMARY_SIDE_STACK` | `0` | (emulated, AArch64 hosts) Predict guest returns with the CPU's own return predictor: each guest call is a host `bl` that also records its return address on a per-thread side stack, and each return is a `ret`. Replaces `ROSEMARY_CALL_RETURN` and `ROSEMARY_HOST_FRAMES`. Needs pinned links and link cells. Faster where returns are hard to predict, but slower on many small or deeply nested calls, so it is off by default. With `ROSEMARY_STATS`, also counts how many returns matched, which changes the generated code: take timings without it, and expect a separate code cache. |
-| `ROSEMARY_PINNED_REGS` | host-dependent | (emulated) Replace the entire set of guest registers carried across links. Use comma-separated GPR names, `flags` for lazy flags, and `xmm0` through `xmm15` for vectors. AArch64 defaults to all 16 GPRs and flags, plus all 16 XMM registers in vector mode (`fast` or `all` with NEON) unless host call frames are on. With the full XMM set in numerical order, scalar regions can leave vectors in the context across host calls. To disable XMM pinning alone, use `rsp,rdi,rax,rbp,rsi,rdx,rcx,rbx,r8,r9,r10,r11,r12,r13,r14,r15,flags`. Explicit XMM pinning requires vector mode. An invalid or oversized set disables pinned links. |
+| `ROSEMARY_PINNED_REGS` | host-dependent | (emulated) Replace the entire set of guest registers carried across links. Use comma-separated GPR names, `flags` for lazy flags, and `xmm0` through `xmm15` for vectors. An arm64 guest's registers are `sp`, `x0` through `x30` and `v0` through `v31`. AArch64 defaults to all 16 GPRs and flags, plus all 16 XMM registers in vector mode (`fast` or `all` with NEON) unless host call frames are on. With the full XMM set in numerical order, scalar regions can leave vectors in the context across host calls. To disable XMM pinning alone, use `rsp,rdi,rax,rbp,rsi,rdx,rcx,rbx,r8,r9,r10,r11,r12,r13,r14,r15,flags`. Explicit XMM pinning requires vector mode. An invalid or oversized set disables pinned links. |
 | `ROSEMARY_NO_LAZY_FLAGS` | `0` | (emulated, AArch64 hosts) Carry guest flags across links in the context instead of in three pinned registers holding the operation that last wrote them. Lazy flags are on whenever the host has registers left after pinning all sixteen integer registers. `ROSEMARY_PINNED_REGS` also accepts `flags` to pin them explicitly. |
 | `ROSEMARY_NO_FAULT_STATES` | `0` | (emulated) Stop recording where the guest's registers are at each instruction that can fault. Without the record, a `SIGSEGV` or `SIGBUS` in translated code never reaches the guest's own handler, which runtimes such as Mono and the JVM rely on to raise null-reference exceptions. Expect a separate code cache. |
 | `ROSEMARY_TRACE_GUEST_FAULTS` | `0` | (emulated) Print each memory fault in translated code that is delivered to the guest's handler, with how many registers could not be located. |
-| `ROSEMARY_DIRECT_ENTRIES` | `1` | (emulated) Compile each region as one function per entry, so a link runs only the code its address reaches instead of loading what every entry needs. Needs pinned links, and has no effect with host call frames. Faster on call-heavy code, at the cost of more lifting and compiling. `0` compiles each region as one function. |
-| `ROSEMARY_DIRECT_ENTRIES_SHARED` | `16` | (emulated) The most instructions an entry's function may copy from code it shares with the region's other entries. Past that it continues in one function the entries share. |
-| `ROSEMARY_NO_JIT_TIERS` | `0` | (emulated) Compile every region at its final optimisation level from the start. By default a region is first compiled cheaply (Cranelift's `opt_level=none` and single-pass register allocation, about twice as fast to compile and half as fast to run), and worker threads recompile it at the final level and swap the new code in. Start-up is mostly compiling code that runs a handful of times, so tiering roughly halves it, and the code still running after start-up ends up as fast as before. A thread that only moves between regions through links switches to the new code the next time it enters a region that was replaced, but a loop that never leaves the region it entered keeps the cheap code until it does. |
+| `ROSEMARY_DIRECT_ENTRIES` | `1` | (emulated) Compile each region as one function per entry, so a link runs only the code its address reaches instead of loading what every entry needs. Needs pinned links, and has no effect with host call frames. Faster on call-heavy code, at the cost of more lifting and compiling, so only the final tier does it. `0` compiles each region as one function. |
+| `ROSEMARY_DIRECT_ENTRIES_SHARED` | `16` (x86-64 guests), `64` (arm64 guests) | (emulated) The most instructions an entry's function may copy from code it shares with the region's other entries. Past that it continues in one function the entries share. |
+| `ROSEMARY_NO_JIT_TIERS` | `0` | (emulated) Compile every region at its final optimisation level from the start. By default a region is first compiled cheaply (Cranelift's `opt_level=none` and single-pass register allocation, about twice as fast to compile and half as fast to run), and worker threads recompile it at the final level and swap the new code in. Start-up is mostly compiling code that runs a handful of times, so tiering roughly halves it, and the code still running after start-up ends up as fast as before. The code entered most often is recompiled first. A thread switches to the new code the next time it enters a region that was replaced, and a long loop inside one leaves it at the head of the loop. |
 | `ROSEMARY_LIFT_AHEAD` | `1` | (emulated) How many static hops ahead of the code a guest is running worker threads compile regions: the constant branch and call targets of each region translated, then theirs, and so on. Lets a thread running cold code find its next region compiled instead of compiling one region after another itself. In code the guest wrote, such as a .NET JIT's, only targets one hop from code that ran are compiled ahead, together with the return addresses of the calls each such region ends at. `0` turns it off. Initializers are compiled ahead in the order they run, whatever this says. |
 | `ROSEMARY_LINK_ROWS` | `65536` | Rows in each guest thread's block-link table, rounded up to a power of two (at least 256). A row lets translated code continue straight into the next region instead of exiting to the run loop, so a working set larger than the table shows up as `window miss(es)` and `indirect call` / `ret out of region` exits under `ROSEMARY_STATS`. 32 bytes a row, committed only where rows are written. |
 | `ROSEMARY_LINK_WAYS` | `4` | How many rows of the block-link table one guest address may occupy: `1`, `2` or `4`. Fewer ways let hot addresses that share a row evict each other on every transfer, which Mono's densely packed JIT code does as soon as ASLR overlaps it with another image modulo the table's span. Measure with `tools/unitybench`. |
@@ -327,7 +337,7 @@ section above.
 Rosemary has two execution modes currently:
 
 * native - which runs the app natively if it has a slice for your CPU
-* emulated - which runs the app under Microlift's x86-64 recompilation.
+* emulated - which recompiles the app's x86-64 or arm64 code through Microlift.
 
 If not specified at the CLI, Rosemary will automatically try to see if there is a slice available in the app for your native architecture and run it without getting Microlift involved. Otherwise, it will check if it has an emulated implementation for the architecture.
 
@@ -339,8 +349,14 @@ If not specified at the CLI, Rosemary will automatically try to see if there is 
   automatically again.
 * `--emulated=x86-64-strict` - every executed Mach-O must have an x86-64 slice; one without
   fails to launch.
+* `--emulated=arm64` and `--emulated=arm64-strict` - the same for arm64 and arm64e slices, for
+  running Apple silicon software on another CPU.
 
-ARM emulation is not supported yet, but the groundwork is laid for it.
+A prefix for arm64 programs is made with `rosemary prefix create --arch aarch64`.
+
+arm64 emulation is newer than x86-64 emulation. It runs command-line programs such as Bash and
+Zsh; an instruction Microlift does not lift stops the program and is named (see Microlift's
+`docs/aarch64.md`).
 
 ## Built-in OpenGL
 

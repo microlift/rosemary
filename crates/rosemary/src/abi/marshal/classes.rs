@@ -1,10 +1,11 @@
 //! Calls in a convention that gives integers and floating-point values registers of
 //! their own: AAPCS64 and SysV.
 
-use microlift::arch::x86_64::context::RegisterContext;
-#[cfg(target_arch = "x86_64")]
-use microlift::core::aggregate::Where;
 use microlift::core::aggregate::{Eightbyte, HostClass, Place};
+#[cfg(target_arch = "x86_64")]
+use microlift::core::aggregate::{Layout, Where};
+
+use crate::guest::GuestContext;
 
 use super::super::aggregate::{self, Shape};
 use super::super::{AbiError, ArgType, GuestMemory, Result};
@@ -358,10 +359,13 @@ pub(super) fn places(arguments: impl Iterator<Item = ArgType>, ret: ArgType) -> 
 pub(super) struct Arguments {
     ints: [u64; MAX_INT_ARGS_TOTAL],
     fps: [f64; MAX_FP_ARGS],
+    #[cfg(target_arch = "aarch64")]
     n_int: usize,
+    #[cfg(target_arch = "aarch64")]
     n_fp: usize,
     /// The integer arguments the prototype places on its stack, in order.
     overflow: Vec<ArgType>,
+    #[cfg(target_arch = "aarch64")]
     /// The copies AAPCS64 B.4 says the *caller* makes for an aggregate too
     /// large for registers. `ints` holds their addresses, so they must outlive
     /// the call and not merely the gather.
@@ -373,14 +377,18 @@ impl Arguments {
         Arguments {
             ints: [0; MAX_INT_ARGS_TOTAL],
             fps: [0.0; MAX_FP_ARGS],
+            #[cfg(target_arch = "aarch64")]
             n_int: 0,
+            #[cfg(target_arch = "aarch64")]
             n_fp: 0,
             overflow: Vec::new(),
+            #[cfg(target_arch = "aarch64")]
             copies: Vec::new(),
         }
     }
 
     /// Adds the next argument.
+    #[cfg(target_arch = "aarch64")]
     pub(super) fn push(&mut self, symbol: &str, ty: ArgType, raw: u64) -> Result<()> {
         if is_fp(ty) {
             if self.n_fp == MAX_FP_ARGS {
@@ -405,6 +413,15 @@ impl Arguments {
         self.ints[self.n_int] = int_arg(ty, raw);
         self.n_int += 1;
         Ok(())
+    }
+
+    /// Leave the remaining registers unused if an aggregate of `words` does not fit in
+    /// them, which is never split.
+    #[cfg(target_arch = "aarch64")]
+    fn keep_together(&mut self, words: usize) {
+        if self.n_int + words > MAX_INT_ARGS {
+            self.n_int = self.n_int.max(MAX_INT_ARGS);
+        }
     }
 
     /// The call, once a prototype is found that places every argument.
@@ -442,8 +459,7 @@ pub(super) fn gather_args(
     symbol: &str,
     shapes: &[Shape],
     places: &[Place],
-    _sret: bool,
-    ctx: &RegisterContext,
+    ctx: &dyn GuestContext,
     mem: &dyn GuestMemory,
     convert: &dyn Convert,
 ) -> Result<Arguments> {
@@ -472,6 +488,7 @@ pub(super) fn gather_args(
                         }
                     }
                     HostClass::Integer { words } => {
+                        arguments.keep_together(words);
                         for i in 0..words {
                             let word = leaf_bits(&bytes, i * 8, 8);
                             arguments.push(symbol, ArgType::UnsignedDoubleword, word)?;
@@ -499,97 +516,75 @@ pub(super) fn gather_args(
 
 /// Read each argument out of the guest and place it where SysV puts it.
 ///
-/// The host's convention is the guest's, so every argument's destination is the place
-/// [`Layout::of`] already computed for it. Re-deciding it from the argument's class
-/// would get SysV's all-or-nothing rule wrong once the registers run out, and would
-/// leave an argument *after* an aggregate SysV sent to memory with nowhere to go - it
-/// still takes the register that aggregate skipped.
-///
-/// A memory-class return shifts the registers down one on both sides: the prototype's
-/// hidden buffer pointer takes the first, as the guest's does.
+/// Placed by [`Layout::sysv_amd64`] rather than one after another, because an aggregate
+/// that goes to memory leaves its registers to the arguments *after* it.
 #[cfg(target_arch = "x86_64")]
 pub(super) fn gather_args(
     symbol: &str,
     shapes: &[Shape],
     places: &[Place],
-    sret: bool,
-    ctx: &RegisterContext,
+    ctx: &dyn GuestContext,
     mem: &dyn GuestMemory,
     convert: &dyn Convert,
 ) -> Result<Arguments> {
-    /// The prototype's stack slots, indexed by eightbyte of the outgoing area.
-    fn put(stack: &mut Vec<u64>, slot: usize, word: u64) {
-        if stack.len() <= slot {
-            stack.resize(slot + 1, 0);
-        }
-        stack[slot] = word;
-    }
-
     let unmarshallable = |reason: &'static str| AbiError::Unmarshallable {
         symbol: symbol.to_string(),
         reason,
     };
-    let mut ints = [0u64; MAX_INT_ARGS_TOTAL];
-    let mut fps = [0f64; MAX_FP_ARGS];
-    let mut stack: Vec<u64> = Vec::new();
-    let shift = usize::from(sret);
+    let host = Layout::sysv_amd64(shapes);
+    // The prototype declares the hidden buffer itself, ahead of the first `u64`.
+    let hidden = usize::from(matches!(host.result, Place::Pointer(_)));
+    // It declares twenty-four `u64`; the compiler puts the first of them in registers and
+    // the rest on the stack in order.
+    let stack = HOST_INT_REGS - hidden;
+    if stack + host.stack as usize / size_of::<u64>() > MAX_INT_ARGS_TOTAL {
+        return Err(unmarshallable("more than twenty-four integer arguments"));
+    }
+    let mut arguments = Arguments::new();
+    let mut put = |at: Where, word: u64| match at {
+        Where::Int(n) => arguments.ints[n - hidden] = word,
+        Where::Fp(n) => arguments.fps[n] = f64::from_bits(word),
+        Where::Stack(offset) => {
+            arguments.ints[stack + offset as usize / size_of::<u64>()] = word;
+        }
+        Where::IndirectResult => unreachable!("SysV has no such register"),
+    };
 
-    for (index, (shape, place)) in shapes.iter().skip(1).zip(places.iter()).enumerate() {
-        match shape {
+    let parameters = shapes.iter().skip(1).zip(places).zip(&host.places);
+    for (index, ((shape, from), to)) in parameters.enumerate() {
+        let bytes = match shape {
             Shape::Scalar(ty) => {
-                let Place::Scalar(w) = place else {
+                let (Place::Scalar(from), Place::Scalar(to)) = (from, to) else {
                     return Err(unmarshallable("a scalar placed as an aggregate"));
                 };
-                let raw = convert.argument(symbol, index, read_where(symbol, ctx, mem, *w)?)?;
-                match w {
-                    Where::Int(i) => ints[i - shift] = int_arg(*ty, raw),
-                    Where::Sse(i) => fps[*i] = fp_arg(*ty, raw),
-                    // The guest wrote a whole slot and the callee reads only the
-                    // declared width back out of it, so the bits cross as they are.
-                    Where::Stack(off) => put(&mut stack, (off / 8) as usize, raw),
+                let raw = convert.argument(symbol, index, read_where(symbol, ctx, mem, *from)?)?;
+                put(
+                    *to,
+                    match is_fp(*ty) {
+                        true => fp_arg(*ty, raw).to_bits(),
+                        false => int_arg(*ty, raw),
+                    },
+                );
+                continue;
+            }
+            Shape::Struct(agg) => read_aggregate(symbol, ctx, mem, from, agg.size)?,
+        };
+        let word = |i: usize| leaf_bits(&bytes, i * 8, 8);
+        match to {
+            Place::Parts { at, .. } => {
+                at.iter().enumerate().for_each(|(i, at)| put(*at, word(i)));
+            }
+            Place::Memory { offset, size } => {
+                for i in 0..size.div_ceil(8) {
+                    put(Where::Stack(offset + i as u64 * 8), word(i));
                 }
             }
-            Shape::Struct(agg) => {
-                let bytes = read_aggregate(symbol, ctx, mem, place, agg.size)?;
-                match place {
-                    Place::Parts(parts) => {
-                        for (i, w) in parts.iter().enumerate() {
-                            let word = leaf_bits(&bytes, i * 8, 8);
-                            match w {
-                                Where::Int(r) => ints[r - shift] = word,
-                                Where::Sse(v) => fps[*v] = f64::from_bits(word),
-                                Where::Stack(off) => put(&mut stack, (off / 8) as usize, word),
-                            }
-                        }
-                    }
-                    Place::Memory { offset, size } => {
-                        let base = (offset / 8) as usize;
-                        for i in 0..size.div_ceil(8) {
-                            put(&mut stack, base + i, leaf_bits(&bytes, i * 8, 8));
-                        }
-                    }
-                    Place::Scalar(_) => {
-                        return Err(unmarshallable("an aggregate placed as a scalar"));
-                    }
-                }
+            Place::Scalar(_) | Place::Pointer(_) => {
+                return Err(unmarshallable("an aggregate placed as a scalar"));
             }
         }
     }
-
-    // The prototype declares twenty-four `u64`; the compiler puts the first of them
-    // in the registers the hidden pointer left free, and the rest on the stack
-    // in order - which is the area the offsets above index.
-    let regs = HOST_INT_REGS - shift;
-    if regs + stack.len() > MAX_INT_ARGS_TOTAL {
-        return Err(unmarshallable("more than twenty-four integer arguments"));
-    }
-    ints[regs..regs + stack.len()].copy_from_slice(&stack);
-
-    Ok(Arguments {
-        ints,
-        fps,
-        ..Arguments::new()
-    })
+    Ok(arguments)
 }
 
 impl Call {

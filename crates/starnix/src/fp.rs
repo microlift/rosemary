@@ -14,13 +14,14 @@ pub fn enter_default_modes() {
     };
 }
 
-/// Exception flags [`take_flags`] cleared.
+/// What [`flags`] read or [`take_flags`] cleared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct Flags(u64);
 
-/// Clear the sticky exception flags, answering with what they were.
-pub fn take_flags() -> Flags {
+/// The sticky exception flags, left as they are.
+#[inline]
+pub fn flags() -> Flags {
     #[cfg(target_arch = "aarch64")]
     {
         let flags;
@@ -28,14 +29,20 @@ pub fn take_flags() -> Flags {
         unsafe {
             core::arch::asm!("mrs {}, fpsr", out(reg) flags, options(nomem, nostack, preserves_flags))
         };
-        // Writing it stalls the pipeline even when nothing changes.
-        if flags != 0 {
-            set_flags(0);
-        }
         Flags(flags)
     }
     #[cfg(not(target_arch = "aarch64"))]
     Flags(0)
+}
+
+/// Clear the sticky exception flags, answering with what they were.
+pub fn take_flags() -> Flags {
+    let flags = flags();
+    // Writing it stalls the pipeline even when nothing changes.
+    if flags.0 != 0 {
+        set_flags(0);
+    }
+    flags
 }
 
 /// Put back what [`take_flags`] cleared. Flags raised since are lost if there was

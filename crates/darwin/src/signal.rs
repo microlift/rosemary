@@ -149,6 +149,7 @@ pub fn unraisable(darwin: i32) -> bool {
 /// Darwin's `sa_flags` the runtime itself looks at.
 pub mod flag {
     pub const SA_ONSTACK: u32 = 0x0001;
+    pub const SA_RESTART: u32 = 0x0002;
     pub const SA_RESETHAND: u32 = 0x0004;
     pub const SA_NODEFER: u32 = 0x0010;
     pub const SA_SIGINFO: u32 = 0x0040;
@@ -158,7 +159,7 @@ use flag::SA_SIGINFO;
 /// Darwin's `SA_*` bits against the host's.
 const FLAGS: [(u32, c_int); 7] = [
     (flag::SA_ONSTACK, libc::SA_ONSTACK),
-    (0x0002, libc::SA_RESTART),
+    (flag::SA_RESTART, libc::SA_RESTART),
     (flag::SA_RESETHAND, libc::SA_RESETHAND),
     (0x0008, libc::SA_NOCLDSTOP),
     (flag::SA_NODEFER, libc::SA_NODEFER),

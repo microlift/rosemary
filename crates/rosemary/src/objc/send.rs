@@ -94,6 +94,7 @@ sender!(send1, A);
 sender!(send2, A, B);
 sender!(send3, A, B, C);
 sender!(send4, A, B, C, D);
+sender!(send5, A, B, C, D, E);
 
 /// Push an autorelease pool, returning the token that pops it.
 ///

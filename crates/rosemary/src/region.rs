@@ -1,8 +1,13 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter};
 use static_init::dynamic;
+
+use microlift::arch::ControlFlowKind;
+use microlift::arch::aarch64::decode as a64;
+
+use crate::guest::Arch;
 
 /// Ceiling on how many instructions one region may contain, across all of its blocks.
 ///
@@ -25,8 +30,11 @@ const MAX_FORWARD_BRANCH_DIST: u64 = 4 * 4096;
 /// The guest page the zero-byte rule is confined to. See the module note.
 const GUEST_PAGE: u64 = 4096;
 
-/// The longest an x86-64 encoding can be. FEX's `MAX_INST_SIZE`.
+/// The longest an encoding can be, which is x86-64's. FEX's `MAX_INST_SIZE`.
 const MAX_INSTRUCTION_LEN: u64 = 15;
+
+/// What every arm64 encoding is.
+pub(crate) const ARM64_INSTRUCTION_LEN: usize = 4;
 
 /// The environment variables this module reads.
 pub const CAP_ENV: &str = "ROSEMARY_REGION_CAP";
@@ -106,6 +114,31 @@ pub fn knobs() -> String {
         forward_limit(),
         mono_rule()
     )
+}
+
+/// Every instruction of `bytes`, which are code at `start`, as assembly.
+pub fn disassemble(bytes: &[u8], start: u64) -> Vec<(u64, String)> {
+    match crate::guest::arch() {
+        Arch::X86_64 => {
+            let mut formatter = IntelFormatter::new();
+            microlift::arch::x86_64::decode::decode_region(bytes, start)
+                .into_iter()
+                .map(|instruction| {
+                    let mut text = String::new();
+                    formatter.format(&instruction, &mut text);
+                    (instruction.ip(), text)
+                })
+                .collect()
+        }
+        Arch::Arm64 => {
+            let (words, _) = bytes.as_chunks::<{ ARM64_INSTRUCTION_LEN }>();
+            (start..)
+                .step_by(ARM64_INSTRUCTION_LEN)
+                .zip(words)
+                .map(|(pc, word)| (pc, describe_arm64(word, pc)))
+                .collect()
+        }
+    }
 }
 
 /// One basic block: a run of instructions entered at one address.
@@ -196,8 +229,104 @@ struct Walk<'a> {
     /// How far forward a branch may point. See [`forward_limit`].
     forward: u64,
 
-    decoder: Decoder<'a>,
-    instr: Instruction,
+    decoder: Decode<'a>,
+}
+
+/// One instruction, as far as the walk needs to know it.
+struct Step {
+    next: u64,
+    flow: Flow,
+}
+
+/// Where control goes after an instruction.
+#[derive(Clone, Copy)]
+enum Flow {
+    Next,
+    /// A call, with its target if that is constant.
+    Call(Option<u64>),
+    Conditional(u64),
+    Jump(u64),
+    /// A return, an indirect jump, an exception. Nothing further is reachable without
+    /// running the program, which is the JIT's job.
+    Leaves,
+}
+
+/// Decodes the guest's instructions.
+enum Decode<'a> {
+    X86_64(Decoder<'a>, Instruction),
+    Arm64(&'a [u8]),
+}
+
+impl<'a> Decode<'a> {
+    fn new(bytes: &'a [u8], base: u64) -> Self {
+        match crate::guest::arch() {
+            Arch::X86_64 => Decode::X86_64(
+                Decoder::with_ip(64, bytes, base, DecoderOptions::NONE),
+                Instruction::default(),
+            ),
+            Arch::Arm64 => Decode::Arm64(bytes),
+        }
+    }
+
+    /// The instruction at `at`, which is `offset` bytes in. `None` if nothing decodes.
+    fn step(&mut self, offset: usize, at: u64) -> Option<Step> {
+        match self {
+            Decode::X86_64(decoder, instr) => {
+                decoder.set_position(offset).ok()?;
+                decoder.set_ip(at);
+                decoder.decode_out(instr);
+                let flow = match instr.flow_control() {
+                    _ if instr.is_invalid() => return None,
+                    FlowControl::Next => Flow::Next,
+                    FlowControl::Call => Flow::Call(Some(instr.near_branch_target())),
+                    FlowControl::IndirectCall => Flow::Call(None),
+                    FlowControl::ConditionalBranch => Flow::Conditional(instr.near_branch_target()),
+                    FlowControl::UnconditionalBranch => Flow::Jump(instr.near_branch_target()),
+                    _ => Flow::Leaves,
+                };
+                Some(Step {
+                    next: instr.next_ip(),
+                    flow,
+                })
+            }
+            Decode::Arm64(bytes) => {
+                let instr = a64::decode_one(&bytes[offset..], at)?;
+                if a64::is_invalid(&instr) {
+                    return None;
+                }
+                let flow = a64::control_flow(&instr);
+                let target = flow.static_targets.first().copied();
+                let flow = match (flow.kind, target) {
+                    (ControlFlowKind::Fallthrough, _) => Flow::Next,
+                    (ControlFlowKind::Call { static_target }, _) => Flow::Call(static_target),
+                    (ControlFlowKind::CondBranch, Some(target)) => Flow::Conditional(target),
+                    (ControlFlowKind::DirectBranch, Some(target)) => Flow::Jump(target),
+                    _ => Flow::Leaves,
+                };
+                Some(Step {
+                    next: a64::instr_next_ip(&instr),
+                    flow,
+                })
+            }
+        }
+    }
+
+    /// How many zero bytes say that nobody has written an instruction here.
+    fn unwritten(&self) -> &'static [u8] {
+        match self {
+            Decode::X86_64(..) => &[0; 2],
+            // The low half of a real instruction can be zero.
+            Decode::Arm64(_) => &[0; 4],
+        }
+    }
+}
+
+/// The arm64 instruction `word` at `pc`, for a diagnostic.
+pub fn describe_arm64(word: &[u8], pc: u64) -> String {
+    match a64::decode_one(word, pc) {
+        Some(instr) => instr.inst.to_string(),
+        None => format!("{word:02x?}"),
+    }
 }
 
 impl<'a> Walk<'a> {
@@ -219,8 +348,7 @@ impl<'a> Walk<'a> {
             max: max_instructions(),
             multiblock: multiblock(),
             forward: forward_limit(),
-            decoder: Decoder::with_ip(64, bytes, base, DecoderOptions::NONE),
-            instr: Instruction::default(),
+            decoder: Decode::new(bytes, base),
         }
     }
 
@@ -289,20 +417,7 @@ impl<'a> Walk<'a> {
                 break;
             }
             let Some(off) = self.offset_of(at) else { break };
-            if self.decoder.set_position(off).is_err() {
-                break;
-            }
-            self.decoder.set_ip(at);
-            self.decoder.decode_out(&mut self.instr);
-            let next = self.instr.next_ip();
-
-            // The instruction would run into a block that is already claimed,
-            // so it belongs to whoever claimed it.
-            if next > self.next_block_start {
-                break;
-            }
-
-            if self.instr.is_invalid() {
+            let Some(Step { next, flow }) = self.decoder.step(off, at) else {
                 if entry_block {
                     // The bytes the region was made for are not code. Nothing
                     // to salvage and nothing to hide.
@@ -315,6 +430,12 @@ impl<'a> Walk<'a> {
                 self.blocks[idx].starts.clear();
                 self.blocks[idx].range.end = entry;
                 return false;
+            };
+
+            // The instruction would run into a block that is already claimed,
+            // so it belongs to whoever claimed it.
+            if next > self.next_block_start {
+                break;
             }
 
             self.total += 1;
@@ -325,8 +446,8 @@ impl<'a> Walk<'a> {
                 return true;
             }
 
-            if !self.can_continue(next) {
-                self.branch_targets(next);
+            if !self.can_continue(flow, next) {
+                self.branch_targets(flow, next);
                 break;
             }
             at = next;
@@ -336,27 +457,25 @@ impl<'a> Walk<'a> {
 
     /// Whether the block continues past the instruction just decoded. FEX's
     /// `InstCanContinue`.
-    fn can_continue(&self, next: u64) -> bool {
-        if next == self.next_block_start {
-            // Straight into the next block.
-            return false;
-        }
-        match self.instr.flow_control() {
-            FlowControl::Next => true,
-            // A `call` to the very next instruction is not a call.
-            FlowControl::Call if self.instr.near_branch_target() == next => true,
-            _ => false,
-        }
+    fn can_continue(&self, flow: Flow, next: u64) -> bool {
+        // Otherwise straight into the next block.
+        next != self.next_block_start
+            && match flow {
+                Flow::Next => true,
+                // A call to the very next instruction is not a call.
+                Flow::Call(target) => target == Some(next),
+                _ => false,
+            }
     }
 
     /// Queue whatever the block's terminator reaches. FEX's
     /// `BranchTargetInMultiblockRange`.
-    fn branch_targets(&mut self, next: u64) {
+    fn branch_targets(&mut self, flow: Flow, next: u64) {
         if !self.multiblock {
             return;
         }
-        let (target, conditional) = match self.instr.flow_control() {
-            FlowControl::Call | FlowControl::IndirectCall => {
+        let (target, conditional) = match flow {
+            Flow::Call(_) => {
                 // The callee is a region of its own - following it would inline
                 // the program into one translation unit.
                 if self.writable && mono_rule() {
@@ -367,11 +486,9 @@ impl<'a> Walk<'a> {
                 }
                 return;
             }
-            FlowControl::ConditionalBranch => (self.instr.near_branch_target(), true),
-            FlowControl::UnconditionalBranch => (self.instr.near_branch_target(), false),
-            // A return, an indirect jump, an exception. Nothing further is
-            // reachable without running the program, which is the JIT's job.
-            _ => return,
+            Flow::Conditional(target) => (target, true),
+            Flow::Jump(target) => (target, false),
+            Flow::Next | Flow::Leaves => return,
         };
 
         if conditional {
@@ -423,7 +540,7 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Whether the two bytes at `at` are zero and can be judged.
+    /// Whether the bytes at `at` are zero and can be judged.
     ///
     /// The condition is that a whole maximal instruction starting here stays within one
     /// page, which is FEX declining to call bytes garbage when it cannot see all of the
@@ -436,7 +553,8 @@ impl<'a> Walk<'a> {
         let Some(off) = self.offset_of(at) else {
             return false;
         };
-        matches!(self.bytes.get(off..off + 2), Some([0, 0]))
+        let unwritten = self.decoder.unwritten();
+        self.bytes.get(off..off + unwritten.len()) == Some(unwritten)
     }
 
     /// `at` as an index into `bytes`, if it is in them.

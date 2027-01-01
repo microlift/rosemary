@@ -823,8 +823,15 @@ extern "C" fn is_platform_or_variant_platform_version_at_least(
     i32::from(unsafe { availability_version_check(2, wanted.as_ptr()) })
 }
 
-// Not the same list on both hosts: `sysconf`'s names are Darwin's already on a
-// Mac.
+use machish::spec::constants::{
+    CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_ARM64E, CPU_SUBTYPE_X86_64_ALL, CPU_TYPE_ARM64,
+    CPU_TYPE_X86, CPU_TYPE_X86_64, subtype_of,
+};
+
+const CPU_SUBTYPE_MULTIPLE: i32 = -1;
+const CPU_SUBTYPE_I386_ALL: i32 = 3;
+const CPU_SUBTYPE_486: i32 = 4;
+
 /// Darwin's `NXArchInfo`.
 #[repr(C)]
 pub struct ArchInfo {
@@ -838,58 +845,58 @@ pub struct ArchInfo {
 // SAFETY: every pointer is to a `'static` string literal.
 unsafe impl Sync for ArchInfo {}
 
-/// The architecture the guest is running as: an x86-64 guest asks, and an
-/// x86-64 Mac answers `x86_64`, `CPU_TYPE_X86_64` and `CPU_SUBTYPE_X86_64_ALL`.
-static LOCAL_ARCH: ArchInfo = ArchInfo {
-    name: c"x86_64".as_ptr(),
-    cputype: 0x0100_0007,
-    cpusubtype: 3,
-    // `NX_LittleEndian`.
-    byteorder: 1,
-    description: c"Intel x86-64".as_ptr(),
-};
-
-static X86_64_ARCH: ArchInfo = ArchInfo {
-    name: c"x86_64".as_ptr(),
-    cputype: 0x0100_0007,
-    cpusubtype: 3,
-    // `NX_LittleEndian`.
-    byteorder: 1,
-    description: c"Intel x86-64".as_ptr(),
-};
-
-static ARM64_ARCH: ArchInfo = ArchInfo {
-    name: c"arm64".as_ptr(),
-    cputype: 0x0100_000c,
-    cpusubtype: 0,
-    // `NX_LittleEndian`.
-    byteorder: 1,
-    description: c"ARM64".as_ptr(),
-};
+impl ArchInfo {
+    const fn new(
+        name: &'static std::ffi::CStr,
+        cputype: i32,
+        cpusubtype: i32,
+        description: &'static std::ffi::CStr,
+    ) -> Self {
+        const NX_LITTLE_ENDIAN: u32 = 1;
+        Self {
+            name: name.as_ptr(),
+            cputype,
+            cpusubtype,
+            byteorder: NX_LITTLE_ENDIAN,
+            description: description.as_ptr(),
+        }
+    }
+}
 
 /// `const NXArchInfo *NXGetLocalArchInfo(void)`
 pub extern "C" fn nx_get_local_arch_info() -> *const ArchInfo {
-    &LOCAL_ARCH
+    use crate::sysctl::{GuestArch, guest_arch};
+
+    // libmacho reports the local CPU, even for a generic slice. Under
+    // Rosetta this is an i486, so a generic lookup by CPU type yields i386.
+    match guest_arch() {
+        GuestArch::Arm64 => nx_get_arch_info_from_cpu_type(CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E),
+        GuestArch::X86_64 => nx_get_arch_info_from_cpu_type(CPU_TYPE_X86, CPU_SUBTYPE_486),
+    }
 }
 
 /// `const NXArchInfo *NXGetArchInfoFromCpuType(cpu_type_t, cpu_subtype_t)`.
-///
-/// The runtime supports the x86-64 and arm64 guest architectures. A subtype of
-/// `CPU_SUBTYPE_MULTIPLE` requests the most general entry for a CPU type; subtype
-/// capability bits do not change the underlying architecture.
 pub extern "C" fn nx_get_arch_info_from_cpu_type(cputype: i32, cpusubtype: i32) -> *const ArchInfo {
-    let arch = match cputype {
-        0x0100_0007 => &X86_64_ARCH,
-        0x0100_000c => &ARM64_ARCH,
-        _ => return std::ptr::null(),
-    };
-    const CPU_SUBTYPE_MULTIPLE: i32 = -1;
-    const CPU_SUBTYPE_MASK: i32 = 0xff00_0000u32 as i32;
-    if cpusubtype == CPU_SUBTYPE_MULTIPLE || cpusubtype & !CPU_SUBTYPE_MASK == arch.cpusubtype {
-        arch
-    } else {
-        std::ptr::null()
-    }
+    // CPU_SUBTYPE_MULTIPLE selects the first (most general) entry of each type.
+    static ARCHS: &[ArchInfo] = &[
+        ArchInfo::new(c"i386", CPU_TYPE_X86, CPU_SUBTYPE_I386_ALL, c"Intel 80x86"),
+        ArchInfo::new(c"i486", CPU_TYPE_X86, CPU_SUBTYPE_486, c"Intel 80486"),
+        ArchInfo::new(
+            c"x86_64",
+            CPU_TYPE_X86_64,
+            CPU_SUBTYPE_X86_64_ALL,
+            c"Intel x86-64",
+        ),
+        ArchInfo::new(c"arm64", CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, c"ARM64"),
+        ArchInfo::new(c"arm64e", CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E, c"ARM64E"),
+    ];
+    ARCHS
+        .iter()
+        .find(|arch| {
+            arch.cputype == cputype
+                && (cpusubtype == CPU_SUBTYPE_MULTIPLE || subtype_of(cpusubtype) == arch.cpusubtype)
+        })
+        .map_or(std::ptr::null(), std::ptr::from_ref)
 }
 
 exports::exports! {
@@ -1031,6 +1038,25 @@ mod tests {
         // A set between two named ones, settled by an SDK newer than both.
         assert!(sdk_at_least_set(0x001b_0200, 0x07e8_0000));
         assert!(!sdk_at_least_set(0x000a_0e00, 0x07e8_0000));
+    }
+
+    #[test]
+    fn machine_and_arch_report_the_guest_cpu_and_family() {
+        for (guest, machine, family) in [
+            (GuestArch::Arm64, c"arm64e", c"arm64"),
+            (GuestArch::X86_64, c"i486", c"i386"),
+        ] {
+            let _held = lock_guest_arch(guest);
+            // SAFETY: libmacho returns static records with NUL-terminated names.
+            unsafe {
+                let local = nx_get_local_arch_info().as_ref().unwrap();
+                assert_eq!(std::ffi::CStr::from_ptr(local.name), machine);
+                let generic = nx_get_arch_info_from_cpu_type(local.cputype, CPU_SUBTYPE_MULTIPLE)
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(std::ffi::CStr::from_ptr(generic.name), family);
+            }
+        }
     }
 
     #[test]

@@ -14,18 +14,21 @@
 //!
 //! Last come upgrades: under [`crate::jit::tiered`] compilation every region is first
 //! compiled cheaply, and replaced here by code compiled at the level the run asked
-//! for - regions that ran before regions only lifted ahead. Oldest first, so code that
-//! ran early and is still running is not starved by the stream of new code a busy
-//! start-up compiles.
+//! for. Cheap code counts how often it is entered, and the most entered goes first: a
+//! few regions out of thousands are where a program spends its time. One entered often
+//! enough goes before lifts that are only a guess.
 //!
 //! A guest's `fork` waits for every running job and holds the queue across it
 //! ([`crate::fork`]).
 
+use std::cmp::Reverse;
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use static_init::dynamic;
 
+use crate::cache::Translation;
 use crate::vm::Vm;
 
 /// Workers never outnumber this, however many CPUs there are: they compete with
@@ -36,6 +39,19 @@ const MAX_WORKERS: usize = 4;
 /// full level and takes several times as long as a lift, so with every worker on one
 /// the lift a thread is about to need waits behind them.
 const MAX_UPGRADERS: usize = 2;
+
+/// Entries that make replacing a region more urgent than lifting ahead: enough for the
+/// time it loses to cheap code to rival what the upgrade takes to compile.
+const HOT_ENTRIES: u64 = 10_000;
+
+/// How many upgrades one ranking picks.
+const RANKED: usize = 16;
+
+/// How long a ranking stands, at least. Counts move fast while a program warms up.
+const RANKING_LASTS: Duration = Duration::from_millis(5);
+
+/// A ranking stands this many times as long as it took, however many regions wait.
+const RANKING_SHARE: u32 = 20;
 
 /// How many hops past code that ran a lift ahead may go, unless
 /// `ROSEMARY_LIFT_AHEAD` says otherwise. `0` turns lifting ahead off.
@@ -58,14 +74,99 @@ pub fn ahead_depth() -> usize {
     *DEPTH
 }
 
+/// A region waiting for an upgrade.
+struct Waiting {
+    va: u64,
+    /// Whether the host entered it. Links count in `code`, and the host's entry does too,
+    /// so this only tells apart regions that ran and were counted no further.
+    ran: bool,
+    code: Option<Arc<Translation>>,
+}
+
+impl Waiting {
+    fn entered(&self) -> u64 {
+        self.code.as_ref().map_or(0, |code| code.times_entered())
+    }
+}
+
+/// Regions waiting for an upgrade, and which come next.
+#[derive(Default)]
+struct Upgrades {
+    /// In the order they were asked for, but for what a ranking put back.
+    waiting: Vec<Waiting>,
+    /// The most entered as of the last ranking, that first, with their counts then.
+    next: VecDeque<(u64, Waiting)>,
+    /// When to rank again.
+    stale: Option<Instant>,
+}
+
+impl Upgrades {
+    const fn new() -> Self {
+        Self {
+            waiting: Vec::new(),
+            next: VecDeque::new(),
+            stale: None,
+        }
+    }
+
+    fn rank(&mut self) {
+        let start = Instant::now();
+        if self.next.is_empty() || self.stale.is_none_or(|at| at <= start) {
+            self.waiting.extend(self.next.drain(..).map(|(_, w)| w));
+            let mut ranks: Vec<_> = (self.waiting.iter().enumerate())
+                .map(|(age, w)| (Reverse(w.entered()), !w.ran, age))
+                .collect();
+            if ranks.len() > RANKED {
+                ranks.select_nth_unstable(RANKED);
+                ranks.truncate(RANKED);
+            }
+            ranks.sort_unstable();
+            let mut picked: Vec<_> = (0..self.waiting.len()).map(|_| None).collect();
+            for (place, &(Reverse(entered), _, age)) in ranks.iter().enumerate() {
+                picked[age] = Some((place, entered));
+            }
+            let mut next: Vec<_> = Vec::with_capacity(ranks.len());
+            let mut rest = Vec::with_capacity(self.waiting.len());
+            for (waiting, pick) in self.waiting.drain(..).zip(picked) {
+                match pick {
+                    Some((place, entered)) => next.push((place, entered, waiting)),
+                    None => rest.push(waiting),
+                }
+            }
+            next.sort_unstable_by_key(|&(place, ..)| place);
+            self.next = next.into_iter().map(|(_, n, w)| (n, w)).collect();
+            self.waiting = rest;
+            let lasts = RANKING_LASTS.max(start.elapsed() * RANKING_SHARE);
+            self.stale = Some(start + lasts);
+        }
+    }
+
+    /// The most entered region, if it was entered at least `entries` times.
+    fn pop(&mut self, entries: u64) -> Option<u64> {
+        self.rank();
+        let &(entered, _) = self.next.front()?;
+        (entered >= entries).then(|| self.next.pop_front().unwrap().1.va)
+    }
+
+    /// How many wait: `(ran, only lifted ahead)`.
+    fn len(&self) -> (usize, usize) {
+        let all = self.waiting.iter().chain(self.next.iter().map(|(_, w)| w));
+        let ran = all.filter(|w| w.ran).count();
+        (ran, self.waiting.len() + self.next.len() - ran)
+    }
+
+    fn clear(&mut self) {
+        *self = Self::new();
+    }
+}
+
 struct Queue {
     /// Addresses by how far they are from code that ran: index 0 holds the ones a
     /// caller asked for outright, taken in the order asked, since that is the order
     /// they will run in. Every other level is taken newest first, because the most
     /// recently translated code is the code the guest is running now.
     pending: Vec<VecDeque<u64>>,
-    /// Regions to upgrade: those that ran, then those only lifted ahead.
-    upgrades: [VecDeque<u64>; 2],
+    upgrades: Upgrades,
     workers: usize,
     /// Workers running an upgrade now.
     upgrading: usize,
@@ -85,29 +186,35 @@ enum Job {
 
 impl Queue {
     fn pop(&mut self) -> Option<Job> {
-        let lift = self
-            .pending
+        // What a caller is about to run waits for nothing.
+        if let Some(va) = self.pending.first_mut().and_then(VecDeque::pop_front) {
+            return Some(Job::Lift(va, 0));
+        }
+        self.pop_upgrade(HOT_ENTRIES)
+            .or_else(|| self.pop_ahead())
+            .or_else(|| self.pop_upgrade(0))
+    }
+
+    fn pop_ahead(&mut self) -> Option<Job> {
+        self.pending
             .iter_mut()
             .enumerate()
-            .find_map(|(depth, level)| {
-                let va = match depth {
-                    0 => level.pop_front(),
-                    _ => level.pop_back(),
-                };
-                va.map(|va| Job::Lift(va, depth))
-            });
-        if lift.is_some() || self.upgrading >= MAX_UPGRADERS {
-            return lift;
+            .find_map(|(depth, level)| level.pop_back().map(|va| Job::Lift(va, depth)))
+    }
+
+    fn pop_upgrade(&mut self, entries: u64) -> Option<Job> {
+        if self.upgrading >= MAX_UPGRADERS {
+            return None;
         }
-        let upgrade = self.upgrades.iter_mut().find_map(VecDeque::pop_front)?;
+        let va = self.upgrades.pop(entries)?;
         self.upgrading += 1;
-        Some(Job::Upgrade(upgrade))
+        Some(Job::Upgrade(va))
     }
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue {
     pending: Vec::new(),
-    upgrades: [VecDeque::new(), VecDeque::new()],
+    upgrades: Upgrades::new(),
     workers: 0,
     upgrading: 0,
     active: 0,
@@ -138,7 +245,7 @@ impl ForkHold {
         self.0.forking = false;
         if in_child {
             self.0.pending.clear();
-            self.0.upgrades.iter_mut().for_each(VecDeque::clear);
+            self.0.upgrades.clear();
         }
         drop(self);
         if !in_child {
@@ -191,21 +298,28 @@ pub fn ahead(vm: &'static Vm, targets: impl IntoIterator<Item = u64>, depth: usi
 
 /// Upgrades waiting for a worker: `(ran, only lifted ahead)`.
 pub fn queued_upgrades() -> (usize, usize) {
-    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    (queue.upgrades[0].len(), queue.upgrades[1].len())
+    QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .upgrades
+        .len()
 }
 
-/// Recompile the provisional translation at `va` at the run's own level, on a worker.
-/// `ran` says whether a thread has entered it, which puts it ahead of the regions that
-/// were only lifted ahead.
-pub fn upgrade(vm: &'static Vm, va: u64, ran: bool) {
+/// Recompile the provisional translation at `va`, `code`, at the run's own level, on a
+/// worker. `ran` says whether a thread has entered it, which puts it ahead of the regions
+/// that were only lifted ahead.
+pub fn upgrade(vm: &'static Vm, va: u64, ran: bool, code: Arc<Translation>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     // Without a worker the provisional code simply stays, and nothing is queued
     // that no one would take.
     if !spawn_workers(&mut queue, vm) {
         return;
     }
-    queue.upgrades[usize::from(!ran)].push_back(va);
+    queue.upgrades.waiting.push(Waiting {
+        va,
+        ran,
+        code: Some(code),
+    });
     drop(queue);
     READY.notify_one();
 }
@@ -287,12 +401,20 @@ mod tests {
     fn queue() -> Queue {
         Queue {
             pending: vec![VecDeque::new(), VecDeque::new(), VecDeque::new()],
-            upgrades: [VecDeque::new(), VecDeque::new()],
+            upgrades: Upgrades::new(),
             workers: 0,
             upgrading: 0,
             active: 0,
             forking: false,
         }
+    }
+
+    fn waiting(q: &mut Queue, va: u64, ran: bool) {
+        q.upgrades.waiting.push(Waiting {
+            va,
+            ran,
+            code: None,
+        });
     }
 
     #[test]
@@ -317,8 +439,9 @@ mod tests {
     #[test]
     fn upgrades_wait_for_every_lift_and_code_that_ran_goes_first_oldest_first() {
         let mut q = queue();
-        q.upgrades[1].push_back(0xc0);
-        q.upgrades[0].extend([0xa0, 0xb0]);
+        waiting(&mut q, 0xc0, false);
+        waiting(&mut q, 0xa0, true);
+        waiting(&mut q, 0xb0, true);
         q.pending[2].push_back(0x300);
         assert_eq!(q.pop(), Some(Job::Lift(0x300, 2)));
         assert_eq!(q.pop(), Some(Job::Upgrade(0xa0)));
@@ -329,10 +452,60 @@ mod tests {
         assert_eq!(q.pop(), None);
     }
 
+    /// Cheap code that was entered `entries` times.
+    fn entered(entries: u64) -> Arc<Translation> {
+        use microlift::core::link::{BlockLinkEntry, LinkSite, LinkSiteKind};
+
+        struct Owner;
+        impl microlift::runtime::CodeOwner for Owner {}
+        let cells = Box::leak(Box::new(BlockLinkEntry {
+            reserved: entries,
+            ..Default::default()
+        }));
+        let region = microlift::backend::CompiledRegion {
+            entry: std::ptr::null(),
+            link_target: std::ptr::null(),
+            link_cells: cells,
+            direct_entries: Vec::new(),
+            parts: Vec::new(),
+        };
+        let flag = LinkSite {
+            target: 0,
+            kind: LinkSiteKind::Supersede,
+        };
+        let owner = Arc::new(Owner);
+        Arc::new(Translation::from_owned(
+            region,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![flag],
+            owner,
+        ))
+    }
+
+    #[test]
+    fn the_most_entered_code_is_upgraded_first_and_before_a_guess_if_hot() {
+        let mut q = queue();
+        for (va, entries) in [(0xa0, 3), (0xb0, HOT_ENTRIES), (0xc0, 7)] {
+            waiting(&mut q, va, true);
+            q.upgrades.waiting.last_mut().unwrap().code = Some(entered(entries));
+        }
+        q.pending[1].push_back(0x10);
+        assert_eq!(q.pop(), Some(Job::Upgrade(0xb0)));
+        assert_eq!(q.pop(), Some(Job::Lift(0x10, 1)));
+        assert_eq!(q.pop(), Some(Job::Upgrade(0xc0)));
+        q.upgrading = 0;
+        assert_eq!(q.pop(), Some(Job::Upgrade(0xa0)));
+    }
+
     #[test]
     fn a_lift_never_waits_for_a_free_upgrader() {
         let mut q = queue();
-        q.upgrades[0].extend([0xa0, 0xb0, 0xc0]);
+        [0xa0, 0xb0, 0xc0]
+            .into_iter()
+            .for_each(|va| waiting(&mut q, va, true));
         for _ in 0..MAX_UPGRADERS {
             assert!(matches!(q.pop(), Some(Job::Upgrade(_))));
         }

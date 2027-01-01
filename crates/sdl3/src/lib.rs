@@ -270,8 +270,7 @@ struct Api {
     SDL_IsMainThread: Option<unsafe extern "C" fn() -> bool>,
     SDL_RunOnMainThread:
         Option<unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void), *mut c_void, bool) -> bool>,
-    SDL_CreatePopupWindow:
-        Option<unsafe extern "C" fn(Window, c_int, c_int, c_int, c_int, u64) -> Window>,
+    SDL_CreateWindowWithProperties: Option<unsafe extern "C" fn(PropertiesId) -> Window>,
     SDL_GetWindowParent: Option<unsafe extern "C" fn(Window) -> Window>,
     SDL_DestroyWindow: Option<unsafe extern "C" fn(Window)>,
     SDL_SetWindowTitle: Option<unsafe extern "C" fn(Window, *const c_char) -> bool>,
@@ -297,6 +296,7 @@ struct Api {
     SDL_MinimizeWindow: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_MaximizeWindow: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_RestoreWindow: Option<unsafe extern "C" fn(Window) -> bool>,
+    SDL_SyncWindow: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_SetWindowMinimumSize: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_ShowWindowSystemMenu: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_SetWindowHitTest:
@@ -359,7 +359,6 @@ struct Api {
     SDL_GetFullscreenDisplayModes:
         Option<unsafe extern "C" fn(u32, *mut c_int) -> *mut *mut DisplayMode>,
 
-    SDL_PollEvent: Option<unsafe extern "C" fn(*mut Event) -> bool>,
     SDL_WaitEventTimeout: Option<unsafe extern "C" fn(*mut Event, i32) -> bool>,
     SDL_PushEvent: Option<unsafe extern "C" fn(*mut Event) -> bool>,
     SDL_PeepEvents: Option<unsafe extern "C" fn(*mut Event, c_int, c_int, u32, u32) -> c_int>,
@@ -384,6 +383,7 @@ struct Api {
     SDL_SetWindowMouseRect: Option<unsafe extern "C" fn(Window, *const Rect) -> bool>,
     SDL_GetWindowMouseRect: Option<unsafe extern "C" fn(Window) -> *const Rect>,
     SDL_GetModState: Option<unsafe extern "C" fn() -> u16>,
+    SDL_GetKeyboardState: Option<unsafe extern "C" fn(*mut c_int) -> *const bool>,
     SDL_GetKeyFromScancode: Option<unsafe extern "C" fn(u32, u16, bool) -> u32>,
     SDL_SetHint: Option<unsafe extern "C" fn(*const c_char, *const c_char) -> bool>,
     SDL_GetHint: Option<unsafe extern "C" fn(*const c_char) -> *const c_char>,
@@ -392,6 +392,12 @@ struct Api {
     SDL_GetCurrentVideoDriver: Option<unsafe extern "C" fn() -> *const c_char>,
     SDL_GetWindowProperties: Option<unsafe extern "C" fn(Window) -> PropertiesId>,
     SDL_GetGlobalProperties: Option<unsafe extern "C" fn() -> PropertiesId>,
+    SDL_CreateProperties: Option<unsafe extern "C" fn() -> PropertiesId>,
+    SDL_DestroyProperties: Option<unsafe extern "C" fn(PropertiesId)>,
+    SDL_SetPointerProperty:
+        Option<unsafe extern "C" fn(PropertiesId, *const c_char, *mut c_void) -> bool>,
+    SDL_SetNumberProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, i64) -> bool>,
+    SDL_SetBooleanProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, bool) -> bool>,
     SDL_GetNumberProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, i64) -> i64>,
     SDL_GetPointerProperty:
         Option<unsafe extern "C" fn(PropertiesId, *const c_char, *mut c_void) -> *mut c_void>,
@@ -536,7 +542,7 @@ fn api() -> Option<&'static Api> {
             SDL_Metal_DestroyView,
             SDL_Metal_GetLayer,
             SDL_CreateWindow,
-            SDL_CreatePopupWindow,
+            SDL_CreateWindowWithProperties,
             SDL_GetWindowParent,
             SDL_DestroyWindow,
             SDL_SetWindowTitle,
@@ -560,6 +566,7 @@ fn api() -> Option<&'static Api> {
             SDL_MinimizeWindow,
             SDL_MaximizeWindow,
             SDL_RestoreWindow,
+            SDL_SyncWindow,
             SDL_SetWindowMinimumSize,
             SDL_ShowWindowSystemMenu,
             SDL_SetWindowHitTest,
@@ -610,7 +617,6 @@ fn api() -> Option<&'static Api> {
             SDL_GetDisplayForWindow,
             SDL_GetDisplayName,
             SDL_GetFullscreenDisplayModes,
-            SDL_PollEvent,
             SDL_WaitEventTimeout,
             SDL_PushEvent,
             SDL_PeepEvents,
@@ -635,6 +641,7 @@ fn api() -> Option<&'static Api> {
             SDL_SetWindowMouseRect,
             SDL_GetWindowMouseRect,
             SDL_GetModState,
+            SDL_GetKeyboardState,
             SDL_GetKeyFromScancode,
             SDL_SetHint,
             SDL_GetHint,
@@ -643,6 +650,11 @@ fn api() -> Option<&'static Api> {
             SDL_GetCurrentVideoDriver,
             SDL_GetWindowProperties,
             SDL_GetGlobalProperties,
+            SDL_CreateProperties,
+            SDL_DestroyProperties,
+            SDL_SetPointerProperty,
+            SDL_SetNumberProperty,
+            SDL_SetBooleanProperty,
             SDL_GetNumberProperty,
             SDL_GetPointerProperty,
             SDL_OpenAudioDeviceStream,
@@ -2525,28 +2537,68 @@ pub mod video {
         u32::from_ne_bytes([raw.bytes[0], raw.bytes[1], raw.bytes[2], raw.bytes[3]])
     }
 
-    /// The next event, or `None` when the queue is empty.
+    /// How old the last read of the window system may get before the next one
+    /// waits for another thread's present. A driver can spend nearly all its
+    /// time presenting, and input must not wait for a gap.
+    const READ_WAITS_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
+
+    thread_local! {
+        static LAST_READ: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+        /// Whether the queue was filled since [`poll`] last found it empty.
+        static FILLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Have SDL queue what the window system sent, answering whether it did.
+    ///
+    /// Dispatching configure and frame events can commit a window, so this
+    /// takes the compositor's lock, which a present holds for as long as the
+    /// driver blocks. It is waited for only once the last read is overdue.
+    fn fill_queue(pump: unsafe extern "C" fn()) -> bool {
+        let overdue = LAST_READ
+            .get()
+            .is_none_or(|at| at.elapsed() >= READ_WAITS_AFTER);
+        let commits = match overdue {
+            true => crate::compositor::pump_guard(),
+            false => match crate::compositor::try_pump_guard() {
+                Some(commits) => commits,
+                None => return false,
+            },
+        };
+        // SAFETY: takes nothing; this is the thread that owns SDL's video.
+        unsafe { pump() };
+        drop(commits);
+        LAST_READ.set(Some(std::time::Instant::now()));
+        true
+    }
+
+    /// The next event, or `None` once those read from the window system have
+    /// all been taken.
+    ///
+    /// The queue is SDL's own and needs no lock of ours, so a present on
+    /// another thread cannot leave events in it.
     pub fn poll() -> Option<Event> {
-        let poll = api()?.SDL_PollEvent?;
+        /// `SDL_GETEVENT`: take the event off the queue.
+        const GET_EVENT: i32 = 2;
+        let api = api()?;
+        let (peep, pump) = (api.SDL_PeepEvents?, api.SDL_PumpEvents?);
         loop {
             if let Some(event) = crate::desktop::take_event() {
                 return Some(event);
             }
             let mut raw = super::Event::default();
-            // Polling pumps, and dispatching configure and frame events can
-            // commit a window.
-            let commits = crate::compositor::pump_guard();
-            // SAFETY: a writable event of SDL's own size.
-            let polled = unsafe { poll(&mut raw) };
-            drop(commits);
-            if !polled {
+            // SAFETY: room for one event of SDL's own size, over every type.
+            if unsafe { peep(&mut raw, 1, GET_EVENT, 0, u32::MAX) } == 1 {
+                // An event about the desktop's host window is read back above
+                // as the events it made for the windows on it.
+                if let Some(event) = crate::desktop::route(translate(&raw)) {
+                    return Some(event);
+                }
+                continue;
+            }
+            if FILLED.replace(false) || !fill_queue(pump) {
                 return None;
             }
-            // An event about the desktop's host window is read back above as
-            // the events it made for the windows on it.
-            if let Some(event) = crate::desktop::route(translate(&raw)) {
-                return Some(event);
-            }
+            FILLED.set(true);
         }
     }
 
@@ -2860,6 +2912,38 @@ pub mod video {
             incremental_pinch_scale(&mut previous, PinchPhase::Changed, 1.25),
             1.25
         );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_long_present_holds_back_reading_input_only_until_it_is_due() {
+        // The compositor's lock is the whole process's.
+        if !crate::isolated::run_here() {
+            return;
+        }
+        extern "C" fn pump() {}
+        LAST_READ.set(Some(std::time::Instant::now() + READ_WAITS_AFTER * 1000));
+        let (presenting, presented) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _commits = crate::compositor::guard();
+                presenting.wait();
+                presented.wait();
+            });
+            presenting.wait();
+            assert!(!fill_queue(pump), "just read, so the present goes first");
+            presented.wait();
+        });
+        LAST_READ.set(None);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _commits = crate::compositor::guard();
+                presenting.wait();
+                std::thread::sleep(READ_WAITS_AFTER);
+            });
+            presenting.wait();
+            assert!(fill_queue(pump), "overdue, so it waits the present out");
+        });
     }
 
     #[cfg(test)]
@@ -4038,6 +4122,7 @@ pub mod video {
         unsafe { f(window, parent) }
     }
 
+    /// A popup the host may move to keep it on the screen and clear of panels.
     pub fn create_popup_window(
         parent: Window,
         offset_x: i32,
@@ -4046,10 +4131,82 @@ pub mod video {
         height: i32,
         flags: u64,
     ) -> Option<Window> {
+        create_popup(parent, offset_x, offset_y, width, height, flags, true)
+    }
+
+    /// A popup that stays at its offset from `parent`. A Wayland compositor
+    /// may otherwise keep one clear of a panel its parent covers.
+    pub fn create_unconstrained_popup_window(
+        parent: Window,
+        offset_x: i32,
+        offset_y: i32,
+        width: i32,
+        height: i32,
+        flags: u64,
+    ) -> Option<Window> {
+        create_popup(parent, offset_x, offset_y, width, height, flags, false)
+    }
+
+    /// `SDL_CreatePopupWindow`, which cannot say whether to constrain.
+    fn create_native_popup(
+        parent: Window,
+        (x, y): (i32, i32),
+        (width, height): (i32, i32),
+        flags: u64,
+        constrain: bool,
+    ) -> Option<Window> {
+        let api = api()?;
+        let create = api.SDL_CreateWindowWithProperties?;
+        let create_properties = api.SDL_CreateProperties?;
+        let destroy_properties = api.SDL_DestroyProperties?;
+        let set_pointer = api.SDL_SetPointerProperty?;
+        let set_number = api.SDL_SetNumberProperty?;
+        let set_boolean = api.SDL_SetBooleanProperty?;
+        // SAFETY: the caller's live parent, and a property set made and
+        // destroyed here.
+        unsafe {
+            let properties = create_properties();
+            if properties == 0 {
+                return None;
+            }
+            let numbers = [
+                (c"SDL.window.create.x", i64::from(x)),
+                (c"SDL.window.create.y", i64::from(y)),
+                (c"SDL.window.create.width", i64::from(width)),
+                (c"SDL.window.create.height", i64::from(height)),
+                // SDL reads the 64-bit flags back from a signed number.
+                (c"SDL.window.create.flags", flags as i64),
+            ];
+            let set = set_pointer(properties, c"SDL.window.create.parent".as_ptr(), parent)
+                && numbers
+                    .iter()
+                    .all(|(name, value)| set_number(properties, name.as_ptr(), *value))
+                && set_boolean(
+                    properties,
+                    c"SDL.window.create.constrain_popup".as_ptr(),
+                    constrain,
+                );
+            let window = match set {
+                true => create(properties),
+                false => std::ptr::null_mut(),
+            };
+            destroy_properties(properties);
+            (!window.is_null()).then_some(window)
+        }
+    }
+
+    fn create_popup(
+        parent: Window,
+        offset_x: i32,
+        offset_y: i32,
+        width: i32,
+        height: i32,
+        flags: u64,
+        constrain: bool,
+    ) -> Option<Window> {
         if !init_video() || parent.is_null() {
             return None;
         }
-        let create = api()?.SDL_CreatePopupWindow?;
         let mut live = LIVE_WINDOWS.lock().expect("live SDL windows");
         if !live
             .get(&(parent as usize))
@@ -4065,9 +4222,15 @@ pub mod video {
                 flags,
                 Some((parent, offset_x, offset_y)),
             )?,
-            // SAFETY: the live registry prevents logical parent teardown until
-            // the child has been inserted.
-            false => unsafe { create(parent, offset_x, offset_y, width, height, flags) },
+            // The live registry prevents logical parent teardown until the
+            // child has been inserted.
+            false => create_native_popup(
+                parent,
+                (offset_x, offset_y),
+                (width, height),
+                flags,
+                constrain,
+            )?,
         };
         if window.is_null() {
             return None;
@@ -4338,6 +4501,8 @@ pub mod video {
     }
 
     window_call! {
+        // Virtual desktop requests already wait for the host's reply.
+        sync_window => SDL_SyncWindow, |window| crate::desktop::owns(window).then_some(true);
         raise_window => SDL_RaiseWindow, |window| crate::desktop::raise_window(window, true);
         start_text_input => SDL_StartTextInput, crate::desktop::start_text_input;
         stop_text_input => SDL_StopTextInput, crate::desktop::stop_text_input;
@@ -4822,6 +4987,7 @@ pub mod video {
             return None;
         }
         let create = api()?.SDL_GL_CreateContext?;
+        gl_current_may_change();
         // SAFETY: a window created with `flags::OPENGL`.
         let context = unsafe { create(window) };
         (!context.is_null()).then_some(context)
@@ -4848,6 +5014,7 @@ pub mod video {
         let Some(f) = api().and_then(|a| a.SDL_GL_DestroyContext) else {
             return;
         };
+        gl_current_may_change();
         // SAFETY: a context this crate created.
         unsafe { f(context) };
     }
@@ -4870,10 +5037,25 @@ pub mod video {
         }
     }
 
+    thread_local! {
+        static GL_CURRENT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    }
+
+    /// A number, never 0, that changes whenever this thread's current context
+    /// may have, or may have been another thread's in between.
+    pub fn gl_current_epoch() -> u64 {
+        GL_CURRENT_EPOCH.get()
+    }
+
+    fn gl_current_may_change() {
+        GL_CURRENT_EPOCH.set(GL_CURRENT_EPOCH.get() + 1);
+    }
+
     pub fn gl_make_current(window: Window, context: GlContext) -> bool {
         let Some(f) = api().and_then(|a| a.SDL_GL_MakeCurrent) else {
             return false;
         };
+        gl_current_may_change();
         // SAFETY: a window and a context this crate created.
         unsafe { f(window, context) }
     }
@@ -6434,6 +6616,27 @@ pub mod video {
         api()
             .and_then(|a| a.SDL_GetModState)
             .map_or(0, |f| unsafe { f() })
+    }
+
+    /// Whether the key at `scancode` is held, as far as this process's focused
+    /// window has been told: SDL lets go of every key when focus leaves.
+    ///
+    /// FIXME (ACCURACY): always false on the virtual desktop, whose host does
+    /// not say which keys are held.
+    pub fn key_is_held(scancode: u32) -> bool {
+        if crate::desktop::active() {
+            return false;
+        }
+        let Some(f) = api().and_then(|a| a.SDL_GetKeyboardState) else {
+            return false;
+        };
+        let mut count: c_int = 0;
+        // SAFETY: a writable int.
+        let state = unsafe { f(&mut count) };
+        // SAFETY: SDL's own array of `count` entries, there for good.
+        !state.is_null()
+            && (scancode as usize) < count.max(0) as usize
+            && unsafe { *state.add(scancode as usize) }
     }
 
     /// The keycode the current layout produces for `scancode` with `modifiers`

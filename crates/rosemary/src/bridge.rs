@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
+use microlift::arch::aarch64::context::{Aarch64Callbacks, Aarch64RegisterContext};
 use microlift::arch::x86_64::context::{RegisterContext, X86_64Callbacks};
 use microlift::core::bridge::{
-    BridgeImport, ImportKind, ImportRegistry, RESUME_CALLED, RESUME_LINKED,
+    BridgeEffects, BridgeImport, ImportKind, ImportRegistry, RESUME_CALLED, RESUME_LINKED, RegMask,
 };
 use microlift::core::exit::{ExitReason, TransferKind};
 
+use crate::guest::{Guest, GuestContext, with_guest};
 use crate::thread::Redirect;
 
 /// The call was serviced; continue inline.
@@ -16,7 +18,7 @@ const EXIT: u32 = 1;
 
 /// Continue the guest wherever the context now says, without servicing anything
 /// further.
-fn resume(pending: bool, ctx: &mut RegisterContext) -> u32 {
+fn resume(pending: bool, ctx: &mut dyn GuestContext) -> u32 {
     ctx.exit_reason = ExitReason::UnknownJump as u32;
     ctx.exit_code = TransferKind::IndirectJump as u32;
     match pending {
@@ -29,14 +31,15 @@ fn resume(pending: bool, ctx: &mut RegisterContext) -> u32 {
 fn answer(
     redirect: Redirect,
     state: Option<&crate::thread::ThreadState>,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
 ) -> u32 {
     match (redirect, state) {
         (Redirect::None, _) => settle(state, ctx),
         // Only the region knows where its own return is predicted to go, so it links.
         (Redirect::Call, Some(thread)) if crate::jit::side_stack().is_some() && !pending(state) => {
             resume(false, ctx);
-            ctx.link_hit = thread.code().link_row(ctx.rip);
+            let row = thread.code().link_row(ctx.pc());
+            ctx.set_link_hit(row);
             RESUME_CALLED
         }
         (Redirect::Jump | Redirect::Call, _) => resume(pending(state), ctx),
@@ -44,7 +47,7 @@ fn answer(
 }
 
 /// Hand the call back to the run loop, exactly as if no bridge had been registered.
-fn defer(_ctx: &mut RegisterContext) -> u32 {
+fn defer(_ctx: &mut dyn GuestContext) -> u32 {
     EXIT
 }
 
@@ -52,7 +55,7 @@ fn defer(_ctx: &mut RegisterContext) -> u32 {
 ///
 /// A host function this runtime forwards to may call *back* into the guest, and a
 /// failure there cannot be returned through the host frame in the middle.
-fn settle(state: Option<&crate::thread::ThreadState>, ctx: &mut RegisterContext) -> u32 {
+fn settle(state: Option<&crate::thread::ThreadState>, ctx: &mut dyn GuestContext) -> u32 {
     match pending(state) {
         true => resume(true, ctx),
         false => HANDLED,
@@ -69,9 +72,9 @@ fn pending(state: Option<&crate::thread::ThreadState>) -> bool {
 }
 
 /// Record the guest stack pointer the way a VM exit would have.
-fn publish_rsp(state: Option<&crate::thread::ThreadState>, ctx: &RegisterContext) {
+fn publish_rsp(state: Option<&crate::thread::ThreadState>, ctx: &dyn GuestContext) {
     if let Some(state) = state {
-        state.rsp.set(ctx.rsp);
+        state.rsp.set(ctx.sp());
     }
 }
 
@@ -114,7 +117,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// Service a call to a registered import.
-extern "C" fn import_call(ctx: *mut RegisterContext, import_va: u64) -> u32 {
+extern "C" fn import_call<C: Guest>(ctx: *mut C, import_va: u64) -> u32 {
     // SAFETY: microlift passes the context pointer the translation is running
     // on, which the run loop owns for the duration of `Translation::enter` and
     // no one else touches. The borrow ends before this returns.
@@ -137,9 +140,37 @@ extern "C" fn import_call(ctx: *mut RegisterContext, import_va: u64) -> u32 {
     })
 }
 
+/// Service a message or a runtime call that may send one, reached through its
+/// [`crate::trampoline`]. A guest method is continued to, and a host one has run when
+/// this returns.
+extern "C" fn objc_call<C: Guest>(ctx: *mut C, import_va: u64) -> u32 {
+    // SAFETY: as in `import_call`.
+    let ctx = unsafe { &mut *ctx };
+    let (Some(vm), Some(state), Some(entry)) = (
+        crate::thunk::current(),
+        crate::thread::current(),
+        crate::trampoline::bridged_import(import_va),
+    ) else {
+        return defer(ctx);
+    };
+    publish_rsp(Some(state), ctx);
+    caught(vm, "<bridged Objective-C call>", || {
+        state.took_redirect();
+        // The jump popped the return address into the PC, as a call that exits leaves it.
+        state.set_entered_by_jump(false);
+        match entry.call_bridged(vm, state, ctx) {
+            Ok(()) => answer(state.take_redirect(), Some(state), ctx),
+            Err(err) => {
+                vm.set_pending(err.into());
+                resume(true, ctx)
+            }
+        }
+    })
+}
+
 /// Decide what an indirect call through a runtime-computed address means, and make it
 /// if it is a host call.
-extern "C" fn indirect_call(ctx: *mut RegisterContext, target: u64) -> u32 {
+extern "C" fn indirect_call<C: Guest>(ctx: *mut C, target: u64) -> u32 {
     // SAFETY: as in `import_call`.
     let ctx = unsafe { &mut *ctx };
     let Some(vm) = crate::thunk::current() else {
@@ -175,9 +206,9 @@ const ABORT_PC: u64 = u64::MAX;
 /// A callback returns `()`, so it cannot hand a failure back the way a bridge
 /// does, and returning normally would resume a guest that has an unserviced
 /// event behind it.
-fn abort(vm: &crate::vm::Vm, ctx: &mut RegisterContext, err: crate::vm::VmError) {
+fn abort(vm: &crate::vm::Vm, ctx: &mut dyn GuestContext, err: crate::vm::VmError) {
     vm.set_pending(err);
-    ctx.rip = ABORT_PC;
+    ctx.set_pc(ABORT_PC);
 }
 
 /// End the process, for a callback reached with no VM published on this thread.
@@ -205,7 +236,8 @@ unsafe extern "C" fn syscall(ctx: *mut RegisterContext) {
     let ctx = unsafe { &mut *ctx };
     let (class, number) = darwin::syscall::split_syscall_number(ctx.rax);
     if (class, number) == (SYSCALL_CLASS_MDEP, mdep::thread_fast_set_cthread_self64) {
-        crate::shims::tsd::set_cthread_self(ctx, ctx.rdi);
+        let base = ctx.rdi;
+        crate::shims::tsd::set_cthread_self(ctx, base);
         // FIXME (ACCURACY): xnu returns the `USER_CTHREAD` selector, which a
         // 64-bit caller never reads.
         ctx.rax = 0;
@@ -226,26 +258,61 @@ unsafe extern "C" fn syscall(ctx: *mut RegisterContext) {
             if class == SYSCALL_CLASS_UNIX {
                 ctx.cf = 0;
             }
-            return;
         }
         Some(Err(errno)) => {
             ctx.rax = errno as u64;
             ctx.cf = 1;
-            return;
         }
-        None => {}
+        None => {
+            let number = ctx.rax;
+            unknown_syscall(ctx, number);
+        }
     }
+}
+
+/// [`syscall`] for `svc #0x80`: the number is in `x16`, positive for a BSD syscall and
+/// negative for a Mach trap.
+///
+/// FIXME (ACCURACY): the platform syscalls and the two commpage time traps, whose numbers
+/// have a class of their own, are not serviced. libSystem alone makes them.
+unsafe extern "C" fn svc(ctx: *mut Aarch64RegisterContext) {
+    use darwin::syscall::numbers::{SYSCALL_CLASS_MACH, SYSCALL_CLASS_UNIX};
+
+    /// Where a syscall number goes.
+    const X16: usize = 16;
+
+    // SAFETY: as in `import_call`.
+    let ctx = unsafe { &mut *ctx };
+    // The kernel reads a 32-bit number.
+    let number = ctx.x[X16] as i32;
+    let (class, index) = match number {
+        ..0 => (SYSCALL_CLASS_MACH, number.unsigned_abs()),
+        _ => (SYSCALL_CLASS_UNIX, number as u32),
+    };
+    let unified = darwin::syscall::join_syscall_number(class, index);
+    let args = *ctx.x.first_chunk().expect("eight argument registers");
+    match darwin::syscall::guest_syscall(unified, args) {
+        Some(Ok(value)) => {
+            ctx.x[0] = value;
+            if class == SYSCALL_CLASS_UNIX {
+                ctx.c = 0;
+            }
+        }
+        Some(Err(errno)) => {
+            ctx.x[0] = errno as u64;
+            ctx.c = 1;
+        }
+        None => unknown_syscall(ctx, number as i64 as u64),
+    }
+}
+
+/// Stop at a syscall nothing here services.
+fn unknown_syscall(ctx: &mut dyn GuestContext, number: u64) {
     let Some(vm) = crate::thunk::current() else {
         no_vm("a guest syscall")
     };
-    abort(
-        vm,
-        ctx,
-        crate::vm::VmError::Syscall {
-            number: ctx.rax,
-            pc: ctx.rip,
-        },
-    );
+    let pc = ctx.pc();
+    abort(vm, ctx, crate::vm::VmError::Syscall { number, pc });
 }
 
 /// Perform the instructions the recompiler declined to lift, at the PC it left.
@@ -266,27 +333,50 @@ unsafe extern "C" fn interpret(ctx: *mut RegisterContext, instructions: u64) {
         Ok(Ok(())) => {}
         Ok(Err(err)) => abort(vm, ctx, err),
         // The PC advances per finished instruction, so it names the one that panicked.
-        Err(payload) => abort(
-            vm,
-            ctx,
-            crate::vm::VmError::Interpret {
-                pc: ctx.rip,
-                what: format!("the runtime panicked: {}", panic_message(&*payload)),
-            },
-        ),
+        Err(payload) => {
+            let (pc, why) = (ctx.rip, panic_message(&*payload));
+            let what = format!("the runtime panicked: {why}");
+            abort(vm, ctx, crate::vm::VmError::Interpret { pc, what });
+        }
     }
 }
 
-/// The callbacks every guest context carries. See [`crate::vm::Vm::enter`].
-pub fn callbacks() -> X86_64Callbacks {
+/// [`interpret`] for a processor with no interpreter: say which instruction it was.
+unsafe extern "C" fn refuse(ctx: *mut Aarch64RegisterContext, _instructions: u64) {
+    // SAFETY: as in `import_call`.
+    let ctx = unsafe { &mut *ctx };
+    let Some(vm) = crate::thunk::current() else {
+        no_vm("an instruction for the interpreter")
+    };
+    let pc = ctx.pc;
+    let word = crate::region::ARM64_INSTRUCTION_LEN;
+    let view = vm.view();
+    let mem: &dyn crate::abi::GuestMemory = &view;
+    let what = match mem.read_bytes(pc, word, "<instruction>") {
+        Ok(word) => crate::region::describe_arm64(&word, pc),
+        Err(_) => "unreadable".to_string(),
+    };
+    abort(vm, ctx, crate::vm::VmError::Interpret { pc, what });
+}
+
+/// The callbacks an x86-64 context carries. See [`crate::vm::Vm::enter`].
+pub fn x86_64_callbacks() -> X86_64Callbacks {
     X86_64Callbacks {
         handle_syscall: syscall,
         interpreter_fallback: interpret,
     }
 }
 
+/// The callbacks an arm64 context carries.
+pub fn aarch64_callbacks() -> Aarch64Callbacks {
+    Aarch64Callbacks {
+        handle_syscall: svc,
+        interpreter_fallback: refuse,
+    }
+}
+
 /// The address of a bridge function, as microlift wants it.
-fn entry(f: extern "C" fn(*mut RegisterContext, u64) -> u32) -> *const u8 {
+fn entry<C>(f: extern "C" fn(*mut C, u64) -> u32) -> *const u8 {
     f as usize as *const u8
 }
 
@@ -294,12 +384,41 @@ fn entry(f: extern "C" fn(*mut RegisterContext, u64) -> u32) -> *const u8 {
 pub fn import_bridge() -> BridgeImport {
     // `Direct`, not `Slot`: this function is one address for the life of the
     // process.
-    BridgeImport::direct("rosemary-import", entry(import_call))
+    with_guest!(C => BridgeImport::direct("rosemary-import", entry(import_call::<C>)))
+}
+
+/// The bridge [`crate::trampoline`]s for Objective-C calls jump to.
+///
+/// Only a trampoline may use it. It holds no guest state but the pinned registers, so
+/// everything else is in the context already, and a call defines no flags.
+pub fn objc_bridge() -> BridgeImport {
+    /// `RAX` and `RDX`, or `X0` and `X1`.
+    const X86_64_RESULTS: RegMask = RegMask::gpr(0).with_gpr(2).with_vec(0).with_vec(1);
+    /// An aggregate of up to four floating-point members comes back in `V0` to `V3`.
+    const ARM64_RESULTS: RegMask = RegMask {
+        gprs: 0b11,
+        vecs: 0b1111,
+        ..RegMask::NONE
+    };
+    let reads = RegMask {
+        gprs: u32::MAX,
+        ..RegMask::NONE
+    };
+    let results = match crate::guest::arch() {
+        crate::guest::Arch::X86_64 => X86_64_RESULTS,
+        crate::guest::Arch::Arm64 => ARM64_RESULTS,
+    };
+    // A guest method is entered with its own registers, and an exception lands with all of
+    // its frame's.
+    let effects =
+        BridgeEffects::new(reads, results).with_exit_writes(RegMask::ALL.without_fp_environment());
+    with_guest!(C => BridgeImport::direct("rosemary-objc", entry(objc_call::<C>)))
+        .with_effects(effects)
 }
 
 /// The bridge every unregistered indirect call is dispatched through.
 pub fn indirect_bridge() -> BridgeImport {
-    BridgeImport::direct("rosemary-indirect", entry(indirect_call))
+    with_guest!(C => BridgeImport::direct("rosemary-indirect", entry(indirect_call::<C>)))
 }
 
 /// The imports that did not exist when the `LifterConfig` was built.
@@ -396,9 +515,12 @@ mod tests {
     /// to zero from lifted code with nothing to report.
     #[test]
     fn bridges_have_addresses() {
-        assert!(!entry(import_call).is_null());
-        assert!(!entry(indirect_call).is_null());
-        assert_ne!(entry(import_call), entry(indirect_call));
+        assert!(!entry(import_call::<RegisterContext>).is_null());
+        assert!(!entry(indirect_call::<RegisterContext>).is_null());
+        assert_ne!(
+            entry(import_call::<RegisterContext>),
+            entry(indirect_call::<RegisterContext>)
+        );
     }
 
     /// Nothing is a dynamic import before anything is `dlopen`ed, and the

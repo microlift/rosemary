@@ -459,6 +459,12 @@ pub fn retracted_since(cursor: usize) -> Option<(Vec<u64>, usize)> {
     Some((log[cursor.min(log.len())..].to_vec(), log.len()))
 }
 
+/// Whether [`retracted_since`] has anything for `cursor`.
+#[inline(always)]
+pub fn retracted_any(cursor: usize) -> bool {
+    LOGGED.load(Ordering::Acquire) != cursor
+}
+
 /// The bytes one translation was lifted from, kept to tell a write that changed
 /// them from one that landed beside them.
 pub struct Snapshot {

@@ -121,6 +121,7 @@ fn abi_for(i: usize) -> &'static FunctionAbi {
                 name: r.name,
                 types: r.types,
                 variadic: false,
+                named: None,
                 callbacks: &[],
                 reenters_guest: false,
                 reads_caller: false,

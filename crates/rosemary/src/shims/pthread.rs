@@ -1,10 +1,9 @@
-use microlift::arch::x86_64::context::RegisterContext;
 use static_init::dynamic;
 
 use crate::abi::{Callbacks, GuestMemory, Result};
+use crate::guest::GuestContext;
 use crate::thread::{GuestStart, StackRequest};
 
-use super::set_int_return;
 use crate::shims::bind;
 
 /// `EINVAL`, the one failure this shim produces without asking the host.
@@ -19,13 +18,13 @@ const HOST_THREAD_STACK: usize = crate::stack::DEFAULT_STACK;
 /// void *(*start_routine)(void *), void *arg)`
 pub fn pthread_create(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let (out, attr, start, arg) = (ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx);
+    let (out, attr, start, arg) = (ctx.arg(0), ctx.arg(1), ctx.arg(2), ctx.arg(3));
     if out == 0 {
-        set_int_return(ctx, EINVAL);
+        ctx.set_int_ret(EINVAL);
         return Ok(());
     }
 
@@ -37,7 +36,7 @@ pub fn pthread_create(
     // SAFETY: `attr` is null or the guest's own `pthread_attr_t`, which is
     // identity-mapped and so directly addressable.
     let Some(attributes) = (unsafe { darwin::pthread::Attributes::of_guest(attr) }) else {
-        set_int_return(ctx, EINVAL);
+        ctx.set_int_ret(EINVAL);
         return Ok(());
     };
     // Whatever the guest asked for describes the *guest's* stack; the host thread that
@@ -46,7 +45,7 @@ pub fn pthread_create(
     let mut host_attr = match attributes.to_host_attr(HOST_THREAD_STACK) {
         Ok(attr) => attr,
         Err(rc) => {
-            set_int_return(ctx, rc);
+            ctx.set_int_ret(rc);
             return Ok(());
         }
     };
@@ -55,7 +54,7 @@ pub fn pthread_create(
     // `qsort`'s comparator does.
     let entry = callbacks.substitute(symbol, start)?;
     if entry == 0 {
-        set_int_return(ctx, EINVAL);
+        ctx.set_int_ret(EINVAL);
         return Ok(());
     }
 
@@ -78,9 +77,9 @@ pub fn pthread_create(
                 darwin::pthread::handle::for_host(thread as u64),
                 symbol,
             )?;
-            set_int_return(ctx, 0);
+            ctx.set_int_ret(0);
         }
-        Err(rc) => set_int_return(ctx, rc),
+        Err(rc) => ctx.set_int_ret(rc),
     }
     Ok(())
 }
@@ -111,13 +110,13 @@ fn stack_request(attributes: &darwin::pthread::Attributes) -> StackRequest {
 /// marshaller already gives it a thunk - see the `cbsig!` entry in [`crate::abi::table`].
 fn pthread_once(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     _mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let (control, routine) = (ctx.rdi, ctx.rsi);
+    let (control, routine) = (ctx.arg(0), ctx.arg(1));
     if routine == 0 {
-        set_int_return(ctx, EINVAL);
+        ctx.set_int_ret(EINVAL);
         return Ok(());
     }
     let entry = callbacks.substitute(symbol, routine)?;
@@ -132,7 +131,7 @@ fn pthread_once(
             crate::thread::current().is_none_or(|thread| thread.pending.borrow().is_none())
         })
     };
-    set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 
@@ -144,13 +143,13 @@ fn pthread_once(
 /// is written out as a full eight bytes here instead.
 fn pthread_key_create(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let (out, destructor) = (ctx.rdi, ctx.rsi);
+    let (out, destructor) = (ctx.arg(0), ctx.arg(1));
     if out == 0 {
-        set_int_return(ctx, EINVAL);
+        ctx.set_int_ret(EINVAL);
         return Ok(());
     }
     // A null destructor is the common case and stays null; anything else is guest
@@ -173,7 +172,7 @@ fn pthread_key_create(
         }
         Err(rc) => rc,
     };
-    set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 
@@ -192,11 +191,11 @@ const HANDLER_NEXT_OFFSET: u64 = 16;
 /// each unlinked before it runs, as Darwin's `_pthread_exit` runs them.
 fn pthread_exit(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let value = ctx.rdi;
+    let value = ctx.arg(0);
     let stack = darwin::pthread::handle::current() + CLEANUP_STACK_OFFSET;
     loop {
         let record = mem.read_u64(stack, symbol)?;
@@ -271,11 +270,11 @@ fn debug_mutex() -> bool {
 /// `int pthread_mutex_lock(pthread_mutex_t *)`, reporting a failure by address.
 fn mutex_lock(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     _callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let at = ctx.rdi;
+    let at = ctx.arg(0);
     // SAFETY: the mutex is identity-mapped guest memory. Use the implementation
     // selected for its initialization so the diagnostic reads the same layout.
     let rc = unsafe {
@@ -300,7 +299,7 @@ fn mutex_lock(
             }
         );
     }
-    ctx.rax = rc as u32 as u64;
+    ctx.set_ret(rc as u32 as u64);
     Ok(())
 }
 
