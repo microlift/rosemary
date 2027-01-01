@@ -1826,18 +1826,20 @@ fn install_default_content_view(window: Id, size: NSSize) {
     }
 }
 
-/// The designated initializer's screen-aware spelling. SDL chooses the host
-/// display from the rectangle, so the explicit `NSScreen` needs no separate
-/// translation here.
+/// The designated initializer's screen-aware spelling: `rect` is measured from
+/// the origin of `screen`, or of the primary screen when it is nil.
 unsafe extern "C" fn init_with_content_rect_screen(
     receiver: Id,
     sel: Sel,
-    rect: NSRect,
+    mut rect: NSRect,
     style_mask: usize,
     backing: usize,
     defer: u8,
-    _screen: Id,
+    screen: Id,
 ) -> Id {
+    let origin = send_rect_stret(screen, "frame").origin;
+    rect.origin.x += origin.x;
+    rect.origin.y += origin.y;
     unsafe { init_with_content_rect(receiver, sel, rect, style_mask, backing, defer) }
 }
 
@@ -5631,6 +5633,49 @@ mod tests {
                 assert_eq!(window_of(window).requested, restore);
             }
         }
+    }
+
+    unsafe extern "C" fn second_screen_frame(_receiver: Id, _sel: Sel) -> NSRect {
+        NSRect {
+            origin: NSPoint {
+                x: 1920.0,
+                y: -360.0,
+            },
+            size: NSSize::default(),
+        }
+    }
+
+    #[test]
+    fn a_window_made_for_a_screen_is_placed_from_that_screens_origin() {
+        if !sdl3::isolated::run_here_on_dummy_desktop("960x640") {
+            return;
+        }
+        crate::bootstrap();
+        let class =
+            objc::class::allocate_pair(objc::class::lookup(c"NSScreen"), c"SecondScreen", 0)
+                .unwrap();
+        class.add_method(
+            objc::sel::get("frame"),
+            second_screen_frame as objc::class::Imp,
+            c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8",
+        );
+        objc::class::register_pair(class);
+        let second = crate::screen::screen_object(c"SecondScreen", 0);
+
+        let rect = NSRect {
+            origin: NSPoint { x: 613.0, y: 132.0 },
+            size: NSSize::default(),
+        };
+        let origin_on = |screen| {
+            let window =
+                objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+            let sel = objc::sel::get("initWithContentRect:styleMask:backing:defer:screen:");
+            unsafe { init_with_content_rect_screen(window, sel, rect, 0, 0, 0, screen) };
+            let origin = window_of(window).requested.origin;
+            (origin.x, origin.y)
+        };
+        assert_eq!(origin_on(second), (2533.0, -228.0));
+        assert_eq!(origin_on(std::ptr::null_mut()), (613.0, 132.0));
     }
 
     #[test]
