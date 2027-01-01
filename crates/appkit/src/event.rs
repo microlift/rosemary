@@ -27,6 +27,7 @@ pub fn pump(app: Id) {
             delivered = true;
             deliver(event);
         }
+        window::settle_refused_size();
         sdl3::pointer::service();
     }
     service_presentation();
