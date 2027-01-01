@@ -1084,8 +1084,13 @@ pub(crate) fn button_is_down() -> bool {
     PRESSED_BUTTONS.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
 
+/// The button held, as of the events delivered so far.
+pub(crate) fn held_button() -> Option<u8> {
+    crate::button::held(PRESSED_BUTTONS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Record a press or release, returning the buttons held after it.
-fn note_button(button: u8, down: bool) -> u32 {
+pub(crate) fn note_button(button: u8, down: bool) -> u32 {
     let mask = sdl3::mouse::mask(button);
     let order = std::sync::atomic::Ordering::Relaxed;
     match down {

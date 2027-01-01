@@ -47,6 +47,9 @@ struct Event {
     /// The window the event is in, a zeroing weak reference: an event can wait
     /// in the queue past its window's end.
     window: Id,
+    /// Whether the event was made in a window, which `window` stops saying once
+    /// that window is gone.
+    in_window: bool,
     /// `-characters`, kept as an object so `-length` and `-characterAtIndex:`
     /// answer without this module knowing what a string is. Owned: a key event
     /// can sit in the application's queue past the pool it was made in.
@@ -298,6 +301,7 @@ pub fn make(fields: Fields) -> Id {
         (*event).magnification = fields.magnification;
         (*event).phase = fields.phase;
         objc::arc::init_weak(&raw mut (*event).window, fields.window);
+        (*event).in_window = !fields.window.is_null();
         (*event).characters = objc::arc::retain(fields.characters);
         (*event).unmodified = objc::arc::retain(fields.unmodified);
         (*event).key_code = fields.key_code;
@@ -367,6 +371,13 @@ pub(crate) fn take_text(event: Id) -> Option<String> {
 pub fn kind_of(event: Id) -> u64 {
     // SAFETY: null or a live object this runtime allocated.
     unsafe { event_of(event) }.map_or(0, |e| e.kind)
+}
+
+/// Whether the window `event` was in is gone, and with it what the event's
+/// location is measured from.
+pub(crate) fn outlived_window(event: Id) -> bool {
+    // SAFETY: null or a live object this runtime allocated.
+    unsafe { event_of(event) }.is_some_and(|e| e.in_window && e.window.is_null())
 }
 
 /// The fields an event was built from, or `None` for anything else.
@@ -826,6 +837,8 @@ mod tests {
         assert_eq!(fields_of(event).unwrap().window, window);
         objc::arc::release(window);
         assert!(fields_of(event).unwrap().window.is_null());
+        assert!(outlived_window(event));
+        assert!(!outlived_window(make(Fields::default())));
         // What the queue does with a key down as it hands it out.
         crate::event::handing_out(event);
     }

@@ -439,9 +439,10 @@ fn track(image: Option<&ImageWindow>) -> usize {
         let fields = crate::nsevent::fields_of(event);
         let finished = match fields {
             Some(fields) => {
-                let at = match fields.window.is_null() {
-                    true => fields.location,
-                    false => crate::window::point_to_screen(fields.window, fields.location),
+                let at = match current() {
+                    Some(drag) if crate::nsevent::outlived_window(event) => drag.at,
+                    _ if fields.window.is_null() => fields.location,
+                    _ => crate::window::point_to_screen(fields.window, fields.location),
                 };
                 let done = follow(fields.kind, fields.key_code, at, fields.modifiers);
                 told = Instant::now();
@@ -510,12 +511,16 @@ fn instance(name: &std::ffi::CStr) -> Id {
 }
 
 /// The event type of the release of the button that `event`, which starts a
-/// drag, has down.
+/// drag, has down: the button held now when the event is not about one.
 fn release_after(event: Id) -> u64 {
     match crate::nsevent::kind_of(event) {
         kind::RIGHT_MOUSE_DOWN | kind::RIGHT_MOUSE_DRAGGED => kind::RIGHT_MOUSE_UP,
         kind::OTHER_MOUSE_DOWN | kind::OTHER_MOUSE_DRAGGED => kind::OTHER_MOUSE_UP,
-        _ => kind::LEFT_MOUSE_UP,
+        kind::LEFT_MOUSE_DOWN | kind::LEFT_MOUSE_DRAGGED => kind::LEFT_MOUSE_UP,
+        _ => {
+            let held = crate::event::held_button().unwrap_or(sdl3::mouse::LEFT);
+            crate::button::event_kind(held, false)
+        }
     }
 }
 
@@ -1078,6 +1083,55 @@ mod tests {
             [(); 3].map(|()| crate::nsevent::kind_of(crate::application::tracking_event(u64::MAX)));
         assert_eq!(waiting, [click[0], click[1], 0]);
         finish(operation::NONE);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn a_release_whose_window_is_gone_drops_where_the_drag_was() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        drag_over_a_view_taking(CARRIED);
+        let last = NSPoint { x: 700.0, y: 600.0 };
+        update(|drag| drag.at = last);
+        let window = instance(c"NSWindow");
+        crate::application::enqueue_input(crate::nsevent::make(crate::nsevent::Fields {
+            kind: kind::LEFT_MOUSE_UP,
+            location: INSIDE,
+            window,
+            ..Default::default()
+        }));
+        objc::arc::release(window);
+        track(None);
+        let at = current().unwrap().at;
+        assert_eq!((at.x, at.y), (last.x, last.y));
+        finish(operation::NONE);
+    }
+
+    #[test]
+    fn a_drag_ends_with_the_button_that_started_it() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        let after = |kind| {
+            release_after(crate::nsevent::make(crate::nsevent::Fields {
+                kind,
+                ..Default::default()
+            }))
+        };
+        assert_eq!(after(kind::LEFT_MOUSE_DRAGGED), kind::LEFT_MOUSE_UP);
+        assert_eq!(after(kind::RIGHT_MOUSE_DOWN), kind::RIGHT_MOUSE_UP);
+        assert_eq!(after(kind::OTHER_MOUSE_DRAGGED), kind::OTHER_MOUSE_UP);
+        let none = std::ptr::null_mut();
+        assert_eq!(release_after(none), kind::LEFT_MOUSE_UP);
+        crate::event::note_button(sdl3::mouse::RIGHT, true);
+        assert_eq!(release_after(none), kind::RIGHT_MOUSE_UP);
+        assert_eq!(after(kind::MOUSE_MOVED), kind::RIGHT_MOUSE_UP);
+        assert_eq!(after(kind::LEFT_MOUSE_DOWN), kind::LEFT_MOUSE_UP);
     }
 
     #[test]
