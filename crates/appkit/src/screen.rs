@@ -1659,8 +1659,13 @@ pub unsafe extern "C" fn CGWarpMouseCursorPosition(point: foundation::geometry::
     // where it was, and otherwise the answer the window system gives.
     let moved = match mouse_is_associated() {
         true => {
-            let at = crate::cgevent::global_pointer();
-            (asked.x - at.x, asked.y - at.y)
+            // Not `global_pointer`, which may be measured from another window
+            // than the one the warp is made in.
+            let (x, y) = crate::script::pointer()
+                .or_else(crate::event::frozen_pointer)
+                .or_else(|| crate::window::desktop_mouse_state().map(|(x, y, _)| (x, y)))
+                .unwrap_or((0.0, 0.0));
+            (asked.x - f64::from(x), asked.y - f64::from(y))
         }
         false => (f64::from(local.0 - from.0), f64::from(local.1 - from.1)),
     };

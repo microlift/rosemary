@@ -177,7 +177,7 @@ pub unsafe extern "C" fn CGEventSetIntegerValueField(event: CFTypeRef, field: u3
 pub fn global_pointer() -> NSPoint {
     let (x, y) = crate::script::pointer()
         .or_else(crate::event::frozen_pointer)
-        .or_else(|| crate::window::desktop_mouse_state().map(|(x, y, _)| (x, y)))
+        .or_else(crate::window::pointer_on_screen)
         .unwrap_or((0.0, 0.0));
     NSPoint {
         x: x as f64,

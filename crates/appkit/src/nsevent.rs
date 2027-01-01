@@ -463,7 +463,7 @@ unsafe extern "C" fn copy_with_zone(receiver: Id, _sel: Sel, _zone: *mut c_void)
 /// `+[NSEvent mouseLocation]`: the pointer in screen coordinates, asked of the
 /// window system rather than of the last event - which is the difference
 /// between this and `-locationInWindow`, and the reason a program uses it.
-unsafe extern "C" fn mouse_location(_class: Id, _sel: Sel) -> NSPoint {
+pub(crate) unsafe extern "C" fn mouse_location(_class: Id, _sel: Sel) -> NSPoint {
     // A scripted pointer is the exception: nothing moved the compositor's
     // cursor, so the window system would answer where a person left it and
     // disagree with the events the guest has just been given.
@@ -476,8 +476,8 @@ unsafe extern "C" fn mouse_location(_class: Id, _sel: Sel) -> NSPoint {
     if let Some((x, y)) = crate::event::frozen_pointer() {
         return crate::geometry::point_from_sdl(x as f64, y as f64);
     }
-    match crate::window::desktop_mouse_state() {
-        Some((x, y, _)) => crate::geometry::point_from_sdl(x as f64, y as f64),
+    match crate::window::pointer_on_screen() {
+        Some((x, y)) => crate::geometry::point_from_sdl(x as f64, y as f64),
         None => NSPoint::default(),
     }
 }

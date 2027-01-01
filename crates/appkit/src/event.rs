@@ -1734,7 +1734,7 @@ pub(crate) fn note_warp_delta(dx: f64, dy: f64) {
     delta.1 += dy;
 }
 
-fn take_warp_delta() -> (f64, f64) {
+pub(crate) fn take_warp_delta() -> (f64, f64) {
     std::mem::take(&mut *WARP_DELTA.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -1758,7 +1758,7 @@ pub(crate) fn pointer_position() -> (f32, f32) {
 /// click that took SDL's answer would move the frozen point to somewhere the
 /// cursor never was - which is a hit test, and so a first responder, against the
 /// wrong view.
-fn track_pointer(window: u32, x: f32, y: f32) -> (f32, f32) {
+pub(crate) fn track_pointer(window: u32, x: f32, y: f32) -> (f32, f32) {
     POINTER_WINDOW.store(window, std::sync::atomic::Ordering::Relaxed);
     let mut pointer = POINTER.lock().unwrap_or_else(|e| e.into_inner());
     if crate::screen::mouse_is_associated() && !crate::screen::recentring() {
