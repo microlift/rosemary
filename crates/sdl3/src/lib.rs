@@ -270,8 +270,7 @@ struct Api {
     SDL_IsMainThread: Option<unsafe extern "C" fn() -> bool>,
     SDL_RunOnMainThread:
         Option<unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void), *mut c_void, bool) -> bool>,
-    SDL_CreatePopupWindow:
-        Option<unsafe extern "C" fn(Window, c_int, c_int, c_int, c_int, u64) -> Window>,
+    SDL_CreateWindowWithProperties: Option<unsafe extern "C" fn(PropertiesId) -> Window>,
     SDL_GetWindowParent: Option<unsafe extern "C" fn(Window) -> Window>,
     SDL_DestroyWindow: Option<unsafe extern "C" fn(Window)>,
     SDL_SetWindowTitle: Option<unsafe extern "C" fn(Window, *const c_char) -> bool>,
@@ -393,6 +392,12 @@ struct Api {
     SDL_GetCurrentVideoDriver: Option<unsafe extern "C" fn() -> *const c_char>,
     SDL_GetWindowProperties: Option<unsafe extern "C" fn(Window) -> PropertiesId>,
     SDL_GetGlobalProperties: Option<unsafe extern "C" fn() -> PropertiesId>,
+    SDL_CreateProperties: Option<unsafe extern "C" fn() -> PropertiesId>,
+    SDL_DestroyProperties: Option<unsafe extern "C" fn(PropertiesId)>,
+    SDL_SetPointerProperty:
+        Option<unsafe extern "C" fn(PropertiesId, *const c_char, *mut c_void) -> bool>,
+    SDL_SetNumberProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, i64) -> bool>,
+    SDL_SetBooleanProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, bool) -> bool>,
     SDL_GetNumberProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, i64) -> i64>,
     SDL_GetPointerProperty:
         Option<unsafe extern "C" fn(PropertiesId, *const c_char, *mut c_void) -> *mut c_void>,
@@ -537,7 +542,7 @@ fn api() -> Option<&'static Api> {
             SDL_Metal_DestroyView,
             SDL_Metal_GetLayer,
             SDL_CreateWindow,
-            SDL_CreatePopupWindow,
+            SDL_CreateWindowWithProperties,
             SDL_GetWindowParent,
             SDL_DestroyWindow,
             SDL_SetWindowTitle,
@@ -645,6 +650,11 @@ fn api() -> Option<&'static Api> {
             SDL_GetCurrentVideoDriver,
             SDL_GetWindowProperties,
             SDL_GetGlobalProperties,
+            SDL_CreateProperties,
+            SDL_DestroyProperties,
+            SDL_SetPointerProperty,
+            SDL_SetNumberProperty,
+            SDL_SetBooleanProperty,
             SDL_GetNumberProperty,
             SDL_GetPointerProperty,
             SDL_OpenAudioDeviceStream,
@@ -3845,6 +3855,7 @@ pub mod video {
         unsafe { f(window, parent) }
     }
 
+    /// A popup the host may move to keep it on the screen and clear of panels.
     pub fn create_popup_window(
         parent: Window,
         offset_x: i32,
@@ -3853,10 +3864,82 @@ pub mod video {
         height: i32,
         flags: u64,
     ) -> Option<Window> {
+        create_popup(parent, offset_x, offset_y, width, height, flags, true)
+    }
+
+    /// A popup that stays at its offset from `parent`. A Wayland compositor
+    /// may otherwise keep one clear of a panel its parent covers.
+    pub fn create_unconstrained_popup_window(
+        parent: Window,
+        offset_x: i32,
+        offset_y: i32,
+        width: i32,
+        height: i32,
+        flags: u64,
+    ) -> Option<Window> {
+        create_popup(parent, offset_x, offset_y, width, height, flags, false)
+    }
+
+    /// `SDL_CreatePopupWindow`, which cannot say whether to constrain.
+    fn create_native_popup(
+        parent: Window,
+        (x, y): (i32, i32),
+        (width, height): (i32, i32),
+        flags: u64,
+        constrain: bool,
+    ) -> Option<Window> {
+        let api = api()?;
+        let create = api.SDL_CreateWindowWithProperties?;
+        let create_properties = api.SDL_CreateProperties?;
+        let destroy_properties = api.SDL_DestroyProperties?;
+        let set_pointer = api.SDL_SetPointerProperty?;
+        let set_number = api.SDL_SetNumberProperty?;
+        let set_boolean = api.SDL_SetBooleanProperty?;
+        // SAFETY: the caller's live parent, and a property set made and
+        // destroyed here.
+        unsafe {
+            let properties = create_properties();
+            if properties == 0 {
+                return None;
+            }
+            let numbers = [
+                (c"SDL.window.create.x", i64::from(x)),
+                (c"SDL.window.create.y", i64::from(y)),
+                (c"SDL.window.create.width", i64::from(width)),
+                (c"SDL.window.create.height", i64::from(height)),
+                // SDL reads the 64-bit flags back from a signed number.
+                (c"SDL.window.create.flags", flags as i64),
+            ];
+            let set = set_pointer(properties, c"SDL.window.create.parent".as_ptr(), parent)
+                && numbers
+                    .iter()
+                    .all(|(name, value)| set_number(properties, name.as_ptr(), *value))
+                && set_boolean(
+                    properties,
+                    c"SDL.window.create.constrain_popup".as_ptr(),
+                    constrain,
+                );
+            let window = match set {
+                true => create(properties),
+                false => std::ptr::null_mut(),
+            };
+            destroy_properties(properties);
+            (!window.is_null()).then_some(window)
+        }
+    }
+
+    fn create_popup(
+        parent: Window,
+        offset_x: i32,
+        offset_y: i32,
+        width: i32,
+        height: i32,
+        flags: u64,
+        constrain: bool,
+    ) -> Option<Window> {
         if !init_video() || parent.is_null() {
             return None;
         }
-        let create = api()?.SDL_CreatePopupWindow?;
         let mut live = LIVE_WINDOWS.lock().expect("live SDL windows");
         if !live
             .get(&(parent as usize))
@@ -3872,9 +3955,15 @@ pub mod video {
                 flags,
                 Some((parent, offset_x, offset_y)),
             )?,
-            // SAFETY: the live registry prevents logical parent teardown until
-            // the child has been inserted.
-            false => unsafe { create(parent, offset_x, offset_y, width, height, flags) },
+            // The live registry prevents logical parent teardown until the
+            // child has been inserted.
+            false => create_native_popup(
+                parent,
+                (offset_x, offset_y),
+                (width, height),
+                flags,
+                constrain,
+            )?,
         };
         if window.is_null() {
             return None;
