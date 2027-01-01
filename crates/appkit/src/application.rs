@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void};
 use std::sync::Mutex;
@@ -1368,23 +1367,23 @@ unsafe extern "C" fn cancel_user_attention_request(_receiver: Id, _sel: Sel, _re
 
 struct ModalSession {
     /// Retained until the session ends. Also the session's handle.
-    window: Id,
+    window: usize,
     /// The code `-stopModalWithCode:` ended it with.
     stopped: Option<isize>,
 }
 
-thread_local! {
-    /// Innermost last. The main thread's, where modal sessions run.
-    static MODAL_SESSIONS: RefCell<Vec<ModalSession>> = const { RefCell::new(Vec::new()) };
+/// Innermost last. Sessions run on the main thread, but any thread may stop one.
+static MODAL_SESSIONS: Mutex<Vec<ModalSession>> = Mutex::new(Vec::new());
+
+fn modal_sessions() -> std::sync::MutexGuard<'static, Vec<ModalSession>> {
+    MODAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The modal window of the innermost session, or nil outside one.
 fn innermost_modal_window() -> Id {
-    MODAL_SESSIONS.with_borrow(|sessions| {
-        sessions
-            .last()
-            .map_or(std::ptr::null_mut(), |session| session.window)
-    })
+    modal_sessions()
+        .last()
+        .map_or(std::ptr::null_mut(), |session| session.window as Id)
 }
 
 /// Whether a modal session or an attached sheet keeps the user from `window`.
@@ -1431,10 +1430,10 @@ mod modal_response {
 /// without a nested event loop of AppKit's own.
 unsafe extern "C" fn begin_modal_session(_receiver: Id, _sel: Sel, window: Id) -> Id {
     let session = ModalSession {
-        window: objc::arc::retain(window),
+        window: objc::arc::retain(window) as usize,
         stopped: None,
     };
-    MODAL_SESSIONS.with_borrow_mut(|sessions| sessions.push(session));
+    modal_sessions().push(session);
     // Beginning a session is what puts the window on screen: Qt shows an
     // application-modal dialog with this call alone and never orders it front.
     if !window.is_null() {
@@ -1463,22 +1462,27 @@ unsafe extern "C" fn begin_modal_session(_receiver: Id, _sel: Sel, window: Id) -
 unsafe extern "C" fn run_modal_session(receiver: Id, _sel: Sel, session: Id) -> isize {
     // SAFETY: an application.
     unsafe { turn(receiver, MODAL_PANEL_MODE) };
-    MODAL_SESSIONS.with_borrow(|sessions| {
-        match sessions.iter().rfind(|open| open.window == session) {
-            Some(open) => open.stopped.unwrap_or(modal_response::CONTINUE),
-            None => modal_response::STOP,
-        }
-    })
+    let sessions = modal_sessions();
+    match sessions
+        .iter()
+        .rfind(|open| open.window == session as usize)
+    {
+        Some(open) => open.stopped.unwrap_or(modal_response::CONTINUE),
+        None => modal_response::STOP,
+    }
 }
 
 unsafe extern "C" fn end_modal_session(_receiver: Id, _sel: Sel, session: Id) {
-    let ended = MODAL_SESSIONS.with_borrow_mut(|sessions| {
-        let at = sessions.iter().rposition(|open| open.window == session)?;
-        Some(sessions.remove(at))
-    });
-    // Out of the borrow: the last release runs the window's `-dealloc`.
+    let ended = {
+        let mut sessions = modal_sessions();
+        let at = sessions
+            .iter()
+            .rposition(|open| open.window == session as usize);
+        at.map(|at| sessions.remove(at))
+    };
+    // Unlocked: the last release runs the window's `-dealloc`.
     if let Some(ended) = ended {
-        objc::arc::release(ended.window);
+        objc::arc::release(ended.window as Id);
     }
 }
 
@@ -1489,11 +1493,9 @@ unsafe extern "C" fn stop_modal(receiver: Id, sel: Sel) {
 }
 
 unsafe extern "C" fn stop_modal_with_code(_receiver: Id, _sel: Sel, code: isize) {
-    MODAL_SESSIONS.with_borrow_mut(|sessions| {
-        if let Some(session) = sessions.last_mut() {
-            session.stopped = Some(code);
-        }
-    });
+    if let Some(session) = modal_sessions().last_mut() {
+        session.stopped = Some(code);
+    }
 }
 
 /// `-runModalForWindow:`, the blocking form.
@@ -1738,6 +1740,10 @@ mod tests {
 
     #[test]
     fn a_nested_modal_session_ends_back_into_the_outer_one() {
+        // Sessions are the whole process's, and block other tests' windows.
+        if !sdl3::isolated::run_here() {
+            return;
+        }
         const CODE: isize = 7;
         let (outer, inner) = (new_window(), new_window());
         let app = objc::object::create_instance(objc::class::lookup(c"NSApplication").unwrap(), 0);
@@ -1757,7 +1763,30 @@ mod tests {
     }
 
     #[test]
+    fn a_modal_session_can_be_stopped_from_another_thread() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        let window = new_window();
+        let app = objc::object::create_instance(objc::class::lookup(c"NSApplication").unwrap(), 0);
+        let sel = objc::sel::get("runModalSession:");
+        // SAFETY: an application and a window this test made.
+        unsafe {
+            begin_modal_session(app, sel, window);
+            let address = app as usize;
+            std::thread::spawn(move || stop_modal(address as Id, objc::sel::get("abortModal")))
+                .join()
+                .unwrap();
+            assert_eq!(run_modal_session(app, sel, window), modal_response::STOP);
+            end_modal_session(app, sel, window);
+        }
+    }
+
+    #[test]
     fn a_modal_session_blocks_windows_that_do_not_work_when_modal() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
         let (main, modal) = (new_window(), new_window());
         let (app, sel) = (std::ptr::null_mut(), objc::sel::get("modalWindow"));
         // SAFETY: live windows; `-setWorksWhenModal:` is `void (id, SEL, BOOL)`.
