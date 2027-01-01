@@ -6283,6 +6283,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
     fn a_size_the_host_refused_gives_way_to_the_real_one() {
         if !sdl3::isolated::run_here_with_dummy_video() {
             return;

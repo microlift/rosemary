@@ -7138,6 +7138,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
     fn a_window_at_a_reused_address_composes_its_unchanged_views() {
         if !sdl3::isolated::run_here_with_dummy_video() {
             return;
