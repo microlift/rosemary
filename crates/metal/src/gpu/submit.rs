@@ -2,6 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct EventSignal {
@@ -50,6 +51,13 @@ pub struct Commit {
 /// held back until the last is recorded into the call.
 const MERGED_COMMITS: usize = 64;
 
+/// Commits leave the recorder a command buffer at a time, and each submit
+/// revalidates imported buffers. Briefly holding a partial burst merges them
+/// into one submit; `lock_queue` still drains pending commits at once for
+/// present and explicit flushes.
+const MERGE_TARGET: usize = 4;
+const MERGE_LINGER: Duration = Duration::from_micros(1100);
+
 /// Commits waiting for the submission thread, oldest first.
 pub(crate) struct Commits {
     pending: Mutex<VecDeque<Commit>>,
@@ -94,6 +102,21 @@ impl Gpu {
                 let mut pending = self.commits.pending.lock().expect("Metal commits");
                 while pending.is_empty() {
                     pending = self.commits.ready.wait(pending).expect("Metal commits");
+                }
+                if pending.len() < MERGE_TARGET {
+                    let deadline = Instant::now() + MERGE_LINGER;
+                    while pending.len() < MERGE_TARGET {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let (next, _) = self
+                            .commits
+                            .ready
+                            .wait_timeout(pending, deadline - now)
+                            .expect("Metal commits");
+                        pending = next;
+                    }
                 }
             }
             drop(self.lock_queue());
