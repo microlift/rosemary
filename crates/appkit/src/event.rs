@@ -513,11 +513,16 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             }
             // A key popup over this window keeps key across the program
             // losing the host's focus and getting it back.
-            let key = window::key_target(object);
+            let key = match gained {
+                true => window::key_once_focused(object),
+                false => window::key_target(object),
+            };
             let _held = [object, key, main_window()].map(objc::arc::Held::new);
             if !object.is_null() && gained {
-                if key == object {
-                    window::set_key_window(object);
+                match key == object {
+                    true => window::set_key_window(object),
+                    // Its keys may have been arriving at another window.
+                    false => window::update_text_input(key),
                 }
                 // SDL drops relative mouse mode when focus goes, and a window
                 // made while the guest was disassociated never entered it.
