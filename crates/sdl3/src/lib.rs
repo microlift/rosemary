@@ -9,6 +9,8 @@ pub mod compositor;
 pub mod desktop;
 #[cfg(not(windows))]
 mod glx;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod hyprland;
 #[cfg(any(test, feature = "test-support"))]
 pub mod isolated;
 pub mod keycodes;
@@ -3996,6 +3998,34 @@ pub mod video {
             .get(&(window as usize))
             .filter(|live| !live.retired)
             .map(|live| live.id)
+    }
+
+    /// Every live window the host has as an `xdg_toplevel`, with that object.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn wayland_toplevels() -> Vec<(Window, *mut c_void)> {
+        let Some((props, get)) =
+            api().and_then(|a| Some((a.SDL_GetWindowProperties?, a.SDL_GetPointerProperty?)))
+        else {
+            return Vec::new();
+        };
+        let windows: Vec<Window> = LIVE_WINDOWS
+            .lock()
+            .expect("live SDL windows")
+            .iter()
+            .filter(|(_, live)| !live.retired && !live.closing)
+            .map(|(&window, _)| window as Window)
+            .collect();
+        windows
+            .into_iter()
+            .map(|window| {
+                let name = c"SDL.window.wayland.xdg_toplevel".as_ptr();
+                // SAFETY: a live window, and a property name SDL documents.
+                // SDL clears it when it hides the window.
+                let toplevel = unsafe { get(props(window), name, std::ptr::null_mut()) };
+                (window, toplevel)
+            })
+            .filter(|(_, toplevel)| !toplevel.is_null())
+            .collect()
     }
 
     /// A window may still physically exist while AppKit is tearing it down.

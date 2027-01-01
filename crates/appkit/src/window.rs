@@ -458,12 +458,21 @@ fn presentation_of_sdl(sdl: sdl3::Window) -> Presentation {
     }
 }
 
+/// The window SDL measures `sdl`'s position from, or null for the desktop. A
+/// dialog has a parent as well, but is a toplevel and placed on the desktop.
+fn position_parent(sdl: sdl3::Window) -> sdl3::Window {
+    match presentation_of_sdl(sdl) {
+        Presentation::Toplevel => std::ptr::null_mut(),
+        _ => sdl3::video::window_parent(sdl),
+    }
+}
+
 /// Where a window is on the desktop, in SDL's coordinates.
 ///
 /// A popup's own position is measured from its parent's origin, which is what
 /// SDL both takes and answers for one; every caller here wants the desktop.
 pub(crate) fn global_position(sdl: sdl3::Window) -> Option<(i32, i32)> {
-    let parent = sdl3::video::window_parent(sdl);
+    let parent = position_parent(sdl);
     if parent.is_null() {
         return placed_origin(sdl).or_else(|| sdl3::video::window_position(sdl));
     }
@@ -510,6 +519,10 @@ fn placed_origin(sdl: sdl3::Window) -> Option<(i32, i32)> {
 /// global answer on Wayland adds its own placeholder origin instead of the one
 /// [`global_position`] reports.
 pub(crate) fn desktop_mouse_state() -> Option<(f32, f32, u32)> {
+    #[cfg(test)]
+    if let Some(state) = tests::MOUSE_STATE.get() {
+        return Some(state);
+    }
     if !sdl3::video::is_wayland() {
         return sdl3::video::global_mouse_state();
     }
@@ -520,9 +533,80 @@ pub(crate) fn desktop_mouse_state() -> Option<(f32, f32, u32)> {
     Some((x + origin.0 as f32, y + origin.1 as f32, buttons))
 }
 
+/// Where a guest that asks for the pointer on the screen is told it is, in
+/// SDL's coordinates.
+///
+/// A held pointer stays with the window it was pressed in, and
+/// [`desktop_mouse_state`] measures it from there. Over another window that is
+/// a point in neither, because the desktop a guest is shown is not laid out as
+/// the host's is. Where the host tells, this is the point in the window that is
+/// under the pointer.
+// FIXME (ACCURACY): the events of the hold stay relative to the pressed window,
+// so converted to the screen they disagree with this. On a Mac they agree.
+pub(crate) fn pointer_on_screen() -> Option<(f32, f32)> {
+    let (x, y, buttons) = desktop_mouse_state()?;
+    // Windows and what is docked are dragged with the left button. The others
+    // turn cameras, which must not jump on leaving their window.
+    let held = buttons & sdl3::mouse::mask(sdl3::mouse::LEFT) != 0;
+    let over = held.then(|| over_another_window((x, y))).flatten();
+    Some(over.unwrap_or((x, y)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn over_another_window(_pointer: (f32, f32)) -> Option<(f32, f32)> {
+    None
+}
+
+/// `pointer`, measured from the window it was pressed in, as a point in the
+/// other window of this program it is really over, if it is over one.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn over_another_window(pointer: (f32, f32)) -> Option<(f32, f32)> {
+    if !sdl3::video::is_wayland() || !sdl3::video::is_video_thread() {
+        return None;
+    }
+    let holds =
+        |rect: sdl3::Rect, (x, y): (f32, f32)| rect.contains(x.floor() as i32, y.floor() as i32);
+    let pressed = crate::event::pointer_window()?;
+    let toplevel = toplevel_under(pressed);
+    // A menu is placed from its toplevel, so a point in one is right already.
+    // Below menu level are the helpers that follow a drag.
+    let is_menu = |sdl| {
+        let object = window_for(sdl);
+        !object.is_null()
+            && (window_level::POPUP_MENU..window_level::SCREEN_SAVER)
+                .contains(&window_of(object).level)
+    };
+    let inside = sdl3::video::window_family(toplevel)
+        .into_iter()
+        .filter(|sdl| *sdl == toplevel || *sdl == pressed || is_menu(*sdl))
+        .filter(|sdl| sdl3::video::window_flags(*sdl) & sdl3::video::flags::HIDDEN == 0)
+        .filter_map(|sdl| Some((global_position(sdl)?, sdl3::video::window_size(sdl)?)))
+        .any(|((x, y), (w, h))| holds(sdl3::Rect { x, y, w, h }, pointer));
+    if inside {
+        return None;
+    }
+
+    // From where the guest is told a window is to where it is, and back.
+    let rects = sdl3::hyprland::toplevel_rects()?;
+    let (_, real) = rects.iter().find(|(sdl, _)| *sdl == toplevel)?;
+    let told = global_position(toplevel)?;
+    let at = (
+        pointer.0 + (real.x - told.0) as f32,
+        pointer.1 + (real.y - told.1) as f32,
+    );
+    let (over, real) = rects
+        .iter()
+        .find(|(sdl, real)| *sdl != toplevel && !window_for(*sdl).is_null() && holds(*real, at))?;
+    let told = global_position(*over)?;
+    Some((
+        at.0 + (told.0 - real.x) as f32,
+        at.1 + (told.1 - real.y) as f32,
+    ))
+}
+
 /// The reverse: a desktop position as the offset SDL wants for this window.
 fn local_position(sdl: sdl3::Window, x: i32, y: i32) -> (i32, i32) {
-    let parent = sdl3::video::window_parent(sdl);
+    let parent = position_parent(sdl);
     if parent.is_null() {
         return (x, y);
     }
@@ -5530,6 +5614,202 @@ mod tests {
         assert!(dialog_owner(palette).is_null());
         let bare = made_window(c"NSPanel", style::RESIZABLE);
         assert!(dialog_owner(bare).is_null());
+    }
+
+    fn run_here_on_host_display() -> bool {
+        if !sdl3::isolated::run_here() {
+            return false;
+        }
+        crate::bootstrap();
+        sdl3::video::create_window(c"preflight", 32, 32, 0)
+            .map(sdl3::video::destroy_window)
+            .is_some()
+    }
+
+    fn shown_window(class: &std::ffi::CStr) -> Id {
+        let window = made_window(class, style::TITLED);
+        order_front(window, true);
+        window
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn a_dialog_is_where_it_was_put_and_not_offset_by_its_owner() {
+        if !run_here_on_host_display() {
+            return;
+        }
+        let set_frame = |window, x, y| {
+            let origin = NSPoint { x, y };
+            let size = NSSize {
+                width: 200.0,
+                height: 100.0,
+            };
+            let rect = NSRect { origin, size };
+            unsafe { set_frame_display(window, objc::sel::get("setFrame:display:"), rect, 1) };
+            rect
+        };
+        let owner = shown_window(c"NSWindow");
+        set_frame(owner, 50.0, 60.0);
+        let dialog = made_window(c"NSPanel", style::TITLED);
+        let asked = set_frame(dialog, 300.0, 200.0);
+        order_front(dialog, false);
+        assert_eq!(
+            sdl3::video::transient_for(window_of(dialog).sdl),
+            Some(window_of(owner).sdl)
+        );
+        assert_eq!(unsafe { frame(dialog, objc::sel::get("frame")) }, asked);
+    }
+
+    thread_local! {
+        pub(super) static MOUSE_STATE: std::cell::Cell<Option<(f32, f32, u32)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Answers as Hyprland would that `windows` are 400 by 300 at these places,
+    /// backmost first, every other time without their tags.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn fake_hyprland(socket: &std::path::Path, windows: Vec<(sdl3::Window, (i32, i32))>) {
+        use std::io::{Read, Write};
+        let pid = std::process::id();
+        let reply = move |tag: &str| {
+            let clients: Vec<String> = windows
+                .iter()
+                .map(|(window, (x, y))| {
+                    let id = sdl3::video::window_id(*window);
+                    format!(
+                        r#"{{
+    "visible": true,
+    "at": [{x}, {y}],
+    "size": [400, 300],
+    "workspace": {{
+        "address": "1"
+    }},
+    "floating": true,
+    "pid": {pid},
+    "xdgTag": "{tag}{id}"
+}}"#
+                    )
+                })
+                .collect();
+            let monitor = r#"{
+    "activeWorkspace": {
+        "address": "1"
+    },
+    "specialWorkspace": {
+        "address": ""
+    }
+}"#;
+            format!("[{}]\n\n\n[{monitor}]", clients.join(","))
+        };
+        let (untagged, tagged) = (reply("other-"), reply("rosemary-window-"));
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            for reply in [&untagged, &tagged].into_iter().cycle() {
+                let (mut asked, _) = listener.accept().unwrap();
+                let _ = asked.read(&mut [0; 64]).unwrap();
+                asked.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn a_pointer_held_with_the_left_button_is_a_point_in_the_window_it_is_really_over() {
+        const SIGNATURE: &str = "HYPRLAND_INSTANCE_SIGNATURE";
+        // Absolute, so it is the socket's directory whatever holds the others.
+        let directory = std::env::temp_dir().join(format!("rosemary-drag-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let here = sdl3::isolated::run_here_with_env(&[(SIGNATURE, directory.to_str().unwrap())]);
+        std::fs::remove_dir_all(&directory).unwrap();
+        if !here || !run_here_on_host_display() || !sdl3::video::is_wayland() {
+            return;
+        }
+        let at = |class, x, y| {
+            let window = shown_window(class);
+            let (origin, size) = (
+                NSPoint { x, y },
+                NSSize {
+                    width: 400.0,
+                    height: 300.0,
+                },
+            );
+            let rect = NSRect { origin, size };
+            unsafe { set_frame_display(window, objc::sel::get("setFrame:display:"), rect, 1) };
+            window
+        };
+        let document = at(c"NSWindow", 30.0, 40.0);
+        let panel = at(c"NSPanel", 500.0, 90.0);
+        let (document, panel) = (window_of(document).sdl, window_of(panel).sdl);
+        let socket =
+            std::path::Path::new(&std::env::var_os(SIGNATURE).unwrap()).join(".socket.sock");
+        fake_hyprland(&socket, vec![(document, (1000, 100)), (panel, (700, 200))]);
+        crate::event::track_pointer(sdl3::video::window_id(panel), 0.0, 0.0);
+
+        // A dialog is not mapped until its owner has been configured.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sdl3::hyprland::toplevel_rects().is_none() {
+            assert!(std::time::Instant::now() < deadline, "map timed out");
+            crate::event::pump(std::ptr::null_mut());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let (told_document, told_panel) = (
+            global_position(document).unwrap(),
+            global_position(panel).unwrap(),
+        );
+        let in_window =
+            |told: (i32, i32), x: i32, y: i32| ((told.0 + x) as f32, (told.1 + y) as f32);
+        let asked = |(x, y): (f32, f32), button| {
+            MOUSE_STATE.set(Some((x, y, sdl3::mouse::mask(button))));
+            let at = crate::cgevent::global_pointer();
+            let class = objc::class::lookup(c"NSEvent").unwrap();
+            let location = unsafe {
+                let sel = objc::sel::get("mouseLocation");
+                crate::nsevent::mouse_location(std::ptr::from_ref(class) as Id, sel)
+            };
+            assert_eq!(location, crate::geometry::point_from_sdl(at.x, at.y));
+            (at.x as f32, at.y as f32)
+        };
+        // 350 right of the panel's origin and 50 above it, which is 50 right
+        // of the document's and 50 below it.
+        let outside = in_window(told_panel, 350, -50);
+        assert_eq!(
+            asked(outside, sdl3::mouse::LEFT),
+            in_window(told_document, 50, 50)
+        );
+        assert_eq!(asked(outside, sdl3::mouse::RIGHT), outside);
+        // Over both, of which the panel is in front.
+        let inside = in_window(told_panel, 350, 10);
+        assert_eq!(asked(inside, sdl3::mouse::LEFT), inside);
+        let over_nothing = in_window(told_panel, 0, -60);
+        assert_eq!(asked(over_nothing, sdl3::mouse::LEFT), over_nothing);
+
+        // Over a menu of the panel's, but not over what only follows a drag.
+        let menu = made_window(c"NSPanel", 0);
+        window_of(menu).level = window_level::POPUP_MENU;
+        // Its bottom left corner, so that it reaches from above the point into
+        // the panel.
+        let corner =
+            crate::geometry::point_from_sdl(outside.0.into(), f64::from(outside.1) + 100.0);
+        unsafe { set_frame_origin(menu, objc::sel::get("setFrameOrigin:"), corner) };
+        become_key(window_for(panel));
+        order_front(menu, false);
+        assert_eq!(asked(outside, sdl3::mouse::LEFT), outside);
+        window_of(menu).level = window_level::FLOATING;
+        assert_ne!(asked(outside, sdl3::mouse::LEFT), outside);
+        window_of(menu).level = window_level::POPUP_MENU;
+        sdl3::video::hide_window(window_of(menu).sdl);
+        assert_ne!(asked(outside, sdl3::mouse::LEFT), outside);
+
+        // A warp is made in the pressed window, so it is measured from there.
+        asked(outside, sdl3::mouse::LEFT);
+        crate::event::take_warp_delta();
+        let (x, y) = (f64::from(outside.0), f64::from(outside.1));
+        unsafe { crate::screen::CGWarpMouseCursorPosition(NSPoint { x, y }) };
+        assert_eq!(crate::event::take_warp_delta(), (0.0, 0.0));
     }
 
     fn maximized_window() -> Id {

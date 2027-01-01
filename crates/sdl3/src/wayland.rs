@@ -208,6 +208,34 @@ static APPMENU_REQUESTS: [Message; 2] = [
     },
 ];
 
+/// `xdg_toplevel_tag_manager_v1`, a name for a toplevel that the compositor can
+/// repeat to others.
+static TOPLEVEL_TAG_MANAGER_INTERFACE: Interface = Interface {
+    name: c"xdg_toplevel_tag_manager_v1".as_ptr(),
+    version: 1,
+    method_count: 3,
+    methods: (&raw const TOPLEVEL_TAG_MANAGER_REQUESTS).cast(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+static TOPLEVEL_TAG_MANAGER_REQUESTS: [Message; 3] = [
+    Message {
+        name: c"destroy".as_ptr(),
+        signature: c"".as_ptr(),
+        types: NO_TYPES,
+    },
+    Message {
+        name: c"set_toplevel_tag".as_ptr(),
+        signature: c"os".as_ptr(),
+        types: (&raw const UNTYPED_PAIR).cast(),
+    },
+    Message {
+        name: c"set_toplevel_description".as_ptr(),
+        signature: c"os".as_ptr(),
+        types: (&raw const UNTYPED_PAIR).cast(),
+    },
+];
+
 // SAFETY: function pointers and pointers to libwayland's static interface
 // descriptions.
 unsafe impl Send for Client {}
@@ -313,6 +341,7 @@ const WL_MARSHAL_FLAG_DESTROY: u32 = 1;
 const ORG_KDE_KWIN_APPMENU_MANAGER_CREATE: u32 = 0;
 const ORG_KDE_KWIN_APPMENU_SET_ADDRESS: u32 = 0;
 const ORG_KDE_KWIN_APPMENU_RELEASE: u32 = 1;
+const XDG_TOPLEVEL_TAG_MANAGER_V1_SET_TOPLEVEL_TAG: u32 = 1;
 const ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER: u32 = 1;
 const ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT: u32 = 1;
 const ZWP_LOCKED_POINTER_V1_DESTROY: u32 = 0;
@@ -848,20 +877,52 @@ unsafe extern "C" fn axis(
 
 /// The display's `org_kde_kwin_appmenu_manager`, bound on first use; `None`
 /// when the compositor has none.
+pub fn appmenu_manager(display: *mut c_void) -> Option<usize> {
+    static MANAGER: OnceLock<usize> = OnceLock::new();
+    bound_manager(display, &APPMENU_MANAGER_INTERFACE, &MANAGER)
+}
+
+/// Name `toplevel`, an `xdg_toplevel`, to the compositor as `tag`.
+pub fn set_toplevel_tag(display: *mut c_void, toplevel: *mut c_void, tag: &CStr) {
+    static MANAGER: OnceLock<usize> = OnceLock::new();
+    let manager = bound_manager(display, &TOPLEVEL_TAG_MANAGER_INTERFACE, &MANAGER);
+    let (Some(client), Some(manager)) = (client(), manager) else {
+        return;
+    };
+    let manager = manager as Proxy;
+    // SAFETY: the bound manager and the caller's live toplevel, as the
+    // protocol's generated inline wrapper spells the request.
+    unsafe {
+        (client.wl_proxy_marshal_flags)(
+            manager,
+            XDG_TOPLEVEL_TAG_MANAGER_V1_SET_TOPLEVEL_TAG,
+            std::ptr::null(),
+            (client.wl_proxy_get_version)(manager),
+            0,
+            toplevel,
+            tag.as_ptr(),
+        );
+    }
+}
+
+/// The display's global of `interface`, bound into `bound` on first use.
 ///
 /// Bound through a queue of its own and a roundtrip on it, so the answer is
 /// known at once and SDL's queue is left alone. Neither the manager nor the
 /// objects it makes have events, so that queue is never dispatched again.
-pub fn appmenu_manager(display: *mut c_void) -> Option<usize> {
-    static MANAGER: OnceLock<usize> = OnceLock::new();
-    let manager = *MANAGER.get_or_init(|| {
+fn bound_manager(
+    display: *mut c_void,
+    interface: &'static Interface,
+    bound: &OnceLock<usize>,
+) -> Option<usize> {
+    let manager = *bound.get_or_init(|| {
         let Some(client) = client() else {
             return 0;
         };
         if display.is_null() {
             return 0;
         }
-        let mut found: usize = 0;
+        let mut found = (interface, 0);
         // SAFETY: SDL's live display. Each request is spelled as the
         // header's inline wrapper spells it, and the registry's listener
         // only runs inside the roundtrip, while `found` is alive.
@@ -889,24 +950,24 @@ pub fn appmenu_manager(display: *mut c_void) -> Option<usize> {
             }
             (client.wl_proxy_add_listener)(
                 registry,
-                (&raw const APPMENU_REGISTRY_LISTENER).cast(),
+                (&raw const MANAGER_REGISTRY_LISTENER).cast(),
                 (&raw mut found).cast(),
             );
             (client.wl_display_roundtrip_queue)(display, queue);
             // wl_registry has no destructor request; this forgets it here.
             (client.wl_proxy_destroy)(registry);
         }
-        found
+        found.1
     });
     (manager != 0).then_some(manager)
 }
 
-static APPMENU_REGISTRY_LISTENER: RegistryListener = RegistryListener {
-    global: appmenu_global,
+static MANAGER_REGISTRY_LISTENER: RegistryListener = RegistryListener {
+    global: manager_global,
     global_remove,
 };
 
-unsafe extern "C" fn appmenu_global(
+unsafe extern "C" fn manager_global(
     data: *mut c_void,
     registry: *mut c_void,
     name: u32,
@@ -916,28 +977,27 @@ unsafe extern "C" fn appmenu_global(
     let Some(client) = client() else {
         return;
     };
-    // SAFETY: libwayland passes the interface's NUL-terminated name.
-    if interface.is_null()
-        || unsafe { CStr::from_ptr(interface) } != c"org_kde_kwin_appmenu_manager"
-    {
+    // SAFETY: the pair `bound_manager` waits on.
+    let (wanted, found) = unsafe { &mut *data.cast::<(&'static Interface, usize)>() };
+    // SAFETY: NUL-terminated names, one of them from libwayland.
+    if interface.is_null() || unsafe { CStr::from_ptr(interface) != CStr::from_ptr(wanted.name) } {
         return;
     }
-    let version = version.min(APPMENU_MANAGER_INTERFACE.version as u32);
-    // SAFETY: `wl_registry_bind` as the header's inline wrapper spells it;
-    // `data` is the `usize` `appmenu_manager` waits on.
+    let version = version.min(wanted.version as u32);
+    // SAFETY: `wl_registry_bind` as the header's inline wrapper spells it.
     unsafe {
         let manager = (client.wl_proxy_marshal_flags)(
             registry,
             WL_REGISTRY_BIND,
-            (&raw const APPMENU_MANAGER_INTERFACE).cast(),
+            (&raw const **wanted).cast(),
             version,
             0,
             name,
-            APPMENU_MANAGER_INTERFACE.name,
+            wanted.name,
             version,
             std::ptr::null_mut::<c_void>(),
         );
-        *data.cast::<usize>() = manager as usize;
+        *found = manager as usize;
     }
 }
 
