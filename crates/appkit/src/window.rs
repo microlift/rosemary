@@ -309,7 +309,7 @@ fn hand_key_on(leaving: &[Id]) {
     become_key(next);
     // The host's keyboard has to follow, or keys keep arriving at the
     // toplevel under the popup that went.
-    let host = toplevel_under(window_of(next).sdl);
+    let host = key_host(window_of(next).sdl);
     if sdl3::video::window_flags(host) & sdl3::video::flags::INPUT_FOCUS == 0 {
         sdl3::video::raise_window(host);
     }
@@ -321,44 +321,55 @@ fn become_key(receiver: Id) {
     crate::event::announce_key(receiver);
 }
 
-/// Record `receiver` as the key window. The host input method of a toplevel
-/// under a popup that gains or loses key follows the window its keys go to.
+/// Record `receiver` as the key window. When a popup gains or loses key, the
+/// host input method follows the window the keys now go to.
 fn store_key(receiver: Id) {
     let previous = KEY.swap(receiver as usize, std::sync::atomic::Ordering::AcqRel) as Id;
     follow_keys_with_text_input(previous);
     follow_keys_with_text_input(receiver);
 }
 
-/// Give the host input method of the toplevel under `popup` to whichever
-/// window that toplevel's keys now go to.
+/// Give the host input method of the toplevel `popup`'s keys arrive at to
+/// whichever window that toplevel's keys now go to.
 fn follow_keys_with_text_input(popup: Id) {
     // SAFETY: null or a window this crate made.
     let sdl = unsafe { sdl_window(popup) };
     if sdl.is_null() || presentation_of_sdl(sdl) == Presentation::Toplevel {
         return;
     }
-    let target = key_target(window_for(toplevel_under(sdl)));
+    let target = key_target(window_for(key_host(sdl)));
     if !target.is_null() {
         update_text_input(target);
     }
 }
 
 /// The SDL window whose host input method `receiver`'s keys go through, if
-/// its keys are the ones arriving there: a key popup's arrive at the toplevel
-/// under it.
+/// its keys are the ones arriving there.
 fn text_input_host(receiver: Id) -> Option<sdl3::Window> {
-    let host = toplevel_under(window_of(receiver).sdl);
+    let host = key_host(window_of(receiver).sdl);
     (!host.is_null() && key_target(window_for(host)) == receiver).then_some(host)
 }
 
 /// Whether the host has the keyboard on any window of this program, which is
 /// what AppKit calls the application being active.
 pub fn has_host_focus() -> bool {
-    all().into_iter().any(|window| {
-        // SAFETY: a window this crate made.
-        let sdl = unsafe { sdl_window(window) };
-        !sdl.is_null() && sdl3::video::window_flags(sdl) & sdl3::video::flags::INPUT_FOCUS != 0
-    })
+    host_focused().is_some()
+}
+
+fn host_focused() -> Option<sdl3::Window> {
+    all()
+        .into_iter()
+        .map(|window| window_of(window).sdl)
+        .find(|sdl| sdl3::video::window_flags(*sdl) & sdl3::video::flags::INPUT_FOCUS != 0)
+}
+
+/// The toplevel `sdl`'s keys arrive at. The host never focuses a popup, so a
+/// popup's arrive at whichever one it has focused.
+fn key_host(sdl: sdl3::Window) -> sdl3::Window {
+    match presentation_of_sdl(sdl) {
+        Presentation::Toplevel => sdl,
+        _ => host_focused().unwrap_or_else(|| toplevel_under(sdl)),
+    }
 }
 
 /// A mouse-down in `view` makes its window key, unless the window is a panel
@@ -367,10 +378,13 @@ pub fn has_host_focus() -> bool {
 /// focused under a key popup it does not focus again.
 pub fn mouse_down(receiver: Id, view: Id) {
     let window = window_of(receiver);
+    // SAFETY: null or a window this crate made.
+    let key = unsafe { sdl_window(key_window()) };
     if window.sdl.is_null()
         || key_window() == receiver
         || (presentation_of_sdl(window.sdl) == Presentation::Toplevel
-            && key_target(receiver) == receiver)
+            && key_target(receiver) == receiver
+            && !is_hidden(key))
         || !takes_key(receiver, presentation(window))
     {
         return;
@@ -392,22 +406,39 @@ fn toplevel_under(mut sdl: sdl3::Window) -> sdl3::Window {
 
 /// The window a keystroke goes to when the host has `focused` focused. AppKit
 /// sends keys to the key window; the host never focuses a popup, so a key
-/// popup's keys arrive at the toplevel under it.
+/// popup's keys arrive at another window, not always the one it hangs off.
 pub fn key_target(focused: Id) -> Id {
     let key = key_window();
-    if focused.is_null() || key.is_null() || !is_shown(key) {
+    if focused.is_null() || !is_shown(key) {
         return focused;
     }
-    // SAFETY: windows of this crate's.
-    let (key_sdl, focused_sdl) = unsafe { (sdl_window(key), sdl_window(focused)) };
-    match toplevel_under(key_sdl) == focused_sdl {
+    let sdl = window_of(key).sdl;
+    match presentation_of_sdl(sdl) != Presentation::Toplevel && !is_hidden(sdl) {
         true => key,
         false => focused,
     }
 }
 
+/// The window that is key once the host focuses `focused`: the key popup over
+/// it, else itself. A key popup over another toplevel gives key up.
+pub fn key_once_focused(focused: Id) -> Id {
+    let key = key_target(focused);
+    // SAFETY: null or windows of this crate's.
+    match unsafe { toplevel_under(sdl_window(key)) == sdl_window(focused) } {
+        true => key,
+        false => focused,
+    }
+}
+
+/// Whether SDL has `sdl` hidden. It hides a popup with its parent, which
+/// leaves the popup's window ordered in.
+fn is_hidden(sdl: sdl3::Window) -> bool {
+    sdl3::video::window_flags(sdl) & sdl3::video::flags::HIDDEN != 0
+}
+
 /// The window a popup is positioned against: the window it is a child of,
-/// else the key window, else the largest window on the screen.
+/// else the document window if the popup is below menu level, else the key
+/// window, else the largest window on the screen.
 ///
 /// AppKit needs no such thing - a menu is placed in screen coordinates - and
 /// Qt does not call `-addChildWindow:ordered:`, so there is not always a parent
@@ -422,28 +453,28 @@ fn popup_parent(receiver: Id) -> sdl3::Window {
             return sdl;
         }
     }
-    let candidates = || {
-        all()
-            .into_iter()
-            .filter(|window| *window != receiver && is_shown(*window))
-            // A popup of a popup is legal and is what a submenu is, but the
-            // parent has to be one that is still on the screen.
-            .filter_map(|window| {
-                // SAFETY: a window this crate made.
-                let sdl = unsafe { sdl_window(window) };
-                (!sdl.is_null()).then_some(sdl)
-            })
-    };
-    // SAFETY: null or a window this crate made.
-    let key = unsafe { sdl_window(key_window()) };
-    if !key.is_null() && candidates().any(|sdl| sdl == key) {
-        return key;
-    }
-    candidates()
-        .max_by_key(|sdl| {
-            sdl3::video::window_size(*sdl).map_or(0, |(w, h)| i64::from(w) * i64::from(h))
+    // FIXME (ACCURACY): AppKit links no such windows. One that belongs to a
+    // panel is placed against the document window too.
+    let wants_document = window_of(receiver).level < window_level::POPUP_MENU;
+    // An inactive program has no main window, but keeps its key one.
+    let (main, key) = (crate::event::main_window(), key_window());
+    all()
+        .into_iter()
+        // A popup of a popup is legal and is what a submenu is, but the
+        // parent has to be one that is still on the screen.
+        .filter(|window| *window != receiver && is_shown(*window))
+        .map(|window| (window, window_of(window).sdl))
+        .max_by_key(|(window, sdl)| {
+            // Never a panel, which a toolkit may let become main.
+            let document = wants_document
+                && !is_panel(*window)
+                && presentation_of_sdl(*sdl) == Presentation::Toplevel
+                && sdl3::video::window_flags(*sdl) & sdl3::video::flags::MINIMIZED == 0;
+            let area =
+                sdl3::video::window_size(*sdl).map_or(0, |(w, h)| i64::from(w) * i64::from(h));
+            (document, document && *window == main, *window == key, area)
         })
-        .unwrap_or(std::ptr::null_mut())
+        .map_or(std::ptr::null_mut(), |(_, sdl)| sdl)
 }
 
 /// The presentation an SDL window was actually made with.
@@ -2097,6 +2128,9 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
     }
     window.sdl = new;
     sdl3::video::set_animation_behavior(new, window.animation_behavior);
+    if window.alpha_set != 0 {
+        sdl3::video::set_window_opacity(new, window.alpha as f32);
+    }
     note_api(new, api);
     {
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2964,7 +2998,7 @@ fn order_front(receiver: Id, make_key: bool) {
         return;
     }
     let want = presentation(window);
-    let coming_on_screen = window.shown == 0;
+    let coming_on_screen = window.shown == 0 || is_hidden(window.sdl);
     let before = window.sdl;
     trace!(
         "{receiver:p} ordered front as {want:?}: style {:#x} level {}",
@@ -2978,8 +3012,16 @@ fn order_front(receiver: Id, make_key: bool) {
     let transparency_changed = (flags_for(window, api) ^ sdl3::video::window_flags(window.sdl))
         & sdl3::video::flags::TRANSPARENT
         != 0;
-    if (want != presentation_of_sdl(window.sdl) || transparency_changed)
-        && !(want != Presentation::Toplevel && popup_parent(receiver).is_null())
+    let parent = popup_parent(receiver);
+    // The document window may be another than when this was last shown. Only a
+    // toplevel is taken: a popup could hang off the window being remade.
+    let parent_changed = coming_on_screen
+        && want != Presentation::Toplevel
+        && window.level < window_level::POPUP_MENU
+        && presentation_of_sdl(parent) == Presentation::Toplevel
+        && sdl3::video::window_parent(window.sdl) != parent;
+    if (want != presentation_of_sdl(window.sdl) || transparency_changed || parent_changed)
+        && !(want != Presentation::Toplevel && parent.is_null())
     {
         remake(receiver, api, want);
     }
@@ -4027,7 +4069,7 @@ unsafe extern "C" fn make_first_responder(receiver: Id, _sel: Sel, responder: Id
 /// SDL leaves it disabled by default. Key events still arrive in that state,
 /// which made text appear to work at the engine layer while every committed
 /// character and IME composition was silently absent from the text client.
-fn update_text_input(receiver: Id) {
+pub(crate) fn update_text_input(receiver: Id) {
     let Some(host) = text_input_host(receiver) else {
         return;
     };
@@ -5530,6 +5572,220 @@ mod tests {
         assert!(dialog_owner(palette).is_null());
         let bare = made_window(c"NSPanel", style::RESIZABLE);
         assert!(dialog_owner(bare).is_null());
+    }
+
+    /// The dummy video driver makes no popups.
+    fn run_here_on_host_display() -> bool {
+        if !sdl3::isolated::run_here() {
+            return false;
+        }
+        crate::bootstrap();
+        sdl3::video::create_window(c"preflight", 32, 32, 0)
+            .map(sdl3::video::destroy_window)
+            .is_some()
+    }
+
+    fn shown_window(class: &std::ffi::CStr) -> Id {
+        let window = made_window(class, style::TITLED);
+        order_front(window, true);
+        window
+    }
+
+    fn wait_for_focus(window: Id) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while host_focused() != Some(window_of(window).sdl) {
+            assert!(std::time::Instant::now() < deadline, "focus timed out");
+            crate::event::pump(std::ptr::null_mut());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn floating_helper() -> Id {
+        let helper = made_window(c"NSPanel", style::RESIZABLE);
+        window_of(helper).level = window_level::FLOATING;
+        window_of(helper).hides_on_deactivate = 1;
+        helper
+    }
+
+    fn parent_sdl(window: Id) -> sdl3::Window {
+        sdl3::video::window_parent(window_of(window).sdl)
+    }
+
+    #[test]
+    fn a_floating_helper_hangs_off_the_document_window_even_if_a_panel_is_main() {
+        if !run_here_on_host_display() {
+            return;
+        }
+        let document = shown_window(c"NSWindow");
+        let class =
+            objc::class::allocate_pair(objc::class::lookup(c"NSPanel"), c"MainPanel", 0).unwrap();
+        class.add_method(
+            objc::sel::get("canBecomeMainWindow"),
+            yes as objc::class::Imp,
+            c"c16@0:8",
+        );
+        objc::class::register_pair(class);
+        let panel = shown_window(c"MainPanel");
+        assert_eq!(crate::event::main_window(), panel);
+
+        let helper = floating_helper();
+        order_front(helper, false);
+        assert_eq!(parent_sdl(helper), window_of(document).sdl);
+    }
+
+    #[test]
+    fn a_floating_helper_prefers_the_main_document_then_the_key_one_to_a_larger_one() {
+        if !sdl3::isolated::run_here_on_dummy_desktop("960x640") {
+            return;
+        }
+        let key = shown_window(c"NSWindow");
+        let larger = titled_window();
+        order_front(larger, false);
+        sdl3::video::set_window_size(window_of(larger).sdl, 400, 300);
+        crate::event::announce_main(larger);
+        assert_eq!(popup_parent(floating_helper()), window_of(larger).sdl);
+
+        // What an inactive program is left with.
+        crate::event::announce_resign(larger);
+        assert_eq!(key_window(), key);
+        assert_eq!(popup_parent(floating_helper()), window_of(key).sdl);
+    }
+
+    #[test]
+    fn a_menu_hangs_off_the_key_window_even_if_it_is_a_panel() {
+        if !run_here_on_host_display() {
+            return;
+        }
+        shown_window(c"NSWindow");
+        let panel = shown_window(c"NSPanel");
+        let menu = made_window(c"NSPanel", 0);
+        window_of(menu).level = window_level::POPUP_MENU;
+        order_front(menu, false);
+        assert_eq!(parent_sdl(menu), window_of(panel).sdl);
+    }
+
+    #[test]
+    fn a_floating_helper_moves_to_the_current_document_window_only_when_shown_again() {
+        if !run_here_on_host_display() {
+            return;
+        }
+        let first = shown_window(c"NSWindow");
+        let helper = floating_helper();
+        order_front(helper, false);
+        let second = shown_window(c"NSWindow");
+        // Made again while on screen, it would blank.
+        order_front(helper, false);
+        assert_eq!(parent_sdl(helper), window_of(first).sdl);
+
+        unsafe { order_out(helper, objc::sel::get("orderOut:"), std::ptr::null_mut()) };
+        order_front(helper, false);
+        assert_eq!(parent_sdl(helper), window_of(second).sdl);
+    }
+
+    #[test]
+    fn a_key_helper_gets_the_keys_of_a_focused_panel_until_the_panel_is_focused_again() {
+        if !run_here_on_host_display() {
+            return;
+        }
+        let document = shown_window(c"NSWindow");
+        let panel = shown_window(c"NSPanel");
+        let panel_sdl = window_of(panel).sdl;
+        wait_for_focus(panel);
+        let helper = floating_helper();
+        order_front(helper, true);
+        assert_eq!(parent_sdl(helper), window_of(document).sdl);
+        assert_eq!(key_window(), helper);
+        assert_eq!(key_target(panel), helper);
+        // Another test's window may have taken the focus since.
+        let host = host_focused().unwrap_or(window_of(document).sdl);
+        assert_eq!(text_input_host(helper), Some(host));
+
+        let focus = |gained| {
+            crate::event::deliver_past_modal(sdl3::video::Event::WindowFocus {
+                window: sdl3::video::window_id(panel_sdl),
+                gained,
+            });
+        };
+        focus(false);
+        assert!(crate::event::announced_key().is_null());
+        focus(true);
+        assert_eq!(key_window(), panel);
+        assert_eq!(crate::event::announced_key(), panel);
+    }
+
+    #[test]
+    fn a_key_helpers_text_input_follows_the_focus_to_its_document() {
+        if !run_here_on_host_display() {
+            return;
+        }
+        let document = shown_window(c"NSWindow");
+        let panel = shown_window(c"NSPanel");
+        wait_for_focus(panel);
+        let helper = floating_helper();
+        let text = objc::object::create_instance(objc::class::lookup(c"NSTextView").unwrap(), 0);
+        unsafe {
+            let text = objc::msg_send!(text, objc::sel::get("init"); Id);
+            set_content_view(helper, objc::sel::get("setContentView:"), text);
+            order_front(helper, true);
+            make_first_responder(helper, objc::sel::get("makeFirstResponder:"), text);
+        }
+        let host = window_of(document).sdl;
+        assert!(!sdl3::video::text_input_active(host));
+        sdl3::video::raise_window(host);
+        wait_for_focus(document);
+        crate::event::pump(std::ptr::null_mut());
+        assert_eq!(key_window(), helper);
+        assert!(sdl3::video::text_input_active(host));
+    }
+
+    #[test]
+    fn a_window_made_again_keeps_its_alpha() {
+        if !sdl3::isolated::run_here_on_dummy_desktop("960x640") {
+            return;
+        }
+        let window = titled_window();
+        unsafe { set_alpha_value(window, objc::sel::get("setAlphaValue:"), 0.5) };
+        let sdl = window_of(window).sdl;
+        assert!(remake(window, api_of(sdl), Presentation::Toplevel));
+        let opacity = sdl3::video::window_opacity(window_of(window).sdl);
+        assert_eq!(opacity, Some(0.5));
+    }
+
+    #[test]
+    fn a_floating_helper_hidden_with_its_document_takes_no_keys_and_can_be_shown_again() {
+        if !run_here_on_host_display() {
+            return;
+        }
+        let first = shown_window(c"NSWindow");
+        let helper = floating_helper();
+        order_front(helper, false);
+        let second = shown_window(c"NSWindow");
+        unsafe { order_out(first, objc::sel::get("orderOut:"), std::ptr::null_mut()) };
+        become_key(helper);
+        assert_eq!(key_target(second), second);
+        mouse_down(second, std::ptr::null_mut());
+        assert_eq!(key_window(), second);
+
+        order_front(helper, false);
+        assert!(!is_hidden(window_of(helper).sdl));
+        assert_eq!(parent_sdl(helper), window_of(second).sdl);
+    }
+
+    #[test]
+    fn a_floating_helper_does_not_hang_off_a_minimized_document() {
+        if !run_here_on_host_display() {
+            return;
+        }
+        let document = shown_window(c"NSWindow");
+        let panel = shown_window(c"NSPanel");
+        let sdl = window_of(document).sdl;
+        assert!(sdl3::video::minimize_window(sdl));
+        sdl3::video::sync_window(sdl);
+        assert_ne!(
+            sdl3::video::window_flags(sdl) & sdl3::video::flags::MINIMIZED,
+            0
+        );
+        assert_eq!(popup_parent(floating_helper()), window_of(panel).sdl);
     }
 
     fn maximized_window() -> Id {
