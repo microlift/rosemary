@@ -361,11 +361,45 @@ fn offer_to_desktop(flavors: Vec<(String, Entry)>) -> bool {
     }
     let types: Vec<String> = flavors.iter().map(|(mime, _)| mime.clone()).collect();
     let types: Vec<&str> = types.iter().map(String::as_str).collect();
+    if cfg!(target_os = "macos") {
+        store_text_at_exit();
+    }
     sdl3::clipboard::offer(&types, move |wanted| {
         let (_, flavor) = flavors.iter().find(|(mime, _)| mime == wanted)?;
         let keep = || crate::pasteboard_manager::keep_for_desktop(&flavor.ty);
         flavor.data.clone().or_else(keep)
     })
+}
+
+/// Have text offered beside other types outlive this process, as text offered
+/// alone does: SDL's Cocoa backend leaves those to be asked for, and nothing
+/// answers once the process is gone.
+// FIXME (ACCURACY): the other types, and promises not yet kept, are lost.
+fn store_text_at_exit() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        extern "C" fn at_exit() {
+            store_offered_text();
+        }
+        // SAFETY: a plain `extern "C"` function with no captures.
+        unsafe { libc::atexit(at_exit) };
+    });
+}
+
+/// Replace an offer the desktop still holds with the text it has, stored.
+fn store_offered_text() {
+    // `exit` may be called from a promise keeper or a signal handler, with the
+    // offer in use or the lock held by this very thread.
+    if sdl3::clipboard::serving() || !sdl3::clipboard::owned() {
+        return;
+    }
+    let Ok(all) = boards().try_lock() else {
+        return;
+    };
+    let clipboard = all.boards.iter().find(|(name, _)| name == CLIPBOARD);
+    if let Some(text) = clipboard.and_then(|(_, board)| offered_text(&board.entries)) {
+        sdl3::clipboard::set_text(&text);
+    }
 }
 
 /// The text another program gets from what [`offered`] makes of an item.
@@ -1972,6 +2006,20 @@ mod tests {
         assert_eq!(paste("UTF8_STRING").as_deref(), Some(&b"caption"[..]));
         clear_named(CLIPBOARD);
         assert_eq!(paste("image/png"), None);
+    }
+
+    #[test]
+    fn text_offered_with_another_type_can_be_stored_for_after_exit() {
+        if desktop_backed_general_board().is_none() {
+            return;
+        }
+        clear_named(CLIPBOARD);
+        put_flavor(CLIPBOARD, STRING.as_bytes(), b"caption".to_vec());
+        put_flavor(CLIPBOARD, PNG.as_bytes(), b"image".to_vec());
+        assert!(sdl3::clipboard::owned());
+        store_offered_text();
+        assert!(!sdl3::clipboard::owned(), "it would be asked for later");
+        assert_eq!(sdl3::clipboard::text().as_deref(), Some(&b"caption"[..]));
     }
 
     #[test]
