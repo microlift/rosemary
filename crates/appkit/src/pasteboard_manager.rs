@@ -1247,8 +1247,33 @@ mod tests {
         assert_eq!(crate::pasteboard::general_text(), bytes);
         assert_eq!(
             crate::pasteboard::general_text_and_html(),
-            (count, bytes.clone(), bytes)
+            (Some(count), bytes.clone(), bytes)
         );
+    }
+
+    #[test]
+    fn a_web_view_is_told_to_ask_again_while_a_keeper_is_busy() {
+        use crate::pasteboard::general_text_and_html;
+        let Some(pb) = clipboard() else { return };
+        let stored = Some(b"stored".to_vec());
+        let during = stored.clone();
+        let kept = Kept::after(move |_| {
+            assert_eq!(general_text_and_html(), (None, during.clone(), None));
+        });
+        promise_all(pb, &kept, &[PNG]);
+        put_flavor(CLIPBOARD, UTF8.as_bytes(), b"stored".to_vec());
+        promise(pb, HTML);
+        let count = change_count_of(CLIPBOARD);
+        assert!(flavor_data(CLIPBOARD, PNG.as_bytes()).is_some());
+
+        let kept = Kept::after(|_| {});
+        // SAFETY: a live handle, and a context that outlives every keeper call.
+        unsafe {
+            let context = (&raw const kept) as *mut c_void;
+            PasteboardSetPromiseKeeper(pb, Some(counting_keeper), context);
+        }
+        let html = Some(b"kept".to_vec());
+        assert_eq!(general_text_and_html(), (Some(count), stored, html));
     }
 
     #[test]

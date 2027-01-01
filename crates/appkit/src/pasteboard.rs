@@ -590,13 +590,17 @@ const HTML: &str = "public.html";
 
 /// The general pasteboard's plain text and HTML, with its change count: for a
 /// toolkit that keeps a clipboard of its own and has to be handed ours.
-pub fn general_text_and_html() -> (isize, Option<Vec<u8>>, Option<Vec<u8>>) {
+///
+/// The count is `None` if a promise of either could not be kept this time: it
+/// stays on the board without a change, so a caller has to ask again.
+pub fn general_text_and_html() -> (Option<isize>, Option<Vec<u8>>, Option<Vec<u8>>) {
     let count = change_count_of(CLIPBOARD);
-    (
-        count,
-        flavor_data(CLIPBOARD, STRING.as_bytes()),
-        flavor_data(CLIPBOARD, HTML.as_bytes()),
-    )
+    let text = flavor_data(CLIPBOARD, STRING.as_bytes());
+    let html = flavor_data(CLIPBOARD, HTML.as_bytes());
+    let unkept = [STRING, HTML]
+        .iter()
+        .any(|ty| promise_for(CLIPBOARD, ty.as_bytes()).is_some());
+    ((!unkept).then_some(count), text, html)
 }
 
 /// Make the general pasteboard hold this text and HTML and nothing else, as
