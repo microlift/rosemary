@@ -44,9 +44,12 @@ struct Event {
     delta: NSPoint,
     magnification: CGFloat,
     phase: u64,
-    /// The window the event is in, unretained: an event lives for one dispatch
-    /// and the window that made it outlives that.
+    /// The window the event is in, a zeroing weak reference: an event can wait
+    /// in the queue past its window's end.
     window: Id,
+    /// Whether the event was made in a window, which `window` stops saying once
+    /// that window is gone.
+    in_window: bool,
     /// `-characters`, kept as an object so `-length` and `-characterAtIndex:`
     /// answer without this module knowing what a string is. Owned: a key event
     /// can sit in the application's queue past the pool it was made in.
@@ -60,7 +63,7 @@ struct Event {
     subtype: i16,
     data1: isize,
     data2: isize,
-    /// `-trackingArea`, unretained like `window`: the view that holds the area
+    /// `-trackingArea`, unretained: the view that holds the area
     /// outlives the dispatch the event is made for.
     tracking_area: Id,
     /// For a host key down, the text the host resolved for it, owned and
@@ -297,7 +300,8 @@ pub fn make(fields: Fields) -> Id {
         (*event).delta = fields.delta;
         (*event).magnification = fields.magnification;
         (*event).phase = fields.phase;
-        (*event).window = fields.window;
+        objc::arc::init_weak(&raw mut (*event).window, fields.window);
+        (*event).in_window = !fields.window.is_null();
         (*event).characters = objc::arc::retain(fields.characters);
         (*event).unmodified = objc::arc::retain(fields.unmodified);
         (*event).key_code = fields.key_code;
@@ -319,6 +323,7 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: `-dealloc` is sent once, to an event of this module's layout,
     // with the last reference gone.
     unsafe {
+        objc::arc::destroy_weak(&raw mut (*event).window);
         objc::arc::release((*event).characters);
         objc::arc::release((*event).unmodified);
         objc::arc::release((*event).text);
@@ -366,6 +371,13 @@ pub(crate) fn take_text(event: Id) -> Option<String> {
 pub fn kind_of(event: Id) -> u64 {
     // SAFETY: null or a live object this runtime allocated.
     unsafe { event_of(event) }.map_or(0, |e| e.kind)
+}
+
+/// Whether the window `event` was in is gone, and with it what the event's
+/// location is measured from.
+pub(crate) fn outlived_window(event: Id) -> bool {
+    // SAFETY: null or a live object this runtime allocated.
+    unsafe { event_of(event) }.is_some_and(|e| e.in_window && e.window.is_null())
 }
 
 /// The fields an event was built from, or `None` for anything else.
@@ -442,8 +454,8 @@ pub fn location_of(event: Id) -> NSPoint {
 }
 
 /// `-copyWithZone:`. An event is immutable, so its copy is the same object
-/// with one more owner - and the unretained window and tracking area it names
-/// stay as valid as they were in the original.
+/// with one more owner - and the unretained tracking area it names stays as
+/// valid as it was in the original.
 unsafe extern "C" fn copy_with_zone(receiver: Id, _sel: Sel, _zone: *mut c_void) -> Id {
     objc::arc::retain(receiver)
 }
@@ -811,6 +823,25 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_event_that_outlives_its_window_has_none() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSWindow").unwrap();
+        let window = objc::object::create_instance(class, 0);
+        let event = make(Fields {
+            kind: kind::KEY_DOWN,
+            window,
+            ..Fields::default()
+        });
+        assert_eq!(fields_of(event).unwrap().window, window);
+        objc::arc::release(window);
+        assert!(fields_of(event).unwrap().window.is_null());
+        assert!(outlived_window(event));
+        assert!(!outlived_window(make(Fields::default())));
+        // What the queue does with a key down as it hands it out.
+        crate::event::handing_out(event);
+    }
 
     #[test]
     fn an_event_reports_what_it_was_built_with() {

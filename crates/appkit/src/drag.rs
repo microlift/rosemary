@@ -28,12 +28,10 @@ mod operation {
 /// `NSDraggingContextWithinApplication`.
 const WITHIN_APPLICATION: isize = 1;
 
-/// The events a drag takes; the rest wait in the queue until it ends.
-const TRACKED: u64 = 1 << kind::LEFT_MOUSE_UP
-    | 1 << kind::LEFT_MOUSE_DRAGGED
-    | 1 << kind::RIGHT_MOUSE_UP
+/// The events a drag takes, with the release that ends it; the rest wait in
+/// the queue until then, another button's press and release among them.
+const TRACKED: u64 = 1 << kind::LEFT_MOUSE_DRAGGED
     | 1 << kind::RIGHT_MOUSE_DRAGGED
-    | 1 << kind::OTHER_MOUSE_UP
     | 1 << kind::OTHER_MOUSE_DRAGGED
     | 1 << kind::KEY_DOWN
     | 1 << kind::KEY_UP
@@ -62,6 +60,8 @@ struct Drag {
     /// The image's lower left corner from the pointer.
     image_offset: NSPoint,
     sequence: isize,
+    /// The event type of the release that ends the drag.
+    release: u64,
     /// The pointer on the screen, and the modifier keys held.
     at: NSPoint,
     modifiers: u64,
@@ -432,15 +432,17 @@ impl Drop for ImageWindow {
 fn track(image: Option<&ImageWindow>) -> usize {
     let mut told = Instant::now();
     let mut shown_at = current().map(|drag| drag.at);
+    let tracked = TRACKED | current().map_or(0, |drag| 1 << drag.release);
     loop {
         let pool = objc::arc::pool_push();
-        let event = crate::application::tracking_event(TRACKED);
+        let event = crate::application::tracking_event(tracked);
         let fields = crate::nsevent::fields_of(event);
         let finished = match fields {
             Some(fields) => {
-                let at = match fields.window.is_null() {
-                    true => fields.location,
-                    false => crate::window::point_to_screen(fields.window, fields.location),
+                let at = match current() {
+                    Some(drag) if crate::nsevent::outlived_window(event) => drag.at,
+                    _ if fields.window.is_null() => fields.location,
+                    _ => crate::window::point_to_screen(fields.window, fields.location),
                 };
                 let done = follow(fields.kind, fields.key_code, at, fields.modifiers);
                 told = Instant::now();
@@ -508,8 +510,29 @@ fn instance(name: &std::ffi::CStr) -> Id {
     objc::object::create_instance(objc::class::lookup(name).expect("declared in `classes`"), 0)
 }
 
+/// The event type of the release of the button that `event`, which starts a
+/// drag, has down: the button held now when the event is not about one.
+fn release_after(event: Id) -> u64 {
+    match crate::nsevent::kind_of(event) {
+        kind::RIGHT_MOUSE_DOWN | kind::RIGHT_MOUSE_DRAGGED => kind::RIGHT_MOUSE_UP,
+        kind::OTHER_MOUSE_DOWN | kind::OTHER_MOUSE_DRAGGED => kind::OTHER_MOUSE_UP,
+        kind::LEFT_MOUSE_DOWN | kind::LEFT_MOUSE_DRAGGED => kind::LEFT_MOUSE_UP,
+        _ => {
+            let held = crate::event::held_button().unwrap_or(sdl3::mouse::LEFT);
+            crate::button::event_kind(held, false)
+        }
+    }
+}
+
 /// Start a drag at `at` on the screen, with its image's corner at `image_at`.
-fn begin(source: Id, pasteboard: Id, image: Id, at: NSPoint, image_at: NSPoint) -> Drag {
+fn begin(
+    source: Id,
+    pasteboard: Id,
+    image: Id,
+    at: NSPoint,
+    image_at: NSPoint,
+    release: u64,
+) -> Drag {
     static SEQUENCE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(1);
     let drag = Drag {
         info: instance(c"NSDragDestination"),
@@ -522,6 +545,7 @@ fn begin(source: Id, pasteboard: Id, image: Id, at: NSPoint, image_at: NSPoint) 
             y: image_at.y - at.y,
         },
         sequence: SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        release,
         at,
         modifiers: 0,
         destination: std::ptr::null_mut(),
@@ -578,7 +602,14 @@ unsafe extern "C" fn window_drag_image(
         None => crate::window::pointer_location(receiver),
     };
     let on_screen = |point| crate::window::point_to_screen(receiver, point);
-    let drag = begin(source, pasteboard, image, on_screen(pointer), on_screen(at));
+    let drag = begin(
+        source,
+        pasteboard,
+        image,
+        on_screen(pointer),
+        on_screen(at),
+        release_after(event),
+    );
     let shown = ImageWindow::new(&drag);
     let operation = track(shown.as_ref());
     drop(shown);
@@ -724,6 +755,7 @@ unsafe extern "C" fn begin_dragging_session(
         },
         on_screen(pointer),
         on_screen(corner),
+        release_after(event),
     );
     // SAFETY: `-performSelector:withObject:afterDelay:` is
     // `void (id, SEL, SEL, id, NSTimeInterval)`; it retains the session.
@@ -965,7 +997,14 @@ mod tests {
             board
         };
         let start = NSPoint::default();
-        begin(source, board, std::ptr::null_mut(), start, start);
+        begin(
+            source,
+            board,
+            std::ptr::null_mut(),
+            start,
+            start,
+            kind::LEFT_MOUSE_UP,
+        );
         window
     }
 
@@ -1020,6 +1059,79 @@ mod tests {
             assert_eq!(allowed(&current().unwrap()), expected);
         }
         finish(operation::NONE);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn a_click_with_another_button_waits_for_the_drag_to_end() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        drag_over_a_view_taking(CARRIED);
+        let click = [kind::RIGHT_MOUSE_DOWN, kind::RIGHT_MOUSE_UP];
+        for kind in click.into_iter().chain([kind::LEFT_MOUSE_UP]) {
+            crate::application::enqueue_input(crate::nsevent::make(crate::nsevent::Fields {
+                kind,
+                ..Default::default()
+            }));
+        }
+        track(None);
+        let waiting =
+            [(); 3].map(|()| crate::nsevent::kind_of(crate::application::tracking_event(u64::MAX)));
+        assert_eq!(waiting, [click[0], click[1], 0]);
+        finish(operation::NONE);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn a_release_whose_window_is_gone_drops_where_the_drag_was() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        drag_over_a_view_taking(CARRIED);
+        let last = NSPoint { x: 700.0, y: 600.0 };
+        update(|drag| drag.at = last);
+        let window = instance(c"NSWindow");
+        crate::application::enqueue_input(crate::nsevent::make(crate::nsevent::Fields {
+            kind: kind::LEFT_MOUSE_UP,
+            location: INSIDE,
+            window,
+            ..Default::default()
+        }));
+        objc::arc::release(window);
+        track(None);
+        let at = current().unwrap().at;
+        assert_eq!((at.x, at.y), (last.x, last.y));
+        finish(operation::NONE);
+    }
+
+    #[test]
+    fn a_drag_ends_with_the_button_that_started_it() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        let after = |kind| {
+            release_after(crate::nsevent::make(crate::nsevent::Fields {
+                kind,
+                ..Default::default()
+            }))
+        };
+        assert_eq!(after(kind::LEFT_MOUSE_DRAGGED), kind::LEFT_MOUSE_UP);
+        assert_eq!(after(kind::RIGHT_MOUSE_DOWN), kind::RIGHT_MOUSE_UP);
+        assert_eq!(after(kind::OTHER_MOUSE_DRAGGED), kind::OTHER_MOUSE_UP);
+        let none = std::ptr::null_mut();
+        assert_eq!(release_after(none), kind::LEFT_MOUSE_UP);
+        crate::event::note_button(sdl3::mouse::RIGHT, true);
+        assert_eq!(release_after(none), kind::RIGHT_MOUSE_UP);
+        assert_eq!(after(kind::MOUSE_MOVED), kind::RIGHT_MOUSE_UP);
+        assert_eq!(after(kind::LEFT_MOUSE_DOWN), kind::LEFT_MOUSE_UP);
     }
 
     #[test]
