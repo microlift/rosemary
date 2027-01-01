@@ -130,6 +130,13 @@ impl Gpu {
         queue
     }
 
+    /// Put every command buffer committed before this call on the queue, for
+    /// work outside any command buffer which reuses memory they use.
+    pub(crate) fn flush_commits(&self) {
+        self.recorder.wait_for_commits();
+        drop(self.lock_queue());
+    }
+
     /// Test controlled device-wide queue contention while AppKit presents
     /// another window. No guest or production path calls this.
     #[cfg(test)]

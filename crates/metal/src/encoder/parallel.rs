@@ -14,9 +14,9 @@ use super::*;
 pub(crate) struct ParallelEncoder {
     /// The ordinary render encoder that began the pass on the primary command
     /// buffer, and ends it.
-    inner: Id,
+    inner: OwnedObjcRef,
     /// Each sub-encoder's internal command buffer, in creation order.
-    children: Vec<Id>,
+    children: Vec<OwnedObjcRef>,
 }
 
 pub(super) unsafe extern "C" fn new_parallel_encoder(
@@ -31,14 +31,14 @@ pub(super) unsafe extern "C" fn new_parallel_encoder(
     // buffer of its own, so none of it is left to the recorder thread.
     record_here(receiver);
     // SAFETY: `MTLRenderPassDescriptor` is this crate's class.
-    let described = *unsafe { object::body_ref::<RenderPassDescriptor>(descriptor) };
+    let described = unsafe { object::body_ref::<RenderPassDescriptor>(descriptor) };
     // SAFETY: a command buffer of this crate's.
-    described.keep_resources(unsafe { CommandHandle::of(receiver) });
-    let inner = EncoderHandle::vend(receiver, Op::BeginParallel(Box::new(described)));
+    let pass = unsafe { CommandHandle::of(receiver) }.keep_pass(described);
+    let inner = EncoderHandle::vend(receiver, Op::BeginParallel(pass));
     objc::arc::autorelease(object::make(
         c"RosemaryMTLParallelRenderCommandEncoder",
         ParallelEncoder {
-            inner: objc::arc::retain(inner),
+            inner: OwnedObjcRef::retain(inner),
             children: Vec::new(),
         },
     ))
@@ -49,83 +49,71 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a parallel encoder of this crate's.
     let parallel = unsafe { object::body::<ParallelEncoder>(receiver) };
     // SAFETY: the inner encoder is a render encoder of this crate's.
-    let inner = unsafe { EncoderHandle::of(parallel.inner) }.here();
-    let Some((inheritance, area)) = &inner.inheritance else {
-        // The pass never began: every sub-encoder records nothing.
+    let inner = unsafe { EncoderHandle::of(parallel.inner.as_id()) };
+    let Some((encoder, child)) = inner.here(begin_sub_encoder).flatten() else {
+        // The pass never began, or has ended.
         return std::ptr::null_mut();
     };
+    parallel.children.push(child);
+    encoder
+}
+
+/// A sub-encoder of the pass `inner` began, and its internal command buffer.
+fn begin_sub_encoder(inner: &mut Encoder) -> Option<(Id, OwnedObjcRef)> {
+    let (inheritance, area) = inner.inheritance.as_ref()?;
     let parent = inner.command();
     let gpu = parent.gpu;
     let context = match gpu.acquire_secondary() {
         Ok(context) => context,
         Err(reason) => {
             gpu::trace(reason);
-            return std::ptr::null_mut();
+            return None;
         }
     };
-    let command_buffer = context.command_buffer;
-    let area = *area;
+    let context = CommandContext {
+        pool: context.pool,
+        command_buffer: context.command_buffer,
+        fence: vk::Fence::null(),
+    };
+    let mut command = CommandBuffer::new(gpu, Arc::clone(&parent.order), context);
+    command.secondary = true;
+    command.profile = parent.profile.clone();
+    let command_buffer = command.command_buffer;
     if let Err(error) = inheritance.begin_secondary(&gpu.device, command_buffer) {
         gpu::trace(format!(
             "vkBeginCommandBuffer (secondary) failed with {error:?}"
         ));
-        gpu.release_secondary(context);
-        return std::ptr::null_mut();
+        return None;
     }
-    let child = object::make(
+    // SAFETY: the command buffer `inner` is an encoder of.
+    let queue = unsafe { CommandObject::queue(inner.command_buffer) };
+    let child = OwnedObjcRef::from_retained(object::make(
         c"RosemaryMTLCommandBuffer",
-        CommandObject::new(CommandBuffer {
-            gpu,
-            timestamps: vk::QueryPool::null(),
-            queue: parent.queue,
-            pool: context.pool,
-            command_buffer: context.command_buffer,
-            fence: vk::Fence::null(),
-            batches: Vec::new(),
-            waits: Vec::new(),
-            descriptor_pools: Vec::new(),
-            written_sets: Default::default(),
-            hazards: Hazards::default(),
-            retained: Vec::new(),
-            retained_set: AddressSet::default(),
-            arena: UploadArena::default(),
-            snapshots: Vec::new(),
-            surface_writes: Vec::new(),
-            framebuffers: Vec::new(),
-            secondaries: Vec::new(),
-            secondary: true,
-            secondary_closed: false,
-            captures: Vec::new(),
-            completion: Arc::new(CommandCompletion::new()),
-            recording: true,
-            encoder: None,
-            profile: parent.profile.clone(),
-            occlusion: Occlusion::default(),
-        }),
-    );
+        CommandObject::new(queue, command),
+    ));
     let encoder = EncoderHandle::vend(
-        child,
+        child.as_id(),
         Op::Begin {
             kind: Kind::Render,
             concurrent: false,
         },
     );
     // SAFETY: the encoder just made.
-    let sub = unsafe { EncoderHandle::of(encoder) }.here();
-    sub.sub_encoder = true;
-    sub.in_render_pass = true;
-    sub.resolve_mask = inner.resolve_mask;
-    sub.depth_resolve = inner.depth_resolve;
-    sub.visibility = inner.visibility;
-    record_pass_defaults(
-        &gpu.device,
-        command_buffer,
-        area,
-        &mut sub.depth_bias,
-        &mut sub.viewports,
-    );
-    parallel.children.push(child);
-    encoder
+    unsafe { EncoderHandle::of(encoder) }.here(|sub| {
+        sub.sub_encoder = true;
+        sub.in_render_pass = true;
+        sub.resolve_mask = inner.resolve_mask;
+        sub.depth_resolve = inner.depth_resolve;
+        sub.visibility = inner.visibility;
+        record_pass_defaults(
+            &gpu.device,
+            command_buffer,
+            *area,
+            &mut sub.depth_bias,
+            &mut sub.viewports,
+        );
+    });
+    Some((encoder, child))
 }
 
 /// End a sub-encoder's secondary command buffer, once.
@@ -147,59 +135,70 @@ pub(super) fn close_secondary(command: &mut CommandBuffer) {
             "vkEndCommandBuffer (secondary) failed with {error:?}"
         ));
     }
-    command.secondary_closed = true;
 }
 
 /// `-[MTLParallelRenderCommandEncoder endEncoding]`.
-pub(super) unsafe extern "C" fn end_parallel_encoding(receiver: Id, sel: Sel) {
+pub(super) unsafe extern "C" fn end_parallel_encoding(receiver: Id, _sel: Sel) {
     // SAFETY: a parallel encoder of this crate's.
-    let parallel = unsafe { object::body::<ParallelEncoder>(receiver) };
-    // SAFETY: the inner encoder is a render encoder of this crate's.
-    let inner = unsafe { EncoderHandle::of(parallel.inner) }.here();
-    let parent = inner.command();
-    if !parent.recording {
-        // Committed with this encoder still open, which Metal calls an error.
-        // Nothing can be recorded into the parent any more, so each child is
-        // left recording and its own `dealloc` frees what it holds.
-        for child in std::mem::take(&mut parallel.children) {
-            objc::arc::release(child);
-        }
-        inner.in_render_pass = false;
-        return;
+    unsafe { object::body::<ParallelEncoder>(receiver) }.end();
+}
+
+impl ParallelEncoder {
+    fn end(&mut self) {
+        let children = std::mem::take(&mut self.children);
+        // SAFETY: the inner encoder is a render encoder of this crate's.
+        let inner = unsafe { EncoderHandle::of(self.inner.as_id()) };
+        // Committed with this encoder still open, which Metal calls an error,
+        // nothing can be recorded into the parent any more: each child is left
+        // recording, and gives back what it holds as it goes.
+        inner.here(|inner| execute(inner, &children));
+        inner.end();
     }
+}
+
+impl Drop for ParallelEncoder {
+    /// Never ended: end it now, so the pass is closed before the command
+    /// buffer is committed or dropped.
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// Execute what each sub-encoder recorded in the pass `inner` began, and take
+/// over what it holds.
+fn execute(inner: &mut Encoder, children: &[OwnedObjcRef]) {
+    let parent = inner.command();
     // SAFETY: the command buffer the inner encoder was made by.
     let parent_handle = unsafe { CommandHandle::of(inner.command_buffer) };
-    let mut executed = Vec::with_capacity(parallel.children.len());
-    for child in std::mem::take(&mut parallel.children) {
-        // SAFETY: an internal command buffer this encoder made.
-        let command = unsafe { CommandBuffer::of(child) };
-        // SAFETY: as above.
-        let handle = unsafe { CommandHandle::of(child) };
-        if !command.secondary_closed {
-            // A sub-encoder the guest never ended. Metal calls that an error;
-            // its recording so far is kept.
-            close_secondary(command);
-        }
-        if command.recording {
-            command.recording = false;
-            executed.push(command.command_buffer);
-            command.written_sets.clear();
-            parent
-                .descriptor_pools
-                .append(&mut command.descriptor_pools);
-            parent.snapshots.append(&mut command.snapshots);
-            parent.arena.adopt(&mut command.arena);
-            parent.arena.adopt(&mut handle.arena);
-            parent_handle.kept.append(&mut handle.kept);
-            parent.occlusion.adopt(&mut command.occlusion);
-            command.retained_set.clear();
-            parent.retained.append(&mut command.retained);
-            parent.secondaries.push(gpu::SecondaryContext {
-                pool: command.pool,
-                command_buffer: command.command_buffer,
-            });
-        }
-        objc::arc::release(child);
+    let mut executed = Vec::with_capacity(children.len());
+    for child in children {
+        // A sub-encoder the guest never ended. Metal calls that an error; its
+        // recording so far is kept.
+        run(child.as_id(), std::iter::once(Op::End));
+        // SAFETY: an internal command buffer this encoder made, whose
+        // sub-encoder has ended.
+        let (command, handle) = unsafe {
+            (
+                CommandBuffer::of(child.as_id()),
+                CommandHandle::of(child.as_id()),
+            )
+        };
+        command.recording = false;
+        handle.close();
+        executed.push(command.command_buffer);
+        parent
+            .descriptor_pools
+            .append(&mut command.descriptor_pools);
+        parent.snapshots.append(&mut command.snapshots);
+        parent.arena.adopt(&mut command.arena);
+        parent.arena.adopt(&mut handle.arena);
+        parent.occlusion.adopt(&mut command.occlusion);
+        parent.retained.append(&mut command.retained);
+        parent_handle.kept.append(&mut handle.kept);
+        parent.secondaries.push(gpu::SecondaryContext {
+            pool: command.pool,
+            command_buffer: command.command_buffer,
+        });
     }
     if inner.in_render_pass && !executed.is_empty() {
         // SAFETY: recording into the primary, inside the pass it began for
@@ -211,21 +210,11 @@ pub(super) unsafe extern "C" fn end_parallel_encoding(receiver: Id, sel: Sel) {
                 .cmd_execute_commands(parent.command_buffer, &executed)
         };
     }
-    // SAFETY: the inner encoder is a render encoder of this crate's.
-    unsafe { end_encoding(parallel.inner, sel) };
 }
 
-pub(super) unsafe extern "C" fn parallel_dealloc(receiver: Id, sel: Sel) {
-    // SAFETY: a parallel encoder of this crate's.
-    let parallel = unsafe { object::body::<ParallelEncoder>(receiver) };
-    if !parallel.children.is_empty() {
-        // Never ended: end it now, so the pass is closed before the command
-        // buffer is committed or dropped.
-        unsafe { end_parallel_encoding(receiver, sel) };
-    }
-    objc::arc::release(std::mem::replace(&mut parallel.inner, std::ptr::null_mut()));
+pub(super) unsafe extern "C" fn parallel_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: the body was established by `object::make` and is not read again.
-    unsafe { std::ptr::drop_in_place(parallel as *mut ParallelEncoder) };
+    unsafe { std::ptr::drop_in_place(object::body_ptr::<ParallelEncoder>(receiver)) };
     objc::arc::finalize(receiver);
 }
 

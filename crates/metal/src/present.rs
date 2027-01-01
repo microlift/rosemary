@@ -691,15 +691,23 @@ unsafe extern "C" fn drawable_layer(receiver: Id, _sel: Sel) -> Id {
     unsafe { object::body::<Drawable>(receiver) }.layer
 }
 
+/// Present a submitted drawable behind the work committed before the call,
+/// which may not have left the recorder.
+fn present_in_order(drawable: Id) {
+    // SAFETY: `submit` found it in the cache, so it is this crate's.
+    let gpu = unsafe { object::body_ref::<Drawable>(drawable) }.gpu;
+    gpu.recorder.present(drawable);
+}
+
 unsafe extern "C" fn drawable_present(receiver: Id, _sel: Sel) {
     if submit(receiver) {
-        enqueue(objc::arc::retain(receiver));
+        present_in_order(receiver);
     }
 }
 
 unsafe extern "C" fn drawable_present_at_time(receiver: Id, _sel: Sel, time: f64) {
     if submit_timed(receiver, Timing::At(time)) {
-        enqueue(objc::arc::retain(receiver));
+        present_in_order(receiver);
     }
 }
 
@@ -709,7 +717,7 @@ unsafe extern "C" fn drawable_present_after_minimum_duration(
     duration: f64,
 ) {
     if submit_timed(receiver, Timing::AfterMinimumDuration(duration)) {
-        enqueue(objc::arc::retain(receiver));
+        present_in_order(receiver);
     }
 }
 

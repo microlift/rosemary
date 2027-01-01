@@ -232,10 +232,10 @@ impl Encoder {
         };
         let label = match self.kind {
             // SAFETY: only pipeline states of this crate's are ever bound.
-            Kind::Render => unsafe { object::body::<RenderPipeline>(self.render_pipeline) }
+            Kind::Render => unsafe { object::body_ref::<RenderPipeline>(self.render_pipeline) }
                 .profile_label
                 .as_ref(),
-            Kind::Compute => unsafe { object::body::<ComputePipeline>(self.compute_pipeline) }
+            Kind::Compute => unsafe { object::body_ref::<ComputePipeline>(self.compute_pipeline) }
                 .profile_label
                 .as_ref(),
             Kind::Blit => None,
@@ -595,7 +595,7 @@ impl Encoder {
                         (null_sampler.as_raw(), 0, 0)
                     } else {
                         // SAFETY: only a sampler state of this crate's is bound.
-                        let sampler = unsafe { object::body::<SamplerState>(bound) };
+                        let sampler = unsafe { object::body_ref::<SamplerState>(bound) };
                         use vk::Handle;
                         (sampler.sampler.as_raw(), 0, 0)
                     }
@@ -989,7 +989,7 @@ impl Encoder {
             DepthStencilState::default()
         } else {
             // SAFETY: only a depth/stencil state of this crate's is bound.
-            *unsafe { object::body::<DepthStencilState>(self.depth_state) }
+            *unsafe { object::body_ref::<DepthStencilState>(self.depth_state) }
         };
         let key = RenderVariantKey {
             topology: primitive,
@@ -1034,7 +1034,7 @@ impl Encoder {
             return None;
         }
         // SAFETY: only a render pipeline state of this crate's is ever bound.
-        let state = unsafe { object::body::<RenderPipeline>(self.render_pipeline) };
+        let state = unsafe { object::body_ref::<RenderPipeline>(self.render_pipeline) };
         self.writes_elsewhere |= state.writes_resources;
         if !state.supports_base_instance(base_instance) {
             gpu::trace_once(

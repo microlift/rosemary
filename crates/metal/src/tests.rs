@@ -30,6 +30,7 @@ mod half_fallback;
 mod nonshared_events;
 mod pipeline_buffers;
 mod queue_order;
+mod recorder;
 mod short_fallback;
 mod source_constants;
 mod surfaces;

@@ -365,6 +365,8 @@ unsafe extern "C" fn heap_place_buffer(
         return std::ptr::null_mut();
     }
     let options = (options & !0x3ff) | heap.descriptor.resource_options();
+    // Filling it must not overtake committed work on what was there before.
+    heap.gpu.flush_commits();
     let inner = match heap
         .gpu
         .create_placed_buffer(length, Arc::clone(placement), offset)
@@ -403,6 +405,8 @@ unsafe extern "C" fn heap_place_texture(
     // SAFETY: `MTLTextureDescriptor` is this crate's class.
     let mut descriptor = *unsafe { object::body::<TextureDescriptor>(descriptor) };
     descriptor.storage_mode = heap.descriptor.storage_mode;
+    // Nor may laying it out, as for a buffer.
+    heap.gpu.flush_commits();
     let texture =
         texture::new_texture_in(heap.gpu, descriptor, Some((Arc::clone(placement), offset)));
     if !texture.is_null() {

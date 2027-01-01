@@ -14,7 +14,7 @@ pub(super) unsafe extern "C" fn set_purgeable_state(_receiver: Id, _sel: Sel, _s
 
 unsafe extern "C" fn buffer_device(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a buffer of this crate's.
-    crate::device_of_gpu(unsafe { object::body::<Buffer>(receiver) }.gpu)
+    crate::device_of_gpu(unsafe { object::body_ref::<Buffer>(receiver) }.gpu)
 }
 
 unsafe extern "C" fn texture_device(receiver: Id, _sel: Sel) -> Id {
@@ -24,12 +24,12 @@ unsafe extern "C" fn texture_device(receiver: Id, _sel: Sel) -> Id {
 
 pub(super) unsafe extern "C" fn buffer_allocated_size(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: a buffer of this crate's.
-    unsafe { object::body::<Buffer>(receiver) }.inner.length
+    unsafe { object::body_ref::<Buffer>(receiver) }.inner.length
 }
 
 pub(super) unsafe extern "C" fn buffer_resource_options(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: a buffer of this crate's.
-    unsafe { object::body::<Buffer>(receiver) }.options
+    unsafe { object::body_ref::<Buffer>(receiver) }.options
 }
 
 pub(super) unsafe extern "C" fn texture_allocated_size(receiver: Id, _sel: Sel) -> u64 {

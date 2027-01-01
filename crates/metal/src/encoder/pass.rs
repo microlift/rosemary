@@ -72,7 +72,7 @@ pub(super) fn record_depth_stencil_bridge(
     let buffer = if bridge.staging == vk::Buffer::null() {
         let staging = command.gpu.create_staging_buffer(length)?;
         let buffer = staging.buffer;
-        command.arena.staging.push(staging);
+        command.arena.hold(staging);
         bridge.staging = buffer;
         buffer
     } else {
@@ -166,7 +166,8 @@ pub(super) fn record_depth_stencil_bridge(
 
 pub(crate) const RENDER_TARGETS: usize = 8;
 
-#[derive(Clone, Copy)]
+/// Holds references to its textures, its visibility buffer and its attachment
+/// objects, which its `-dealloc` gives up.
 pub(crate) struct RenderPassDescriptor {
     pub colors: [AttachmentDescriptor; RENDER_TARGETS],
     pub depth: AttachmentDescriptor,
@@ -658,11 +659,11 @@ struct Attachments {
     /// The smallest attachment extent, which is the pass's own.
     width: u32,
     height: u32,
-    /// The textures the pass reads or writes, retained for its lifetime.
+    /// The textures the pass reads or writes. The command buffer keeps the
+    /// guest's.
     textures: Vec<Id>,
-    /// Fresh private textures whose creating references are transferred to
-    /// the command after it retains them.
-    owned_textures: Vec<Id>,
+    /// The fresh private textures among them, for the command to hold.
+    owned_textures: Vec<OwnedObjcRef>,
 }
 
 /// Record the sample count one attachment brings to a pass.
@@ -894,6 +895,7 @@ fn gather_attachments(
             depth_extent.0,
             depth_extent.1,
         )?;
+        owned_textures.push(OwnedObjcRef::from_retained(combined));
         // SAFETY: the texture this function just made.
         let image = unsafe { object::body_ref::<Texture>(combined) }.image.image;
         bridges.extend([
@@ -923,7 +925,6 @@ fn gather_attachments(
             },
         ]);
         textures.push(combined);
-        owned_textures.push(combined);
         Some(combined)
     } else {
         None
@@ -1238,9 +1239,6 @@ pub(crate) fn begin_render_pass(
         owned_textures,
     } = attachments;
     if views.is_empty() {
-        for texture in owned_textures {
-            objc::arc::release(texture);
-        }
         gpu::trace("renderCommandEncoderWithDescriptor: has no attachments");
         return;
     }
@@ -1256,9 +1254,6 @@ pub(crate) fn begin_render_pass(
     let target = match PassTarget::new(gpu, &key, attachment_views, width, height) {
         Ok(target) => target,
         Err(reason) => {
-            for texture in owned_textures {
-                objc::arc::release(texture);
-            }
             return gpu::trace(reason);
         }
     };
@@ -1271,12 +1266,9 @@ pub(crate) fn begin_render_pass(
             .push((image.image, gpu::aspect_of(image.format)));
         // Memory another resource may share is not ordered by its image.
         encoder.writes_elsewhere |= hazards::tracked_image(texture).is_none();
-        command.retain(texture);
         command.note_surface_write(texture);
     }
-    for texture in owned_textures {
-        objc::arc::release(texture);
-    }
+    command.retained.extend(owned_textures);
     // Sub-encoders record into command buffers of their own, query results
     // land in a buffer, and a resolve copy writes through a transfer: each
     // reaches memory other than through the attachments.
@@ -1922,22 +1914,10 @@ pub(super) unsafe extern "C" fn new_render_encoder(receiver: Id, _sel: Sel, desc
         return std::ptr::null_mut();
     }
     // SAFETY: `MTLRenderPassDescriptor` is this crate's class.
-    let described = *unsafe { object::body_ref::<RenderPassDescriptor>(descriptor) };
+    let described = unsafe { object::body_ref::<RenderPassDescriptor>(descriptor) };
     // SAFETY: a command buffer of this crate's.
-    described.keep_resources(unsafe { CommandHandle::of(receiver) });
-    EncoderHandle::vend(receiver, Op::BeginRender(Box::new(described)))
-}
-
-impl RenderPassDescriptor {
-    /// Keep what a pass over this descriptor uses for as long as `command`
-    /// does, whatever the guest does with the descriptor next.
-    pub(super) fn keep_resources(&self, command: &mut CommandHandle) {
-        for attachment in self.colors.iter().chain([&self.depth, &self.stencil]) {
-            command.keep(attachment.texture);
-            command.keep(attachment.resolve_texture);
-        }
-        command.keep(self.visibility_result_buffer);
-    }
+    let pass = unsafe { CommandHandle::of(receiver) }.keep_pass(described);
+    EncoderHandle::vend(receiver, Op::BeginRender(pass))
 }
 
 #[cfg(test)]

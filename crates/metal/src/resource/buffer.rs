@@ -307,17 +307,19 @@ impl Buffer {
 
 pub(super) unsafe extern "C" fn buffer_contents(receiver: Id, _sel: Sel) -> *mut u8 {
     // SAFETY: a buffer of this crate's.
-    unsafe { object::body::<Buffer>(receiver) }.inner.contents
+    unsafe { object::body_ref::<Buffer>(receiver) }
+        .inner
+        .contents
 }
 
 pub(super) unsafe extern "C" fn buffer_length(receiver: Id, _sel: Sel) -> usize {
     // SAFETY: a buffer of this crate's.
-    unsafe { object::body::<Buffer>(receiver) }.inner.length as usize
+    unsafe { object::body_ref::<Buffer>(receiver) }.inner.length as usize
 }
 
 pub(super) unsafe extern "C" fn buffer_storage_mode(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: a buffer of this crate's.
-    storage_mode(unsafe { object::body::<Buffer>(receiver) }.options)
+    storage_mode(unsafe { object::body_ref::<Buffer>(receiver) }.options)
 }
 
 /// `-[MTLBuffer dealloc]`.

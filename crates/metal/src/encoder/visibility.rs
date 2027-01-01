@@ -185,7 +185,7 @@ fn set_mode(encoder: &mut Encoder, mode: u64, offset: u64) {
         );
     };
     // SAFETY: only a buffer of this crate's is a visibility result buffer.
-    let length = unsafe { object::body::<Buffer>(target.buffer) }
+    let length = unsafe { object::body_ref::<Buffer>(target.buffer) }
         .inner
         .length;
     if !offset.is_multiple_of(RESULT_SIZE) || offset.saturating_add(RESULT_SIZE) > length {
@@ -261,19 +261,12 @@ fn record_resolve(
     let results_size = segments.len() as u64 * RESULT_SIZE;
     // Not zeroed: a query copy below writes every result. Results past one
     // upload chunk need dedicated staging, retained until the work retires.
-    let (results, results_offset) = if results_size <= gpu::UPLOAD_CHUNK {
-        let (results, results_offset, _) = command
-            .reserve(results_size)
-            .ok_or("no upload space for the query results")?;
-        (results, results_offset)
-    } else {
-        let staging = gpu.create_staging_buffer(results_size)?;
-        let found = (staging.buffer, 0);
-        command.arena.staging.push(staging);
-        found
-    };
+    let (results, results_offset, _) = command
+        .arena
+        .reserve_any(results_size)
+        .ok_or("no upload space for the query results")?;
     // SAFETY: a buffer of this crate's, retained when the pass began.
-    let visibility = unsafe { object::body::<Buffer>(target.buffer) }.device_buffer();
+    let visibility = unsafe { object::body_ref::<Buffer>(target.buffer) }.device_buffer();
 
     // One plan entry is three words, so one upload chunk holds at most
     // `UPLOAD_CHUNK / 12` offsets. Prepare every upload and descriptor set

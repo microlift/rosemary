@@ -1194,7 +1194,7 @@ pub(super) unsafe extern "C" fn buffer_new_texture(
     }
     // SAFETY: a buffer of this crate's, and `MTLTextureDescriptor` is this
     // crate's class.
-    let buffer = unsafe { object::body::<Buffer>(receiver) };
+    let buffer = unsafe { object::body_ref::<Buffer>(receiver) };
     let descriptor = *unsafe { object::body::<TextureDescriptor>(descriptor) };
     if descriptor.texture_type != MTL_TEXTURE_TYPE_TEXTURE_BUFFER {
         gpu::trace(

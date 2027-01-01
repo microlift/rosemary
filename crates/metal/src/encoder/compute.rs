@@ -49,10 +49,10 @@ pub(super) unsafe extern "C" fn dispatch_threadgroups_indirect(
     }
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(indirect);
+    let indirect = encoder.keep(indirect);
     encoder.call(move |encoder| {
         // SAFETY: only a buffer of this crate's is ever passed.
-        let buffer = unsafe { object::body_ref::<Buffer>(indirect) }.device_buffer();
+        let buffer = unsafe { object::body_ref::<Buffer>(indirect.id()) }.device_buffer();
         dispatch(encoder, per_group, Groups::Indirect(buffer, offset));
     });
 }
@@ -69,7 +69,7 @@ fn dispatch(encoder: &mut Encoder, per_group: MtlSize, groups: Groups) {
         return;
     }
     // SAFETY: only a compute pipeline state of this crate's is ever bound.
-    let state = unsafe { object::body::<ComputePipeline>(encoder.compute_pipeline) };
+    let state = unsafe { object::body_ref::<ComputePipeline>(encoder.compute_pipeline) };
     let size = [
         per_group.width.max(1) as u32,
         per_group.height.max(1) as u32,

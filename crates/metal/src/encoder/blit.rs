@@ -70,8 +70,8 @@ fn linear_bytes(
 pub(super) unsafe extern "C" fn synchronize_resource(receiver: Id, _sel: Sel, resource: Id) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(resource);
-    encoder.call(move |encoder| record_synchronize_resource(encoder, resource));
+    let resource = encoder.keep(resource);
+    encoder.call(move |encoder| record_synchronize_resource(encoder, resource.id()));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -81,7 +81,7 @@ fn record_synchronize_resource(encoder: &mut Encoder, resource: Id) {
     }
     let command = encoder.command();
     // SAFETY: a buffer of this crate's, checked above.
-    let buffer = unsafe { object::body::<Buffer>(resource) };
+    let buffer = unsafe { object::body_ref::<Buffer>(resource) };
     let Some((device, length)) = buffer.device_copy() else {
         return;
     };
@@ -114,14 +114,14 @@ pub(super) unsafe extern "C" fn copy_buffer_to_buffer(
 ) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(source);
-    encoder.keep(destination);
+    let source = encoder.keep(source);
+    let destination = encoder.keep(destination);
     encoder.call(move |encoder| {
         record_copy_buffer_to_buffer(
             encoder,
-            source,
+            source.id(),
             source_offset,
-            destination,
+            destination.id(),
             destination_offset,
             size,
         )
@@ -144,8 +144,8 @@ fn record_copy_buffer_to_buffer(
     // SAFETY: only buffers of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
-            object::body::<Buffer>(source),
-            object::body::<Buffer>(destination),
+            object::body_ref::<Buffer>(source),
+            object::body_ref::<Buffer>(destination),
         )
     };
     if !holds(from, source_offset, size) || !holds(to, destination_offset, size) {
@@ -192,14 +192,14 @@ pub(super) unsafe extern "C" fn fill_buffer(
     }
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(destination);
-    encoder.call(move |encoder| record_fill_buffer(encoder, destination, range, value));
+    let destination = encoder.keep(destination);
+    encoder.call(move |encoder| record_fill_buffer(encoder, destination.id(), range, value));
 }
 
 fn record_fill_buffer(encoder: &mut Encoder, destination: Id, range: NsRange, value: u8) {
     let command = encoder.command();
     // SAFETY: only buffers of this crate's reach a blit encoder.
-    let buffer = unsafe { object::body::<Buffer>(destination) };
+    let buffer = unsafe { object::body_ref::<Buffer>(destination) };
     let (offset, size) = (range.location, range.length);
     // macOS asks for multiples of four, as Vulkan does.
     if !holds(buffer, offset, size) || !(offset | size).is_multiple_of(4) {
@@ -288,17 +288,17 @@ pub(super) unsafe extern "C" fn copy_buffer_to_texture_options(
 ) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(source);
-    encoder.keep(destination);
+    let source = encoder.keep(source);
+    let destination = encoder.keep(destination);
     encoder.call(move |encoder| {
         record_copy_buffer_to_texture_options(
             encoder,
-            source,
+            source.id(),
             source_offset,
             bytes_per_row,
             bytes_per_image,
             size,
-            destination,
+            destination.id(),
             slice,
             level,
             origin,
@@ -328,7 +328,7 @@ fn record_copy_buffer_to_texture_options(
     // SAFETY: only resources of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
-            object::body::<Buffer>(source),
+            object::body_ref::<Buffer>(source),
             object::body_ref::<Texture>(destination),
         )
     };
@@ -452,17 +452,17 @@ pub(super) unsafe extern "C" fn copy_texture_to_buffer_options(
 ) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(source);
-    encoder.keep(destination);
+    let source = encoder.keep(source);
+    let destination = encoder.keep(destination);
     encoder.call(move |encoder| {
         record_copy_texture_to_buffer_options(
             encoder,
-            source,
+            source.id(),
             slice,
             level,
             origin,
             size,
-            destination,
+            destination.id(),
             destination_offset,
             bytes_per_row,
             bytes_per_image,
@@ -493,7 +493,7 @@ fn record_copy_texture_to_buffer_options(
     let (from, to) = unsafe {
         (
             object::body_ref::<Texture>(source),
-            object::body::<Buffer>(destination),
+            object::body_ref::<Buffer>(destination),
         )
     };
     if from.is_texture_buffer() {
@@ -583,17 +583,17 @@ pub(super) unsafe extern "C" fn copy_texture_to_texture(
 ) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(source);
-    encoder.keep(destination);
+    let source = encoder.keep(source);
+    let destination = encoder.keep(destination);
     encoder.call(move |encoder| {
         record_copy_texture_to_texture(
             encoder,
-            source,
+            source.id(),
             source_slice,
             source_level,
             source_origin,
             size,
-            destination,
+            destination.id(),
             destination_slice,
             destination_level,
             destination_origin,
@@ -717,8 +717,8 @@ fn record_copy_texture_to_texture(
 pub(super) unsafe extern "C" fn generate_mipmaps(receiver: Id, _sel: Sel, texture: Id) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(texture);
-    encoder.call(move |encoder| record_generate_mipmaps(encoder, texture));
+    let texture = encoder.keep(texture);
+    encoder.call(move |encoder| record_generate_mipmaps(encoder, texture.id()));
 }
 
 #[allow(clippy::too_many_arguments)]

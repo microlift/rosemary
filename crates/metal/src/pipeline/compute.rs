@@ -112,16 +112,16 @@ impl ComputePipeline {
 
 pub(super) unsafe extern "C" fn compute_pipeline_device(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a compute pipeline state of this crate's.
-    unsafe { object::body::<ComputePipeline>(receiver) }.device
+    unsafe { object::body_ref::<ComputePipeline>(receiver) }.device
 }
 
 pub(super) unsafe extern "C" fn compute_pipeline_thread_width(receiver: Id, _sel: Sel) -> u64 {
-    let state = unsafe { object::body::<ComputePipeline>(receiver) };
+    let state = unsafe { object::body_ref::<ComputePipeline>(receiver) };
     u64::from(state.gpu.limits.max_compute_work_group_invocations.min(32))
 }
 
 pub(super) unsafe extern "C" fn compute_pipeline_max_threads(receiver: Id, _sel: Sel) -> u64 {
-    let state = unsafe { object::body::<ComputePipeline>(receiver) };
+    let state = unsafe { object::body_ref::<ComputePipeline>(receiver) };
     u64::from(state.max_total_threads)
 }
 

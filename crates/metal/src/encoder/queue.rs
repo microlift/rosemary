@@ -1,50 +1,55 @@
 use super::*;
 
-pub(super) struct PendingCommand {
+/// A place in a queue's order, which holds its command buffer until the
+/// command buffer's submission does.
+struct PendingCommand {
     object: OwnedObjcRef,
     commit: Option<gpu::Commit>,
 }
 
-impl CommandQueue {
+/// The order a queue's command buffers reach the device in. Shared by the
+/// queue and its command buffers, so that the recorder needs neither object.
+pub(super) struct CommitOrder {
+    gpu: &'static Gpu,
+    pending: Mutex<std::collections::VecDeque<PendingCommand>>,
+}
+
+impl CommitOrder {
     /// Publish only the committed prefix, preserving reservations across threads.
-    pub(super) fn submit_ready(&self, command: Id, commit: Option<gpu::Commit>) {
-        let mut released = Vec::new();
-        {
-            let mut pending = self.pending.lock().expect("Metal command queue");
-            let index = pending
-                .iter()
-                .position(|entry| entry.object.as_id() == command)
-                .expect("a committed buffer was enqueued");
-            match commit {
-                Some(commit) => pending[index].commit = Some(commit),
-                // A failed recording must not strand later reservations.
-                None => released.push(pending.remove(index).unwrap().object),
-            }
-            while pending.front().is_some_and(|entry| entry.commit.is_some()) {
-                let entry = pending.pop_front().unwrap();
-                // Keep the queue locked until GPU submission order is reserved.
-                self.gpu.commit(entry.commit.unwrap());
-                released.push(entry.object);
-            }
+    pub(super) fn submit_ready(&self, command: Id, commit: gpu::Commit) {
+        let mut pending = self.pending.lock().expect("Metal command queue");
+        pending
+            .iter_mut()
+            .find(|entry| entry.object.as_id() == command)
+            .expect("a committed buffer was enqueued")
+            .commit = Some(commit);
+        while let Some(entry) = pending.pop_front_if(|entry| entry.commit.is_some()) {
+            // Before the commit, whose submission holds another reference, so
+            // that this one is never the last.
+            drop(entry.object);
+            // Keep the queue locked until GPU submission order is reserved.
+            self.gpu.commit(entry.commit.expect("checked above"));
         }
-        // Releasing a command buffer can run guest code.
-        drop(released);
     }
 }
 
 pub(super) unsafe extern "C" fn enqueue(receiver: Id, _sel: Sel) {
     // SAFETY: a live command buffer and the queue it retains.
-    let command = unsafe { CommandHandle::of(receiver) };
-    if command.completion.get() != 0 {
+    let (completion, queue) = unsafe {
+        (
+            CommandObject::completion(receiver),
+            object::body_ref::<CommandQueue>(CommandObject::queue(receiver)),
+        )
+    };
+    if completion.get() != COMMAND_BUFFER_NOT_ENQUEUED {
         return;
     }
-    let queue = unsafe { object::body_ref::<CommandQueue>(command.queue) };
-    let mut pending = queue.pending.lock().expect("Metal command queue");
+    let mut pending = queue.order.pending.lock().expect("Metal command queue");
     pending.push_back(PendingCommand {
         object: OwnedObjcRef::retain(receiver),
         commit: None,
     });
-    command.completion.set(1); // MTLCommandBufferStatusEnqueued
+    completion.set(COMMAND_BUFFER_ENQUEUED);
 }
 
 pub(crate) fn new_command_queue(gpu: &'static Gpu, device: Id) -> Id {
@@ -52,25 +57,28 @@ pub(crate) fn new_command_queue(gpu: &'static Gpu, device: Id) -> Id {
         c"RosemaryMTLCommandQueue",
         CommandQueue {
             gpu,
-            device: objc::arc::retain(device),
-            pending: Mutex::default(),
+            device: OwnedObjcRef::retain(device),
+            order: Arc::new(CommitOrder {
+                gpu,
+                pending: Mutex::default(),
+            }),
         },
     )
 }
 
 /// `-[MTLCommandQueue dealloc]`.
 pub(super) unsafe extern "C" fn queue_dealloc(receiver: Id, _sel: Sel) {
-    // SAFETY: a command queue of this crate's.
-    let queue = unsafe { object::body::<CommandQueue>(receiver) };
-    objc::arc::release(std::mem::replace(&mut queue.device, std::ptr::null_mut()));
-    // SAFETY: its command buffers no longer retain this queue.
-    unsafe { std::ptr::drop_in_place(queue as *mut CommandQueue) };
+    // SAFETY: its command buffers no longer retain this queue, and the body is
+    // not read again.
+    unsafe { std::ptr::drop_in_place(object::body_ptr::<CommandQueue>(receiver)) };
     objc::arc::finalize(receiver);
 }
 
 pub(super) unsafe extern "C" fn queue_device(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a command queue of this crate's.
-    unsafe { object::body_ref::<CommandQueue>(receiver) }.device
+    unsafe { object::body_ref::<CommandQueue>(receiver) }
+        .device
+        .as_id()
 }
 
 /// `MTLCommandQueueDescriptor`.
