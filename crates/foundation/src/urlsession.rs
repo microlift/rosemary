@@ -196,6 +196,89 @@ pub fn http_response(url: &str, status: u16, headers: Vec<(String, String)>) -> 
     ))
 }
 
+impl Response {
+    /// A response to something other than HTTP, which has a type and a length
+    /// but neither a status nor headers. `expected_length` is negative where
+    /// the length is not known.
+    fn plain(url: &str, mime_type: &str, expected_length: i64, encoding: &str) -> Response {
+        let mut headers = Vec::new();
+        if !mime_type.is_empty() {
+            let content_type = match encoding.is_empty() {
+                true => mime_type.to_string(),
+                false => format!("{mime_type}; charset={encoding}"),
+            };
+            headers.push(("Content-Type".to_string(), content_type));
+        }
+        if expected_length >= 0 {
+            headers.push(("Content-Length".to_string(), expected_length.to_string()));
+        }
+        Response {
+            url: url.to_string(),
+            status: 0,
+            headers,
+        }
+    }
+}
+
+/// A new autoreleased response, as [`http_response`], that is not an HTTP one.
+pub fn plain_response(url: &str, mime_type: &str, expected_length: i64, encoding: &str) -> Id {
+    response_class();
+    let class = objc::class::lookup(c"NSURLResponse").expect("registered by `response_class`");
+    objc::arc::autorelease(make(
+        class,
+        Response::plain(url, mime_type, expected_length, encoding),
+    ))
+}
+
+/// `-[NSURLResponse initWithURL:MIMEType:expectedContentLength:textEncodingName:]`.
+unsafe extern "C" fn init_plain_response(
+    receiver: Id,
+    _sel: Sel,
+    url: Id,
+    mime_type: Id,
+    expected_length: i64,
+    encoding: Id,
+) -> Id {
+    // SAFETY: an `NSURL` and two strings, or nil for any, and an instance of a
+    // response class, allocated and still empty.
+    unsafe {
+        let url = crate::url::text_of(url).unwrap_or_default();
+        let text = |string| String::from_utf8_lossy(&crate::string::bytes(string)).into_owned();
+        let response = Response::plain(&url, &text(mime_type), expected_length, &text(encoding));
+        crate::boxed::fill(receiver, response);
+    }
+    receiver
+}
+
+/// `-[NSHTTPURLResponse initWithURL:statusCode:HTTPVersion:headerFields:]`.
+unsafe extern "C" fn init_http_response(
+    receiver: Id,
+    _sel: Sel,
+    url: Id,
+    status: isize,
+    _version: Id,
+    fields: Id,
+) -> Id {
+    // SAFETY: an `NSURL` and a dictionary of strings, or nil for either, and an
+    // instance of the class, allocated and still empty.
+    unsafe {
+        let text = |string: CFTypeRef| {
+            String::from_utf8_lossy(&crate::string::bytes(string as Id)).into_owned()
+        };
+        let response = Response {
+            url: crate::url::text_of(url).unwrap_or_default(),
+            status: u16::try_from(status).unwrap_or_default(),
+            headers: crate::pairs_of(fields)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, value)| (text(name), text(value)))
+                .collect(),
+        };
+        crate::boxed::fill(receiver, response);
+    }
+    receiver
+}
+
 unsafe extern "C" fn set_url(receiver: Id, _sel: Sel, url: Id) {
     // SAFETY: an `NSURL`, or nil.
     let Some(text) = (unsafe { crate::url::text_of(url) }) else {
@@ -1634,12 +1717,14 @@ pub(crate) fn install() {
     let base = objc::class::lookup(c"NSURLResponse").expect("registered by `response_class`");
     methods!(base, {
         "URL" => response_url, c"@16@0:8";
+        "initWithURL:MIMEType:expectedContentLength:textEncodingName:" => init_plain_response, c"@48@0:8@16@24q32@40";
         "MIMEType" => mime_type, c"@16@0:8";
         "suggestedFilename" => suggested_filename_of, c"@16@0:8";
         "textEncodingName" => text_encoding_name, c"@16@0:8";
         "expectedContentLength" => expected_content_length, c"q16@0:8";
     });
     methods!(response, {
+        "initWithURL:statusCode:HTTPVersion:headerFields:" => init_http_response, c"@48@0:8@16q24@32@40";
         "statusCode" => status_code, c"q16@0:8";
         "allHeaderFields" => all_header_fields, c"@16@0:8";
     });
@@ -1717,6 +1802,33 @@ mod tests {
             suggested_filename(&[], "https://host.example/"),
             "host.example"
         );
+    }
+
+    #[test]
+    fn a_plain_response_has_the_type_length_and_encoding_it_was_made_with() {
+        crate::bootstrap();
+        let url = corefoundation::url::new("app://host/index.html") as Id;
+        let string = |text| objc::arc::autorelease(crate::string::from_str(text));
+        let class = objc::class::lookup(c"NSURLResponse").expect("registered");
+        let response = objc::object::create_instance(class, 0);
+        let none = std::ptr::null();
+        // SAFETY: an empty instance, sent the methods it is installed with.
+        unsafe {
+            init_plain_response(
+                response,
+                none,
+                url,
+                string("text/html"),
+                12,
+                string("utf-8"),
+            );
+            let text = |id| String::from_utf8_lossy(&crate::string::bytes(id)).into_owned();
+            assert_eq!(text(mime_type(response, none)), "text/html");
+            assert_eq!(text(text_encoding_name(response, none)), "utf-8");
+            assert_eq!(expected_content_length(response, none), 12);
+        }
+        objc::arc::release(response);
+        objc::arc::release(url);
     }
 
     /// A request built the way a guest builds one, run the way

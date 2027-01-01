@@ -92,6 +92,9 @@ fn cookie_manager(engine: &Engine) -> Ptr {
     unsafe { (engine.api.webkit_network_session_get_cookie_manager)(engine.session as Ptr) }
 }
 
+/// `NSHTTPCookieSameSitePolicy`'s values, each at its `SoupSameSitePolicy`.
+const SAME_SITE_POLICIES: [&str; 3] = ["none", "lax", "strict"];
+
 /// The `NSHTTPCookie` for a libsoup cookie.
 ///
 /// # Safety
@@ -99,13 +102,15 @@ fn cookie_manager(engine: &Engine) -> Ptr {
 /// `cookie` must be a live `SoupCookie`.
 unsafe fn cookie_object(api: &gtk::Api, cookie: Ptr) -> Id {
     // SAFETY: the caller's obligation; each getter returns a string the cookie owns.
-    let (name, value, domain, path, secure, expires) = unsafe {
+    let (name, value, domain, path, secure, http_only, same_site, expires) = unsafe {
         (
             gtk::text((api.soup_cookie_get_name)(cookie)),
             gtk::text((api.soup_cookie_get_value)(cookie)),
             gtk::text((api.soup_cookie_get_domain)(cookie)),
             gtk::text((api.soup_cookie_get_path)(cookie)),
             (api.soup_cookie_get_secure)(cookie) != 0,
+            (api.soup_cookie_get_http_only)(cookie) != 0,
+            (api.soup_cookie_get_same_site_policy)(cookie) as usize,
             (api.soup_cookie_get_expires)(cookie),
         )
     };
@@ -117,6 +122,12 @@ unsafe fn cookie_object(api: &gtk::Api, cookie: Ptr) -> Id {
     ]
     .into_iter()
     .chain(secure.then_some(("NSHTTPCookieSecure", "TRUE")))
+    .chain(http_only.then_some(("HttpOnly", "TRUE")))
+    .chain(
+        SAME_SITE_POLICIES
+            .get(same_site)
+            .map(|policy| ("SameSite", *policy)),
+    )
     .map(|(key, value)| (engine::string(key), engine::string(value)))
     .collect();
     if !expires.is_null() {
@@ -148,31 +159,25 @@ unsafe fn cookie_object(api: &gtk::Api, cookie: Ptr) -> Id {
 
 /// A libsoup cookie for an `NSHTTPCookie`, owned by the caller.
 ///
-/// Foundation keeps a cookie's domain without its leading dot, which to
-/// libsoup is a host-only cookie. The dot is put back, so a cookie Studio
-/// stored for `example.com` is sent to `www.example.com` as the domain cookie it
-/// was.
-///
 /// # Safety
 ///
 /// `cookie` must be an `NSHTTPCookie`.
 unsafe fn soup_cookie(api: &gtk::Api, cookie: Id) -> Ptr {
     // SAFETY: the caller's obligation; each accessor is `id (id, SEL)`.
-    let (name, value, domain, path, secure, expires) = unsafe {
+    let (name, value, domain, path, secure, http_only, same_site, expires) = unsafe {
         (
             engine::text_of(send!(cookie, "name"; Id)),
             engine::text_of(send!(cookie, "value"; Id)),
             engine::text_of(send!(cookie, "domain"; Id)),
             engine::text_of(send!(cookie, "path"; Id)),
             send!(cookie, "isSecure"; u8) != 0,
+            send!(cookie, "isHTTPOnly"; u8) != 0,
+            send!(cookie, "sameSitePolicy"; Id),
             send!(cookie, "expiresDate"; Id),
         )
     };
-    let is_address = domain.parse::<std::net::IpAddr>().is_ok();
-    let domain = match domain.starts_with('.') || is_address || domain.is_empty() {
-        true => domain,
-        false => format!(".{domain}"),
-    };
+    let same_site = engine::text_of(same_site);
+    let same_site = SAME_SITE_POLICIES.iter().position(|p| *p == same_site);
     let path = match path.is_empty() {
         true => "/".to_string(),
         false => path,
@@ -197,6 +202,10 @@ unsafe fn soup_cookie(api: &gtk::Api, cookie: Id) -> Ptr {
     // SAFETY: a fresh cookie; `-timeIntervalSince1970` is `double (id, SEL)`.
     unsafe {
         (api.soup_cookie_set_secure)(soup, c_int::from(secure));
+        (api.soup_cookie_set_http_only)(soup, c_int::from(http_only));
+        if let Some(policy) = same_site {
+            (api.soup_cookie_set_same_site_policy)(soup, policy as c_int);
+        }
         if !expires.is_null() {
             let seconds = send!(expires, "timeIntervalSince1970"; f64);
             let date = (api.g_date_time_new_from_unix_utc)(seconds as i64);

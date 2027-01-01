@@ -19,6 +19,13 @@ const COPY_OFFSET: u64 = 16;
 const DISPOSE_OFFSET: u64 = 24;
 /// `BLOCK_HAS_COPY_DISPOSE`: the descriptor carries the two helper pointers.
 const BLOCK_HAS_COPY_DISPOSE: u32 = 1 << 25;
+/// `BLOCK_SMALL_DESCRIPTOR`: the descriptor holds 32-bit offsets instead.
+const BLOCK_SMALL_DESCRIPTOR: u32 = 1 << 22;
+/// `BLOCK_HAS_SIGNATURE`: a type encoding follows the helpers, or the size
+/// where there are none.
+const BLOCK_HAS_SIGNATURE: u32 = 1 << 30;
+const SIGNATURE_OFFSET: u64 = 16;
+const SIGNATURE_AFTER_HELPERS_OFFSET: u64 = 32;
 /// Byte offsets in a `Block_byref`: `isa`, `forwarding`, then `flags` and
 /// `size`, then the `keep` and `destroy` helpers when the flags say so.
 const BYREF_FLAGS_OFFSET: u64 = 16;
@@ -125,6 +132,32 @@ pub(crate) fn is_block(object: u64, mem: &dyn GuestMemory) -> bool {
 /// holds: [`is_block`] for a caller that already has the object's class.
 pub(crate) fn is_block_class(class: u64) -> bool {
     class != 0 && block_classes().contains(&class)
+}
+
+/// The address of the type encoding in `block`'s descriptor, if `block` is a
+/// block that carries one and whose `invoke` is `invoke`.
+pub(crate) fn signature_invoked_at(
+    symbol: &str,
+    block: u64,
+    invoke: u64,
+    mem: &mut dyn GuestMemory,
+) -> Option<u64> {
+    if !is_block(block, mem)
+        || read_u64(symbol, mem, block.wrapping_add(INVOKE_OFFSET)).ok()? != invoke
+    {
+        return None;
+    }
+    let flags = read_u32(symbol, mem, block.wrapping_add(FLAGS_OFFSET)).ok()?;
+    if flags & BLOCK_HAS_SIGNATURE == 0 || flags & BLOCK_SMALL_DESCRIPTOR != 0 {
+        return None;
+    }
+    let descriptor = read_u64(symbol, mem, block.wrapping_add(DESCRIPTOR_OFFSET)).ok()?;
+    let offset = match flags & BLOCK_HAS_COPY_DISPOSE {
+        0 => SIGNATURE_OFFSET,
+        _ => SIGNATURE_AFTER_HELPERS_OFFSET,
+    };
+    let signature = read_u64(symbol, mem, descriptor.wrapping_add(offset)).ok()?;
+    (signature != 0).then_some(signature)
 }
 
 fn read_u64(symbol: &str, mem: &mut dyn GuestMemory, at: u64) -> Result<u64> {

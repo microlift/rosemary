@@ -12,6 +12,7 @@ use objc::sel::Sel;
 use crate::compositor::{Command, Event, Monitor};
 use crate::engine::{self, Block, Engine, HostBlock};
 use crate::gtk::{self, Ptr};
+use crate::guest::{Weak, guest_url, host_url};
 use crate::{clipboard, configuration, keys, send};
 
 /// What WebKit on macOS sends; with Studio's application name appended, as
@@ -67,35 +68,6 @@ struct Configured {
     dmabuf: bool,
 }
 
-/// A zeroing weak reference, boxed so that its slot keeps its address while
-/// the view list moves.
-struct Weak(Box<Id>);
-
-impl Weak {
-    fn new() -> Weak {
-        Weak(Box::new(std::ptr::null_mut()))
-    }
-
-    fn set(&mut self, object: Id) {
-        objc::arc::store_weak(&mut *self.0, object);
-    }
-
-    /// The object, autoreleased, or nil once it is gone.
-    fn get(&mut self) -> Id {
-        let object = objc::arc::load_weak_retained(&mut *self.0);
-        match object.is_null() {
-            true => object,
-            false => objc::arc::autorelease(object),
-        }
-    }
-}
-
-impl Drop for Weak {
-    fn drop(&mut self) {
-        objc::arc::destroy_weak(&mut *self.0);
-    }
-}
-
 thread_local! {
     static VIEWS: RefCell<Vec<View>> = const { RefCell::new(Vec::new()) };
 }
@@ -122,41 +94,6 @@ fn with_object<R>(object: Id, body: impl FnOnce(&mut View) -> R) -> Option<R> {
 /// configuration, for the WebKit1 `WebView` built on this one.
 pub(crate) fn parts_of(object: Id) -> Option<(usize, Ptr, Id)> {
     with_object(object, |v| (v.id, v.gtk as Ptr, v.configuration as Id)).filter(|p| !p.1.is_null())
-}
-
-/// A `file:` URL with its path respelled by `respell`; anything else as is.
-fn respell_file_url(url: &str, respell: impl FnOnce(&str) -> Option<String>) -> String {
-    if !url.starts_with("file://") {
-        return url.to_string();
-    }
-    let at = url.find(['?', '#']).unwrap_or(url.len());
-    let (address, suffix) = url.split_at(at);
-    let parsed = corefoundation::url::new(address);
-    // SAFETY: a URL this call just made.
-    let path = unsafe { corefoundation::url::as_url(parsed) }.and_then(|u| u.file_path());
-    unsafe { corefoundation::api::CFRelease(parsed) };
-    let Some(respelled) = path.and_then(|p| respell(&p)) else {
-        return url.to_string();
-    };
-    let rebuilt = corefoundation::url::new_file_url(&respelled, address.ends_with('/'));
-    // SAFETY: as above.
-    let text = unsafe { corefoundation::url::as_url(rebuilt) }.map(|u| u.text.clone());
-    unsafe { corefoundation::api::CFRelease(rebuilt) };
-    text.map_or_else(|| url.to_string(), |text| text + suffix)
-}
-
-/// A guest's `file:` URL as the web process, a host process, has to open it.
-pub(crate) fn host_url(url: &str) -> String {
-    respell_file_url(url, |path| {
-        Some(prefix::ns::host_path(path).to_string_lossy().into_owned())
-    })
-}
-
-/// A `file:` URL WebKitGTK reports, as the guest spells it.
-pub(crate) fn guest_url(url: &str) -> String {
-    respell_file_url(url, |path| {
-        prefix::ns::to_guest(std::path::Path::new(path)).map(|p| p.to_string_lossy().into_owned())
-    })
 }
 
 /// The object a callback's id belongs to.

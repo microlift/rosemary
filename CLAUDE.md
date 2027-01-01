@@ -64,7 +64,7 @@ All members live in `crates/*` (see `Cargo.toml` for the full member/dependency 
 * **Darwin/framework crates** — `darwin` (Darwin syscalls/POSIX shims), `objc` (Objective-C runtime, used by both
   `native` and `builtin` modes), `corefoundation`, `foundation`, `appkit`, `applicationservices`, `audiotoolbox`,
   `coreaudio`, `corevideo`, `contacts`, `security`, `iokit`, `gamecontroller`, `forcefeedback`, `webkit` (WebKitGTK
-  behind a private Wayland compositor). These are cross-platform reimplementations of Apple
+  behind a private Wayland compositor, and the host's own WebKit on macOS). These are cross-platform reimplementations of Apple
   frameworks; platform-specific behavior belongs here, not scattered through the runtime crate.
 * **`sdk`** — the Rosemary SDK: headers and link stubs generated from the framework crates' declarations
   (`exports::decl`) plus stub-only libraries, laid over MiniDarwin's SDK. Rosemary's macOS build links against it;

@@ -4183,6 +4183,7 @@ dependencies = [
  "posix",
  "prefix",
  "sdl3",
+ "sha2 0.11.3",
  "smithay",
  "wayland-client",
  "wayland-protocols",

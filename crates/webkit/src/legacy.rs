@@ -25,7 +25,7 @@ use objc::sel::Sel;
 
 use crate::engine;
 use crate::gtk::{self, Ptr};
-use crate::{send, web_view};
+use crate::{guest, send, web_view};
 
 /// The message of a bridge prompt; any other prompt is the page's own.
 const MAGIC: &str = "\u{1}rosemary-webscript";
@@ -786,7 +786,7 @@ unsafe extern "C" fn decide_policy(_gtk: Ptr, decision: Ptr, kind: c_int, data: 
         )
     };
     // WebKitGTK's navigation types are WebKit1's, in the same order.
-    let url = web_view::guest_url(&url);
+    let url = guest::guest_url(&url);
     let information = action_information(&url, navigation_type);
     let request = foundation::urlsession::request_for(&url);
     // SAFETY: a decision this listener now holds a reference to.
@@ -1211,7 +1211,7 @@ unsafe extern "C" fn frame_load_html(receiver: Id, _sel: Sel, html: Id, base: Id
         false => engine::text_of(unsafe { send!(base, "absoluteString"; Id) }),
     };
     let html = gtk::c_string(&engine::text_of(html));
-    let base = gtk::c_string(&web_view::host_url(&base));
+    let base = gtk::c_string(&guest::host_url(&base));
     // SAFETY: the view's widget and two strings it copies.
     unsafe { (engine.api.webkit_web_view_load_html)(gtk, html.as_ptr(), base.as_ptr()) };
 }
@@ -1238,7 +1238,7 @@ unsafe extern "C" fn frame_data_source(receiver: Id, _sel: Sel) -> Id {
     if url.is_empty() {
         return std::ptr::null_mut();
     }
-    let url = web_view::guest_url(&url);
+    let url = guest::guest_url(&url);
     objc::arc::autorelease(boxed::make(
         data_source_class(),
         DataSource {

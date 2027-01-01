@@ -13,24 +13,61 @@ use crate::define::{class_methods, methods};
 struct Cookie {
     name: String,
     value: String,
+    /// With a leading dot for a cookie that subdomains get too, and without
+    /// one for a cookie of that host alone, as Apple's `-domain` has it.
     domain: String,
     path: String,
     secure: bool,
+    /// Kept from the scripts of a page.
+    http_only: bool,
+    same_site: Option<SameSite>,
     /// Seconds since the epoch, or `None` for a cookie that dies with the
     /// session. A session cookie is not written to the jar.
     expires: Option<i64>,
+    /// Loaded from a jar that did not say whether subdomains get the cookie.
+    scope_unknown: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SameSite {
+    Lax,
+    Strict,
+    None,
+}
+
+impl SameSite {
+    fn parse(text: &str) -> Option<SameSite> {
+        [SameSite::Lax, SameSite::Strict, SameSite::None]
+            .into_iter()
+            .find(|policy| text.eq_ignore_ascii_case(policy.name()))
+    }
+
+    /// The text of `NSHTTPCookieSameSiteLax` and its siblings.
+    fn name(self) -> &'static str {
+        match self {
+            SameSite::Lax => "lax",
+            SameSite::Strict => "strict",
+            SameSite::None => "none",
+        }
+    }
+}
+
+/// The `-domain` of a cookie whose server named `domain`: its subdomains are
+/// covered too, which an address has none of.
+fn covering_subdomains(domain: &str) -> String {
+    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+    match domain.is_empty() || domain.parse::<std::net::IpAddr>().is_ok() {
+        true => domain,
+        false => format!(".{domain}"),
+    }
 }
 
 impl Cookie {
     fn matches(&self, host: &str, path: &str) -> bool {
-        let domain = self.domain.trim_start_matches('.');
-        if domain.is_empty() {
-            return false;
-        }
-        let host_matches = host == domain
-            || (host.len() > domain.len()
-                && host.ends_with(domain)
-                && host.as_bytes()[host.len() - domain.len() - 1] == b'.');
+        let host_matches = match self.domain.strip_prefix('.') {
+            Some(domain) => !domain.is_empty() && (host == domain || host.ends_with(&self.domain)),
+            None => !self.domain.is_empty() && host == self.domain,
+        };
         let against = match self.path.is_empty() {
             true => "/",
             false => self.path.as_str(),
@@ -41,7 +78,11 @@ impl Cookie {
     /// Whether this and `other` name the same cookie, which is what makes a
     /// `-setCookie:` a replacement rather than a second entry.
     fn same_as(&self, other: &Cookie) -> bool {
-        self.name == other.name && self.domain == other.domain && self.path == other.path
+        let same_domain = match self.scope_unknown || other.scope_unknown {
+            true => self.domain.trim_start_matches('.') == other.domain.trim_start_matches('.'),
+            false => self.domain == other.domain,
+        };
+        self.name == other.name && same_domain && self.path == other.path
     }
 }
 
@@ -91,26 +132,61 @@ fn store_file_name(identifier: Option<&str>) -> String {
 /// Tab-separated, one cookie per line.
 ///
 /// No escaping, and none is needed: a tab or a newline is not legal in any of
-/// the six fields, so a line that contains one is a line this runtime did not
+/// the fields, so a line that contains one is a line this runtime did not
 /// write and is skipped rather than guessed at.
 fn load() -> Vec<Cookie> {
     let Ok(text) = std::fs::read_to_string(store_path()) else {
         return Vec::new();
     };
-    text.lines()
-        .filter_map(|line| {
-            let mut f = line.split('\t');
-            let cookie = Cookie {
-                name: f.next()?.to_string(),
-                value: f.next()?.to_string(),
-                domain: f.next()?.to_string(),
-                path: f.next()?.to_string(),
-                secure: f.next()? == "1",
-                expires: f.next()?.parse().ok(),
-            };
-            (!cookie.name.is_empty()).then_some(cookie)
-        })
-        .collect()
+    text.lines().filter_map(parse_line).collect()
+}
+
+fn parse_line(line: &str) -> Option<Cookie> {
+    let mut f = line.split('\t');
+    let mut cookie = Cookie {
+        name: f.next()?.to_string(),
+        value: f.next()?.to_string(),
+        domain: f.next()?.to_string(),
+        path: f.next()?.to_string(),
+        secure: f.next()? == "1",
+        expires: f.next()?.parse().ok(),
+        ..Cookie::default()
+    };
+    match f.next() {
+        Some(http_only) => {
+            cookie.http_only = http_only == "1";
+            cookie.same_site = f.next().and_then(SameSite::parse);
+        }
+        // An older jar, which matched subdomains for every cookie. It did not
+        // keep `HttpOnly` either; assuming it keeps a login out of scripts.
+        None => {
+            cookie.domain = covering_subdomains(&cookie.domain);
+            cookie.http_only = true;
+            cookie.scope_unknown = true;
+        }
+    }
+    (!cookie.name.is_empty()).then_some(cookie)
+}
+
+fn line(cookie: &Cookie, expires: i64) -> String {
+    let mut line = format!(
+        "{}\t{}\t{}\t{}\t{}\t{expires}",
+        cookie.name,
+        cookie.value,
+        cookie.domain,
+        cookie.path,
+        u8::from(cookie.secure),
+    );
+    // Left short, so that the next load knows it as little as this one did.
+    if !cookie.scope_unknown {
+        line.push_str(&format!(
+            "\t{}\t{}",
+            u8::from(cookie.http_only),
+            cookie.same_site.map_or("", SameSite::name),
+        ));
+    }
+    line.push('\n');
+    line
 }
 
 /// Write the jar, dropping what a real browser would drop.
@@ -135,14 +211,7 @@ fn save(cookies: &[Cookie]) {
             ));
             continue;
         };
-        text.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{expires}\n",
-            cookie.name,
-            cookie.value,
-            cookie.domain,
-            cookie.path,
-            u8::from(cookie.secure),
-        ));
+        text.push_str(&line(cookie, expires));
     }
     let path = store_path();
     if let Some(parent) = path.parent() {
@@ -273,12 +342,9 @@ unsafe extern "C" fn cookie_with_properties(_class: Id, _sel: Sel, properties: I
     if name.is_empty() {
         return std::ptr::null_mut();
     }
-    // Normalised as a header's is. With no domain of its own the cookie takes
-    // its origin URL's host, as one from a `Set-Cookie` header takes the host
-    // it came from.
-    let mut domain = get(&["NSHTTPCookieDomain", "Domain", "domain"])
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
+    // With no domain of its own the cookie takes its origin URL's host, as one
+    // from a `Set-Cookie` header takes the host it came from.
+    let mut domain = get(&["NSHTTPCookieDomain", "Domain", "domain"]).to_ascii_lowercase();
     if domain.is_empty() {
         // SAFETY: null or an object this runtime allocated.
         domain =
@@ -286,6 +352,9 @@ unsafe extern "C" fn cookie_with_properties(_class: Id, _sel: Sel, properties: I
     }
     let path = get(&["NSHTTPCookiePath", "Path", "path"]);
     let secure = !get(&["NSHTTPCookieSecure", "Secure", "secure"]).is_empty();
+    // Present is enough, whatever its value.
+    let http_only = !object(&["HttpOnly"]).is_null();
+    let same_site = SameSite::parse(&get(&["SameSite"]));
     // A discarded cookie is a session cookie whatever its expiry says.
     // SAFETY: null or an object this runtime allocated.
     let discard = unsafe { flag(object(&["NSHTTPCookieDiscard", "Discard", "discard"])) };
@@ -302,7 +371,10 @@ unsafe extern "C" fn cookie_with_properties(_class: Id, _sel: Sel, properties: I
             false => path,
         },
         secure,
+        http_only,
+        same_site,
         expires,
+        scope_unknown: false,
     })
 }
 
@@ -371,10 +443,7 @@ unsafe fn expiry(value: Id) -> Option<i64> {
 /// `+[NSHTTPCookie cookiesWithResponseHeaderFields:forURL:]`.
 ///
 /// Only `Set-Cookie`, and only the attributes that decide where a cookie goes
-/// back to: `Domain`, `Path`, `Secure` and `Max-Age`. `Expires` is a date in
-/// one of three formats and `Max-Age` is a number that means the same thing, so
-/// the number is the one parsed and an `Expires`-only cookie is kept for the
-/// session rather than given an invented lifetime.
+/// back to and how long it lasts.
 unsafe extern "C" fn cookies_with_response_header_fields(
     _class: Id,
     _sel: Sel,
@@ -427,8 +496,7 @@ fn parse_set_cookie(header: &str, host: &str) -> Option<Cookie> {
         value: value.trim().to_string(),
         domain: host.to_string(),
         path: "/".to_string(),
-        secure: false,
-        expires: None,
+        ..Cookie::default()
     };
     if cookie.name.is_empty() {
         return None;
@@ -437,9 +505,13 @@ fn parse_set_cookie(header: &str, host: &str) -> Option<Cookie> {
         let attribute = attribute.trim();
         let (key, value) = attribute.split_once('=').unwrap_or((attribute, ""));
         match key.to_ascii_lowercase().as_str() {
-            "domain" => cookie.domain = value.trim().trim_start_matches('.').to_ascii_lowercase(),
+            "domain" if !value.trim().is_empty() => {
+                cookie.domain = covering_subdomains(value.trim());
+            }
             "path" if !value.is_empty() => cookie.path = value.trim().to_string(),
             "secure" => cookie.secure = true,
+            "httponly" => cookie.http_only = true,
+            "samesite" => cookie.same_site = SameSite::parse(value.trim()),
             // `Max-Age` wins over `Expires` where both are present, which is
             // RFC 6265's rule.
             "max-age" => cookie.expires = value.trim().parse::<i64>().ok().map(|s| now() + s),
@@ -547,6 +619,26 @@ unsafe extern "C" fn cookie_is_secure(receiver: Id, _sel: Sel) -> u8 {
     u8::from(unsafe { cookie_of(receiver) }.is_some_and(|c| c.secure))
 }
 
+/// `-version`: a cookie is version 0 unless a `Set-Cookie2` header made it,
+/// which no server sends.
+unsafe extern "C" fn cookie_version(_receiver: Id, _sel: Sel) -> usize {
+    0
+}
+
+unsafe extern "C" fn cookie_is_http_only(receiver: Id, _sel: Sel) -> u8 {
+    // SAFETY: an `NSHTTPCookie` this module made.
+    u8::from(unsafe { cookie_of(receiver) }.is_some_and(|c| c.http_only))
+}
+
+/// `-sameSitePolicy`, nil for a cookie that names none.
+unsafe extern "C" fn cookie_same_site_policy(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: an `NSHTTPCookie` this module made.
+    match unsafe { cookie_of(receiver) }.and_then(|c| c.same_site) {
+        Some(policy) => autoreleased(policy.name()),
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// `-expiresDate`, nil for a session cookie, as Apple's is.
 unsafe extern "C" fn cookie_expires_date(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an `NSHTTPCookie` this module made.
@@ -569,20 +661,16 @@ unsafe extern "C" fn cookie_properties(receiver: Id, _sel: Sel) -> Id {
         return std::ptr::null_mut();
     };
     let mut pairs: Vec<(CFTypeRef, CFTypeRef)> = [
-        ("NSHTTPCookieName", cookie.name.as_str()),
-        ("NSHTTPCookieValue", cookie.value.as_str()),
-        ("NSHTTPCookieDomain", cookie.domain.as_str()),
-        ("NSHTTPCookiePath", cookie.path.as_str()),
-        ("NSHTTPCookieVersion", "0"),
+        ("Name", cookie.name.as_str()),
+        ("Value", cookie.value.as_str()),
+        ("Domain", cookie.domain.as_str()),
+        ("Path", cookie.path.as_str()),
     ]
     .into_iter()
-    .chain(cookie.secure.then_some(("NSHTTPCookieSecure", "TRUE")))
-    .chain(
-        cookie
-            .expires
-            .is_none()
-            .then_some(("NSHTTPCookieDiscard", "TRUE")),
-    )
+    .chain(cookie.secure.then_some(("Secure", "TRUE")))
+    .chain(cookie.http_only.then_some(("HttpOnly", "TRUE")))
+    .chain(cookie.same_site.map(|policy| ("SameSite", policy.name())))
+    .chain(cookie.expires.is_none().then_some(("Discard", "TRUE")))
     .map(|(key, value)| {
         (
             crate::string::from_str(key) as CFTypeRef,
@@ -596,7 +684,7 @@ unsafe extern "C" fn cookie_properties(receiver: Id, _sel: Sel) -> Id {
         // autoreleased rather than owned by this call.
         objc::arc::retain(date);
         pairs.push((
-            crate::string::from_str("NSHTTPCookieExpires") as CFTypeRef,
+            crate::string::from_str("Expires") as CFTypeRef,
             date as CFTypeRef,
         ));
     }
@@ -845,6 +933,9 @@ pub(crate) fn install() {
         "domain" => cookie_domain, c"@16@0:8";
         "path" => cookie_path, c"@16@0:8";
         "isSecure" => cookie_is_secure, c"c16@0:8";
+        "version" => cookie_version, c"Q16@0:8";
+        "isHTTPOnly" => cookie_is_http_only, c"c16@0:8";
+        "sameSitePolicy" => cookie_same_site_policy, c"@16@0:8";
         "expiresDate" => cookie_expires_date, c"@16@0:8";
         "isSessionOnly" => cookie_is_session_only, c"c16@0:8";
         "properties" => cookie_properties, c"@16@0:8";
@@ -929,9 +1020,49 @@ mod tests {
         .expect("a cookie");
         assert_eq!(cookie.name, "SESSIONID");
         assert_eq!(cookie.value, "TOKEN");
-        assert_eq!(cookie.domain, "example.com");
+        assert_eq!(cookie.domain, ".example.com");
         assert!(cookie.secure);
         assert!(cookie.expires.is_some());
+    }
+
+    #[test]
+    fn a_cookie_of_one_host_does_not_match_its_subdomains() {
+        let cookie = parse_set_cookie("a=b", "example.com").expect("a cookie");
+        assert!(cookie.matches("example.com", "/"));
+        assert!(!cookie.matches("www.example.com", "/"));
+    }
+
+    #[test]
+    fn an_address_has_no_subdomains_to_cover() {
+        let cookie = parse_set_cookie("a=b; Domain=127.0.0.1", "127.0.0.1").expect("a cookie");
+        assert_eq!(cookie.domain, "127.0.0.1");
+    }
+
+    #[test]
+    fn the_jar_keeps_every_attribute() {
+        for header in [
+            "a=b; Domain=example.com; Secure; HttpOnly; SameSite=Lax; Max-Age=60",
+            "a=b; Max-Age=60",
+        ] {
+            let cookie = parse_set_cookie(header, "www.example.com").expect("a cookie");
+            let line = line(&cookie, cookie.expires.expect("an expiry"));
+            assert_eq!(parse_line(line.trim_end()), Some(cookie));
+        }
+    }
+
+    /// Jars written before a cookie's scope was kept have no dots.
+    #[test]
+    fn a_cookie_from_an_older_jar_reaches_subdomains_until_it_is_replaced() {
+        let old = "a\tb\texample.com\t/\t1\t4102444800";
+        let cookie = parse_line(old).expect("a cookie");
+        assert!(cookie.matches("www.example.com", "/"));
+        assert!(cookie.http_only);
+        let again = line(&cookie, 4_102_444_800);
+        assert_eq!(parse_line(again.trim_end()), Some(cookie.clone()));
+        for replacement in ["a=c", "a=c; Domain=example.com"] {
+            let replacement = parse_set_cookie(replacement, "example.com").expect("a cookie");
+            assert!(cookie.same_as(&replacement));
+        }
     }
 
     /// The date arithmetic, against three dates whose epoch seconds are known.

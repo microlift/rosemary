@@ -175,8 +175,12 @@ api! {
     soup_cookie_get_path: fn(Ptr) -> *const c_char;
     soup_cookie_get_secure: fn(Ptr) -> c_int;
     soup_cookie_get_expires: fn(Ptr) -> Ptr;
+    soup_cookie_get_http_only: fn(Ptr) -> c_int;
+    soup_cookie_get_same_site_policy: fn(Ptr) -> c_int;
     soup_cookie_set_secure: fn(Ptr, c_int);
     soup_cookie_set_expires: fn(Ptr, Ptr);
+    soup_cookie_set_http_only: fn(Ptr, c_int);
+    soup_cookie_set_same_site_policy: fn(Ptr, c_int);
 
     jsc_value_is_undefined: fn(Ptr) -> c_int;
     jsc_value_is_null: fn(Ptr) -> c_int;

@@ -1556,6 +1556,16 @@ impl Vm {
             return Ok(state.map_or(Redirect::None, |s| s.take_redirect()));
         }
 
+        if let Some(state) = state {
+            state.took_redirect();
+            state.set_entered_by_jump(false);
+        }
+        let mut mem = &self.view;
+        if let Some(called) = crate::objc::dispatch::call_host_block(self, ctx, &mut mem, callee) {
+            called?;
+            return Ok(state.map_or(Redirect::None, |s| s.take_redirect()));
+        }
+
         Err(VmError::UnknownIndirectCall { callee, resume })
     }
 

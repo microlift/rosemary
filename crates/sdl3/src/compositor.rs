@@ -96,7 +96,7 @@ fn held_by_pump(mut guard: Guard) -> Guard {
 // FIXME (ACCURACY): SDL's Wayland pump can itself show a window, such as a
 // popup whose parent was just mapped, and dispatches events until that window
 // is configured. A present to it from a `body` run there would be too early.
-pub(crate) fn outside_pump<T>(body: impl FnOnce() -> T) -> T {
+pub fn outside_pump<T>(body: impl FnOnce() -> T) -> T {
     let held = if DEPTH.get() == 1 { PUMP.take() } else { None };
     let Some(held) = held else {
         return body();

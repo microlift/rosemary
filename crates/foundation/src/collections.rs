@@ -737,7 +737,7 @@ unsafe extern "C" fn components_joined_by_string(receiver: Id, _sel: Sel, separa
             out.extend_from_slice(&separator);
         }
         // SAFETY: an element of a live array.
-        out.extend_from_slice(&unsafe { crate::string::bytes(*value as Id) });
+        out.extend_from_slice(&unsafe { describe(*value as Id) });
     }
     let joined = corefoundation::string::from_bytes(&out, false);
     // SAFETY: a fresh object.

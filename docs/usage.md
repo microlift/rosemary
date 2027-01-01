@@ -180,6 +180,7 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | `ROSEMARY_CONFINE_POINTER` | unset | Keep the pointer inside the focused window's content, off the titlebar Rosemary draws; pushed against the edge it holds still and keeps reporting deltas. A workaround, not Mac behavior: some ports (Feral's, e.g. Life Is Strange) confine the cursor with a Win32 `ClipCursor` emulation that clamps only once and counts on warping the pointer back when it strays, which cannot reach a pointer that has left the window on Wayland. Their drag interactions stop short without it. |
 | `ROSEMARY_GLIBC` | `auto` | (packaged builds) Which glibc the launcher runs Rosemary on: `host`, `bundled`, or `auto`, which uses the host's when it defines every symbol version the bundle's libraries need and the bundled one otherwise. |
 | `ROSEMARY_EXE` | (set by the launcher) | The path that starts another copy of Rosemary. Under the bundled glibc the kernel reports the bundled dynamic loader as this process's executable, so the runtime re-launches itself (`rosemary server`, a guest spawning a Mach-O) through this instead. |
+| `ROSEMARY_TRACE_WEBKIT` | unset | (`builtin` Objective-C) Report web view activity on stderr: each web view's state and frames over WebKitGTK, or, on macOS, each message forwarded to the host's WebKit. |
 | `ROSEMARY_METAL_BACKEND` | `vulkan` | Experimental: set to `native` on macOS to return guest-wrapped devices and basic resources backed by the host Metal framework, while retaining `ROSEMARY_OBJC=builtin`. The experimental backend supports native device discovery, queues, buffers, textures, samplers, texture copies and mipmap generation, source-MSL shaders, precompiled `.metallib` dispatch-data loading, compute and render pipelines, vertex descriptors, color blending, depth/stencil state, texture/sampler bindings, indexed drawing, rasterization state, asynchronous command-buffer completion handlers, and guest `CAMetalLayer` drawables. A full-window SDL Metal view is attached by AppKit's video-thread pump when available. This is **not** a complete Metal implementation: shader specialization, all texture formats and advanced rendering operations, complete window/layer composition, and other API surfaces remain incomplete. Roblox 0.747 has successfully joined Crossroads and DOORS, and GPU readbacks verified actual world and UI rendering; a DOORS-lobby Metal HUD comparison measured roughly native performance on Apple M2. Extended interactive gameplay, long-running stability, and broad application compatibility are **not yet verified**; use this mode for research, not production. The existing Metal-to-Vulkan translator remains the default even on macOS. |
 | `ROSEMARY_METAL_PRESENTATION_MODE` | unset | Set the presentation mode used by Vulkan in Rosemary's Metal translation. Valid values are `immediate`, `fifo`, `fifo_relaxed`, and `mailbox`. With the native Metal backend on macOS, `immediate` disables display synchronization on the host `CAMetalLayer` and forwards timed `presentDrawable:atTime:` and `presentDrawable:afterMinimumDuration:` calls through `presentDrawable:`; other values leave the guest layer’s `displaySyncEnabled` setting and timed presentation selectors unchanged. |
 | `ROSEMARY_METAL_MAP_MIX_TO_FMIX` | unset | Map Metal's mix() to SPIR-V's fmix() operation directly, which trades floating point precision for performance. This is an **inaccurate** optimization, however, most applications will render perfectly fine with it. Ensure this option is disabled when writing bug reports on Metal applications. |
@@ -357,6 +358,21 @@ A prefix for arm64 programs is made with `rosemary prefix create --arch aarch64`
 arm64 emulation is newer than x86-64 emulation. It runs command-line programs such as Bash and
 Zsh; an instruction Microlift does not lift stops the program and is named (see Microlift's
 `docs/aarch64.md`).
+
+## WebKit on macOS
+
+Under `ROSEMARY_OBJC=builtin`, a guest's WebKit classes forward to the host's
+WebKit framework, both `WKWebView` and the older `WebView`. Foundation objects
+are copied between the two runtimes, and the host's view is placed over the
+guest's window where the guest's view is. A call that involves a class neither
+side can convert does nothing and is named once on stderr; authentication
+challenges are the main delegate method this leaves to WebKit's default
+handling.
+
+The host's view is always above what the guest draws in the same window, it is
+not shown on a virtual desktop, and an exception raised by the host's WebKit
+ends the program. Each guest's default website data is kept apart from every
+other guest's.
 
 ## Built-in OpenGL
 

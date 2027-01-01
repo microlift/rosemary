@@ -6864,7 +6864,7 @@ pub mod video {
 
     /// A window's `NSWindow`, on macOS.
     #[cfg(target_os = "macos")]
-    pub(crate) fn cocoa_window(window: Window) -> Option<*mut c_void> {
+    pub fn cocoa_window(window: Window) -> Option<*mut c_void> {
         // The window behind a window on the desktop is never shown.
         if crate::desktop::owns(window) {
             return None;

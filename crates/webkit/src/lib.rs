@@ -1,16 +1,30 @@
-use objc::class::Class;
+#[cfg(not(target_os = "macos"))]
 use objc::object::Id;
-use objc::sel::Sel;
 
+#[cfg(not(target_os = "macos"))]
 mod clipboard;
+#[cfg(not(target_os = "macos"))]
 mod compositor;
+#[cfg(not(target_os = "macos"))]
 mod configuration;
+#[cfg(not(target_os = "macos"))]
 mod data_store;
+#[cfg(not(target_os = "macos"))]
 mod engine;
+#[cfg(not(target_os = "macos"))]
 mod gtk;
+mod guest;
+#[cfg(not(target_os = "macos"))]
 mod js;
+#[cfg(not(target_os = "macos"))]
 mod keys;
+#[cfg(not(target_os = "macos"))]
 mod legacy;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(not(target_os = "macos"))]
+mod preferences;
+#[cfg(not(target_os = "macos"))]
 mod web_view;
 
 /// Send a message: `send!(receiver, "selector:", argument => Type, ...; Return)`.
@@ -50,83 +64,65 @@ macro_rules! class_methods {
 }
 
 /// An `NSNumber`'s truth, and false for nil.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn bool_value(value: Id) -> bool {
     // SAFETY: null is checked; `-boolValue` is `BOOL (id, SEL)`.
     !value.is_null() && unsafe { send!(value, "boolValue"; u8) } != 0
 }
 
 /// The classes a guest can link against.
-const CLASSES: &[&std::ffi::CStr] = &[
-    c"WebPreferences",
-    c"WKWebViewConfiguration",
-    c"WKProcessPool",
-    c"WKPreferences",
-    c"WKUserContentController",
-    c"WKWebsiteDataStore",
-    c"WKHTTPCookieStore",
-    c"WKUserScript",
-    c"WKWebView",
-    c"WKNavigation",
-    c"WKNavigationAction",
-    c"WKNavigationResponse",
-    c"WKFrameInfo",
-    c"WKSecurityOrigin",
-    c"WKWindowFeatures",
-    c"WebView",
-    c"WebFrame",
-    c"WebDataSource",
-    c"WebScriptObject",
-    c"WebUndefined",
-];
+#[cfg(not(target_os = "macos"))]
+fn classes() -> impl Iterator<Item = &'static std::ffi::CStr> {
+    [
+        c"WebPreferences",
+        c"WKWebViewConfiguration",
+        c"WKProcessPool",
+        c"WKPreferences",
+        c"WKUserContentController",
+        c"WKWebsiteDataStore",
+        c"WKHTTPCookieStore",
+        c"WKUserScript",
+        c"WKWebView",
+        c"WKNavigation",
+        c"WKNavigationAction",
+        c"WKNavigationResponse",
+        c"WKFrameInfo",
+        c"WKSecurityOrigin",
+        c"WKWindowFeatures",
+        c"WebView",
+        c"WebFrame",
+        c"WebDataSource",
+        c"WebScriptObject",
+        c"WebUndefined",
+    ]
+    .into_iter()
+}
 
 pub fn bootstrap() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         foundation::bootstrap();
         appkit::bootstrap();
-        configuration::install();
-        data_store::install();
-        web_view::install();
-        legacy::install();
-
-        let preferences = corefoundation::base::abstract_class(c"WebPreferences", None);
-        class_methods!(preferences, {
-            "standardPreferences" => standard_preferences, c"@16@0:8";
-        });
-        methods!(preferences, {
-            "setPlugInsEnabled:" => set_plugins_enabled, c"v20@0:8c16";
-        });
+        #[cfg(target_os = "macos")]
+        mac::install();
+        #[cfg(not(target_os = "macos"))]
+        {
+            configuration::install();
+            data_store::install();
+            web_view::install();
+            legacy::install();
+            preferences::install();
+        }
     });
 }
-
-/// `+[WebPreferences standardPreferences]`.
-unsafe extern "C" fn standard_preferences(class: Id, _sel: Sel) -> Id {
-    static STANDARD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-
-    *STANDARD.get_or_init(|| {
-        // SAFETY: a class-method receiver is a class registered with this runtime.
-        let class = unsafe { objc::class::from_ptr(class as *const Class) }
-            .expect("standardPreferences receiver is a class");
-        let preferences = objc::object::create_instance(class, 0);
-        // The standard preferences are process-global. Keep a reference so a
-        // caller releasing its non-owned result cannot make the singleton dangle.
-        objc::arc::retain(preferences);
-        preferences as usize
-    }) as Id
-}
-
-/// `-[WebPreferences setPlugInsEnabled:]`.
-///
-/// The legacy `WebView` these preferences configure is not implemented, so
-/// there is no plug-in subsystem to configure. Accepting the setting lets
-/// applications finish configuring the shared preferences object.
-unsafe extern "C" fn set_plugins_enabled(_receiver: Id, _sel: Sel, _enabled: u8) {}
 
 /// The Objective-C class objects exported by WebKit.framework.
 pub fn data_symbols() -> Vec<(String, u64)> {
     bootstrap();
     let mut symbols = Vec::new();
-    for name in CLASSES {
+    #[cfg(target_os = "macos")]
+    let classes = mac::classes;
+    for name in classes() {
         let class = objc::class::lookup(name).expect("registered during bootstrap");
         let name = name.to_string_lossy();
         symbols.push((
@@ -138,12 +134,21 @@ pub fn data_symbols() -> Vec<(String, u64)> {
             objc::class::ptr(class.metaclass()) as usize as u64,
         ));
     }
+    #[cfg(target_os = "macos")]
+    symbols.extend(mac::data_symbols());
+    #[cfg(not(target_os = "macos"))]
+    symbols.extend(constants());
+    symbols
+}
+
+#[cfg(not(target_os = "macos"))]
+fn constants() -> Vec<(String, u64)> {
     // Legacy `WebView`'s progress notifications, which nothing here posts.
-    symbols.extend(corefoundation::base::named_string_globals(&[
+    let mut symbols = corefoundation::base::named_string_globals(&[
         "WebViewProgressStartedNotification",
         "WebViewProgressEstimateChangedNotification",
         "WebViewProgressFinishedNotification",
-    ]));
+    ]);
     let cookies = foundation::notification::name_object("WKWebsiteDataTypeCookies");
     symbols.push((
         "_WKWebsiteDataTypeCookies".to_string(),
@@ -163,8 +168,14 @@ pub fn symbol(name: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc::object::Id;
+    #[cfg(not(target_os = "macos"))]
+    use objc::sel::Sel;
 
     fn standard() -> Id {
+        // The host's WebKit makes its one instance without a lock.
+        static FIRST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
         bootstrap();
         let class = objc::class::lookup(c"WebPreferences").expect("WebPreferences");
         unsafe { send!(objc::class::ptr(class) as Id, "standardPreferences"; Id) }
@@ -212,6 +223,9 @@ mod tests {
         assert_ne!(unsafe { *(*cookie_cell as *const u64) }, 0);
     }
 
+    /// The host's WebKit works on the main thread alone, which a unit test is
+    /// not on; `rosemary`'s `webkit` tests cover macOS.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn web_view_is_a_view_that_keeps_its_configuration() {
         // SAFETY: no other test reads the environment; a unit test must not
@@ -273,6 +287,9 @@ mod tests {
         }
     }
 
+    /// The host's WebKit works on the main thread alone, which a unit test is
+    /// not on; `rosemary`'s `webkit` tests cover macOS.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn user_scripts_keep_their_source_and_injection_point() {
         bootstrap();
@@ -281,9 +298,9 @@ mod tests {
         unsafe {
             let script = objc::object::create_instance(class, 0);
             let script = send!(script, "initWithSource:injectionTime:forMainFrameOnly:",
-                engine::string("window.rbx = {};") => Id, 1isize => isize, 1u8 => u8; Id);
+                guest::string("window.rbx = {};") => Id, 1isize => isize, 1u8 => u8; Id);
             assert_eq!(
-                engine::text_of(send!(script, "source"; Id)),
+                guest::text_of(send!(script, "source"; Id)),
                 "window.rbx = {};"
             );
             assert_eq!(send!(script, "injectionTime"; isize), 1);

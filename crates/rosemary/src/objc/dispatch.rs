@@ -1822,6 +1822,64 @@ impl HostImp {
     }
 }
 
+/// Service a call the guest made to `invoke`, a host function, if it is the
+/// `invoke` of the block in the first argument: a completion handler a
+/// framework made, which its own signature describes.
+pub fn call_host_block(
+    vm: &Vm,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+    invoke: u64,
+) -> Option<Result<()>> {
+    const SYMBOL: &str = "a host block";
+    let encoding = crate::shims::block::signature_invoked_at(SYMBOL, ctx.arg(0), invoke, mem)?;
+    Some(
+        block_target(SYMBOL, encoding).and_then(|(signature, layout)| {
+            let convert = Classes {
+                vm,
+                classes: &signature.classes,
+                class_return: signature.class_return,
+                callbacks: &[],
+                blocks: &signature.blocks,
+                objects: &signature.objects,
+                object_return: signature.object_return,
+                protocols: &[],
+                receiver_is_block: None,
+            };
+            with_guest!(C => marshal::call_laid_out(
+                SYMBOL,
+                &signature.shapes,
+                &layout,
+                invoke,
+                C::of_mut(ctx),
+                mem,
+                &convert,
+                true,
+            ))
+        }),
+    )
+}
+
+/// The signature at `encoding`, and where the guest ABI puts its arguments.
+fn block_target(symbol: &str, encoding: u64) -> Result<(Signature, marshal::Layout)> {
+    let refused = |reason| AbiError::Refused {
+        symbol: symbol.to_string(),
+        reason,
+    };
+    // SAFETY: a block's signature is a C string that lives as long as its
+    // descriptor, which its caller is keeping alive.
+    let types = unsafe { std::ffi::CStr::from_ptr(encoding as *const std::ffi::c_char) };
+    let types = types
+        .to_str()
+        .map_err(|_| refused("the block's type encoding is not valid UTF-8"))?;
+    let mut signature = encoding::signature(types).map_err(refused)?;
+    // The literal itself, whose `invoke` is the host's already.
+    signature.blocks.retain(|&index| index != 0);
+    let layout = marshal::guest_layout(&signature.shapes)
+        .ok_or_else(|| refused("the guest ABI cannot place the block's arguments"))?;
+    Ok((signature, layout))
+}
+
 /// Remember `imp`, which the guest now holds, as an implementation of `method`.
 ///
 /// Nothing is remembered for a guest `IMP`, which is already a thunk the

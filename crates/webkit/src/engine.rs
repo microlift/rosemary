@@ -8,6 +8,7 @@ use objc::object::Id;
 
 use crate::compositor::{Composition, Compositor};
 use crate::gtk::{self, Api, Ptr};
+pub use crate::guest::{responds, string, text_of, tracing, warn_once};
 
 pub struct Engine {
     pub api: &'static Api,
@@ -370,20 +371,6 @@ fn wake() {
     corefoundation::runloop::main().wake();
 }
 
-pub fn warn_once(message: &str) {
-    static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
-    if !warned.iter().any(|seen| seen == message) {
-        eprintln!("rosemary: webkit: {message}");
-        warned.push(message.to_string());
-    }
-}
-
-pub fn tracing() -> bool {
-    static TRACE: OnceLock<bool> = OnceLock::new();
-    *TRACE.get_or_init(|| std::env::var_os("ROSEMARY_TRACE_WEBKIT").is_some())
-}
-
 thread_local! {
     static DEFERRED: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
 }
@@ -603,38 +590,6 @@ pub fn host_block<T>(invoke: *const c_void, context: T) -> Id {
         descriptor,
         context,
     })) as *mut HostBlock<T> as Id
-}
-
-/// Whether `object` answers `selector`, asked the way a caller would ask, so
-/// that a proxy's forwarding is honoured.
-pub fn responds(object: Id, selector: &str) -> bool {
-    if object.is_null() {
-        return false;
-    }
-    // SAFETY: a live object; `-respondsToSelector:` is `BOOL (id, SEL, SEL)`.
-    unsafe {
-        let send: unsafe extern "C" fn(Id, objc::sel::Sel, objc::sel::Sel) -> u8 =
-            std::mem::transmute(objc::msg::entry());
-        send(
-            object,
-            objc::sel::get("respondsToSelector:"),
-            objc::sel::get(selector),
-        ) != 0
-    }
-}
-
-/// An autoreleased string.
-pub fn string(text: &str) -> Id {
-    objc::arc::autorelease(foundation::string::from_str(text))
-}
-
-/// A string object's text, or empty for nil.
-pub fn text_of(string: Id) -> String {
-    if string.is_null() {
-        return String::new();
-    }
-    // SAFETY: null or a string object, which every caller passes.
-    String::from_utf8_lossy(&unsafe { foundation::string::bytes(string) }).into_owned()
 }
 
 /// Release a GObject reference held as an address.
