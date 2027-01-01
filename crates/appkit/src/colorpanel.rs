@@ -591,6 +591,7 @@ fn shared() -> Id {
         let set_flag: unsafe extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc::msg::entry());
         set_flag(panel, objc::sel::get("setReleasedWhenClosed:"), 0);
         set_flag(panel, objc::sel::get("setHidesOnDeactivate:"), 1);
+        set_flag(panel, objc::sel::get("setWorksWhenModal:"), 1);
     }
     panel
 }
@@ -839,6 +840,7 @@ mod tests {
                 shared_color_panel_exists(class, objc::sel::get("sharedColorPanelExists")),
                 1
             );
+            assert!(crate::event::answers(first, "worksWhenModal"));
             set_color(
                 first,
                 objc::sel::get("setColor:"),
