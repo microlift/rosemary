@@ -501,11 +501,10 @@ fn clear_weak_references(object: Id) {
     {
         return;
     }
-    let Some(slots) = WEAK
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(object as usize))
-    else {
+    // Held until every slot is zeroed: the storage of one whose owner is being
+    // freed on another thread lasts only until `unregister_weak` gets the lock.
+    let mut weak = WEAK.write().unwrap_or_else(|e| e.into_inner());
+    let Some(slots) = weak.remove(&(object as usize)) else {
         return;
     };
     for slot in slots {
