@@ -530,15 +530,23 @@ pub fn fp_environment() -> FpEnvironment {
     #[dynamic(lazy)]
     static ENVIRONMENT: FpEnvironment = {
         let asked = std::env::var(FP_ENVIRONMENT_ENV).ok();
-        // `FEAT_AFP` makes the host's modes more like x86's, which is no use to an
-        // arm64 guest: those are its modes already.
-        let host = match (guest::arch(), FpEnvironment::host()) {
-            (Arch::Arm64, FpEnvironment::Native { .. }) => FpEnvironment::Native { afp: false },
-            (_, host) => host,
-        };
+        let host = supported_fp_environment(guest::arch(), FpEnvironment::host());
         CPU_PROFILE.fp_environment(asked.as_deref(), host)
     };
     *ENVIRONMENT
+}
+
+/// The best environment Rosemary can run a `guest` in, on a host whose best is `host`.
+fn supported_fp_environment(guest: Arch, host: FpEnvironment) -> FpEnvironment {
+    match (guest, host) {
+        // `starnix::fp` and fault recovery keep the host's flags apart from the guest's
+        // only in `FPSR`, and `MXCSR` cannot stand in for an arm64 guest's registers.
+        (_, FpEnvironment::NativeMxcsr) => FpEnvironment::Emulated,
+        // `FEAT_AFP` makes the host's modes more like x86's, which is no use to an
+        // arm64 guest: those are its modes already.
+        (Arch::Arm64, FpEnvironment::Native { .. }) => FpEnvironment::Native { afp: false },
+        (_, host) => host,
+    }
 }
 
 /// The environment `asked` names, on a host whose best is `host`.
@@ -1232,6 +1240,16 @@ mod tests {
         assert_eq!(choose_fp_environment(Some("AFP"), afp), afp);
         assert_eq!(choose_fp_environment(Some("native"), afp), native);
         assert_eq!(choose_fp_environment(Some("emulated"), afp), Emulated);
+    }
+
+    #[test]
+    fn an_x86_64_host_emulates_the_environment_of_either_guest() {
+        for guest in [Arch::X86_64, Arch::Arm64] {
+            assert_eq!(
+                supported_fp_environment(guest, FpEnvironment::NativeMxcsr),
+                FpEnvironment::Emulated
+            );
+        }
     }
 
     #[test]

@@ -210,6 +210,20 @@ int main(void) {
 }
 
 #[test]
+fn a_return_out_of_a_region_needs_no_block_linking() {
+    const SOURCE: &str = r#"
+#include <stdio.h>
+__attribute__((noinline)) static int depth(int n) { return n ? depth(n - 1) + 1 : 0; }
+int main(int argc, char **argv) { printf("%d\n", depth(argc + 9)); }
+"#;
+    let Some(guest) = build_arm64("unlinked_return_arm64", SOURCE, &["-O0"]) else {
+        skip!("cannot build arm64 fixtures")
+    };
+    let (status, out, err) = common::run_guest_env(&[("ROSEMARY_NO_BLOCK_LINK", "1")], &guest, &[]);
+    assert_eq!((status, out.as_str()), (Some(0), "10\n"), "stderr: {err}");
+}
+
+#[test]
 fn a_block_is_called_from_the_host() {
     agrees_with_the_host("block", common::BLOCK_C, &["-fblocks"], &[]);
 }

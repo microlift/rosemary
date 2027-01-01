@@ -269,6 +269,7 @@ pub(crate) fn classify(exit: ExitReason, code: u32) -> crate::stats::Exit {
         // - and not a guest breakpoint, which does not come back from `step` at
         // all.
         ExitReason::Breakpoint => Exit::Return,
+        ExitReason::Return => Exit::ReturnOut,
         ExitReason::None => Exit::Fallthrough,
         ExitReason::ImportedFunctionCall => Exit::Import,
         ExitReason::IndirectCall => Exit::Indirect,
@@ -1255,6 +1256,10 @@ impl Vm {
 
             // Control fell out of the *bottom* of the region.
             ExitReason::None => Ok(()),
+
+            // An arm64 `ret` out of a region lifted without block linking. With it, and
+            // from x86-64 code, the same return is an `UnknownJump`.
+            ExitReason::Return => Ok(()),
 
             // Control left the region: a jump, a return into a region not yet
             // translated, or a call to one.
