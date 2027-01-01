@@ -818,7 +818,7 @@ pub fn pump() {
     }
     if let Some(pump) = api().and_then(|a| a.SDL_PumpEvents) {
         // Dispatching configure and frame events can commit a window.
-        let _commits = crate::compositor::guard();
+        let _commits = crate::compositor::pump_guard();
         // SAFETY: takes nothing, and this is a thread allowed to service the
         // queue.
         unsafe { pump() };
@@ -1334,9 +1334,174 @@ pub unsafe fn gamepad_button(gamepad: Gamepad, button: c_int) -> bool {
     }
 }
 
-/// The desktop clipboard, as UTF-8 text.
+/// The desktop clipboard: any MIME type to write, UTF-8 text to read.
 pub mod clipboard {
     use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    pub const TEXT: &str = "text/plain;charset=utf-8";
+    /// [`TEXT`] and the other names X11 and Wayland programs ask for it by, as
+    /// `SDL_SetClipboardText` offers them.
+    const TEXT_NAMES: [&str; 5] = [TEXT, "text/plain", "UTF8_STRING", "TEXT", "STRING"];
+
+    type Read = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
+
+    /// The current offer's serial and `read`. SDL gets the serial as `userdata`,
+    /// so that a callback for a replaced offer finds nothing, not a freed one.
+    static OFFER: Mutex<Option<(usize, Arc<Read>)>> = Mutex::new(None);
+
+    thread_local! {
+        static SERVING: Cell<bool> = const { Cell::new(false) };
+        /// Set while reading the desktop clipboard, to refuse our own offer.
+        /// Another thread can make one after the caller checked [`owned`], and
+        /// its `read` may need a lock the caller holds.
+        static READING: Cell<bool> = const { Cell::new(false) };
+        /// The bytes last handed to SDL, which copies them once the callback
+        /// returns.
+        static SERVED: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    }
+
+    /// Whether the desktop still holds this process's [`offer`].
+    pub fn owned() -> bool {
+        OFFER.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Whether this thread is inside an offer's `read`. SDL is using the offer
+    /// then, so it must not be replaced.
+    pub fn serving() -> bool {
+        SERVING.get()
+    }
+
+    fn within<T>(flag: &'static std::thread::LocalKey<Cell<bool>>, call: impl FnOnce() -> T) -> T {
+        let outer = flag.replace(true);
+        let done = call();
+        flag.set(outer);
+        done
+    }
+
+    /// Runs on the thread that offers, or that services SDL's events when
+    /// another program pastes.
+    unsafe extern "C" fn data(
+        serial: *mut c_void,
+        mime: *const c_char,
+        size: *mut usize,
+    ) -> *const c_void {
+        // SAFETY: SDL passes a writable size and one of the offered types.
+        let mime = unsafe {
+            *size = 0;
+            CStr::from_ptr(mime)
+        };
+        let offer = OFFER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let offer = offer.filter(|(current, _)| *current == serial as usize && !READING.get());
+        let (Some((_, read)), Ok(mime)) = (offer, mime.to_str()) else {
+            return std::ptr::null();
+        };
+        // A guest callback behind `read` may wait for a thread that presents.
+        let bytes = crate::compositor::outside_pump(|| within(&SERVING, || read(mime)));
+        let Some(mut bytes) = bytes else {
+            return std::ptr::null();
+        };
+        // SAFETY: as above.
+        unsafe { *size = bytes.len() };
+        // SDL's Cocoa and X11 backends read some types as a C string.
+        bytes.push(0);
+        let served = bytes.as_ptr().cast();
+        SERVED.set(bytes);
+        served
+    }
+
+    extern "C" fn cleanup(serial: *mut c_void) {
+        let mut offer = OFFER.lock().unwrap_or_else(|e| e.into_inner());
+        offer.take_if(|(current, _)| *current == serial as usize);
+    }
+
+    /// Offer `types` to other programs. `read` answers for one of them when it
+    /// is pasted.
+    // FIXME (ACCURACY): SDL's Windows backend, and Cocoa's for `text/uri-list`,
+    // call `read` during this call, so a promise is kept when it is copied.
+    // FIXME (ACCURACY): SDL's Windows backend takes the first `text/` type for
+    // plain text, so HTML offered without text is pasted as its markup.
+    pub fn offer(
+        types: &[&str],
+        read: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> bool {
+        type Set = unsafe extern "C" fn(
+            unsafe extern "C" fn(*mut c_void, *const c_char, *mut usize) -> *const c_void,
+            extern "C" fn(*mut c_void),
+            *mut c_void,
+            *const *const c_char,
+            usize,
+        ) -> bool;
+        static SERIAL: AtomicUsize = AtomicUsize::new(1);
+
+        let has_text = types.contains(&TEXT);
+        // FIXME (ACCURACY): the virtual desktop's protocol carries only text,
+        // and carries it now rather than when it is pasted.
+        if crate::desktop::active() {
+            return has_text
+                && within(&SERVING, || read(TEXT))
+                    .is_some_and(|text| !text.is_empty() && set_text(&text));
+        }
+        // Backends that keep one text type take the first.
+        let text: &[&str] = if has_text { &TEXT_NAMES } else { &[] };
+        let others = types.iter().filter(|ty| !text.contains(ty));
+        let names = text.iter().chain(others).map(|name| CString::new(*name));
+        let Ok(names) = names.collect::<Result<Vec<_>, _>>() else {
+            return false;
+        };
+        let list: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
+        // SAFETY: SDL3 declares this exact prototype.
+        let Some(set) =
+            library().and_then(|handle| unsafe { entry::<Set>(handle, "SDL_SetClipboardData") })
+        else {
+            return false;
+        };
+        let read = move |mime: &str| read(if text.contains(&mime) { TEXT } else { mime });
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        *OFFER.lock().unwrap_or_else(|e| e.into_inner()) = Some((serial, Arc::new(read)));
+        let serial = serial as *mut c_void;
+        // SAFETY: SDL copies the type names during the call, and the callbacks
+        // look the serial up rather than follow it.
+        let took = unsafe { set(data, cleanup, serial, list.as_ptr(), list.len()) };
+        if !took {
+            cleanup(serial);
+        }
+        took
+    }
+
+    /// Offer plain text that is already stored, and nothing else.
+    pub fn offer_text(text: &[u8]) -> bool {
+        // SDL's Cocoa backend stores a lone text type at once, so that it
+        // outlives this process, but takes `userdata` for the text itself.
+        if cfg!(target_os = "macos") {
+            return set_text(text);
+        }
+        let text = text.to_vec();
+        offer(&[TEXT], move |_| Some(text.clone()))
+    }
+
+    /// One offered type's bytes, as a program pasting it gets them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn data_for_test(mime: &str) -> Option<Vec<u8>> {
+        type Get = unsafe extern "C" fn(*const c_char, *mut usize) -> *mut c_void;
+        let mime = CString::new(mime).ok()?;
+        let free = api()?.SDL_free?;
+        let mut size = 0;
+        // SAFETY: SDL3 declares this exact prototype, and answers null or an
+        // allocation of `size` bytes that `SDL_free` accepts.
+        unsafe {
+            let get = entry::<Get>(library()?, "SDL_GetClipboardData")?;
+            let data = get(mime.as_ptr(), &mut size);
+            if data.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec();
+            free(data);
+            Some(bytes)
+        }
+    }
 
     pub fn set_text(text: &[u8]) -> bool {
         if let Some(done) = crate::desktop::set_clipboard(text) {
@@ -1358,6 +1523,7 @@ pub mod clipboard {
         unsafe { set(text.as_ptr()) }
     }
 
+    /// The desktop's text, or `None` if it is this process's own [`offer`].
     pub fn text() -> Option<Vec<u8>> {
         if let Some(text) = crate::desktop::clipboard() {
             return text;
@@ -1370,14 +1536,15 @@ pub mod clipboard {
         let free = api()?.SDL_free?;
         // SAFETY: SDL returns either null or a NUL-terminated allocation that
         // `SDL_free` owns and accepts.
-        let text = unsafe { get() };
+        let text = within(&READING, || unsafe { get() });
         if text.is_null() {
             return None;
         }
         // SAFETY: as above; copy before giving the allocation back to SDL.
         let bytes = unsafe { CStr::from_ptr(text).to_bytes().to_vec() };
         unsafe { free(text.cast()) };
-        Some(bytes)
+        // SDL spells a refusal as empty text, which is not what is on offer.
+        (!bytes.is_empty() || !owned()).then_some(bytes)
     }
 
     /// Whether SDL currently has a text payload. This distinguishes an empty
@@ -1390,7 +1557,107 @@ pub mod clipboard {
         // SAFETY: SDL3 declares this exact prototype.
         let has =
             unsafe { entry::<unsafe extern "C" fn() -> bool>(handle, "SDL_HasClipboardText")? };
-        Some(unsafe { has() })
+        Some(within(&READING, || unsafe { has() }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const IMAGE: &str = "image/png";
+
+        fn run_here() -> bool {
+            let here = crate::isolated::run_here_with_dummy_video();
+            assert!(!here || video::init_video());
+            here
+        }
+
+        #[test]
+        fn a_replaced_offer_gives_nothing() {
+            if !run_here() {
+                return;
+            }
+            let serial = || OFFER.lock().unwrap().as_ref().unwrap().0;
+            let paste = |serial: usize| {
+                let mut size = usize::MAX;
+                // SAFETY: a type and a writable size, as SDL passes them.
+                let bytes =
+                    unsafe { data(serial as *mut c_void, c"image/png".as_ptr(), &mut size) };
+                (!bytes.is_null(), size)
+            };
+            assert!(offer(&[IMAGE], |_| Some(b"old".to_vec())));
+            let old = serial();
+            assert!(offer(&[IMAGE], |_| Some(b"newer".to_vec())));
+            assert_eq!(paste(old), (false, 0));
+            assert_eq!(paste(serial()), (true, b"newer".len()));
+        }
+
+        #[test]
+        fn a_refused_offer_is_not_owned() {
+            if !run_here() {
+                return;
+            }
+            assert!(!offer(&[], |_| None));
+            assert!(!owned());
+        }
+
+        #[test]
+        fn served_bytes_end_in_an_uncounted_nul() {
+            if !run_here() {
+                return;
+            }
+            assert!(offer(&["text/uri-list"], |_| Some(b"file:///a".to_vec())));
+            assert_eq!(data_for_test("text/uri-list").unwrap(), b"file:///a");
+            assert_eq!(SERVED.take(), b"file:///a\0");
+        }
+
+        #[test]
+        fn a_paste_during_a_read_is_served() {
+            if !run_here() {
+                return;
+            }
+            assert!(offer(&[TEXT, IMAGE], |mime| match mime {
+                // Still serving once the nested paste is done.
+                IMAGE => data_for_test(TEXT).filter(|_| serving()),
+                _ => Some(b"stored".to_vec()),
+            }));
+            assert_eq!(data_for_test(IMAGE).as_deref(), Some(&b"stored"[..]));
+            assert!(!serving());
+        }
+
+        #[test]
+        fn reading_text_does_not_ask_our_own_offer() {
+            if !run_here() {
+                return;
+            }
+            assert!(offer(&[TEXT], |_| panic!("asked our own offer")));
+            assert_eq!(has_text(), Some(true));
+            assert_eq!(text(), None);
+        }
+
+        fn others_can_present() -> bool {
+            let lock = || crate::compositor::COMMITS.try_lock().is_ok();
+            std::thread::spawn(lock).join().unwrap()
+        }
+
+        #[test]
+        fn a_read_lets_others_present_only_under_the_pump() {
+            if !run_here() {
+                return;
+            }
+            assert!(offer(&[IMAGE], |_| Some(vec![others_can_present() as u8])));
+            {
+                let _pump = crate::compositor::pump_guard();
+                assert_eq!(data_for_test(IMAGE), Some(vec![1]));
+                assert!(!others_can_present(), "the pump lost its lock");
+                let _inner = crate::compositor::guard();
+                assert_eq!(data_for_test(IMAGE), Some(vec![0]));
+            }
+            let _outer = crate::compositor::guard();
+            assert_eq!(data_for_test(IMAGE), Some(vec![0]));
+            let _pump = crate::compositor::pump_guard();
+            assert_eq!(data_for_test(IMAGE), Some(vec![0]));
+        }
     }
 }
 
@@ -2291,8 +2558,8 @@ pub mod video {
             .get()
             .is_none_or(|at| at.elapsed() >= READ_WAITS_AFTER);
         let commits = match overdue {
-            true => crate::compositor::guard(),
-            false => match crate::compositor::try_guard() {
+            true => crate::compositor::pump_guard(),
+            false => match crate::compositor::try_pump_guard() {
                 Some(commits) => commits,
                 None => return false,
             },
@@ -2401,7 +2668,7 @@ pub mod video {
         let milliseconds = timeout.map_or(-1, |timeout| {
             timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
         });
-        let _commits = crate::compositor::guard();
+        let _commits = crate::compositor::pump_guard();
         // SAFETY: a null event asks SDL to leave the event queued.
         unsafe { wait(std::ptr::null_mut(), milliseconds) };
     }
@@ -2677,6 +2944,34 @@ pub mod video {
             presenting.wait();
             assert!(fill_queue(pump), "overdue, so it waits the present out");
         });
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_paste_read_while_filling_the_queue_lets_others_present() {
+        if !crate::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        static PRESENTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        const IMAGE: &str = "image/png";
+        /// As SDL dispatches another program's paste.
+        extern "C" fn pump() {
+            assert!(crate::clipboard::data_for_test(IMAGE).is_some());
+        }
+        assert!(init_video());
+        assert!(crate::clipboard::offer(&[IMAGE], |_| {
+            let lock = || crate::compositor::COMMITS.try_lock().is_ok();
+            let free = std::thread::spawn(lock).join().unwrap();
+            PRESENTED.fetch_add(free as usize, std::sync::atomic::Ordering::Relaxed);
+            Some(Vec::new())
+        }));
+        let overdue = None;
+        let just_read = Some(std::time::Instant::now() + READ_WAITS_AFTER * 1000);
+        for last_read in [overdue, just_read] {
+            LAST_READ.set(last_read);
+            assert!(fill_queue(pump));
+        }
+        assert_eq!(PRESENTED.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[cfg(test)]

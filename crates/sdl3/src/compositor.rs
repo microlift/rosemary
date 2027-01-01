@@ -14,12 +14,17 @@
 //! test callbacks, inside calls that already hold it.
 
 use std::cell::Cell;
+use std::mem::ManuallyDrop;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
-static COMMITS: Mutex<()> = Mutex::new(());
+pub(crate) static COMMITS: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// The lock while SDL's event pump is this thread's outermost holder, for
+    /// [`outside_pump`] to release. `ManuallyDrop` needs no destructor, so a
+    /// guard still works while the thread's other locals are destroyed.
+    static PUMP: Cell<Option<ManuallyDrop<MutexGuard<'static, ()>>>> = const { Cell::new(None) };
 }
 
 /// Held for as long as a sequence of surface requests must not be split.
@@ -30,6 +35,9 @@ pub struct Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         DEPTH.with(|depth| depth.set(depth.get() - 1));
+        if DEPTH.get() == 0 {
+            drop(PUMP.take().map(ManuallyDrop::into_inner));
+        }
     }
 }
 
@@ -60,6 +68,45 @@ pub fn try_guard() -> Option<Guard> {
     };
     DEPTH.with(|depth| depth.set(depth.get() + 1));
     Some(Guard { _held: held })
+}
+
+/// [`guard`] for a call that only services SDL's events, which
+/// [`outside_pump`] may release.
+pub(crate) fn pump_guard() -> Guard {
+    held_by_pump(guard())
+}
+
+/// [`pump_guard`], without waiting for another thread.
+pub(crate) fn try_pump_guard() -> Option<Guard> {
+    try_guard().map(held_by_pump)
+}
+
+fn held_by_pump(mut guard: Guard) -> Guard {
+    if let Some(held) = guard._held.take() {
+        PUMP.set(Some(ManuallyDrop::new(held)));
+    }
+    guard
+}
+
+/// Run `body`, which may wait for a presenting thread, with the lock released
+/// if the event pump is its only holder. Any other holder may be partway
+/// through a sequence, and keeps it.
+// FIXME (ACCURACY): under another holder, such as a call that maps or resizes a
+// window, `body` hangs if it waits for a thread that presents.
+// FIXME (ACCURACY): SDL's Wayland pump can itself show a window, such as a
+// popup whose parent was just mapped, and dispatches events until that window
+// is configured. A present to it from a `body` run there would be too early.
+pub(crate) fn outside_pump<T>(body: impl FnOnce() -> T) -> T {
+    let held = if DEPTH.get() == 1 { PUMP.take() } else { None };
+    let Some(held) = held else {
+        return body();
+    };
+    DEPTH.set(0);
+    drop(ManuallyDrop::into_inner(held));
+    let done = body();
+    // The pump's own guard gives this hold back.
+    std::mem::forget(pump_guard());
+    done
 }
 
 #[cfg(test)]

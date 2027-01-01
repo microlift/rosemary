@@ -31,10 +31,10 @@ thread_local! {
 /// than on every turn, because reading the desktop's clipboard can be slow.
 pub fn offer(engine: &Engine) {
     let (count, text, html) = appkit::pasteboard::general_text_and_html();
-    if SEEN.get() == Some(count) {
+    if count.is_some() && SEEN.get() == count {
         return;
     }
-    SEEN.set(Some(count));
+    SEEN.set(count);
     let mut entries = Vec::new();
     if let Some(text) = text {
         entries.extend(TEXT_TYPES.iter().map(|ty| (ty.to_string(), text.clone())));

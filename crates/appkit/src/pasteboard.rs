@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use corefoundation::api;
@@ -5,6 +6,7 @@ use corefoundation::base::CFTypeRef;
 use corefoundation::callbacks::Policy;
 use corefoundation::collections;
 use corefoundation::string::{encoding, stream_encoding};
+use corefoundation::uti;
 use objc::object::Id;
 use objc::sel::Sel;
 
@@ -23,6 +25,8 @@ const UTF16_STRING: &str = "public.utf16-plain-text";
 const UTF16_EXTERNAL_STRING: &str = "public.utf16-external-plain-text";
 /// The plain-text flavours, each readable from whichever one a board holds.
 const TEXT_FLAVORS: [&str; 4] = [STRING, LEGACY_STRING, UTF16_STRING, UTF16_EXTERNAL_STRING];
+/// Text in no stated encoding, so no translation of [`TEXT_FLAVORS`].
+const PLAIN_STRING: &str = "public.plain-text";
 const BYTE_ORDER_MARK: u16 = 0xFEFF;
 
 fn is_text(ty: &[u8]) -> bool {
@@ -167,22 +171,23 @@ fn board_uti(name: Id) -> Vec<u8> {
         .map_or(ty, |(uti, _)| uti.as_bytes().to_vec())
 }
 
-fn item_utis(entries: &[Entry]) -> Vec<Vec<u8>> {
+fn item_utis(entries: &[Entry], promises: &[Promise]) -> Vec<Vec<u8>> {
     let mut types: Vec<_> = entries
         .iter()
         .filter(|entry| entry.ty != LEGACY_STRING.as_bytes())
         .map(|entry| entry.ty.clone())
         .collect();
+    let has_text = plain_text(entries).is_some() || promises.iter().any(|(ty, _)| is_text(ty));
     // AppKit offers UTF-8 for convertible text, but only stored UTF-16 variants.
-    if !types.iter().any(|ty| ty == STRING.as_bytes()) && plain_text(entries).is_some() {
+    if !types.iter().any(|ty| ty == STRING.as_bytes()) && has_text {
         types.push(STRING.as_bytes().to_vec());
     }
     types
 }
 
-fn board_types(entries: &[Entry]) -> Vec<Vec<u8>> {
+fn board_types(entries: &[Entry], promises: &[Promise]) -> Vec<Vec<u8>> {
     let mut types = Vec::new();
-    for ty in item_utis(entries) {
+    for ty in item_utis(entries, promises) {
         let alias = TEXT_ALIASES.iter().find(|(uti, _)| uti.as_bytes() == ty);
         types.push(ty);
         if let Some((_, name)) = alias {
@@ -282,8 +287,10 @@ fn is_general(all: &Boards, receiver: Id) -> bool {
 // FIXME (ACCURACY): old text that reappears after our clear (a clipboard
 // manager refilling it, or Wayland while we lack focus) reads as a new copy,
 // and on Wayland the same text copied again elsewhere is missed.
+// FIXME (ACCURACY): a copy made elsewhere without text, such as an image, goes
+// unnoticed, and is replaced by a promise still waiting to be offered.
 fn sync_system_text(board: &mut Board) {
-    if sdl3::clipboard::has_text() != Some(true) {
+    if sdl3::clipboard::owned() || sdl3::clipboard::has_text() != Some(true) {
         return;
     }
     let Some(text) = sdl3::clipboard::text() else {
@@ -293,6 +300,7 @@ fn sync_system_text(board: &mut Board) {
         return;
     }
     clear(board);
+    UNPUBLISHED.store(false, Ordering::Release);
     board.entries.push(Entry {
         ty: STRING.as_bytes().to_vec(),
         data: Some(text.clone()),
@@ -301,17 +309,208 @@ fn sync_system_text(board: &mut Board) {
     board.desktop_text = Some(text);
 }
 
-/// Copy text out to the desktop, and remember what the desktop then holds: after
-/// a refused push, or an emptied clipboard that keeps its old text, that is not
-/// what was pushed, and it is not a new copy from elsewhere. Text it took is not
-/// read back, since a copy made elsewhere by then would pass for this one.
-fn push_system_text(board: &mut Board, text: &[u8]) {
-    let took_text = sdl3::clipboard::set_text(text) && !text.is_empty();
-    board.desktop_text = if took_text {
-        Some(text.to_vec())
-    } else {
-        sdl3::clipboard::text()
+/// Set when the general board has contents the desktop is yet to be offered, for
+/// [`publish_pending`].
+static UNPUBLISHED: AtomicBool = AtomicBool::new(false);
+
+fn publish_later() {
+    UNPUBLISHED.store(true, Ordering::Release);
+    crate::event::add_pump_hook(publish_pending);
+}
+
+/// Whether other programs paste a flavour as plain text.
+fn pastes_as_text(ty: &[u8]) -> bool {
+    is_text(ty) || ty == PLAIN_STRING.as_bytes()
+}
+
+/// The first item's flavours that have a MIME type, its text as UTF-8: those it
+/// stores, and those in `promises`, which have no data. Promised ones must be
+/// offered with the boards unlocked, since a backend that reads an offer at once
+/// calls the keeper.
+// FIXME (ACCURACY): later items are not offered, so of several files or strings
+// copied, another program pastes only the first.
+fn offered(entries: &[Entry], promises: &[Promise]) -> Vec<(String, Entry)> {
+    let text = Entry {
+        ty: STRING.into(),
+        data: plain_text(entries),
+        property_list: 0,
     };
+    let others = entries.iter().filter(|entry| !is_text(&entry.ty));
+    let others = others.filter_map(|entry| {
+        let ty = std::str::from_utf8(&entry.ty).ok()?;
+        Some((uti::tag_for(ty, uti::MIME_TYPE)?, entry.clone()))
+    });
+    std::iter::once((sdl3::clipboard::TEXT.to_string(), text))
+        .chain(others)
+        .filter(|(_, Entry { ty, data, .. })| match data {
+            // Much of what pastes text would cut it short at a NUL.
+            Some(data) => !pastes_as_text(ty) || !data.contains(&0),
+            None => promises
+                .iter()
+                .any(|(promised, _)| promised == ty || is_text(promised) && is_text(ty)),
+        })
+        .collect()
+}
+
+fn offer_to_desktop(flavors: Vec<(String, Entry)>) -> bool {
+    if let [(mime, text)] = &flavors[..]
+        && mime == sdl3::clipboard::TEXT
+        && let Some(text) = &text.data
+    {
+        return sdl3::clipboard::offer_text(text);
+    }
+    let types: Vec<String> = flavors.iter().map(|(mime, _)| mime.clone()).collect();
+    let types: Vec<&str> = types.iter().map(String::as_str).collect();
+    if cfg!(target_os = "macos") {
+        store_text_at_exit();
+    }
+    sdl3::clipboard::offer(&types, move |wanted| {
+        let (_, flavor) = flavors.iter().find(|(mime, _)| mime == wanted)?;
+        let keep = || crate::pasteboard_manager::keep_for_desktop(&flavor.ty);
+        flavor.data.clone().or_else(keep)
+    })
+}
+
+/// Have text offered beside other types outlive this process, as text offered
+/// alone does: SDL's Cocoa backend leaves those to be asked for, and nothing
+/// answers once the process is gone.
+// FIXME (ACCURACY): the other types, and promises not yet kept, are lost.
+fn store_text_at_exit() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        extern "C" fn at_exit() {
+            store_offered_text();
+        }
+        // SAFETY: a plain `extern "C"` function with no captures.
+        unsafe { libc::atexit(at_exit) };
+    });
+}
+
+/// Replace an offer the desktop still holds with the text it has, stored.
+fn store_offered_text() {
+    // `exit` may be called from a promise keeper or a signal handler, with the
+    // offer in use or the lock held by this very thread.
+    if sdl3::clipboard::serving() || !sdl3::clipboard::owned() {
+        return;
+    }
+    let Ok(all) = boards().try_lock() else {
+        return;
+    };
+    let clipboard = all.boards.iter().find(|(name, _)| name == CLIPBOARD);
+    if let Some(text) = clipboard.and_then(|(_, board)| offered_text(&board.entries)) {
+        sdl3::clipboard::set_text(&text);
+    }
+}
+
+/// The text another program gets from what [`offered`] makes of an item.
+fn offered_text(entries: &[Entry]) -> Option<Vec<u8>> {
+    let flavors = offered(entries, &[]);
+    let (_, text) = flavors
+        .iter()
+        .find(|(_, entry)| pastes_as_text(&entry.ty))?;
+    text.data.clone()
+}
+
+/// Remember what text the desktop holds after an offer: after a refused one that
+/// is not what was offered, and it is not a new copy from elsewhere. Text it took
+/// is not read back, since a copy made elsewhere by then would pass for this one.
+fn record_offer(board: &mut Board, took: bool) {
+    if took {
+        // None for text only promised, so that older text copied again is new.
+        board.desktop_text = offered_text(&board.entries);
+    } else {
+        read_back(board);
+    }
+}
+
+/// Take what text the desktop holds as seen. An offer of ours that another
+/// thread made meanwhile has no text to read, and is not an empty clipboard.
+fn read_back(board: &mut Board) {
+    let text = sdl3::clipboard::text();
+    if text.is_some() || !sdl3::clipboard::owned() {
+        board.desktop_text = text;
+    }
+}
+
+/// Offer the general board's stored flavours to the desktop, which pastes them
+/// from this process for as long as it owns the clipboard.
+///
+/// Outstanding promises join them on the next pump: a program promises its
+/// flavours one by one, and the boards are locked here.
+fn publish(board: &mut Board) {
+    if sdl3::clipboard::serving() {
+        publish_later();
+        return;
+    }
+    UNPUBLISHED.store(!board.promises.is_empty(), Ordering::Release);
+    let flavors = offered(&board.entries, &[]);
+    if !flavors.is_empty() {
+        record_offer(board, offer_to_desktop(flavors));
+    } else if board.promises.is_empty() && sdl3::clipboard::owned() {
+        empty_desktop(board);
+    }
+}
+
+pub(crate) fn publish_pending() {
+    // A keeper that pumps must leave the offer it is answering in place.
+    if !crate::pasteboard_manager::keeping()
+        && let Some((change_count, flavors)) = take_pending_offer()
+    {
+        settle_offer(change_count, offer_to_desktop(flavors));
+    }
+}
+
+/// What the desktop is yet to be offered, with the change count it is of.
+fn take_pending_offer() -> Option<(isize, Vec<(String, Entry)>)> {
+    if !UNPUBLISHED.load(Ordering::Acquire) {
+        return None;
+    }
+    let receiver = named(CLIPBOARD);
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    // A newer copy made elsewhere withdraws what was to be offered.
+    let board = board_for_update(&mut all, receiver)?;
+    if !UNPUBLISHED.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    let flavors = offered(&board.entries, &board.promises);
+    if flavors.is_empty() && sdl3::clipboard::owned() {
+        empty_desktop(board);
+    }
+    (!flavors.is_empty()).then_some((board.change_count, flavors))
+}
+
+/// Record an offer made with the boards unlocked. If the board changed
+/// meanwhile, the offer may have replaced a newer one, so offer again.
+fn settle_offer(change_count: isize, took: bool) {
+    let receiver = named(CLIPBOARD);
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(board) = board_mut(&mut all, receiver) else {
+        return;
+    };
+    if board.change_count == change_count {
+        record_offer(board, took);
+        return;
+    }
+    // The virtual desktop and Cocoa can store text at once, which `owned` does not
+    // cover: the next pump would leave it, and a read take it for a new copy.
+    let stored = took && !sdl3::clipboard::owned();
+    if stored && offered(&board.entries, &board.promises).is_empty() {
+        empty_desktop(board);
+    } else {
+        read_back(board);
+    }
+    publish_later();
+}
+
+/// Empty the desktop clipboard, which can keep another program's text even so.
+fn empty_desktop(board: &mut Board) {
+    if sdl3::clipboard::serving() {
+        publish_later();
+        return;
+    }
+    UNPUBLISHED.store(false, Ordering::Release);
+    sdl3::clipboard::set_text(b"");
+    read_back(board);
 }
 
 // Import older desktop changes before adding a flavour, or the next read
@@ -325,12 +524,12 @@ fn board_for_update(all: &mut Boards, receiver: Id) -> Option<&mut Board> {
     Some(board)
 }
 
-/// Store one flavour's bytes, replacing whatever that flavour held. Plain text
+/// Store one flavour's bytes, replacing whatever that flavour held. A flavour
 /// on the general board goes out to the desktop as well, so another
 /// application can paste it.
 ///
 /// Bytes for a promised flavour fulfil the promise: they are contents already
-/// on the board, so the change count stays.
+/// on the board and already offered, so the change count and the offer stay.
 fn write_entry(receiver: Id, ty: &[u8], bytes: Vec<u8>) -> bool {
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     let general = is_general(&all, receiver);
@@ -348,14 +547,14 @@ fn write_entry(receiver: Id, ty: &[u8], bytes: Vec<u8>) -> bool {
         board.more_items.clear();
         board.change_count += 1;
     }
-    let system_text =
-        (general && is_text(ty)).then(|| plain_text(&board.entries).unwrap_or_default());
-    // Pushing a kept promise's text twice could replace a newer copy made
-    // elsewhere, such as an image, which a sync does not see.
-    if let Some(text) = system_text
-        && !(fulfils && board.desktop_text.as_ref() == Some(&text))
+    if general && !fulfils {
+        publish(board);
+    } else if general
+        && sdl3::clipboard::owned()
+        && let Some(text) = offered_text(&board.entries)
     {
-        push_system_text(board, &text);
+        // A clipboard manager that takes this text over makes no new copy.
+        board.desktop_text = Some(text);
     }
     true
 }
@@ -367,7 +566,7 @@ fn clear_board(receiver: Id) -> isize {
     board_mut(&mut all, receiver).map_or(0, |board| {
         let count = clear(board);
         if general {
-            push_system_text(board, b"");
+            empty_desktop(board);
         }
         count
     })
@@ -379,6 +578,7 @@ fn clear_board(receiver: Id) -> isize {
 /// this process and text supplied by another desktop application behave the
 /// same way.
 pub(crate) fn general_text() -> Option<Vec<u8>> {
+    crate::pasteboard_manager::keep_promise(CLIPBOARD, STRING.as_bytes());
     let receiver = named(GENERAL.as_bytes());
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     let board = board_mut(&mut all, receiver)?;
@@ -390,13 +590,17 @@ const HTML: &str = "public.html";
 
 /// The general pasteboard's plain text and HTML, with its change count: for a
 /// toolkit that keeps a clipboard of its own and has to be handed ours.
-pub fn general_text_and_html() -> (isize, Option<Vec<u8>>, Option<Vec<u8>>) {
+///
+/// The count is `None` if a promise of either could not be kept this time: it
+/// stays on the board without a change, so a caller has to ask again.
+pub fn general_text_and_html() -> (Option<isize>, Option<Vec<u8>>, Option<Vec<u8>>) {
     let count = change_count_of(CLIPBOARD);
-    (
-        count,
-        flavor_data(CLIPBOARD, STRING.as_bytes()),
-        flavor_data(CLIPBOARD, HTML.as_bytes()),
-    )
+    let text = flavor_data(CLIPBOARD, STRING.as_bytes());
+    let html = flavor_data(CLIPBOARD, HTML.as_bytes());
+    let unkept = [STRING, HTML]
+        .iter()
+        .any(|ty| promise_for(CLIPBOARD, ty.as_bytes()).is_some());
+    ((!unkept).then_some(count), text, html)
 }
 
 /// Make the general pasteboard hold this text and HTML and nothing else, as
@@ -460,6 +664,8 @@ pub(crate) fn flavor_source(name: &[u8], ty: &[u8]) -> Option<FlavorSource> {
 
 /// One flavour's bytes, or `None` for a flavour the board does not hold.
 pub(crate) fn flavor_data(name: &[u8], ty: &[u8]) -> Option<Vec<u8>> {
+    // Before the boards are locked, since the keeper writes to them.
+    crate::pasteboard_manager::keep_promise(name, ty);
     let general = name == CLIPBOARD;
     let receiver = named(name);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
@@ -493,6 +699,9 @@ pub(crate) fn promise_flavor(name: &[u8], ty: &[u8], promiser: (usize, usize)) {
     board.promises.push((ty.to_vec(), promiser));
     board.more_items.clear();
     board.change_count += 1;
+    if name == CLIPBOARD {
+        publish_later();
+    }
 }
 
 /// The outstanding promise a read of `ty` needs kept first. A text flavour the
@@ -581,6 +790,18 @@ fn canonical_name(name: &[u8]) -> &[u8] {
         GENERAL.as_bytes()
     } else {
         name
+    }
+}
+
+/// Keep the promise a read of `ty` needs, before the boards are locked for it.
+fn keep_promise(receiver: Id, ty: &[u8]) {
+    let all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let mut named = all.boards.iter();
+    let found = named.find(|(_, board)| board.object as Id == receiver);
+    let name = found.map(|(name, _)| name.clone());
+    drop(all);
+    if let Some(name) = name {
+        crate::pasteboard_manager::keep_promise(&name, ty);
     }
 }
 
@@ -680,7 +901,7 @@ unsafe extern "C" fn types(receiver: Id, _sel: Sel) -> Id {
         sync_system_text(board);
     }
     let values: Vec<Vec<u8>> = board_mut(&mut all, receiver)
-        .map(|board| board_types(&board.entries))
+        .map(|board| board_types(&board.entries, &board.promises))
         .unwrap_or_default();
     strings(values)
 }
@@ -731,7 +952,7 @@ unsafe extern "C" fn declare_types(receiver: Id, _sel: Sel, types: Id, _owner: I
     }
     // The old contents are no longer this board's, here or on the desktop.
     if general {
-        push_system_text(board, b"");
+        empty_desktop(board);
     }
     board.change_count
 }
@@ -766,6 +987,7 @@ unsafe extern "C" fn set_data(receiver: Id, _sel: Sel, data: Id, ty: Id) -> u8 {
 
 unsafe extern "C" fn data_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
     let ty = board_uti(ty);
+    keep_promise(receiver, &ty);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     if is_general(&all, receiver)
         && let Some(board) = board_mut(&mut all, receiver)
@@ -788,6 +1010,7 @@ unsafe extern "C" fn set_string(receiver: Id, _sel: Sel, string: Id, ty: Id) -> 
 
 unsafe extern "C" fn string_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
     let ty = board_uti(ty);
+    keep_promise(receiver, &ty);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     if is_general(&all, receiver)
         && let Some(board) = board_mut(&mut all, receiver)
@@ -816,6 +1039,7 @@ unsafe extern "C" fn set_property_list(receiver: Id, _sel: Sel, value: Id, ty: I
     let entry = entry_mut(board, &ty);
     objc::arc::release(entry.property_list as Id);
     entry.property_list = objc::arc::retain(value) as usize;
+    // FIXME (ACCURACY): the desktop is still offered the bytes this replaces.
     entry.data = None;
     board.promises.retain(|(promised, _)| *promised != ty);
     board.more_items.clear();
@@ -858,7 +1082,7 @@ unsafe extern "C" fn available_type_from_array(receiver: Id, _sel: Sel, types: I
     if general {
         sync_system_text(board);
     }
-    let listed = board_types(&board.entries);
+    let listed = board_types(&board.entries, &board.promises);
     let Some(ty) = requested.into_iter().find(|ty| listed.contains(ty)) else {
         return std::ptr::null_mut();
     };
@@ -982,9 +1206,9 @@ unsafe extern "C" fn write_objects(receiver: Id, _sel: Sel, objects: Id) -> u8 {
     board.entries = items.remove(0);
     board.more_items = items;
     let change_count = board.change_count;
-    let system_text = general.then(|| plain_text(&board.entries).unwrap_or_default());
-    if let Some(text) = system_text {
-        push_system_text(board, &text);
+    if general {
+        empty_desktop(board);
+        publish(board);
     }
     drop(all);
     for (index, object) in objects.into_iter().enumerate() {
@@ -1013,13 +1237,16 @@ unsafe extern "C" fn can_read_objects(receiver: Id, _sel: Sel, classes: Id, _opt
     {
         sync_system_text(board);
     }
-    board_mut(&mut all, receiver).is_some_and(|board| !item_strings(board).is_empty()) as u8
+    board_mut(&mut all, receiver).is_some_and(|board| {
+        board.promises.iter().any(|(ty, _)| is_text(ty)) || !item_strings(board).is_empty()
+    }) as u8
 }
 
 unsafe extern "C" fn read_objects(receiver: Id, _sel: Sel, classes: Id, _options: Id) -> Id {
     if !asks_for_strings(classes) {
         return std::ptr::null_mut();
     }
+    keep_promise(receiver, STRING.as_bytes());
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     if is_general(&all, receiver)
         && let Some(board) = board_mut(&mut all, receiver)
@@ -1095,28 +1322,31 @@ fn item_entries(board: &Board, index: usize) -> &[Entry] {
     }
 }
 
-/// The item's entries, or nothing once its board has changed.
-fn current_flavors(receiver: Id) -> Vec<Entry> {
+/// The item's entries and promises, or nothing once its board has changed.
+fn current_flavors(receiver: Id) -> (Vec<Entry>, Vec<Promise>) {
     // SAFETY: an `NSPasteboardItem`, which this module laid out.
     let item = unsafe { &*(receiver as *const Item) };
     if item.board.is_null() {
         // SAFETY: null or the item's own contents, from `Box::into_raw`.
-        return unsafe { item.own.as_ref() }.cloned().unwrap_or_default();
+        let own = unsafe { item.own.as_ref() }.cloned().unwrap_or_default();
+        return (own, Vec::new());
     }
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     let general = is_general(&all, item.board);
     let Some(board) = board_mut(&mut all, item.board) else {
-        return Vec::new();
+        return Default::default();
     };
     if general {
         sync_system_text(board);
     }
     if board.change_count != item.change_count {
-        return Vec::new();
+        return Default::default();
     }
+    // Promises are of a lone first item, so a later one here finds none.
+    let promises = board.promises.clone();
     // Cloned, so a property list stays held past the lock, as
     // `-propertyListForType:` on the board does.
-    item_entries(board, item.index).to_vec()
+    (item_entries(board, item.index).to_vec(), promises)
 }
 
 unsafe extern "C" fn pasteboard_items(receiver: Id, _sel: Sel) -> Id {
@@ -1214,11 +1444,19 @@ unsafe extern "C" fn item_set_property_list(receiver: Id, _sel: Sel, value: Id, 
 }
 
 unsafe extern "C" fn item_types(receiver: Id, _sel: Sel) -> Id {
-    strings(item_utis(&current_flavors(receiver)))
+    let (entries, promises) = current_flavors(receiver);
+    strings(item_utis(&entries, &promises))
 }
 
 fn item_data(receiver: Id, ty: &[u8]) -> Option<Vec<u8>> {
-    read_flavor(&current_flavors(receiver), ty)
+    let (entries, promises) = current_flavors(receiver);
+    if promises.is_empty() {
+        return read_flavor(&entries, ty);
+    }
+    // SAFETY: an `NSPasteboardItem`, which this module laid out.
+    let board = unsafe { (*(receiver as *const Item)).board };
+    keep_promise(board, ty);
+    read_flavor(&current_flavors(receiver).0, ty)
 }
 
 unsafe extern "C" fn item_data_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
@@ -1241,6 +1479,7 @@ unsafe extern "C" fn item_string_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id
 unsafe extern "C" fn item_property_list_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
     let ty = type_bytes(ty);
     current_flavors(receiver)
+        .0
         .iter()
         .find(|entry| entry.ty == ty)
         .map_or(std::ptr::null_mut(), |entry| {
@@ -1259,7 +1498,8 @@ unsafe extern "C" fn item_available_type_from_array(receiver: Id, _sel: Sel, typ
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let listed = item_utis(&current_flavors(receiver));
+    let (entries, promises) = current_flavors(receiver);
+    let listed = item_utis(&entries, &promises);
     let Some(ty) = requested.into_iter().find(|ty| listed.contains(ty)) else {
         return std::ptr::null_mut();
     };
@@ -1372,8 +1612,11 @@ mod tests {
     }
 
     /// The general board with the desktop clipboard behind it, or `None` where
-    /// SDL has no video to hold a clipboard.
+    /// SDL has no video to hold a clipboard, or a child process runs the test.
     fn desktop_backed_general_board() -> Option<Id> {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return None;
+        }
         crate::bootstrap();
         if !sdl3::may_pump() || !sdl3::video::init_video() {
             return None;
@@ -1603,7 +1846,7 @@ mod tests {
                 data: encode_text(ty.as_bytes(), b"Hi"),
                 ..Entry::default()
             };
-            assert_eq!(item_utis(&[entry]), [ty.as_bytes(), STRING.as_bytes()]);
+            assert_eq!(item_utis(&[entry], &[]), [ty.as_bytes(), STRING.as_bytes()]);
         }
     }
 
@@ -1749,7 +1992,161 @@ mod tests {
             clear_contents(board, objc::sel::get("clearContents"));
             set_data(board, objc::sel::get("setData:forType:"), data, ty);
         }
-        assert_eq!(sdl3::clipboard::text().as_deref(), Some(&b"from utf16"[..]));
+        let text = sdl3::clipboard::data_for_test(sdl3::clipboard::TEXT);
+        assert_eq!(text.as_deref(), Some(&b"from utf16"[..]));
+    }
+
+    #[test]
+    fn a_flavour_with_a_mime_type_reaches_the_desktop() {
+        if desktop_backed_general_board().is_none() {
+            return;
+        }
+        clear_named(CLIPBOARD);
+        put_flavor(CLIPBOARD, b"public.png", b"\x89PNG\0".to_vec());
+        put_flavor(CLIPBOARD, b"com.example.private", b"unmapped".to_vec());
+        put_flavor(CLIPBOARD, STRING.as_bytes(), b"caption".to_vec());
+        let paste = sdl3::clipboard::data_for_test;
+        assert_eq!(paste("image/png").as_deref(), Some(&b"\x89PNG\0"[..]));
+        assert_eq!(paste("UTF8_STRING").as_deref(), Some(&b"caption"[..]));
+        clear_named(CLIPBOARD);
+        assert_eq!(paste("image/png"), None);
+    }
+
+    #[test]
+    fn text_offered_with_another_type_can_be_stored_for_after_exit() {
+        if desktop_backed_general_board().is_none() {
+            return;
+        }
+        clear_named(CLIPBOARD);
+        put_flavor(CLIPBOARD, STRING.as_bytes(), b"caption".to_vec());
+        put_flavor(CLIPBOARD, PNG.as_bytes(), b"image".to_vec());
+        assert!(sdl3::clipboard::owned());
+        store_offered_text();
+        assert!(!sdl3::clipboard::owned(), "it would be asked for later");
+        assert_eq!(sdl3::clipboard::text().as_deref(), Some(&b"caption"[..]));
+    }
+
+    #[test]
+    fn plain_text_another_program_takes_over_is_no_new_copy() {
+        if desktop_backed_general_board().is_none() {
+            return;
+        }
+        let plain = PLAIN_STRING.as_bytes();
+        clear_named(CLIPBOARD);
+        put_flavor(CLIPBOARD, plain, b"copied".to_vec());
+        let count = change_count_of(CLIPBOARD);
+        assert!(sdl3::clipboard::set_text(b"copied"));
+        assert_eq!(change_count_of(CLIPBOARD), count);
+    }
+
+    const PNG: &str = "public.png";
+
+    /// A pending offer of a promised image, taken as [`publish_pending`] does.
+    /// What a test does before settling it, another thread could have done.
+    fn taken_offer() -> Option<(isize, Vec<(String, Entry)>)> {
+        desktop_backed_general_board()?;
+        clear_named(CLIPBOARD);
+        promise_flavor(CLIPBOARD, PNG.as_bytes(), (1, 1));
+        Some(take_pending_offer().expect("a promise to offer"))
+    }
+
+    #[test]
+    fn a_write_during_an_offer_reaches_the_desktop_on_the_next_pump() {
+        let Some((count, flavors)) = taken_offer() else {
+            return;
+        };
+        clear_named(CLIPBOARD);
+        put_flavor(CLIPBOARD, STRING.as_bytes(), b"newer".to_vec());
+        settle_offer(count, offer_to_desktop(flavors));
+        publish_pending();
+        let text = sdl3::clipboard::data_for_test(sdl3::clipboard::TEXT);
+        assert_eq!(text.as_deref(), Some(&b"newer"[..]));
+    }
+
+    #[test]
+    fn a_clear_during_an_offer_empties_the_desktop_on_the_next_pump() {
+        let Some((count, flavors)) = taken_offer() else {
+            return;
+        };
+        clear_named(CLIPBOARD);
+        settle_offer(count, offer_to_desktop(flavors));
+        assert!(sdl3::clipboard::owned(), "the outdated offer landed last");
+        publish_pending();
+        assert!(!sdl3::clipboard::owned());
+    }
+
+    #[test]
+    fn a_clear_during_an_offer_empties_a_desktop_that_stores_text_at_once() {
+        let Some((count, _)) = taken_offer() else {
+            return;
+        };
+        let cleared = clear_named(CLIPBOARD);
+        // As the virtual desktop takes an offer.
+        assert!(sdl3::clipboard::set_text(b"outdated"));
+        settle_offer(count, true);
+        publish_pending();
+        assert_eq!(sdl3::clipboard::has_text(), Some(false));
+        assert_eq!(change_count_of(CLIPBOARD), cleared);
+    }
+
+    #[test]
+    fn a_promise_fulfilled_during_an_offer_needs_no_new_one() {
+        let Some((count, flavors)) = taken_offer() else {
+            return;
+        };
+        put_flavor(CLIPBOARD, PNG.as_bytes(), b"kept".to_vec());
+        settle_offer(count, offer_to_desktop(flavors));
+        assert!(take_pending_offer().is_none());
+        let image = sdl3::clipboard::data_for_test("image/png");
+        assert_eq!(image.as_deref(), Some(&b"kept"[..]));
+    }
+
+    #[test]
+    fn text_the_desktop_holds_after_refusing_an_offer_is_no_new_copy() {
+        let Some((count, _)) = taken_offer() else {
+            return;
+        };
+        assert!(sdl3::clipboard::set_text(b"what it kept"));
+        settle_offer(count, false);
+        assert_eq!(change_count_of(CLIPBOARD), count);
+    }
+
+    /// `text` has no answer for our own offer, which must not pass for none.
+    #[test]
+    fn a_refused_offer_keeps_the_text_of_one_already_made() {
+        if desktop_backed_general_board().is_none() {
+            return;
+        }
+        clear_named(CLIPBOARD);
+        put_flavor(CLIPBOARD, STRING.as_bytes(), b"ours".to_vec());
+        let count = change_count_of(CLIPBOARD);
+        settle_offer(count, false);
+        assert!(sdl3::clipboard::set_text(b"ours"));
+        assert_eq!(change_count_of(CLIPBOARD), count);
+    }
+
+    #[test]
+    fn text_copied_elsewhere_again_after_a_promise_is_a_new_copy() {
+        if desktop_backed_general_board().is_none() {
+            return;
+        }
+        assert!(sdl3::clipboard::set_text(b"theirs"));
+        promise_flavor(CLIPBOARD, STRING.as_bytes(), (1, 1));
+        publish_pending();
+        assert!(sdl3::clipboard::owned());
+        assert!(sdl3::clipboard::set_text(b"theirs"));
+        assert_eq!(general_text().as_deref(), Some(&b"theirs"[..]));
+    }
+
+    #[test]
+    fn text_that_cannot_be_offered_withdraws_what_it_replaces() {
+        if desktop_backed_general_board().is_none() {
+            return;
+        }
+        put_flavor(CLIPBOARD, STRING.as_bytes(), b"old".to_vec());
+        put_flavor(CLIPBOARD, STRING.as_bytes(), b"one\0two".to_vec());
+        assert!(!sdl3::clipboard::owned());
+        assert_eq!(general_text().as_deref(), Some(&b"one\0two"[..]));
     }
 
     #[test]
