@@ -2948,6 +2948,34 @@ pub mod video {
 
     #[cfg(test)]
     #[test]
+    fn a_paste_read_while_filling_the_queue_lets_others_present() {
+        if !crate::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        static PRESENTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        const IMAGE: &str = "image/png";
+        /// As SDL dispatches another program's paste.
+        extern "C" fn pump() {
+            assert!(crate::clipboard::data_for_test(IMAGE).is_some());
+        }
+        assert!(init_video());
+        assert!(crate::clipboard::offer(&[IMAGE], |_| {
+            let lock = || crate::compositor::COMMITS.try_lock().is_ok();
+            let free = std::thread::spawn(lock).join().unwrap();
+            PRESENTED.fetch_add(free as usize, std::sync::atomic::Ordering::Relaxed);
+            Some(Vec::new())
+        }));
+        let overdue = None;
+        let just_read = Some(std::time::Instant::now() + READ_WAITS_AFTER * 1000);
+        for last_read in [overdue, just_read] {
+            LAST_READ.set(last_read);
+            assert!(fill_queue(pump));
+        }
+        assert_eq!(PRESENTED.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[cfg(test)]
+    #[test]
     fn pinch_events_preserve_the_window_scale_and_phase() {
         if !crate::isolated::run_here_with_dummy_video() {
             return;
