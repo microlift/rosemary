@@ -150,11 +150,11 @@ pub fn retain(object: Id) -> Id {
         return object;
     }
     // A block counts its own references, in its `flags` word: see
-    // `crate::block`. Retaining one here would leave the count in the block
-    // untouched and a stack block on the stack.
+    // `crate::block`.
     // SAFETY: a live object, whose first word is the `isa`.
     if unsafe { crate::block::is_block(object) } {
-        return crate::block::copy(object);
+        crate::block::retain(object);
+        return object;
     }
     if let Some(word) = inline_count(object) {
         retain_inline(object, word);
@@ -174,6 +174,16 @@ pub fn retain(object: Id) -> Id {
         *extra += 1;
     }
     object
+}
+
+/// [`retain`], except that a block is copied, for an owner that keeps it past
+/// the frame a stack block lives in.
+pub fn retain_or_copy_block(object: Id) -> Id {
+    // SAFETY: null or a live object; see [`retain`].
+    match unsafe { crate::block::is_block(object) } {
+        true => crate::block::copy(object),
+        false => retain(object),
+    }
 }
 
 /// Pin `object` for the life of the process: no number of releases frees it.
@@ -389,6 +399,11 @@ pub fn autorelease(object: Id) -> Id {
         return object;
     }
     crate::debug::validate(object, "autorelease");
+    // The pool can outlive a stack block's frame, and has nothing to release.
+    // SAFETY: a live object; see [`retain`].
+    if unsafe { crate::block::is_stack_block(object) } {
+        return object;
+    }
     let pushed = POOLS.try_with(|pools| match pools.borrow_mut().last_mut() {
         Some(pool) => pool.objects.push(object),
         None => no_pool(),

@@ -112,9 +112,9 @@ fn block_classes() -> &'static [u64] {
 
 /// Whether `object` is a block literal, judged by its `isa`.
 ///
-/// For an argument typed as a plain `id`: the runtime copies a block it is
-/// asked to retain, which runs the block's copy helper, so the helpers must be
-/// thunked before the host sees it - see [`substitute_block`].
+/// For an argument typed as a plain `id`: the host may copy the block, which
+/// runs the block's copy helper, so the helpers must be thunked before the host
+/// sees it - see [`substitute_block`].
 pub(crate) fn is_block(object: u64, mem: &dyn GuestMemory) -> bool {
     // Objects are aligned; a tagged pointer or a misaligned value is not one,
     // and is not worth the mapping check a read would cost.

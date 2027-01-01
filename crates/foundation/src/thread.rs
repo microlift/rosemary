@@ -944,7 +944,8 @@ fn perform_on(object: Id, target: Id, selector: Sel, argument: Id, wait: bool, m
     lock(&thread.performs).pending.push(Perform {
         target: objc::arc::retain(target) as usize,
         selector: selector as usize,
-        argument: objc::arc::retain(argument) as usize,
+        // As on macOS, which copies a block only on this path.
+        argument: objc::arc::retain_or_copy_block(argument) as usize,
         modes,
         done: done.clone(),
     });

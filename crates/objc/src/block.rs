@@ -238,6 +238,16 @@ pub fn copy(block: Id) -> Id {
     copied as Id
 }
 
+/// Add a reference to a heap block. A stack block stays its frame's and a
+/// global one is immortal, so neither has a count to change.
+pub(crate) fn retain(block: Id) {
+    // SAFETY: a block literal, whose first three words are the header.
+    let flags = unsafe { &(*(block as *const Block)).flags };
+    if flags.load(Ordering::Relaxed) & flag::NEEDS_FREE != 0 {
+        latching_incr(flags);
+    }
+}
+
 #[cfg(test)]
 pub(crate) const USE_STRET_FLAG: i32 = flag::USE_STRET;
 
@@ -487,12 +497,26 @@ pub unsafe fn is_block(object: Id) -> bool {
         .any(|cell| cell.load(Ordering::Relaxed) == isa)
 }
 
+/// Whether `object` is a block still in the frame that made it.
+///
+/// # Safety
+///
+/// As [`is_block`].
+pub(crate) unsafe fn is_stack_block(object: Id) -> bool {
+    // SAFETY: the caller's obligation; the first word is the `isa`.
+    !object.is_null() && unsafe { *(object as *const *const Class) } == class_ptr(&STACK_CLASS)
+}
+
 unsafe extern "C" fn block_copy_message(receiver: Id, _sel: Sel) -> Id {
     copy(receiver)
 }
 
 unsafe extern "C" fn block_copy_with_zone(receiver: Id, _sel: Sel, _zone: *const c_void) -> Id {
     copy(receiver)
+}
+
+unsafe extern "C" fn block_retain_message(receiver: Id, _sel: Sel) -> Id {
+    crate::arc::retain(receiver)
 }
 
 unsafe extern "C" fn block_release_message(receiver: Id, _sel: Sel) {
@@ -517,7 +541,7 @@ pub(crate) fn install() {
     for (sel, imp, types) in [
         ("copy", block_copy_message as Imp, c"@16@0:8"),
         ("copyWithZone:", block_copy_with_zone as Imp, c"@24@0:8^v16"),
-        ("retain", block_copy_message as Imp, c"@16@0:8"),
+        ("retain", block_retain_message as Imp, c"@16@0:8"),
         ("release", block_release_message as Imp, c"v16@0:8"),
         ("autorelease", block_autorelease as Imp, c"@16@0:8"),
     ] {
@@ -785,15 +809,54 @@ mod tests {
     fn arc_routes_a_block_to_this_module() {
         let (descriptor, _, disposals) = descriptor!();
         let block = stack_block(std::ptr::null_mut(), descriptor);
-        let heap = crate::arc::retain(&block as *const Literal as Id);
-        assert_ne!(heap as usize, &block as *const Literal as usize);
+        let heap = copy(&block as *const Literal as Id);
+        assert_eq!(crate::arc::retain(heap), heap);
         assert_eq!(
             crate::arc::retain_count(heap),
             1,
             "the block was counted in the side table"
         );
         crate::arc::release(heap);
+        assert_eq!(disposals(), 0, "the retain added no reference");
+        crate::arc::release(heap);
         assert_eq!(disposals(), 1);
+    }
+
+    /// Retaining is not copying: the matching release goes to the stack block,
+    /// so a copy made here would never be freed.
+    #[test]
+    fn retaining_a_stack_block_leaves_it_and_its_captures_alone() {
+        let (descriptor, copies, _) = descriptor!();
+        let captured = object();
+        let block = stack_block(captured, descriptor);
+        let address = &block as *const Literal as Id;
+
+        assert_eq!(crate::arc::retain(address), address);
+        // SAFETY: a live block, sent a nullary message returning an object.
+        let sent = unsafe { crate::msg_send!(address, crate::sel::get("retain"); Id) };
+        assert_eq!(sent, address);
+        let mut slot: Id = std::ptr::null_mut();
+        // SAFETY: a slot this test owns.
+        unsafe { crate::api::objc_storeStrong(&raw mut slot, address) };
+        assert_eq!(slot, address);
+        assert_eq!(copies(), 0);
+        assert_eq!(crate::arc::retain_count(captured), 1);
+
+        crate::arc::release(address);
+        crate::arc::release(captured);
+    }
+
+    #[test]
+    fn a_pool_does_not_keep_an_autoreleased_stack_block() {
+        let (descriptor, _, _) = descriptor!();
+        let pool = crate::arc::pool_push();
+        let mut block = stack_block(std::ptr::null_mut(), descriptor);
+        let address = &raw mut block as Id;
+        assert_eq!(crate::arc::autorelease(address), address);
+        // What a later frame leaves behind, which the pool must not read.
+        // SAFETY: the block's first word, still this frame's.
+        unsafe { (address as *mut usize).write_volatile(usize::MAX & !0xf) };
+        crate::arc::pool_pop(pool);
     }
 
     /// A `__block` variable, with the two helpers the compiler gives one.

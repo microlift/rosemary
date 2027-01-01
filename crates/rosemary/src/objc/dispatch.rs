@@ -1174,9 +1174,9 @@ impl Convert for Classes<'_> {
             return Ok(self.vm.objc_host_protocol(raw));
         }
         match self.classes.contains(&(index as u8)) || self.objects.contains(&(index as u8)) {
-            // A block passed as a plain `id` (`objc_retain`, `objc_storeStrong`,
-            // an `@` argument) gets copied by the runtime just as one passed to
-            // `objc_retainBlock` does, and the copy runs its helpers.
+            // A block passed as a plain `id` (`objc_setProperty_atomic_copy`, an
+            // `@` argument) may be copied just as one passed to
+            // `objc_retainBlock` is, and the copy runs its helpers.
             true if self.is_block(index, raw) => {
                 let mut view = self.vm.view();
                 crate::shims::block::substitute_block(symbol, raw, &mut view, self.vm)?;
