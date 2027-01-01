@@ -1195,6 +1195,7 @@ pub(crate) fn pointer_button(id: u32, button: u8, down: bool, clicks: u8, x: f32
                 && pressed == part
             {
                 match part {
+                    Part::Close if crate::application::blocked_by_modal(window) => {}
                     Part::Close => send(window, "performClose:"),
                     Part::Minimize => send(window, "performMiniaturize:"),
                     // A full-screen window's green button leaves full screen.
