@@ -157,9 +157,15 @@ fn native_crypto_matches_software() {
         run(&tr, &mut ctx);
         (ctx.rax, ctx.xmm.0)
     };
-    let native = super::lift_region(&bytes, IP, config()).unwrap();
-    if super::opt_level().host_specific() && !super::crypto::imports().is_empty() {
-        assert!(!native.imports.is_empty());
+    let specialization = crate::program::lifter_config_base().specialization;
+    let native = LifterConfig {
+        specialization,
+        ..config()
+    };
+    let native = super::lift_region(&bytes, IP, native).unwrap();
+    use std::arch::is_aarch64_feature_detected as has;
+    if super::opt_level().host_specific() && has!("aes") && has!("crc") {
+        assert!(native.helpers.is_empty());
     }
     let portable = lift_to_code::<X86_64>(&bytes, IP, config()).unwrap();
     assert_eq!(execute(native), execute(portable));

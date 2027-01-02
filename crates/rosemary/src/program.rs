@@ -807,7 +807,10 @@ pub fn lifter_config_base() -> LifterConfig {
         }
     };
     let specialization = if crate::jit::opt_level().host_specific() {
-        Specialization::host()
+        // Some lowerings need CPU features, which only the ISA itself can vouch for.
+        crate::jit::region_isa(crate::cache::Tier::Final).map_or(Specialization::generic(), |isa| {
+            Specialization::for_isa(isa)
+        })
     } else {
         Specialization::generic()
     };

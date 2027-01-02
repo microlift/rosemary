@@ -17,8 +17,6 @@ use static_init::dynamic;
 
 use crate::guest::{self, Arch, Guest, with_guest};
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) mod crypto;
 #[cfg(all(test, target_arch = "aarch64", target_endian = "little"))]
 mod tests_aarch64;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -38,7 +36,6 @@ pub fn lift_region(
         let mut config = config;
         config.total_store_order = false;
         let mut code = microlift::core::lift_to_code::<x86_64::X86_64>(bytes, ip, config)?;
-        crypto::specialize(&mut code);
         if tso {
             tso::order_guest_memory(&mut code, bytes);
         }
