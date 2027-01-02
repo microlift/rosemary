@@ -105,6 +105,8 @@ pub fn run(exec: &dyn Execution) -> Result<i32, VmError> {
     say_image_map(exec);
     // Whatever this backend must do before any of the program's own code runs.
     exec.prepare()?;
+    #[cfg(not(target_os = "macos"))]
+    crate::codemap::keep_writing();
     // Everything above is this runtime's own start-up, and a host library that
     // returns successfully is still entitled to leave `errno` wherever it likes:
     // the loader leaves `EPERM` here and `NSUserDefaults` leaves `EINVAL`. A real

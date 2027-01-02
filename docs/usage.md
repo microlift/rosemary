@@ -112,6 +112,8 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | `ROSEMARY_BUNDLED` | `0` | (macOS only) - determines if Rosemary should re-execute from a virtual repackage of the application. Makes the real Objective-C runtime recognize plist registrations, unnecessary with `builtin` (and possibly problematic). |
 | `ROSEMARY_GUI` | `0` | (macOS only) Turn on the built in GUI and its hotkeys. See the GUI section. `ROSEMARY_GUI_OPEN=1` also shows it from the first frame. |
 | `ROSEMARY_FPS` | unset | (macOS only) Print the guest's frame rate every this many seconds. Unlike `ROSEMARY_PROFILE`, it never suspends a thread, so it also works under `rosemary-hv`. |
+| `ROSEMARY_PROFILE_MAP` | unset | (emulated) Write which guest code each translation is to this path, for reading an external profiler's samples. On macOS, each `ROSEMARY_PROFILE` report writes it. Elsewhere, every guest process rewrites its own `<path>.<pid>` every 20 seconds; that slows the guest, so take timings without it. |
+| `ROSEMARY_PROFILE_MAP_INSTRUCTIONS` | `0` | Also map each guest instruction in `ROSEMARY_PROFILE_MAP`. |
 | `ROSEMARY_HV_16K_PAGES` | `0` | (`rosemary-hv`) Use a 16 KiB translation granule. The default is 4 KiB. |
 | `ROSEMARY_HV_BACKTRACE` | unset | (`rosemary-hv`) Print the guest frame chain each time it makes the named BSD syscall or Mach trap. |
 | `ROSEMARY_HV_GPU_MEMORY` | `0` | (`rosemary-hv`) Allow adoption of host GPU driver memory tagged `VM_MEMORY_IOACCELERATOR`. |

@@ -150,7 +150,7 @@ fn stop(state: &mut State) {
     // The map, from the run that was just recorded, beside the trace it belongs
     // to.
     let map = format!("{}.map", recording.output.trim_end_matches(".trace"));
-    let map_note = match crate::profile::write_map(&map) {
+    let map_note = match crate::codemap::write_map(&map) {
         Ok(()) => format!(", map at {map}"),
         Err(e) => format!(", but the map could not be written: {e}"),
     };

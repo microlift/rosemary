@@ -696,7 +696,7 @@ pub fn report() {
     drop(guard);
 
     if let Ok(path) = std::env::var("ROSEMARY_PROFILE_MAP") {
-        if let Err(e) = write_map(&path) {
+        if let Err(e) = crate::codemap::write_map(&path) {
             eprintln!("rosemary: profile  could not write {path}: {e}");
         }
     }
@@ -864,65 +864,6 @@ fn write_histogram(
         }
     }
     out.flush()
-}
-
-/// Emit the host-address-to-guest-address map an external profiler needs.
-///
-/// ```text
-/// R 0x10a4c0000 0x10a4c1a8 0x100002340 0x1000023f0 Mac_Runner+0x2340
-/// I 0x10a4c0000 0x10a4c018 0x100002340 Mac_Runner+0x2340
-/// ```
-pub fn write_map(path: &str) -> std::io::Result<()> {
-    let instructions = number("ROSEMARY_PROFILE_MAP_INSTRUCTIONS", 0) != 0;
-    let vm = crate::thunk::current();
-    let locate = |va: u64| {
-        vm.and_then(|vm| vm.program.locate(va))
-            .unwrap_or_else(|| "-".to_string())
-    };
-
-    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
-    writeln!(out, "# rosemary jit map, pid {}", std::process::id())?;
-    writeln!(
-        out,
-        "# R host_start host_end guest_start guest_end image+offset"
-    )?;
-    writeln!(out, "# I host_start host_end guest_va image+offset")?;
-
-    let mut error = None;
-    crate::fault::for_each_placed(|region, ranges| {
-        if error.is_some() {
-            return;
-        }
-        let mut write = || -> std::io::Result<()> {
-            writeln!(
-                out,
-                "R {:#x} {:#x} {:#x} {:#x} {}",
-                region.code,
-                region.code_end,
-                region.guest.0,
-                region.guest.1,
-                locate(region.guest.0),
-            )?;
-            if instructions {
-                for r in ranges {
-                    writeln!(
-                        out,
-                        "I {:#x} {:#x} {:#x} {}",
-                        region.code + u64::from(r.start),
-                        region.code + u64::from(r.end),
-                        r.guest_va,
-                        locate(r.guest_va),
-                    )?;
-                }
-            }
-            Ok(())
-        };
-        error = write().err();
-    });
-    match error {
-        Some(e) => Err(e),
-        None => out.flush(),
-    }
 }
 
 #[cfg(test)]

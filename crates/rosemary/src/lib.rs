@@ -23,6 +23,7 @@ pub mod bridge;
 /// Resolve guest `.app` bundles and their executables on any host.
 pub mod bundle;
 pub mod cache;
+pub mod codemap;
 pub mod cxxlib;
 pub mod dispatch;
 pub mod dyld;
