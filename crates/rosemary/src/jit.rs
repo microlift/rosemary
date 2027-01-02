@@ -12,6 +12,7 @@ use microlift::core::hostframe::HostFrameConfig;
 use microlift::core::optimize::Optimization;
 use microlift::core::pin::{PinnedAbi, PinnedReg};
 use microlift::core::sidestack::SideStackConfig;
+use microlift::core::specialize::IsaFeatures;
 use microlift::core::split::SplitConfig;
 use static_init::dynamic;
 
@@ -335,6 +336,18 @@ fn host_features() -> Vec<(&'static str, &'static str)> {
         let _ = value(false);
         Vec::new()
     }
+}
+
+/// The opcodes beyond those of its family that [`host_features`] let the host lower, for the
+/// guests that need them.
+pub fn isa_features() -> IsaFeatures {
+    let mut features = IsaFeatures::none();
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        features.arm_nan = has!("avx") && has!("fma");
+    }
+    features
 }
 
 /// The register allocator `ROSEMARY_REGALLOC` asks for, if it names one.
@@ -881,8 +894,8 @@ struct Pins {
     /// Integer registers and their names, most worth pinning first.
     ///
     /// Order matters because the list is cut to fit the host: an x86-64 host passes
-    /// eight integer values under the pinned convention and an aarch64 one twenty-two,
-    /// both counting the context pointer, so an x86-64 host keeps only the front seven.
+    /// eleven integer values under the pinned convention and an aarch64 one twenty-two,
+    /// both counting the context pointer, so an x86-64 host keeps only the front ten.
     integers: &'static [(&'static str, PinnedReg)],
     /// The last flag-writing operation, which takes all three slots or none.
     flags: [PinnedReg; 3],

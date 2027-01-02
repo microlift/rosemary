@@ -807,7 +807,7 @@ pub fn lifter_config_base() -> LifterConfig {
         }
     };
     let specialization = if crate::jit::opt_level().host_specific() {
-        Specialization::host()
+        Specialization::host().with_features(crate::jit::isa_features())
     } else {
         Specialization::generic()
     };
