@@ -1,5 +1,5 @@
-//! The SDK an image was built against, which the frameworks consult for
-//! behaviour that changed between releases.
+//! The releases an image was built for and against, which the frameworks
+//! consult for behaviour that changed between them.
 
 use crate::raw::View;
 use crate::spec::constants::{self as c, LOAD_COMMAND_SIZE, MACH_HEADER_64_SIZE};
@@ -15,6 +15,21 @@ use crate::spec::constants::{self as c, LOAD_COMMAND_SIZE, MACH_HEADER_64_SIZE};
 /// as dyld derives it. `None` for an image with none of these, or one whose
 /// commands do not fit in `header`.
 pub fn sdk_version(header: &[u8]) -> Option<u32> {
+    versions(header).map(|versions| versions.sdk)
+}
+
+/// The oldest release a 64-bit image's load commands say it runs on, packed
+/// and derived as [`sdk_version`] is.
+pub fn min_os_version(header: &[u8]) -> Option<u32> {
+    versions(header).map(|versions| versions.min_os)
+}
+
+struct Versions {
+    min_os: u32,
+    sdk: u32,
+}
+
+fn versions(header: &[u8]) -> Option<Versions> {
     let view = View::new(header);
     if view.u32(0).ok()? != c::MH_MAGIC_64 {
         return None;
@@ -34,9 +49,19 @@ pub fn sdk_version(header: &[u8]) -> Option<u32> {
         }
         match cmd {
             // `platform`, `minos`, then `sdk`.
-            c::LC_BUILD_VERSION => return view.u32(off + 16).ok(),
+            c::LC_BUILD_VERSION => {
+                return Some(Versions {
+                    min_os: view.u32(off + 12).ok()?,
+                    sdk: view.u32(off + 16).ok()?,
+                });
+            }
             // `version`, then `sdk`.
-            c::LC_VERSION_MIN_MACOSX => return view.u32(off + 12).ok(),
+            c::LC_VERSION_MIN_MACOSX => {
+                return Some(Versions {
+                    min_os: view.u32(off + 8).ok()?,
+                    sdk: view.u32(off + 12).ok()?,
+                });
+            }
             c::LC_LOAD_DYLIB | c::LC_LOAD_WEAK_DYLIB | c::LC_LOAD_UPWARD_DYLIB
                 if off + size <= end =>
             {
@@ -50,7 +75,12 @@ pub fn sdk_version(header: &[u8]) -> Option<u32> {
         }
         off += size;
     }
-    lib_system.map(release_of_lib_system)
+    lib_system
+        .map(release_of_lib_system)
+        .map(|release| Versions {
+            min_os: release,
+            sdk: release,
+        })
 }
 
 const LIB_SYSTEM: &str = "/usr/lib/libSystem.B.dylib";
@@ -118,6 +148,14 @@ mod tests {
     fn reads_the_sdk_from_a_build_version_command() {
         let bytes = image(&[(c::LC_BUILD_VERSION, &[1, 0x000B_0000, 0x000E_0000, 0])]);
         assert_eq!(sdk_version(&bytes), Some(0x000E_0000));
+    }
+
+    #[test]
+    fn reads_the_oldest_release_an_image_runs_on() {
+        let old = image(&[(c::LC_VERSION_MIN_MACOSX, &[0x000A_0600, 0x000A_0C00])]);
+        assert_eq!(min_os_version(&old), Some(0x000A_0600));
+        let new = image(&[(c::LC_BUILD_VERSION, &[1, 0x000B_0000, 0x000E_0000, 0])]);
+        assert_eq!(min_os_version(&new), Some(0x000B_0000));
     }
 
     fn load_dylib(name: &str, current: u32) -> (u32, Vec<u32>) {

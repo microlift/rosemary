@@ -16,7 +16,7 @@ pub use commands::{
 pub use entry::EntryPoint;
 pub use functions::{function_ranges, function_starts};
 pub use object::MachObject;
-pub use sdk::sdk_version;
+pub use sdk::{min_os_version, sdk_version};
 pub use sections::Section;
 pub use segments::{
     MappedImage, PageConflict, Segment, map_segments, map_segments_from, protect_segments,

@@ -16,8 +16,36 @@ const MOJAVE_SDK: u32 = 0x000A_0E00;
 /// first time a fullscreen transition forces the view to have a layer.
 const NIL_BACKING_LAYER: &str = "NSViewFixupNilFromMakeBackingLayer";
 
+/// The first release whose programs Apple's GPU driver takes to have been
+/// tested on its hardware.
+const APPLE_GPU_MIN_OS: u32 = 0x000A_0F04;
+
+/// The driver options that are on by default for older programs. The driver
+/// asks dyld about the main executable, which is this binary, so each has to be
+/// turned on by the variable that overrides it.
+///
+/// `MTL_COMPAT_INVARIANT` is the visible one: without it two vertex shaders
+/// that compute a position the same way can disagree in its last bits, and a
+/// multi-pass renderer's later passes fail the depth test against the first.
+const OLDER_GPU_OPTIONS: &[&str] = &[
+    "MTL_COMPAT_DISCARD",
+    "MTL_COMPAT_INVARIANT",
+    "MTL_COMPAT_LOAD_ACTION",
+    "MTL_COMPAT_DEPTH_SNAPSHOT",
+    "AGX_DISABLE_CONSERVATIVE_DEPTH",
+];
+
 /// Apply every compatibility default this runtime needs.
 pub fn install() {
+    if darwin::images::program_min_os().is_some_and(|min_os| min_os < APPLE_GPU_MIN_OS) {
+        for option in OLDER_GPU_OPTIONS {
+            darwin::env::set_host_only(option, "1");
+        }
+    }
+    register_defaults();
+}
+
+fn register_defaults() {
     let defaults = class_method("NSUserDefaults", "standardUserDefaults");
     let dict = class_method("NSMutableDictionary", "dictionary");
     if defaults.is_null() || dict.is_null() {

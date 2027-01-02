@@ -166,6 +166,7 @@ pub fn guest_environment() -> Vec<CString> {
     // Bytes, not text: a value is an arbitrary byte string.
     std::env::vars_os()
         .filter_map(|(k, v)| CString::new([k.as_bytes(), b"=", v.as_bytes()].concat()).ok())
+        .filter(|entry| !env::is_host_only(entry))
         .collect()
 }
 

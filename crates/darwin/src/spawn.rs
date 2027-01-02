@@ -192,6 +192,7 @@ unsafe fn runtime_environ(envp: *const *const c_char) -> Vec<CString> {
         return out;
     }
     let mut out = unsafe { argv_of(envp) };
+    out.retain(|entry| !crate::env::is_host_only(entry));
     keep_runtime_settings(&mut out);
     out
 }
@@ -205,6 +206,7 @@ fn host_environ() -> Vec<CString> {
         .filter_map(|(name, value)| {
             CString::new([name.as_bytes(), b"=", value.as_bytes()].concat()).ok()
         })
+        .filter(|entry| !crate::env::is_host_only(entry))
         .collect()
 }
 

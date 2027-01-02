@@ -49,6 +49,25 @@ pub fn program_sdk() -> Option<u32> {
     }
 }
 
+/// The oldest release the main program runs on, packed as [`PROGRAM_SDK`] is;
+/// zero for unknown.
+static PROGRAM_MIN_OS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Record the oldest release the main program says it runs on.
+pub fn set_program_min_os(version: u32) {
+    PROGRAM_MIN_OS.store(version, std::sync::atomic::Ordering::Release);
+}
+
+/// The oldest release the main program runs on, as
+/// `dyld_get_program_min_os_version` answers it, or `None` as [`program_sdk`]
+/// does.
+pub fn program_min_os() -> Option<u32> {
+    match PROGRAM_MIN_OS.load(std::sync::atomic::Ordering::Acquire) {
+        0 => None,
+        version => Some(version),
+    }
+}
+
 /// Install the runtime's answers. The first call wins.
 pub fn install(loader: Loader) {
     let _ = LOADER.set(loader);

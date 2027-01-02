@@ -791,6 +791,9 @@ pub fn set_executable_header(va: u64) {
     if let Some(version) = machish::image::sdk_version(header) {
         darwin::images::set_program_sdk(version);
     }
+    if let Some(version) = machish::image::min_os_version(header) {
+        darwin::images::set_program_min_os(version);
+    }
 }
 
 /// Record where the guest executable came from, and where it landed.

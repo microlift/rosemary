@@ -213,6 +213,36 @@ fn allows(list: &[u8], name: &[u8]) -> bool {
 /// A Mac's default `PATH`: `/etc/paths`, in its order.
 pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
+/// The variables this runtime set for the host frameworks in this process, as
+/// `NAME=VALUE`. They describe this guest, so a child must not inherit them.
+static HOST_ONLY: Mutex<Vec<CString>> = Mutex::new(Vec::new());
+
+/// Set `name` for the host frameworks in this process, unless the user has.
+pub fn set_host_only(name: &str, value: &str) {
+    if std::env::var_os(name).is_some() {
+        return;
+    }
+    let Ok(entry) = CString::new(format!("{name}={value}")) else {
+        return;
+    };
+    // SAFETY: called from start-up, before any of the guest's code runs, and
+    // macOS's `setenv` takes the lock its `getenv` does.
+    unsafe { std::env::set_var(name, value) };
+    HOST_ONLY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(entry);
+}
+
+/// Whether `entry` is one [`set_host_only`] added.
+pub fn is_host_only(entry: &CStr) -> bool {
+    HOST_ONLY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|ours| ours.as_c_str() == entry)
+}
+
 /// How a parent guest's block reaches a child it execs: the count here, and
 /// each entry as `ROSEMARY_GUEST_ENVIRON_<n>`.
 ///
